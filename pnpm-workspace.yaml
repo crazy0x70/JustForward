@@ -1,0 +1,12 @@
+packages: []
+
+allowBuilds:
+  esbuild: true
+
+onlyBuiltDependencies:
+  - esbuild
+
+peerDependencyRules:
+  allowedVersions:
+    "@cloudflare/kumo>zod": "3"
+    "@cloudflare/kumo>echarts": "*"

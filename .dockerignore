@@ -1,0 +1,13 @@
+node_modules
+dist
+client/dist
+data
+docs
+.env
+.git
+.cache
+.release
+.tmp
+*.md
+!.dockerignore
+!server/assets/ip2region/NOTICE.md
