@@ -3,7 +3,7 @@ import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { handoffManualTestResult, hasQuerySnapshotAfter } from "@/lib/manualTestCache";
-import { getLinkTestDetailEndpointIds, getLinkTestTotalLatency, LinkTestProbeView, parseLinkTestMessage } from "./LinkTestLatencySummary";
+import { getLinkTestDetailEndpointIds, getLinkTestTotalLatency, LinkTestProbeView, parseLinkTestMessage, shortNodeLabel } from "./LinkTestLatencySummary";
 import { addTunnelHostNodeMeta, type LinkTestNodeMeta } from "@/lib/linkTestNodeMeta";
 
 const plannedSegments = [{ from: "入口节点", to: "出口节点" }];
@@ -26,9 +26,13 @@ test("both multi-exit branches retain flags on their inbound and target segments
     parsed={parseLinkTestMessage(JSON.stringify({ kind: "forward-via-tunnel", details }))}
     isSuccess isTesting={false} mobileStacked={false} nodeMeta={meta}
   />);
-  // Each exit is shown once after the entry, and again before the target.
-  assert.equal(html.match(/alt="CA"/g)?.length, 2);
-  assert.equal(html.match(/alt="SG"/g)?.length, 2);
+  // Each exit renders once in its connected 香港 30 -> Exit -> Target chain.
+  assert.equal(html.match(/alt="CA"/g)?.length, 1);
+  assert.equal(html.match(/alt="SG"/g)?.length, 1);
+  assert.equal(html.match(/data-topology-chain="/g)?.length, 2);
+  assert.doesNotMatch(html, /分段探测/);
+  assert.match(html, /28 ms/);
+  assert.match(html, /20 ms/);
 });
 
 test("forward-group probe metadata is not rendered as a user-facing error", () => {
@@ -58,7 +62,7 @@ test("forward-group probe metadata is not rendered as a user-facing error", () =
   assert.match(html, /等待探测/);
 });
 
-test("alternative paths render independent edges and honor the path-aware server total", () => {
+test("alternative paths render connected chains without wrapping and honor the path-aware server total", () => {
   const parsed = parseLinkTestMessage(JSON.stringify({ kind: "tunnel-hop-summary", totalLatencyMs: 30, details: [
     { routeLabel: "A -> relay1", success: true, latencyMs: 10 },
     { routeLabel: "B -> relay1", success: true, latencyMs: 10 },
@@ -68,8 +72,15 @@ test("alternative paths render independent edges and honor the path-aware server
   ] }));
   assert.equal(getLinkTestTotalLatency({ parsed, isSuccess: true }), 30);
   const html = renderToStaticMarkup(<LinkTestProbeView parsed={parsed} isSuccess isTesting={false} />);
-  assert.match(html, /分段探测/);
+  assert.doesNotMatch(html, /分段探测/);
   assert.doesNotMatch(html, /desktop-row-wrap/);
+  assert.equal(html.match(/data-topology-chain="/g)?.length, 2);
+  assert.match(html, /relay1.*10 ms.*exit/);
+  assert.match(html, /relay2.*10 ms.*exit/);
+  assert.match(html, /30 ms/);
+  const desktopOnly = renderToStaticMarkup(<LinkTestProbeView parsed={parsed} isSuccess isTesting={false} mobileStacked={false} />);
+  assert.equal(desktopOnly.match(/>relay1</g)?.length, 1);
+  assert.equal(desktopOnly.match(/>relay2</g)?.length, 1);
 });
 
 test("completed segments remain visible while another segment is pending", () => {
@@ -584,4 +595,247 @@ test("a tunnel rule keeps the current tunnel segment when it reconciles with the
   assert.equal(html.match(/33 ms/g)?.length, 1);
   assert.equal(html.match(/41 ms/g)?.length, 1);
   assert.doesNotMatch(html, /等待探测|探测中/);
+});
+
+test("multi-entry x multi-exit tunnel renders two connected A-B-C chains with preserved entry suffixes", () => {
+  const entries = [
+    { id: 101, name: "腾讯云 广州 CNIX-1", geoCountryCode: "CN" },
+    { id: 102, name: "腾讯云 广州 CNIX-2", geoCountryCode: "CN" },
+    { id: 103, name: "腾讯云 广州 CNIX-3", geoCountryCode: "CN" },
+    { id: 104, name: "腾讯云 广州 CNIX-4", geoCountryCode: "CN" },
+  ];
+  const exit1 = { id: 201, name: "YT.HKIX.C", geoCountryCode: "HK" };
+  const exit2 = { id: 202, name: "HeptaSky-QHIX", geoCountryCode: "HK" };
+  const meta: Record<string, LinkTestNodeMeta | undefined> = {};
+  addTunnelHostNodeMeta(meta, {
+    entryHostId: 101,
+    exitHostId: 201,
+    entryHost: entries[0],
+    exitHost: exit1,
+    entryGroup: { members: entries.map((host) => ({ hostId: host.id, host })) },
+    loadBalanceExits: [{ hostId: 202, host: exit2 }],
+  }, [...entries, exit1, exit2]);
+  meta["华为云 Flexus"] = { label: "华为云 Flexus", countryCode: "SG" };
+
+  const details = [
+    ...entries.map((entry, idx) => ({
+      fromHostId: entry.id,
+      toHostId: exit1.id,
+      hopIndex: 0,
+      hopCount: 1,
+      routeLabel: `${entry.name} -> ${exit1.name}`,
+      success: true,
+      latencyMs: 5 + idx,
+    })),
+    ...entries.map((entry, idx) => ({
+      fromHostId: entry.id,
+      toHostId: exit2.id,
+      hopIndex: 0,
+      hopCount: 1,
+      routeLabel: `${entry.name} -> ${exit2.name}`,
+      success: true,
+      latencyMs: 7 + idx,
+    })),
+    { fromHostId: exit1.id, routeLabel: `${exit1.name} -> 华为云 Flexus`, success: true, latencyMs: 25 },
+    { fromHostId: exit2.id, routeLabel: `${exit2.name} -> 华为云 Flexus`, success: true, latencyMs: 19 },
+  ];
+
+  const html = renderToStaticMarkup(
+    <LinkTestProbeView
+      parsed={parseLinkTestMessage(JSON.stringify({ kind: "forward-via-tunnel", totalLatencyMs: 33, details }))}
+      isSuccess
+      isTesting={false}
+      mobileStacked={false}
+      nodeMeta={meta}
+      roomyNodes
+    />,
+  );
+
+  assert.equal(html.match(/data-topology-chain="/g)?.length, 2);
+  assert.doesNotMatch(html, /分段探测/);
+  for (const suffix of ["-1", "-2", "-3", "-4"]) {
+    assert.match(html, new RegExp(suffix));
+  }
+  assert.match(html, /YT\.HKIX\.C.*25 ms.*华为云 Flexus/);
+  assert.match(html, /HeptaSky-QHIX.*19 ms.*华为云 Flexus/);
+  assert.match(html, /min-h-\[72px\]/);
+  assert.doesNotMatch(html, /(?<!min-)h-\[72px\]/);
+  assert.match(html, /items-center/);
+  assert.match(html, /33 ms/);
+});
+
+test("single 3-node chain A -> B -> C never splits into separate A-B and B-C rows", () => {
+  const inOrder = renderToStaticMarkup(
+    <LinkTestProbeView
+      parsed={parseLinkTestMessage(JSON.stringify({
+        kind: "forward-via-tunnel",
+        totalLatencyMs: 24,
+        details: [
+          { fromHostId: 1, toHostId: 2, routeLabel: "Entry A -> Exit B", success: true, latencyMs: 6 },
+          { fromHostId: 2, routeLabel: "Exit B -> Target C", success: true, latencyMs: 18 },
+        ],
+      }))}
+      isSuccess
+      isTesting={false}
+      mobileStacked={false}
+    />,
+  );
+  assert.doesNotMatch(inOrder, /分段探测/);
+  assert.match(inOrder, /Entry A.*6 ms.*Exit B.*18 ms.*Target C/);
+  assert.equal(inOrder.match(/>Exit B</g)?.length, 1);
+
+  const outOfOrder = renderToStaticMarkup(
+    <LinkTestProbeView
+      parsed={parseLinkTestMessage(JSON.stringify({
+        kind: "forward-via-tunnel",
+        totalLatencyMs: 24,
+        details: [
+          { fromHostId: 2, routeLabel: "Exit B -> Target C", success: true, latencyMs: 18 },
+          { fromHostId: 1, toHostId: 2, routeLabel: "Entry A -> Exit B", success: true, latencyMs: 6 },
+        ],
+      }))}
+      isSuccess
+      isTesting={false}
+      mobileStacked={false}
+    />,
+  );
+  assert.doesNotMatch(outOfOrder, /分段探测/);
+  assert.equal(outOfOrder.match(/data-topology-chain="/g)?.length, 1);
+  assert.match(outOfOrder, /Entry A.*6 ms.*Exit B.*18 ms.*Target C/);
+  assert.equal(outOfOrder.match(/>Exit B</g)?.length, 1);
+});
+
+test("shortNodeLabel uses middle ellipsis to preserve distinguishing trailing suffixes", () => {
+  const labels = [1, 2, 3, 4].map((index) => shortNodeLabel(`腾讯云 广州 轻量应用 CNIX-${index}`, 14));
+  assert.equal(new Set(labels).size, 4);
+  labels.forEach((label, index) => {
+    assert.ok(Array.from(label).length <= 14, label);
+    assert.ok(label.includes("…"), label);
+    assert.ok(label.endsWith(`-${index + 1}`), label);
+  });
+
+  const padded = shortNodeLabel("Guangzhou Edge Node-02", 14);
+  assert.ok(padded.includes("…") && padded.endsWith("-02"), padded);
+
+  const numbered = shortNodeLabel("HK Primary Gateway #3", 14);
+  assert.ok(numbered.includes("…") && numbered.endsWith("#3"), numbered);
+});
+
+test("pure 1-hop parallel edges keep single-hop 分段探测 fallback and cycles are safe", () => {
+  const parallel = renderToStaticMarkup(
+    <LinkTestProbeView
+      parsed={parseLinkTestMessage(JSON.stringify({
+        kind: "tunnel-hop-summary",
+        details: [
+          { fromHostId: 1, toHostId: 2, routeLabel: "Entry -> Exit 1", success: true, latencyMs: 5 },
+          { fromHostId: 1, toHostId: 3, routeLabel: "Entry -> Exit 2", success: true, latencyMs: 8 },
+        ],
+      }))}
+      isSuccess
+      isTesting={false}
+      mobileStacked={false}
+    />,
+  );
+  assert.match(parallel, /分段探测/);
+  assert.doesNotMatch(parallel, /data-topology-chain="/);
+
+  const cyclic = renderToStaticMarkup(
+    <LinkTestProbeView
+      parsed={parseLinkTestMessage(JSON.stringify({
+        kind: "tunnel-hop-summary",
+        details: [
+          { fromHostId: 1, toHostId: 2, routeLabel: "Node A -> Node B", success: true, latencyMs: 4 },
+          { fromHostId: 1, toHostId: 3, routeLabel: "Node A -> Node C", success: true, latencyMs: 6 },
+          { fromHostId: 2, toHostId: 1, routeLabel: "Node B -> Node A", success: true, latencyMs: 5 },
+          { fromHostId: 3, toHostId: 4, routeLabel: "Node C -> Node D", success: true, latencyMs: 7 },
+        ],
+      }))}
+      isSuccess
+      isTesting={false}
+      mobileStacked={false}
+    />,
+  );
+  assert.match(cyclic, /Node A.*Node C.*Node D/);
+  assert.doesNotMatch(cyclic, /分段探测/);
+});
+
+test("multi-exit planned segments render connected A-B-C chains while waiting and probing", () => {
+  const planned = [
+    { from: "腾讯云 广州 CNIX-1", to: "YT.HKIX.C", fromHostId: 101, toHostId: 201, hopIndex: 0, hopCount: 1 },
+    { from: "腾讯云 广州 CNIX-1", to: "HeptaSky-QHIX", fromHostId: 101, toHostId: 202, hopIndex: 0, hopCount: 1 },
+    { from: "腾讯云 广州 CNIX-2", to: "YT.HKIX.C", fromHostId: 102, toHostId: 201, hopIndex: 0, hopCount: 1 },
+    { from: "腾讯云 广州 CNIX-2", to: "HeptaSky-QHIX", fromHostId: 102, toHostId: 202, hopIndex: 0, hopCount: 1 },
+    { from: "YT.HKIX.C", to: "华为云 Flexus", fromHostId: 201, toHostId: null },
+    { from: "HeptaSky-QHIX", to: "华为云 Flexus", fromHostId: 202, toHostId: null },
+  ];
+  const waitingHtml = renderToStaticMarkup(
+    <LinkTestProbeView
+      parsed={parseLinkTestMessage(null)}
+      isSuccess={false}
+      isTesting={false}
+      mobileStacked={false}
+      plannedSegments={planned}
+    />,
+  );
+  assert.equal(waitingHtml.match(/data-topology-chain="/g)?.length, 2);
+  assert.doesNotMatch(waitingHtml, /分段探测/);
+  assert.match(waitingHtml, /等待探测/);
+
+  const probingHtml = renderToStaticMarkup(
+    <LinkTestProbeView
+      parsed={parseLinkTestMessage(null)}
+      isSuccess={false}
+      isTesting
+      mobileStacked={false}
+      plannedSegments={planned}
+    />,
+  );
+  assert.equal(probingHtml.match(/data-topology-chain="/g)?.length, 2);
+  assert.match(probingHtml, /探测中/);
+});
+
+test("linear 4-segment chains stay on a single desktop row without wrapping", () => {
+  const details = [
+    { fromHostId: 1, toHostId: 2, routeLabel: "H1 -> H2", success: true, latencyMs: 4 },
+    { fromHostId: 2, toHostId: 3, routeLabel: "H2 -> H3", success: true, latencyMs: 5 },
+    { fromHostId: 3, toHostId: 4, routeLabel: "H3 -> H4", success: true, latencyMs: 6 },
+    { fromHostId: 4, routeLabel: "H4 -> Target", success: true, latencyMs: 7 },
+  ];
+  const html = renderToStaticMarkup(
+    <LinkTestProbeView
+      parsed={parseLinkTestMessage(JSON.stringify({ kind: "forward-chain-hop-summary", details, totalLatencyMs: 22 }))}
+      isSuccess
+      isTesting={false}
+      mobileStacked={false}
+      wrapDesktopRows
+    />,
+  );
+  // Wrapping connector circle only renders when rows wrap (>= 5 segments).
+  assert.doesNotMatch(html, /h-2\.5 w-2\.5 rounded-full/);
+  assert.match(html, /H1.*4 ms.*H2.*5 ms.*H3.*6 ms.*H4.*7 ms.*Target/);
+});
+
+test("multi-chain partial failure computes max usable chain latency and keeps 3+ hop centered nodes wide", () => {
+  const details = [
+    { fromHostId: 1, toHostId: 2, routeLabel: "Entry-01 -> Relay-Alpha", success: true, latencyMs: 10 },
+    { fromHostId: 2, toHostId: 3, routeLabel: "Relay-Alpha -> Exit-01", success: true, latencyMs: 12 },
+    { fromHostId: 3, routeLabel: "Exit-01 -> Target", success: true, latencyMs: 8 },
+    { fromHostId: 1, toHostId: 4, routeLabel: "Entry-01 -> Relay-Beta", success: false, message: "探测超时" },
+    { fromHostId: 4, toHostId: 5, routeLabel: "Relay-Beta -> Exit-02", success: true, latencyMs: 15 },
+    { fromHostId: 5, routeLabel: "Exit-02 -> Target", success: true, latencyMs: 9 },
+  ];
+  const html = renderToStaticMarkup(
+    <LinkTestProbeView
+      parsed={parseLinkTestMessage(JSON.stringify({ kind: "rule-tunnel-summary", details }))}
+      isSuccess
+      isTesting={false}
+      mobileStacked={false}
+    />,
+  );
+  assert.equal(html.match(/data-topology-chain="/g)?.length, 2);
+  assert.match(html, /可用路径最大延迟/);
+  assert.match(html, /30 ms/);
+  // 3+ hop centered nodes use max-w-[144px] (not squished to max-w-[88px] by global segments.length >= 6).
+  assert.match(html, /max-w-\[144px\]/);
+  assert.doesNotMatch(html, /max-w-\[88px\]/);
 });

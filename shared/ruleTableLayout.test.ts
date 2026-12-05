@@ -9,11 +9,11 @@ test("missing, corrupt or oversized preferences use defaults", () => {
 });
 
 test("normalization deduplicates, appends new columns, protects required columns and clamps widths", () => {
-  const layout = normalizeRuleTableLayout({ order: ["entry", "entry", "name"], hidden: ["name", "actions", "daily", "daily"], widths: { name: 48, actions: 50, entry: 900, status: 200 } });
+  const layout = normalizeRuleTableLayout({ order: ["entry", "entry", "name"], hidden: ["name", "actions", "daily", "daily"], widths: { name: 48, actions: 50, entry: 1200, status: 200 } });
   assert.equal(layout.order.length, RULE_TABLE_COLUMNS.length);
   assert.deepEqual(layout.order.slice(0, 2), ["entry", "name"]);
   assert.deepEqual(layout.hidden, ["daily"]);
-  assert.deepEqual(layout.widths, { name: 96, actions: 200, entry: 900, status: 120 });
+  assert.deepEqual(layout.widths, { name: 80, actions: 180, entry: 1200, status: 120 });
   assert.deepEqual(normalizeRuleTableLayout(JSON.stringify(layout)), layout);
 });
 
@@ -29,7 +29,7 @@ test("visible columns follow saved order and role without exposing the owner col
 });
 
 test("API schema rejects unbounded, malformed and unknown settings", () => {
-  for (const change of [{ order: Array(RULE_TABLE_COLUMNS.length + 1).fill("name") }, { hidden: ["unknown"] }, { widths: { name: 1e9 } }, { widths: { name: 120.5 } }, { widths: { name: "120" } }, { arbitrary: true }]) {
+  for (const change of [{ order: Array(RULE_TABLE_COLUMNS.length + 1).fill("name") }, { hidden: ["unknown"] }, { widths: { entry: 1201 } }, { widths: { name: 1e9 } }, { widths: { name: 120.5 } }, { widths: { name: "120" } }, { arbitrary: true }]) {
     assert.equal(ruleTableLayoutSchema.safeParse({ ...defaultRuleTableLayout(), ...change }).success, false);
   }
 });

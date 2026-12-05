@@ -36,6 +36,7 @@ import {
   type LinkAvailabilitySummaryIndex,
 } from "../linkAvailabilitySummary";
 import { TUNNEL_PROTOCOLS } from "@shared/forwardTypes";
+import { exitGroupUsesMultipleExits } from "../../shared/exitStrategy";
 import { isRealmTunnelMode, realmTunnelSupportsUdp, sanitizeRealmTunnelDomain } from "../realmTunnelProtocol";
 
 const tunnelNetworkTypeSchema = z.enum(["public", "private"]);
@@ -268,6 +269,7 @@ async function attachTunnelEndpointHosts(tunnels: any[], options: { includeLaten
 
     const extraExits = (extraExitsByTunnel.get(tid) || [])
       .filter((node: any) => dbBool(node?.isEnabled, true) && Number(node?.hostId || 0) > 0)
+      .sort((a: any, b: any) => Number(a?.seq || 0) - Number(b?.seq || 0))
       .map((node: any) => ({
         id: Number(node.id),
         seq: Number(node.seq),
@@ -284,6 +286,50 @@ async function attachTunnelEndpointHosts(tunnels: any[], options: { includeLaten
     const exitHosts = exitHostIds.map((hid) => hostSummary(hostMap.get(hid))).filter(Boolean);
     const exitHost = exitHosts[0] || hostSummary(hostMap.get(Number(tunnel.exitHostId || 0)));
 
+    const effectiveDialAddresses: Array<{
+      hostId: number;
+      hostName: string;
+      address: string;
+      isPrivate: boolean;
+      primary: boolean;
+    }> = [];
+    const primaryExitId = Number(tunnel.exitHostId || 0);
+    const primaryExitRaw = hostMap.get(primaryExitId);
+    if (primaryExitRaw) {
+      const address = selectTunnelDialAddress(tunnel, primaryExitRaw);
+      if (address) {
+        const privateIp = String((primaryExitRaw as any).tunnelEntryIp || "").trim();
+        effectiveDialAddresses.push({
+          hostId: Number(primaryExitRaw.id),
+          hostName: String(primaryExitRaw.name || ""),
+          address,
+          isPrivate: Boolean(privateIp && address === privateIp),
+          primary: true,
+        });
+      }
+    }
+    const multiExitActive = dbBool(tunnel.loadBalanceEnabled)
+      && exitGroupUsesMultipleExits(tunnel.loadBalanceStrategy);
+    if (multiExitActive) {
+      const seenExitHostIds = new Set<number>(primaryExitId > 0 ? [primaryExitId] : []);
+      for (const extra of extraExits) {
+        if (seenExitHostIds.has(extra.hostId)) continue;
+        seenExitHostIds.add(extra.hostId);
+        const extraRaw = hostMap.get(extra.hostId);
+        if (!extraRaw) continue;
+        const address = selectTunnelDialAddress({ ...tunnel, connectHost: extra.connectHost }, extraRaw);
+        if (!address) continue;
+        const privateIp = String((extraRaw as any).tunnelEntryIp || "").trim();
+        effectiveDialAddresses.push({
+          hostId: extra.hostId,
+          hostName: String(extraRaw.name || ""),
+          address,
+          isPrivate: Boolean(privateIp && address === privateIp),
+          primary: false,
+        });
+      }
+    }
+
     return {
       ...tunnel,
       latestLatencyMs: latestLatency
@@ -299,6 +345,7 @@ async function attachTunnelEndpointHosts(tunnels: any[], options: { includeLaten
       entryHosts,
       exitHostIds,
       exitHosts,
+      effectiveDialAddresses,
       loadBalanceExits: extraExits,
       entryHost,
       exitHost,
@@ -872,6 +919,9 @@ export const tunnelsRouter = router({
           ? Math.max(0, Math.floor(Number(input.rateLimitMbps) || 0))
           : Math.max(0, Math.floor(Number(current.rateLimitMbps || 0)));
         const nextIsEnabled = input.isEnabled !== undefined ? input.isEnabled : dbBool(current.isEnabled, true);
+        const currentNetworkType = String(current.networkType || "public") === "private" ? "private" : "public";
+        const nextNetworkType = input.networkType ?? currentNetworkType;
+        const networkTypeChanged = nextNetworkType !== currentNetworkType;
 
         const entryHostsChanged = JSON.stringify(prevEntryHostIds) !== JSON.stringify(nextEntryHostIds);
         const exitHostsChanged = JSON.stringify(prevExitHostIds) !== JSON.stringify(nextExitHostIds);
@@ -882,6 +932,7 @@ export const tunnelsRouter = router({
           || nextMode !== current.mode
           || nextListenPort !== currentPort
           || nextConnectHost !== (current.connectHost ?? null)
+          || networkTypeChanged
           || nextCertDomain !== (current.certDomain ?? null)
           || nextLoadBalanceEnabled !== dbBool(current.loadBalanceEnabled)
           || nextLoadBalanceStrategy !== String(current.loadBalanceStrategy || "round_robin")
@@ -947,10 +998,16 @@ export const tunnelsRouter = router({
           mode: nextMode,
           listenPort: nextListenPort,
           connectHost: nextConnectHost,
+          networkType: nextNetworkType,
           loadBalanceEnabled: nextLoadBalanceEnabled,
           loadBalanceStrategy: nextLoadBalanceStrategy,
           ...(input.certDomain !== undefined ? { certDomain: nextCertDomain } : {}),
-          ...(input.networkType !== undefined ? { networkType: input.networkType } : {}),
+          ...(networkTypeChanged ? {
+            lastLatencyMs: null,
+            lastTestStatus: null,
+            lastTestMessage: null,
+            lastTestAt: null,
+          } : {}),
           ...(input.rateLimitMbps !== undefined ? { rateLimitMbps: Math.max(0, Math.floor(Number(input.rateLimitMbps) || 0)) } : {}),
           ...(input.trafficMultiplier !== undefined ? { trafficMultiplier: normalizeTrafficMultiplier(input.trafficMultiplier) } : {}),
           ...(input.portRangeStart !== undefined ? { portRangeStart: input.portRangeStart } : {}),

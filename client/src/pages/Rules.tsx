@@ -5,13 +5,14 @@ import { useAuth } from "@/_core/hooks/useAuth";
 import AnimatedStatValue from "@/components/AnimatedStatValue";
 import { RuleLimitsForm, newRuleLimitsForm, ruleLimitsPayload, type RuleLimitsFormValue } from "@/components/rules/RuleLimitsForm";
 import { RuleUsageSummary } from "@/components/rules/RuleUsageSummary";
-import { RuleGroupBar, RuleGroupMultiSelect, RuleGroupBulkEditor, RuleGroupBulkPagination, RuleGroupBulkApplyButton, useRuleGroupBulkEditor } from "@/components/rules/PersonalRuleGroups";
+import { RuleGroupBar, RuleGroupMultiSelect, RuleGroupBulkEditor, RuleGroupBulkPagination, RuleGroupBulkApplyButton, QuickRuleGroupDialog, MAX_RULE_GROUP_BATCH_SELECTION, selectPageRuleIds, deselectPageRuleIds, useRuleGroupBulkEditor } from "@/components/rules/PersonalRuleGroups";
 import { RuleCardControls } from "@/components/rules/RuleCardControls";
 import { RulePersonalGroupBadges } from "@/components/rules/RulePersonalGroupBadges";
 import { RuleBatchHostSummary } from "@/components/rules/RuleBatchHostSummary";
 import { RuleCardMetadata } from "@/components/rules/RuleCardMetadata";
 import ListSettings from "@/components/ListSettings";
 import ColumnResizeHandle from "@/components/ColumnResizeHandle";
+import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
 import { useRuleTableLayout } from "@/hooks/useRuleTableLayout";
 import type { RuleTableColumnId } from "@shared/ruleTableLayout";
 import { isAdminManagedRule } from "../../../shared/ruleLimits";
@@ -139,6 +140,7 @@ import {
   ArrowCounterClockwiseIcon,
   PlayIcon,
   PauseIcon,
+  FoldersIcon,
 } from "@phosphor-icons/react";
 import {
   FORWARD_TYPES,
@@ -1291,6 +1293,7 @@ function RulesContent() {
   const confirmDialog = useConfirmDialog();
   const { user } = useAuth();
   const tableLayout = useRuleTableLayout(user);
+  const ruleTableRef = useRef<HTMLTableElement | null>(null);
   const [, setLocation] = useLocation();
   const search = useSearch();
   const isMobile = useIsMobile();
@@ -1418,6 +1421,13 @@ function RulesContent() {
   const latestPortCheckRef = useRef(0);
   const latestRandomPortRef = useRef(0);
   const [copyRuleIds, setCopyRuleIds] = useState<number[]>([]);
+  const [selectedRuleIds, setSelectedRuleIds] = useState<number[]>([]);
+  const [fetchedAdminManagedRuleIds, setFetchedAdminManagedRuleIds] = useState<Set<number>>(() => new Set());
+  const [showQuickGroupDialog, setShowQuickGroupDialog] = useState(false);
+  const [inlineBatchWorking, setInlineBatchWorking] = useState(false);
+  const [selectingAllFiltered, setSelectingAllFiltered] = useState(false);
+  const selectAllFilteredRequestRef = useRef(0);
+  const previousRulePageIdsRef = useRef<{ key: string; page: number; ids: Set<number> } | null>(null);
   const [copyRuleSearch, setCopyRuleSearch] = useState("");
   const [copyRuleCategory, setCopyRuleCategory] = useState<RuleCategory>("all");
   const [copyRuleHostId, setCopyRuleHostId] = useState("all");
@@ -1425,6 +1435,16 @@ function RulesContent() {
     setCopyRuleHostId("all");
     setCopyRuleIds([]);
   }, [filterUser, user?.id]);
+  useEffect(() => {
+    selectAllFilteredRequestRef.current += 1;
+    setSelectingAllFiltered(false);
+    setSelectedRuleIds([]);
+    setFetchedAdminManagedRuleIds(new Set());
+    setShowQuickGroupDialog(false);
+  }, [filterUser, user?.id]);
+  useEffect(() => {
+    if (!isOwnRuleScope || selectedRuleIds.length === 0) setShowQuickGroupDialog(false);
+  }, [isOwnRuleScope, selectedRuleIds.length]);
   const [copyRulePersonalGroupId, setCopyRulePersonalGroupId] = useState<number | null>(null);
   useEffect(() => {
     if (!copyRulePersonalGroupId || !personalGroupsQuery.data) return;
@@ -1489,6 +1509,13 @@ function RulesContent() {
     previousRulePageFilterKey.current = rulePageFilterKey;
     rulePageRequest.setPage(1);
   }, [rulePageFilterKey, rulePageRequest.setPage]);
+  useEffect(() => {
+    selectAllFilteredRequestRef.current += 1;
+    setSelectingAllFiltered(false);
+    return () => {
+      selectAllFilteredRequestRef.current += 1;
+    };
+  }, [rulePageFilterKey]);
   const rulePageQuery = trpc.rules.listPage.useQuery({
     personalGroupId: activePersonalGroupId,
     ...(effectiveRulesQuery || {}),
@@ -1591,8 +1618,10 @@ function RulesContent() {
 
   const deleteMutation = trpc.rules.delete.useMutation({
     onSuccess: (_data, variables) => {
+      const deletedId = Number(variables.id);
+      setSelectedRuleIds((prev) => prev.filter((id) => id !== deletedId));
       utils.rules.personalGroups.invalidate();
-      invalidateRuleProbeStatuses([Number(variables.id)]);
+      invalidateRuleProbeStatuses([deletedId]);
       utils.rules.list.invalidate();
       utils.rules.listPage.invalidate();
       utils.rules.listSummary.invalidate();
@@ -1808,11 +1837,15 @@ function RulesContent() {
     }
     setShowDialog(true);
   };
-  const openCopyDialog = () => {
-    const firstMode = ruleBatchModes(isOwnRuleScope).find((mode) => ruleBatchModeAvailable(mode, batchAccess));
-    if (!firstMode) return;
+  const openCopyDialog = (preferredMode?: RuleBatchManageMode | unknown) => {
+    const requestedMode = typeof preferredMode === "string" ? preferredMode as RuleBatchManageMode : undefined;
+    const availableModes = ruleBatchModes(isOwnRuleScope).filter((mode) => ruleBatchModeAvailable(mode, batchAccess));
+    const nextMode = requestedMode && availableModes.includes(requestedMode)
+      ? requestedMode
+      : availableModes[0];
+    if (!nextMode) return;
     setBatchStep(1);
-    setCopyManageMode(firstMode);
+    setCopyManageMode(nextMode);
     setBatchEditForm(buildEmptyBatchEditForm());
     setCopyRuleCategory(ruleCategory);
     setCopyRuleHostId("all");
@@ -1830,6 +1863,14 @@ function RulesContent() {
     setCopyRuleIds([]);
     setCopyConflictStrategy("auto");
     setShowCopyDialog(true);
+  };
+  const openBulkGroupAssign = () => {
+    if (!isOwnRuleScope) return;
+    if (selectedRuleIds.length > 0) {
+      setShowQuickGroupDialog(true);
+      return;
+    }
+    openCopyDialog("groups");
   };
 
   const openExportDialog = () => {
@@ -2707,6 +2748,7 @@ function RulesContent() {
       const deletedIds = new Set(deletedIdList);
       invalidateRuleProbeStatuses(deletedIdList);
       setCopyRuleIds((prev) => prev.filter((id) => !deletedIds.has(Number(id))));
+      setSelectedRuleIds((prev) => prev.filter((id) => !deletedIds.has(Number(id))));
       await Promise.all([
         utils.rules.list.invalidate(),
         utils.rules.listPage.invalidate(),
@@ -3558,6 +3600,271 @@ function RulesContent() {
     return groups.filter((group) => group.rules.length > 0);
   }, [forwardGroupById, pagedRules]);
   const shouldGroupRuleCards = ruleCategory === "all";
+  const canSelectRule = useCallback((rule: any) => !rule?.forwardGroupRuleId && !rule?.forwardGroupMemberId, []);
+  const syncAdminManagedRuleIds = useCallback((items: readonly any[] | undefined) => {
+    if (!items || items.length === 0) return;
+    setFetchedAdminManagedRuleIds((prev) => {
+      let next: Set<number> | null = null;
+      for (const rule of items) {
+        const id = Number(rule?.id);
+        if (!Number.isInteger(id) || id <= 0) continue;
+        const adminManaged = isAdminManagedRule(rule);
+        const has = (next ?? prev).has(id);
+        if (adminManaged && !has) {
+          next ??= new Set(prev);
+          next.add(id);
+        } else if (!adminManaged && has) {
+          next ??= new Set(prev);
+          next.delete(id);
+        }
+      }
+      return next ?? prev;
+    });
+  }, []);
+  useEffect(() => {
+    syncAdminManagedRuleIds(pagedRules);
+  }, [pagedRules, syncAdminManagedRuleIds]);
+  useEffect(() => {
+    if (!fullRulesQuery.data || fullRulesQuery.isPlaceholderData) return;
+    syncAdminManagedRuleIds(fullRulesQuery.data as any[]);
+  }, [fullRulesQuery.data, fullRulesQuery.isPlaceholderData, syncAdminManagedRuleIds]);
+  const adminManagedRuleIdSet = useMemo(() => {
+    const ids = new Set<number>(fetchedAdminManagedRuleIds);
+    const apply = (items: readonly any[] | undefined) => {
+      if (!items) return;
+      for (const rule of items) {
+        const id = Number(rule?.id);
+        if (!Number.isInteger(id) || id <= 0) continue;
+        if (isAdminManagedRule(rule)) ids.add(id);
+        else ids.delete(id);
+      }
+    };
+    apply(fullRulesQuery.data as any[] | undefined);
+    apply(pagedRules);
+    return ids;
+  }, [fetchedAdminManagedRuleIds, fullRulesQuery.data, pagedRules]);
+  const writableSelectedRuleIds = useMemo(
+    () => (user?.role === "admin"
+      ? selectedRuleIds
+      : selectedRuleIds.filter((id) => !adminManagedRuleIdSet.has(id))),
+    [adminManagedRuleIdSet, selectedRuleIds, user?.role],
+  );
+  const selectedRuleIdSet = useMemo(() => new Set(selectedRuleIds), [selectedRuleIds]);
+  const selectablePagedRules = useMemo(() => pagedRules.filter(canSelectRule), [pagedRules, canSelectRule]);
+  const selectablePagedRuleIds = useMemo(
+    () => selectablePagedRules.map((rule: any) => Number(rule.id)).filter((id: number) => Number.isInteger(id) && id > 0),
+    [selectablePagedRules],
+  );
+  const allPagedRulesSelected = selectablePagedRuleIds.length > 0
+    && selectablePagedRuleIds.every((id: number) => selectedRuleIdSet.has(id));
+  const somePagedRulesSelected = selectablePagedRuleIds.some((id: number) => selectedRuleIdSet.has(id));
+
+  useEffect(() => {
+    if (!fullRulesQuery.data || fullRulesQuery.isPlaceholderData) return;
+    const validIds = new Set((fullRulesQuery.data as any[]).map((rule: any) => Number(rule.id)));
+    setSelectedRuleIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [fullRulesQuery.data, fullRulesQuery.isPlaceholderData]);
+
+  useEffect(() => {
+    const pageData = rulePageQuery.data;
+    if (!pageData || rulePageQuery.isPlaceholderData) return;
+    const currentPageIds = new Set(
+      ((pageData.items || []) as any[])
+        .filter(canSelectRule)
+        .map((rule: any) => Number(rule.id))
+        .filter((id: number) => Number.isInteger(id) && id > 0),
+    );
+    const previousSnapshot = previousRulePageIdsRef.current;
+    previousRulePageIdsRef.current = { key: rulePageFilterKey, page: Number(pageData.page || rulePageRequest.page), ids: currentPageIds };
+    if (Number(pageData.scopeTotalItems || 0) === 0) {
+      setSelectedRuleIds((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    if (!hasActiveRuleFilter && activePersonalGroupId === null && Number(pageData.totalPages || 1) <= 1) {
+      setSelectedRuleIds((prev) => {
+        const next = prev.filter((id) => currentPageIds.has(id));
+        return next.length === prev.length ? prev : next;
+      });
+      return;
+    }
+    if (
+      previousSnapshot
+      && previousSnapshot.key === rulePageFilterKey
+      && previousSnapshot.page === Number(pageData.page || rulePageRequest.page)
+    ) {
+      const vanishedIds = new Set<number>();
+      previousSnapshot.ids.forEach((id) => {
+        if (!currentPageIds.has(id)) vanishedIds.add(id);
+      });
+      if (vanishedIds.size > 0) {
+        setSelectedRuleIds((prev) => {
+          const next = prev.filter((id) => !vanishedIds.has(id));
+          return next.length === prev.length ? prev : next;
+        });
+      }
+    }
+  }, [activePersonalGroupId, canSelectRule, hasActiveRuleFilter, rulePageFilterKey, rulePageQuery.data, rulePageQuery.isPlaceholderData, rulePageRequest.page]);
+
+  const toggleSelectedRule = useCallback((ruleId: number, checked: boolean) => {
+    if (!Number.isInteger(ruleId) || ruleId <= 0) return;
+    if (!checked) {
+      setSelectedRuleIds((prev) => prev.filter((id) => id !== ruleId));
+      return;
+    }
+    setSelectedRuleIds((prev) => {
+      const result = selectPageRuleIds(prev, [ruleId]);
+      if (result.capped) toast.info(translateText("单次最多选择 500 条规则"));
+      return result.ids;
+    });
+  }, []);
+
+  const toggleSelectCurrentPage = useCallback((checked: boolean) => {
+    if (!checked) {
+      setSelectedRuleIds((prev) => deselectPageRuleIds(prev, selectablePagedRuleIds));
+      return;
+    }
+    setSelectedRuleIds((prev) => {
+      const result = selectPageRuleIds(prev, selectablePagedRuleIds);
+      if (result.capped) toast.info(translateText("单次最多选择 500 条规则"));
+      return result.ids;
+    });
+  }, [selectablePagedRuleIds]);
+
+  const handleSelectAllFilteredRules = async () => {
+    if (selectingAllFiltered || inlineBatchWorking || copyActionPending) return;
+    if (filteredRuleTotal <= selectablePagedRuleIds.length) {
+      const capped = selectablePagedRuleIds.length > MAX_RULE_GROUP_BATCH_SELECTION;
+      setSelectedRuleIds(selectablePagedRuleIds.slice(0, MAX_RULE_GROUP_BATCH_SELECTION));
+      if (capped) toast.info(translateText("单次最多选择 500 条规则，已选前 500 条"));
+      return;
+    }
+    const requestId = ++selectAllFilteredRequestRef.current;
+    setSelectingAllFiltered(true);
+    try {
+      const collected: number[] = [];
+      const fetchedItems: any[] = [];
+      const seen = new Set<number>();
+      let page = 1;
+      let totalPages = 1;
+      let totalItems = filteredRuleTotal;
+      while (page <= totalPages && page <= 5 && collected.length < MAX_RULE_GROUP_BATCH_SELECTION) {
+        const result = await utils.rules.listPage.fetch({
+          personalGroupId: activePersonalGroupId,
+          ...(effectiveRulesQuery || {}),
+          page,
+          pageSize: 100,
+          resourceType: rulePageResource.type,
+          resourceId: rulePageResource.id,
+          category: ruleCategory,
+          search: ruleSearchQuery,
+        });
+        if (selectAllFilteredRequestRef.current !== requestId) return;
+        totalPages = Math.max(1, Number(result?.totalPages || 1));
+        totalItems = Math.max(totalItems, Number(result?.totalItems || 0));
+        for (const item of ((result?.items || []) as any[])) {
+          if (!canSelectRule(item)) continue;
+          const id = Number(item.id);
+          if (!Number.isInteger(id) || id <= 0 || seen.has(id)) continue;
+          seen.add(id);
+          collected.push(id);
+          fetchedItems.push(item);
+          if (collected.length >= MAX_RULE_GROUP_BATCH_SELECTION) break;
+        }
+        page += 1;
+      }
+      if (selectAllFilteredRequestRef.current !== requestId) return;
+      syncAdminManagedRuleIds(fetchedItems);
+      setSelectedRuleIds(collected);
+      if (totalItems > MAX_RULE_GROUP_BATCH_SELECTION) {
+        toast.info(translateText("单次最多选择 500 条规则，已选前 500 条"));
+      }
+    } catch {
+      if (selectAllFilteredRequestRef.current === requestId) {
+        toast.error(translateText("获取匹配规则失败，请稍后重试"));
+      }
+    } finally {
+      if (selectAllFilteredRequestRef.current === requestId) setSelectingAllFiltered(false);
+    }
+  };
+
+  const handleSelectedRuleOperation = async (operation: "enable" | "pause" | "restart") => {
+    if (inlineBatchWorking || copyActionPending || writableSelectedRuleIds.length === 0) return;
+    setInlineBatchWorking(true);
+    try {
+      const targetIds = Array.from(new Set(writableSelectedRuleIds));
+      const results = await runQueuedRules(
+        targetIds,
+        operation === "enable" ? "批量启用" : operation === "pause" ? "批量暂停" : "批量重启",
+        (id) => ({
+          operation: operation === "restart" ? "restart" : "toggle",
+          input: operation === "restart" ? { id } : { id, isEnabled: operation === "enable" },
+          conflictStrategy: "error",
+        }),
+        (result) => result.value || {},
+      );
+      const failures = results.filter((result) => result.status === "rejected");
+      const targetIdSet = new Set(targetIds);
+      const failedIdSet = new Set(failures.map((result) => Number(result.item)));
+      setSelectedRuleIds((prev) => prev.filter((id) => !targetIdSet.has(id) || failedIdSet.has(id)));
+      invalidateRuleProbeStatuses(targetIds);
+      await Promise.all([
+        utils.rules.list.invalidate(),
+        utils.rules.listPage.invalidate(),
+        utils.rules.listSummary.invalidate(),
+        utils.rules.trafficSummary.invalidate(),
+        utils.rules.personalGroups.invalidate(),
+        utils.auth.me.invalidate(),
+      ]);
+    } catch (error) {
+      toast.error(batchOperationErrorMessage(error));
+    } finally {
+      setInlineBatchWorking(false);
+    }
+  };
+
+  const handleSelectedDeleteRules = async () => {
+    if (inlineBatchWorking || copyActionPending || writableSelectedRuleIds.length === 0) return;
+    if (!(await confirmDialog({
+      title: translateText("删除转发规则"),
+      description: translateText("确认删除选中的 {0} 条转发规则？", [writableSelectedRuleIds.length]),
+      confirmText: translateText("删除"),
+      tone: "destructive",
+    }))) return;
+    setInlineBatchWorking(true);
+    try {
+      const requestedIds = Array.from(new Set(writableSelectedRuleIds));
+      const chunkResults = await runQueuedRules(
+        requestedIds,
+        "批量删除",
+        (id) => ({ operation: "delete", input: { id }, conflictStrategy: "error" }),
+        (_result, id) => ({ deletedIds: [id] }),
+      );
+      const deletedIdList: number[] = [];
+      for (const chunkResult of chunkResults) {
+        if (chunkResult.status === "fulfilled") {
+          deletedIdList.push(...(chunkResult.value.deletedIds || []).map(Number));
+        }
+      }
+      const deletedIds = new Set(deletedIdList);
+      invalidateRuleProbeStatuses(deletedIdList);
+      setSelectedRuleIds((prev) => prev.filter((id) => !deletedIds.has(Number(id))));
+      setCopyRuleIds((prev) => prev.filter((id) => !deletedIds.has(Number(id))));
+      await Promise.all([
+        utils.rules.list.invalidate(),
+        utils.rules.listPage.invalidate(),
+        utils.rules.listSummary.invalidate(),
+        utils.rules.trafficSummary.invalidate(),
+        utils.rules.personalGroups.invalidate(),
+      ]);
+    } catch (error: any) {
+      toast.error(translateText("批量删除失败：") + (error?.message || translateText("请稍后重试")));
+    } finally {
+      setInlineBatchWorking(false);
+    }
+  };
 
   const getHostName = (hostId: number) => {
     return hosts?.find((h: any) => h.id === hostId)?.name || translateText("主机 #{0}", [hostId]);
@@ -3721,6 +4028,29 @@ function RulesContent() {
     () => Array.from(ruleVisualStatuses.values()).some((item) => !!item.lastKnown),
     [ruleVisualStatuses],
   );
+  const effectiveRuleColumns = useAutoFitTableColumns({
+    tableRef: ruleTableRef,
+    columns: tableLayout.columns,
+    userWidths: tableLayout.layout.widths,
+    deps: [
+      isLoading,
+      ruleStatusSnapshotReady,
+      hasCachedRuleStatus,
+      effectiveViewMode,
+      pagedRules,
+      shouldGroupRuleCards,
+      ruleGroupCollapsed,
+      hosts,
+      tunnels,
+      forwardGroups,
+      users,
+      personalGroupsQuery.data?.groups,
+      totalTrafficByRule.size,
+      dailyTrafficByRule.size,
+      stableProbeByRule.size,
+      user?.role,
+    ],
+  });
   useEffect(() => {
     if (!user?.id || ruleVisualStatuses.size === 0) return;
     const snapshots = new Map<number, { state: ReturnType<typeof resolveForwardRuleVisualStatus>["state"]; title: string }>();
@@ -4013,11 +4343,42 @@ function RulesContent() {
     const tunnelEntryHostIds = tunnel
       ? Array.from(new Set([
         Number(routeHostIds[0] || (tunnel as any).entryHostId || 0),
-        ...tunnelEntryMembers.map((member: any) => Number(member?.hostId || 0)),
+        ...(tunnelEntryMembers.length > 0
+          ? tunnelEntryMembers.map((member: any) => Number(member?.hostId || 0))
+          : Array.isArray((tunnel as any).entryHostIds)
+            ? (tunnel as any).entryHostIds.map((hostId: any) => Number(hostId || 0))
+            : []),
+      ].filter((hostId: number) => Number.isFinite(hostId) && hostId > 0)))
+      : [];
+    const tunnelExitStrategy = String((tunnel as any)?.loadBalanceStrategy || "").trim().toLowerCase();
+    const tunnelMultiExitEnabled = !!tunnel
+      && ((tunnel as any).loadBalanceEnabled === true || Number((tunnel as any).loadBalanceEnabled) === 1)
+      && tunnelExitStrategy !== "none"
+      && routeHostIds.length === 2;
+    const tunnelExitHostIds = tunnelMultiExitEnabled
+      ? Array.from(new Set([
+        Number(routeHostIds[routeHostIds.length - 1] || (tunnel as any).exitHostId || 0),
+        ...(Array.isArray((tunnel as any).loadBalanceExits)
+          ? (tunnel as any).loadBalanceExits
+            .filter((item: any) => item?.isEnabled == null || item?.isEnabled === true || Number(item?.isEnabled) === 1)
+            .map((item: any) => Number(item?.hostId || item?.host?.id || 0))
+          : []),
       ].filter((hostId: number) => Number.isFinite(hostId) && hostId > 0)))
       : [];
     const hasTunnelMultiEntry = !!tunnel && tunnelEntryHostIds.length > 1;
-    if (hasTunnelMultiEntry) {
+    const hasTunnelMultiExit = tunnelExitHostIds.length > 1;
+    if (hasTunnelMultiExit) {
+      const entryIdsForExits = hasTunnelMultiEntry
+        ? tunnelEntryHostIds
+        : [Number(routeHostIds[0] || (tunnel as any).entryHostId || 0)].filter((hostId) => Number.isFinite(hostId) && hostId > 0);
+      entryIdsForExits.forEach((entryHostId) => {
+        tunnelExitHostIds.forEach((exitHostId) => {
+          if (entryHostId !== exitHostId) {
+            plannedSegments.push(createTunnelPlannedSegment(entryHostId, exitHostId, false, 0));
+          }
+        });
+      });
+    } else if (hasTunnelMultiEntry) {
       const lastHostId = Number(routeHostIds[routeHostIds.length - 1] || (tunnel as any).exitHostId || 0);
       const restRouteHostIds = routeHostIds.filter((hostId: number) => !tunnelEntryHostIds.includes(Number(hostId)));
       const nextHostId = Number(restRouteHostIds[0] || lastHostId || (tunnel as any).exitHostId || 0);
@@ -4047,19 +4408,34 @@ function RulesContent() {
         ));
       }
     }
-    const exitHostForTarget = routeHosts[routeHosts.length - 1] || sourceHost;
-    if (exitHostForTarget) {
-      const exitHostId = Number(exitHostForTarget.id || routeHostIds[routeHostIds.length - 1] || 0);
-      plannedSegments.push({
-        from: hostDisplayName(exitHostForTarget),
-        to: ruleLabel,
-        fromHostId: exitHostId || null,
-        toHostId: Number(targetHost?.id || 0) || null,
-        hopIndex: isChainRule ? Math.max(0, pathHopCount - 1) : null,
-        hopCount: isChainRule ? pathHopCount : null,
-        fromMeta: meta[hostDisplayName(exitHostForTarget)],
-        toMeta: meta[ruleLabel] || meta[targetText] || meta[targetIp],
+    if (hasTunnelMultiExit) {
+      tunnelExitHostIds.forEach((exitHostId) => {
+        plannedSegments.push({
+          from: labelForRouteHostId(exitHostId),
+          to: ruleLabel,
+          fromHostId: exitHostId || null,
+          toHostId: Number(targetHost?.id || 0) || null,
+          hopIndex: isChainRule ? Math.max(0, pathHopCount - 1) : null,
+          hopCount: isChainRule ? pathHopCount : null,
+          fromMeta: nodeMetaForHostId(exitHostId),
+          toMeta: meta[ruleLabel] || meta[targetText] || meta[targetIp],
+        });
       });
+    } else {
+      const exitHostForTarget = routeHosts[routeHosts.length - 1] || sourceHost;
+      if (exitHostForTarget) {
+        const exitHostId = Number(exitHostForTarget.id || routeHostIds[routeHostIds.length - 1] || 0);
+        plannedSegments.push({
+          from: hostDisplayName(exitHostForTarget),
+          to: ruleLabel,
+          fromHostId: exitHostId || null,
+          toHostId: Number(targetHost?.id || 0) || null,
+          hopIndex: isChainRule ? Math.max(0, pathHopCount - 1) : null,
+          hopCount: isChainRule ? pathHopCount : null,
+          fromMeta: meta[hostDisplayName(exitHostForTarget)],
+          toMeta: meta[ruleLabel] || meta[targetText] || meta[targetIp],
+        });
+      }
     }
 
     return {
@@ -4845,14 +5221,14 @@ function RulesContent() {
   const renderTableTransferEntry = (rule: any) => {
     const { entryAddresses, entryTitle } = getRuleTransferDisplay(rule);
     return (
-      <div className="flex min-w-0 items-center gap-1 overflow-hidden font-mono text-[11px] leading-5">
+      <div className="flex min-w-0 flex-wrap items-center gap-1 font-mono text-[11px] leading-5">
         {entryAddresses.map((entry) => (
           <button
             key={`${entry.label}:${entry.value}`}
             type="button"
             onClick={() => entry.copyable && copyEntryAddress(rule, entry.value)}
             disabled={!entry.copyable}
-            className="group inline-flex min-w-0 max-w-full shrink items-center gap-1 rounded border border-border/40 bg-muted/30 px-1.5 py-0.5 text-left transition-colors enabled:hover:bg-muted/70 disabled:cursor-default disabled:text-muted-foreground"
+            className="group inline-flex max-w-full min-w-0 items-center gap-1 rounded border border-border/40 bg-muted/30 px-1.5 py-0.5 text-left transition-colors enabled:hover:bg-muted/70 disabled:cursor-default disabled:text-muted-foreground"
             title={entry.copyable ? `${entryTitle}${entryAddresses.length > 1 ? ` (${entry.label})` : ""}` : entry.text}
           >
             {entryAddresses.length > 1 && <span className="shrink-0 text-[11px] text-muted-foreground">{entry.label}</span>}
@@ -5234,6 +5610,8 @@ function RulesContent() {
 
   const handleFilterUserChange = (value: string) => {
     setCopyRuleIds([]);
+    setSelectedRuleIds([]);
+    setShowQuickGroupDialog(false);
     setShowCopyDialog(false);
     setShowDialog(false);
     resetForm();
@@ -5328,7 +5706,7 @@ function RulesContent() {
       }
       case "owner": return <span className="block truncate text-sm text-muted-foreground" title={getRuleOwnerName(rule)}>{getRuleOwnerName(rule)}</span>;
       case "resource": return <span className="block truncate text-sm text-muted-foreground" title={getRuleResourceName(rule)}>{getRuleResourceName(rule)}</span>;
-      case "groups": return <RulePersonalGroupBadges groupIds={rule.personalGroupIds} groups={personalGroupsQuery.data?.groups || []} emptyPlaceholder />;
+      case "groups": return <RulePersonalGroupBadges groupIds={rule.personalGroupIds} groups={personalGroupsQuery.data?.groups || []} emptyPlaceholder fullLabel />;
       case "entry": return renderTableTransferEntry(rule);
       case "exit": return renderTableTransferExit(rule);
       case "route": return renderRouteBadge(rule, true);
@@ -5344,9 +5722,13 @@ function RulesContent() {
 
   const renderRuleTableRow = (rule: any, sortable?: RuleSortableRenderState) => {
     const supported = isRuleSupported(rule);
+    const ruleId = Number(rule.id);
+    const isSelected = selectedRuleIdSet.has(ruleId);
+    const selectable = canSelectRule(rule);
     return (
       <TableRow
         key={rule.id}
+        data-state={isSelected ? "selected" : undefined}
         {...(sortable?.itemProps || {})}
         className={cn(
           "group/sortable h-16",
@@ -5366,7 +5748,18 @@ function RulesContent() {
             />
           )}
         </TableCell>
-        {tableLayout.columns.map(column => <TableCell key={column.id} className={cn("overflow-hidden px-3 py-2", ["status", "protocol", "enabled"].includes(column.id) && "text-center", column.id === "actions" && "text-right")}>
+        <TableCell className="w-[36px] px-1.5 py-2 text-center [&:has([role=checkbox])]:pr-1.5">
+          <div className="flex items-center justify-center" onClick={(event) => event.stopPropagation()}>
+            <Checkbox
+              aria-label={rule.name}
+              className="after:-inset-1.5"
+              checked={isSelected}
+              disabled={!selectable || inlineBatchWorking || selectingAllFiltered || copyActionPending || (!isSelected && selectedRuleIds.length >= MAX_RULE_GROUP_BATCH_SELECTION)}
+              onCheckedChange={(checked) => toggleSelectedRule(ruleId, Boolean(checked))}
+            />
+          </div>
+        </TableCell>
+        {effectiveRuleColumns.map(column => <TableCell key={column.id} className={cn("overflow-hidden px-3 py-2", ["status", "protocol", "enabled"].includes(column.id) && "text-center", column.id === "actions" && "text-right")}>
           {renderRuleTableCell(rule, column.id)}
         </TableCell>)}
       </TableRow>
@@ -5376,6 +5769,9 @@ function RulesContent() {
   const renderRuleCard = (rule: any, sortable?: RuleSortableRenderState) => {
     const supported = isRuleSupported(rule);
     const protocolKey = getRuleProtocolKey(rule);
+    const ruleId = Number(rule.id);
+    const isSelected = selectedRuleIdSet.has(ruleId);
+    const selectable = canSelectRule(rule);
     if (effectiveRuleCardSize === "compact") {
       return (
         <Card
@@ -5386,6 +5782,7 @@ function RulesContent() {
           className={cn(
             "group/sortable relative action-card border-border bg-kumo-base transition-[box-shadow,opacity]",
             !supported && "opacity-70",
+            isSelected && "border-primary/50 ring-1 ring-primary/30",
             sortable?.isDragging && "opacity-55 ring-1 ring-primary/35",
             sortable?.isDropTarget && "ring-1 ring-primary/45",
           )}
@@ -5394,6 +5791,15 @@ function RulesContent() {
           <CardContent className="action-card-content space-y-2.5 p-3">
             <div className="flex min-w-0 items-start justify-between gap-2">
               <div className="flex min-w-0 flex-1 items-start gap-2">
+                <div className="mt-1 flex shrink-0 items-center" onClick={(event) => event.stopPropagation()}>
+                  <Checkbox
+                    aria-label={rule.name}
+                    className="after:-inset-1.5"
+                    checked={isSelected}
+                    disabled={!selectable || inlineBatchWorking || selectingAllFiltered || copyActionPending || (!isSelected && selectedRuleIds.length >= MAX_RULE_GROUP_BATCH_SELECTION)}
+                    onCheckedChange={(checked) => toggleSelectedRule(ruleId, Boolean(checked))}
+                  />
+                </div>
                 <div className="mt-1.5 flex h-3.5 w-3.5 shrink-0 items-center justify-center">
                   {supported ? renderStatusDot(rule) : <span className="h-2.5 w-2.5 rounded-full bg-destructive/60" />}
                 </div>
@@ -5458,6 +5864,7 @@ function RulesContent() {
         className={cn(
           "group/sortable relative action-card rule-standard-card border-kumo-hairline bg-kumo-base transition-[border-color,box-shadow,opacity]",
           !supported && "opacity-70",
+          isSelected && "border-primary/50 ring-1 ring-primary/30",
           sortable?.isDragging && "opacity-55 ring-1 ring-primary/35",
           sortable?.isDropTarget && "ring-1 ring-primary/45",
         )}
@@ -5466,6 +5873,15 @@ function RulesContent() {
         <CardContent className="action-card-content rule-standard-card-content p-4">
           <div className="flex min-w-0 items-start justify-between gap-3">
             <div className="flex min-w-0 flex-1 items-start gap-2">
+              <div className="mt-1.5 flex shrink-0 items-center" onClick={(event) => event.stopPropagation()}>
+                <Checkbox
+                  aria-label={rule.name}
+                  className="after:-inset-1.5"
+                  checked={isSelected}
+                  disabled={!selectable || inlineBatchWorking || selectingAllFiltered || copyActionPending || (!isSelected && selectedRuleIds.length >= MAX_RULE_GROUP_BATCH_SELECTION)}
+                  onCheckedChange={(checked) => toggleSelectedRule(ruleId, Boolean(checked))}
+                />
+              </div>
               <div className="mt-2 flex h-4 w-4 flex-shrink-0 items-center justify-center">
                 {supported ? renderStatusDot(rule) : <span className="h-2.5 w-2.5 rounded-full bg-destructive/60" />}
               </div>
@@ -5867,7 +6283,125 @@ function RulesContent() {
         </div>
       )}
 
-      {isOwnRuleScope && <RuleGroupBar value={activePersonalGroupId} onChange={setPersonalGroupFilter} category={ruleCategory} />}
+      {isOwnRuleScope && (
+        <RuleGroupBar
+          value={activePersonalGroupId}
+          onChange={setPersonalGroupFilter}
+          category={ruleCategory}
+          onOpenBulkAssign={openBulkGroupAssign}
+        />
+      )}
+      {selectedRuleIds.length > 0 && (
+        <div
+          role="region"
+          aria-label={translateText("批量操作")}
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-primary/30 bg-primary/5 px-3 py-2.5 shadow-2xs"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 text-sm font-medium text-foreground">
+              <span className="inline-flex h-2 w-2 rounded-full bg-primary" aria-hidden="true" />
+              {translateText("已选 {0} 条规则", [selectedRuleIds.length])}
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                disabled={inlineBatchWorking || selectingAllFiltered || copyActionPending || selectablePagedRuleIds.length === 0}
+                onClick={() => toggleSelectCurrentPage(!allPagedRulesSelected)}
+              >
+                {allPagedRulesSelected ? translateText("取消本页") : translateText("全选本页")}
+              </Button>
+              {filteredRuleTotal > selectablePagedRuleIds.length && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 gap-1 px-2 text-xs"
+                  disabled={inlineBatchWorking || selectingAllFiltered || copyActionPending}
+                  onClick={handleSelectAllFilteredRules}
+                >
+                  {selectingAllFiltered && <SpinnerGapIcon className="h-3.5 w-3.5 animate-spin" />}
+                  {translateText("全选筛选结果 ({0})", [filteredRuleTotal])}
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                disabled={inlineBatchWorking || selectingAllFiltered || copyActionPending}
+                onClick={() => setSelectedRuleIds([])}
+              >
+                {translateText("清空选择")}
+              </Button>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {isOwnRuleScope && (
+              <Button
+                type="button"
+                size="sm"
+                className="h-8 gap-1.5 px-3 text-xs"
+                disabled={inlineBatchWorking || selectingAllFiltered || copyActionPending}
+                onClick={() => setShowQuickGroupDialog(true)}
+              >
+                <FoldersIcon className="h-3.5 w-3.5" />
+                {translateText("设置分组")}
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 px-2.5 text-xs"
+              disabled={inlineBatchWorking || selectingAllFiltered || copyActionPending || writableSelectedRuleIds.length === 0}
+              title={writableSelectedRuleIds.length === 0 ? translateText("管理员自定义规则仅可查看，请联系管理员修改") : undefined}
+              onClick={() => handleSelectedRuleOperation("enable")}
+            >
+              <PlayIcon className="h-3.5 w-3.5" />
+              {translateText("启用")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 px-2.5 text-xs"
+              disabled={inlineBatchWorking || selectingAllFiltered || copyActionPending || writableSelectedRuleIds.length === 0}
+              title={writableSelectedRuleIds.length === 0 ? translateText("管理员自定义规则仅可查看，请联系管理员修改") : undefined}
+              onClick={() => handleSelectedRuleOperation("pause")}
+            >
+              <PauseIcon className="h-3.5 w-3.5" />
+              {translateText("暂停")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-8 gap-1.5 px-2.5 text-xs"
+              disabled={inlineBatchWorking || selectingAllFiltered || copyActionPending || writableSelectedRuleIds.length === 0}
+              title={writableSelectedRuleIds.length === 0 ? translateText("管理员自定义规则仅可查看，请联系管理员修改") : undefined}
+              onClick={() => handleSelectedRuleOperation("restart")}
+            >
+              <ArrowCounterClockwiseIcon className="h-3.5 w-3.5" />
+              {translateText("重启")}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              className="h-8 gap-1.5 px-2.5 text-xs"
+              disabled={inlineBatchWorking || selectingAllFiltered || copyActionPending || writableSelectedRuleIds.length === 0}
+              title={writableSelectedRuleIds.length === 0 ? translateText("管理员自定义规则仅可查看，请联系管理员修改") : undefined}
+              onClick={handleSelectedDeleteRules}
+            >
+              {inlineBatchWorking ? <SpinnerGapIcon className="h-3.5 w-3.5 animate-spin" /> : <TrashIcon className="h-3.5 w-3.5" />}
+              {translateText("删除")}
+            </Button>
+          </div>
+        </div>
+      )}
       <RuleContentTransition transitionKey={ruleContentTransitionKey}>
       {isLoading || (!ruleStatusSnapshotReady && !hasCachedRuleStatus) ? (
         <DataSectionLoading label={isLoading ? translateText("正在加载转发规则") : translateText("正在加载规则状态")} />
@@ -5933,20 +6467,33 @@ function RulesContent() {
               <Card className="hidden border-kumo-hairline bg-kumo-base sm:block">
                 <CardContent className="p-0">
                   <div className="overflow-x-auto">
-                    <Table floatingScrollbar className="table-fixed" style={{
-                      ...Object.fromEntries(tableLayout.columns.map(column => [`--list-col-${column.id}`, `${column.width}px`])),
-                      width: `max(100%, calc(${["44px", ...tableLayout.columns.map(column => `var(--list-col-${column.id})`)].join(" + ")}))`,
+                    <Table floatingScrollbar ref={ruleTableRef} className="table-fixed" style={{
+                      ...Object.fromEntries(effectiveRuleColumns.map(column => [`--list-col-${column.id}`, `${column.width}px`])),
+                      width: `max(100%, calc(${["44px", "36px", ...effectiveRuleColumns.map(column => `var(--list-col-${column.id})`)].join(" + ")}))`,
                     } as CSSProperties}>
                       <colgroup>
                         <col className="w-[44px]" />
-                        {tableLayout.columns.map(column => <col key={column.id} style={{ width: column.id === tableLayout.columns.at(-1)?.id ? undefined : `var(--list-col-${column.id})` }} />)}
+                        <col className="w-[36px]" />
+                        {effectiveRuleColumns.map(column => <col key={column.id} data-autofit-col={column.id} style={{ width: column.id === effectiveRuleColumns.at(-1)?.id ? undefined : `var(--list-col-${column.id})` }} />)}
                       </colgroup>
                       <TableHeader>
                         <TableRow className="hover:bg-transparent">
                           <TableHead className="sticky left-0 z-20 w-[44px] bg-kumo-recessed px-2 text-center">
                             <ListSettings columns={tableLayout.allColumns} layout={tableLayout.layout} onChange={tableLayout.setLayout} onReset={tableLayout.reset} />
                           </TableHead>
-                          {tableLayout.columns.map(column => <TableHead key={column.id} className={cn("relative overflow-hidden whitespace-nowrap px-3 pr-4", ["status", "protocol", "enabled"].includes(column.id) && "text-center", column.id === "actions" && "text-right")}>
+                          <TableHead className="w-[36px] px-1.5 text-center [&:has([role=checkbox])]:pr-1.5">
+                            <div className="flex items-center justify-center" onClick={(event) => event.stopPropagation()}>
+                              <Checkbox
+                                aria-label={translateText("全选当前页")}
+                                className="after:-inset-1.5"
+                                checked={allPagedRulesSelected}
+                                indeterminate={somePagedRulesSelected && !allPagedRulesSelected}
+                                disabled={selectablePagedRuleIds.length === 0 || inlineBatchWorking || selectingAllFiltered || copyActionPending}
+                                onCheckedChange={(checked) => toggleSelectCurrentPage(Boolean(checked))}
+                              />
+                            </div>
+                          </TableHead>
+                          {effectiveRuleColumns.map(column => <TableHead key={column.id} data-col-id={column.id} className="relative overflow-hidden whitespace-nowrap px-3.5 text-center">
                             <span className="block truncate" title={translateText(column.label)}>{translateText(column.label)}</span>
                             <ColumnResizeHandle column={column} onResize={width => tableLayout.setLayout({ ...tableLayout.layout, widths: { ...tableLayout.layout.widths, [column.id]: width } })} onReset={() => {
                               const widths = { ...tableLayout.layout.widths };
@@ -5963,7 +6510,7 @@ function RulesContent() {
                             return (
                               <Fragment key={group.type}>
                                 <TableRow className="border-border/40 bg-muted/35 hover:bg-muted/50">
-                                  <TableCell colSpan={tableLayout.columns.length + 1} className="p-1">
+                                  <TableCell colSpan={tableLayout.columns.length + 2} className="p-1">
                                     {renderRuleGroupHeader(group, true)}
                                   </TableCell>
                                 </TableRow>
@@ -7171,6 +7718,13 @@ function RulesContent() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <QuickRuleGroupDialog
+        open={showQuickGroupDialog && isOwnRuleScope}
+        onOpenChange={setShowQuickGroupDialog}
+        ruleIds={selectedRuleIds}
+        onSuccess={() => setSelectedRuleIds([])}
+      />
     </div>
   );
 }
@@ -7279,7 +7833,52 @@ function SelfTestDialog({
     toMeta: nodeMeta?.[testSource.targetLabel || targetLabel || ruleName],
   }] : plannedSegments;
   const plannedSegmentCount = testSegments?.length || parsedMessage.details.length || 0;
-  const probeDialogSizeClass = plannedSegmentCount >= 3 ? "sm:max-w-4xl" : plannedSegmentCount >= 2 ? "sm:max-w-3xl" : "sm:max-w-xl";
+  const hasMultiHopChain = useMemo(() => {
+    const hasConnectedMultiHop = (
+      edges: Array<{ from: string; to: string; fromHostId?: number | null; toHostId?: number | null; hopIndex?: number | null; hopCount?: number | null }>,
+    ) => {
+      if (edges.length < 2) return false;
+      if (edges.some((edge) => Number(edge.hopCount || 0) >= 2 || (edge.hopIndex != null && Number(edge.hopIndex) >= 1))) return true;
+      const normalize = (value: string) => value.replace(/^第\s*\d+\s*跳\s*/i, "").replace(/^\d+\s*\/\s*\d+\s*/, "").replace(/\s+/g, " ").trim().toLowerCase();
+      const keyOf = (hostId: number | null | undefined, label: string) => (
+        hostId && Number(hostId) > 0 ? `host:${Number(hostId)}` : normalize(label)
+      );
+      const fromKeys = new Set<string>();
+      const fromLabels = new Set<string>();
+      const normalized = edges.map((edge) => {
+        const fromKey = keyOf(edge.fromHostId, edge.from);
+        const toKey = keyOf(edge.toHostId, edge.to);
+        const fromLabel = normalize(edge.from);
+        const toLabel = normalize(edge.to);
+        if (fromKey && toKey && fromKey !== toKey) {
+          fromKeys.add(fromKey);
+          if (fromLabel) fromLabels.add(fromLabel);
+        }
+        return { fromKey, toKey, toLabel };
+      });
+      return normalized.some((edge) => (
+        !!edge.fromKey
+        && !!edge.toKey
+        && edge.fromKey !== edge.toKey
+        && (fromKeys.has(edge.toKey) || (!!edge.toLabel && fromLabels.has(edge.toLabel)))
+      ));
+    };
+    if (testSegments && hasConnectedMultiHop(testSegments)) return true;
+    const detailEdges = parsedMessage.details.map((detail) => {
+      const route = String(detail.routeLabel || detail.hopLabel || "").replace(/^第\s*\d+\s*跳\s*/, "").replace(/\s+/g, " ").trim();
+      const parts = route.split(/\s*(?:->|→|=>|至|到)\s*/).map((part) => part.trim()).filter(Boolean);
+      return {
+        from: parts[0] || "",
+        to: parts.slice(1).join(" -> "),
+        fromHostId: detail.fromHostId,
+        toHostId: detail.toHostId,
+        hopIndex: detail.hopIndex,
+        hopCount: detail.hopCount,
+      };
+    });
+    return hasConnectedMultiHop(detailEdges);
+  }, [parsedMessage.details, testSegments]);
+  const probeDialogSizeClass = hasMultiHopChain || plannedSegmentCount >= 3 ? "sm:max-w-4xl" : plannedSegmentCount >= 2 ? "sm:max-w-3xl" : "sm:max-w-xl";
   const lastFailureToastKey = useRef("");
   useEffect(() => {
     if (!open) {

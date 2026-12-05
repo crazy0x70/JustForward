@@ -14,16 +14,16 @@ test("missing, invalid and oversized host layouts use compact defaults", () => {
 });
 
 test("host layout normalizes order, protects required columns and clamps per-column widths", () => {
-  const input = { order: ["address", "name", "address"], hidden: ["status", "name", "actions", "status"], widths: { name: 48, cpu: 900, address: 240 } };
+  const input = { order: ["address", "name", "address"], hidden: ["status", "name", "actions", "status"], widths: { name: 48, cpu: 1200, address: 1100 } };
   const normalized = normalizeHostTableLayout(input);
   assert.deepEqual(normalized.order.slice(0, 2), ["address", "name"]);
   assert.equal(new Set(normalized.order).size, HOST_TABLE_COLUMNS.length);
   assert.deepEqual(normalized.hidden, ["status"]);
-  assert.deepEqual(normalized.widths, { name: 120, cpu: 400, address: 240 });
+  assert.deepEqual(normalized.widths, { name: 96, cpu: 400, address: 1100 });
   assert.deepEqual(normalizeHostTableLayout(JSON.stringify(input)), normalized);
   const visible = hostTableColumns(normalized);
   assert.equal(visible[0].id, "address");
-  assert.equal(visible[0].width, 240);
+  assert.equal(visible[0].width, 1100);
   assert.ok(!visible.some(column => column.id === "status"));
 });
 

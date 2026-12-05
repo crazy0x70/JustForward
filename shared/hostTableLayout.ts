@@ -2,16 +2,16 @@ import { z } from "zod";
 import type { TableColumn } from "./tableLayout";
 
 export const HOST_TABLE_COLUMNS = [
-  { id: "name", label: "设备名称", width: 180, min: 120, max: 600, required: true },
-  { id: "status", label: "状态", width: 88, min: 76, max: 200 },
-  { id: "address", label: "主地址", width: 180, min: 120, max: 900 },
-  { id: "version", label: "Agent 版本", width: 140, min: 100, max: 400 },
-  { id: "uptime", label: "运行时间", width: 120, min: 96, max: 400 },
-  { id: "cpu", label: "CPU", width: 110, min: 96, max: 400 },
-  { id: "memory", label: "内存", width: 110, min: 96, max: 400 },
-  { id: "total", label: "累计流量", width: 128, min: 112, max: 500 },
-  { id: "network", label: "实时网络", width: 128, min: 112, max: 500 },
-  { id: "actions", label: "操作", width: 120, min: 120, max: 400, required: true },
+  { id: "name", label: "设备名称", width: 180, min: 96, max: 1200, required: true },
+  { id: "status", label: "状态", width: 88, min: 72, max: 300 },
+  { id: "address", label: "主地址", width: 180, min: 96, max: 1200 },
+  { id: "version", label: "Agent 版本", width: 140, min: 88, max: 1200 },
+  { id: "uptime", label: "运行时间", width: 120, min: 84, max: 1200 },
+  { id: "cpu", label: "CPU", width: 110, min: 84, max: 400 },
+  { id: "memory", label: "内存", width: 110, min: 84, max: 400 },
+  { id: "total", label: "累计流量", width: 128, min: 96, max: 1200 },
+  { id: "network", label: "实时网络", width: 128, min: 96, max: 1200 },
+  { id: "actions", label: "操作", width: 120, min: 100, max: 600, required: true },
 ] as const;
 
 export type HostTableColumnId = typeof HOST_TABLE_COLUMNS[number]["id"];
@@ -20,7 +20,7 @@ const columnId = z.enum(HOST_TABLE_COLUMNS.map(column => column.id) as [HostTabl
 export const hostTableLayoutSchema = z.object({
   order: z.array(columnId).max(HOST_TABLE_COLUMNS.length),
   hidden: z.array(columnId).max(HOST_TABLE_COLUMNS.length),
-  widths: z.record(columnId, z.number().int().min(48).max(900)),
+  widths: z.record(columnId, z.number().int().min(48).max(1200)),
 }).strict();
 export type HostTableLayout = z.infer<typeof hostTableLayoutSchema>;
 

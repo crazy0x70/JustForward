@@ -19,9 +19,15 @@ type ProbeResult = AgentTcpingResult | AgentTunnelTcpingResult | AgentForwardGro
 
 type GateState = {
   signature: string;
+  latencyMs: number;
   acceptedAt: number;
   lastSeenAt: number;
   sequence: number;
+};
+
+type UnitLatency = {
+  maxLatencyMs: number;
+  hasTimeout: boolean;
 };
 
 type GateUpdate = GateState & {
@@ -57,6 +63,22 @@ function integer(value: unknown) {
   return Number.isInteger(number) ? number : 0;
 }
 
+function positiveLatencyMs(value: unknown) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : 0;
+}
+
+function isUnitLatencyRecovered(previousLatencyMs: number, current?: UnitLatency) {
+  if (!current || current.hasTimeout || current.maxLatencyMs <= 0 || previousLatencyMs <= current.maxLatencyMs) {
+    return false;
+  }
+  const drop = previousLatencyMs - current.maxLatencyMs;
+  if (previousLatencyMs >= 50 && current.maxLatencyMs <= Math.floor(previousLatencyMs / 2) && drop >= 35) {
+    return true;
+  }
+  return previousLatencyMs >= 100 && current.maxLatencyMs < 100 && drop >= 40;
+}
+
 function probeStateKey(kind: "rule" | "tunnel" | "forwardGroup", report: ProbeResult) {
   const probeKey = text(report.probeKey);
   if (probeKey) return probeKey;
@@ -85,6 +107,7 @@ function reportUnitKey(hostId: number, kind: "rule" | "tunnel" | "forwardGroup",
 
 function addUnits(
   units: Map<string, string[]>,
+  unitLatencies: Map<string, UnitLatency>,
   hostId: number,
   kind: "rule" | "tunnel" | "forwardGroup",
   reports: ProbeResult[],
@@ -104,6 +127,14 @@ function addUnits(
     const values = units.get(key) || [];
     values.push(state);
     units.set(key, values);
+    const latencyInfo = unitLatencies.get(key) || { maxLatencyMs: 0, hasTimeout: false };
+    if (report.isTimeout) {
+      latencyInfo.hasTimeout = true;
+    } else {
+      const latency = positiveLatencyMs(item.latencyMs);
+      if (latency > latencyInfo.maxLatencyMs) latencyInfo.maxLatencyMs = latency;
+    }
+    unitLatencies.set(key, latencyInfo);
   }
 }
 
@@ -143,6 +174,7 @@ export class AgentTcpingReportGate {
   plan(input: AgentTcpingReportGateInput, now = Date.now()): AgentTcpingReportGatePlan {
     const hostId = integer(input.hostId);
     const units = new Map<string, string[]>();
+    const unitLatencies = new Map<string, UnitLatency>();
     const unitReports = new Map<string, ProbeResult[]>();
     const trackUnitReports = (kind: "rule" | "tunnel" | "forwardGroup", reports: ProbeResult[]) => {
       for (const report of reports) {
@@ -153,12 +185,12 @@ export class AgentTcpingReportGate {
       }
     };
     if (input.gateRules !== false) {
-      addUnits(units, hostId, "rule", input.results);
+      addUnits(units, unitLatencies, hostId, "rule", input.results);
       trackUnitReports("rule", input.results);
     }
-    addUnits(units, hostId, "tunnel", input.tunnels);
+    addUnits(units, unitLatencies, hostId, "tunnel", input.tunnels);
     trackUnitReports("tunnel", input.tunnels);
-    addUnits(units, hostId, "forwardGroup", input.forwardGroups);
+    addUnits(units, unitLatencies, hostId, "forwardGroup", input.forwardGroups);
     trackUnitReports("forwardGroup", input.forwardGroups);
     const signatures = signaturesFor(units);
     const tunnelUnits = new Set(input.tunnels.map(report => reportUnitKey(hostId, "tunnel", report)));
@@ -186,16 +218,26 @@ export class AgentTcpingReportGate {
       const activePrevious = expired ? undefined : previous;
       if (activePrevious) activePrevious.lastSeenAt = now;
       const transition = !activePrevious || activePrevious.signature !== signature;
+      const unitLatency = unitLatencies.get(key);
+      const latencyRecovered = !!activePrevious && isUnitLatencyRecovered(activePrevious.latencyMs, unitLatency);
       const steadyReportMs = tunnelUnits.has(key)
         ? Math.min(this.steadyReportMs, AGENT_TUNNEL_STEADY_REPORT_MS)
         : healthUnits.has(key)
         ? Math.min(this.steadyReportMs, AGENT_HEALTH_STEADY_REPORT_MS)
         : this.steadyReportMs;
-      if (!input.force && !transition && now - activePrevious.acceptedAt < steadyReportMs) continue;
+      if (!input.force && !transition && !latencyRecovered && now - activePrevious.acceptedAt < steadyReportMs) continue;
       const sequence = ++this.sequence;
       selected.add(key);
       if (transition || input.force) transitions.add(key);
-      updates.push({ key, signature, acceptedAt: now, lastSeenAt: now, sequence, reports: unitReports.get(key) || [] });
+      updates.push({
+        key,
+        signature,
+        latencyMs: unitLatency?.maxLatencyMs ?? 0,
+        acceptedAt: now,
+        lastSeenAt: now,
+        sequence,
+        reports: unitReports.get(key) || [],
+      });
     }
 
     const results = input.gateRules === false
@@ -227,6 +269,7 @@ export class AgentTcpingReportGate {
               update.key,
               {
                 signature: update.signature,
+                latencyMs: update.latencyMs,
                 acceptedAt: update.acceptedAt,
                 lastSeenAt: update.lastSeenAt,
                 sequence: update.sequence,

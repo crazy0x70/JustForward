@@ -56,6 +56,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
 import { useHostTableLayout } from "@/hooks/useHostTableLayout";
 import { toast } from "@/lib/localizedToast";
 import { visiblePollingInterval } from "@/lib/polling";
@@ -70,10 +71,8 @@ import {
   PulseIcon,
   WarningIcon,
   ArrowDownIcon,
-  ArrowLineDownIcon,
   ArrowsLeftRightIcon,
   ArrowUpIcon,
-  ArrowLineUpIcon,
   CheckCircleIcon,
   CpuIcon,
   DownloadSimpleIcon,
@@ -86,7 +85,7 @@ import {
   XCircleIcon,
   type Icon as PhosphorIcon,
 } from "@phosphor-icons/react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
 type HostPageSize = 12 | 24 | 36 | 48;
 type HostStatusFilter = "all" | "online" | "offline";
@@ -292,7 +291,7 @@ function HostListResourceRow({
   );
 }
 
-function HostListFlowPair({
+export function HostListFlowPair({
   inValue,
   outValue,
   inTitle,
@@ -304,16 +303,24 @@ function HostListFlowPair({
   outTitle?: string;
 }) {
   return (
-    <div className="mx-auto inline-grid max-w-full grid-cols-[12px_auto] items-center gap-x-1.5 gap-y-0.5 text-[11px] tabular-nums">
-      <ArrowDownIcon className="h-3 w-3 shrink-0 text-chart-1" aria-hidden="true" />
-      <span className="truncate text-right font-medium" title={inTitle}>{inValue}</span>
-      <ArrowUpIcon className="h-3 w-3 shrink-0 text-chart-2" aria-hidden="true" />
-      <span className="truncate text-right font-medium" title={outTitle}>{outValue}</span>
+    <div className="mx-auto flex w-[7.25rem] max-w-full flex-col gap-1 text-xs tabular-nums">
+      <div className="flex min-w-0 items-center justify-between gap-1.5" title={inTitle}>
+        <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+          <ArrowDownIcon className="h-3 w-3 shrink-0 text-chart-1" weight="bold" aria-hidden="true" />
+        </span>
+        <span className="min-w-0 truncate text-right font-medium tabular-nums" title={inTitle}>{inValue}</span>
+      </div>
+      <div className="flex min-w-0 items-center justify-between gap-1.5" title={outTitle}>
+        <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+          <ArrowUpIcon className="h-3 w-3 shrink-0 text-chart-2" weight="bold" aria-hidden="true" />
+        </span>
+        <span className="min-w-0 truncate text-right font-medium tabular-nums" title={outTitle}>{outValue}</span>
+      </div>
     </div>
   );
 }
 
-function HostTrafficSummaryCard({
+export function HostTrafficSummaryCard({
   title,
   inValue,
   outValue,
@@ -332,53 +339,53 @@ function HostTrafficSummaryCard({
 }) {
   return (
     <Card hoverable disableEnterAnimation className="h-full border-kumo-hairline">
-      <CardContent className="h-full p-3 sm:p-4">
+      <CardContent className="h-full p-4">
         <div className="pearl-metric-heading">
           <p className="pearl-metric-label">{title}</p>
           <span aria-hidden="true" className="pearl-metric-icon"><Icon className="h-4 w-4" /></span>
         </div>
-        <div className="mt-2 grid gap-2 sm:grid-cols-2 sm:gap-3">
+        <div className="mt-2.5 grid grid-cols-2 gap-3 divide-x divide-kumo-hairline">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <ArrowLineDownIcon aria-hidden="true" className="h-4 w-4 shrink-0 text-chart-1" />
-              <div className="min-w-0 flex-1">
-                <p className="text-xs text-muted-foreground">{translateText("入向")}</p>
-                {animated ? (
-                  <AnimatedStatValue
-                    as="p"
-                    value={inValue}
-                    loading={loading}
-                    cacheKey={`${cacheKey}.in`}
-                    fallbackValue="0 B"
-                    className="mt-1 block truncate text-base font-semibold leading-tight tabular-nums sm:text-lg"
-                    title={inValue}
-                  />
-                ) : (
-                  <p className="mt-1 truncate text-base font-semibold leading-tight tabular-nums sm:text-lg" title={inValue}>{inValue}</p>
-                )}
-              </div>
+            <div className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded bg-chart-1/12 text-chart-1">
+                <ArrowDownIcon aria-hidden="true" className="h-3 w-3" weight="bold" />
+              </span>
+              <span>{translateText("入向")}</span>
             </div>
+            {animated ? (
+              <AnimatedStatValue
+                as="p"
+                value={inValue}
+                loading={loading}
+                cacheKey={`${cacheKey}.in`}
+                fallbackValue="0 B"
+                className="mt-1.5 block truncate text-lg font-semibold leading-tight tracking-tight tabular-nums sm:text-xl"
+                title={inValue}
+              />
+            ) : (
+              <p className="mt-1.5 block truncate text-lg font-semibold leading-tight tracking-tight tabular-nums sm:text-xl" title={inValue}>{inValue}</p>
+            )}
           </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <ArrowLineUpIcon aria-hidden="true" className="h-4 w-4 shrink-0 text-chart-2" />
-              <div className="min-w-0 flex-1">
-                <p className="text-xs text-muted-foreground">{translateText("出向")}</p>
-                {animated ? (
-                  <AnimatedStatValue
-                    as="p"
-                    value={outValue}
-                    loading={loading}
-                    cacheKey={`${cacheKey}.out`}
-                    fallbackValue="0 B"
-                    className="mt-1 block truncate text-base font-semibold leading-tight tabular-nums sm:text-lg"
-                    title={outValue}
-                  />
-                ) : (
-                  <p className="mt-1 truncate text-base font-semibold leading-tight tabular-nums sm:text-lg" title={outValue}>{outValue}</p>
-                )}
-              </div>
+          <div className="min-w-0 pl-3">
+            <div className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+              <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded bg-chart-2/12 text-chart-2">
+                <ArrowUpIcon aria-hidden="true" className="h-3 w-3" weight="bold" />
+              </span>
+              <span>{translateText("出向")}</span>
             </div>
+            {animated ? (
+              <AnimatedStatValue
+                as="p"
+                value={outValue}
+                loading={loading}
+                cacheKey={`${cacheKey}.out`}
+                fallbackValue="0 B"
+                className="mt-1.5 block truncate text-lg font-semibold leading-tight tracking-tight tabular-nums sm:text-xl"
+                title={outValue}
+              />
+            ) : (
+              <p className="mt-1.5 block truncate text-lg font-semibold leading-tight tracking-tight tabular-nums sm:text-xl" title={outValue}>{outValue}</p>
+            )}
           </div>
         </div>
       </CardContent>
@@ -390,6 +397,7 @@ function HostsContent() {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
   const tableLayout = useHostTableLayout(user);
+  const hostTableRef = useRef<HTMLTableElement | null>(null);
   const utils = trpc.useUtils();
   const pageVisible = usePageVisible();
 
@@ -944,6 +952,23 @@ function HostsContent() {
     [hostCardModeTransitionKey, hostPageSize, hostPagination.currentPage, normalizedSearchQuery, statusFilter, viewMode],
   );
 
+  const effectiveColumns = useAutoFitTableColumns({
+    tableRef: hostTableRef,
+    columns: tableLayout.columns,
+    userWidths: tableLayout.layout.widths,
+    deps: [
+      viewMode,
+      isError,
+      isInitialLoadingWithoutCache,
+      displayHosts,
+      hostSortingEnabled,
+      isAdmin,
+      latestAgentVersion,
+      hostLatestMetricById.size,
+      hostTrafficById.size,
+    ],
+  });
+
   const renderHostTableCell = (host: any, column: HostTableColumnId) => {
     const metric = hostLatestMetricById.get(host.id);
     switch (column) {
@@ -963,8 +988,8 @@ function HostsContent() {
       case "version": {
         const timedOut = isAgentUpgradeTimedOut(host);
         return (
-          <div className="flex min-w-0 flex-wrap items-center justify-center gap-1">
-            <span className="font-mono text-xs text-muted-foreground">{formatVersionLabel(host.agentVersion) || "—"}</span>
+          <div className="flex min-w-0 items-center justify-center gap-1 whitespace-nowrap">
+            <span className="truncate font-mono text-xs text-muted-foreground">{formatVersionLabel(host.agentVersion) || "—"}</span>
             {host.agentUpgradeRequested ? (
               <Badge variant="outline" className={cn("shrink-0 whitespace-nowrap px-1 py-0 text-[11px]", timedOut ? "border-destructive/30 text-destructive" : "border-primary/25 text-primary")}>
                 {timedOut ? translateText("升级失败") : translateText("升级中")}
@@ -1234,75 +1259,84 @@ function HostsContent() {
           </CardContent>
         </Card>
       ) : viewMode === "table" ? (
-        <Table floatingScrollbar style={{ tableLayout: "fixed", width: "100%" }}>
-            <TableHeader>
-              <TableRow>
-                {hostSortingEnabled && <TableHead className="w-8 px-1" />}
-                {tableLayout.columns.map((col) => (
-                  <TableHead
-                    key={col.id}
-                    style={{ width: col.width, minWidth: col.min }}
-                    className={cn(
-                      "relative select-none",
-                      CENTERED_HOST_COLUMNS.has(col.id) && "text-center",
-                      col.id === "actions" && "text-right",
-                    )}
-                  >
-                    <span className="truncate">{translateText(col.label)}</span>
-                    <ColumnResizeHandle
-                      column={col}
-                      onResize={(width) => tableLayout.setLayout({
-                        ...tableLayout.layout,
-                        widths: { ...tableLayout.layout.widths, [col.id]: width },
-                      })}
-                      onReset={() => {
-                        const nextWidths = { ...tableLayout.layout.widths };
-                        delete nextWidths[col.id];
-                        tableLayout.setLayout({ ...tableLayout.layout, widths: nextWidths });
-                      }}
-                    />
-                  </TableHead>
-                ))}
-              </TableRow>
-            </TableHeader>
-            <SortableReorderContext sortable={hostSortable} strategy="vertical">
-              <TableBody>
-                {displayHosts.map((host: any) => (
-                  <SortableItem key={host.id} id={Number(host.id)} itemKind="row" disabled={!hostSortingEnabled}>
-                    {({ itemProps, handleProps, isDragging }) => (
-                      <TableRow
-                        {...itemProps}
-                        onClick={() => setAgentInfoHostId(Number(host.id))}
-                        className={cn(
-                          "group/sortable cursor-pointer transition-colors hover:bg-kumo-tint",
-                          isDragging && "opacity-60",
-                        )}
-                      >
-                        {hostSortingEnabled && (
-                          <TableCell className="w-8 px-1" onClick={(e) => e.stopPropagation()}>
-                            <SortableDragHandle dragHandleProps={handleProps} />
-                          </TableCell>
-                        )}
-                        {tableLayout.columns.map((col) => (
-                          <TableCell
-                            key={col.id}
-                            className={cn(
-                              "overflow-hidden py-2.5",
-                              CENTERED_HOST_COLUMNS.has(col.id) && "text-center",
-                              col.id === "actions" && "text-right",
-                            )}
-                            onClick={col.id === "actions" ? (e) => e.stopPropagation() : undefined}
-                          >
-                            {renderHostTableCell(host, col.id)}
-                          </TableCell>
-                        ))}
-                      </TableRow>
-                    )}
-                  </SortableItem>
-                ))}
-              </TableBody>
-            </SortableReorderContext>
-          </Table>
+        <Table floatingScrollbar ref={hostTableRef} className="table-fixed" style={{
+          ...Object.fromEntries(effectiveColumns.map((col) => [`--list-col-${col.id}`, `${col.width}px`])),
+          width: `max(100%, calc(${[...(hostSortingEnabled ? ["32px"] : []), ...effectiveColumns.map((col) => `var(--list-col-${col.id})`)].join(" + ")}))`,
+        } as CSSProperties}>
+          <colgroup>
+            {hostSortingEnabled && <col className="w-8" />}
+            {effectiveColumns.map((col) => (
+              <col
+                key={col.id}
+                data-autofit-col={col.id}
+                style={{ width: col.id === effectiveColumns.at(-1)?.id ? undefined : `var(--list-col-${col.id})` }}
+              />
+            ))}
+          </colgroup>
+          <TableHeader>
+            <TableRow>
+              {hostSortingEnabled && <TableHead className="w-8 px-1" />}
+              {effectiveColumns.map((col) => (
+                <TableHead
+                  key={col.id}
+                  data-col-id={col.id}
+                  className="relative overflow-hidden whitespace-nowrap select-none"
+                >
+                  <span className="block truncate" title={translateText(col.label)}>{translateText(col.label)}</span>
+                  <ColumnResizeHandle
+                    column={col}
+                    onResize={(width) => tableLayout.setLayout({
+                      ...tableLayout.layout,
+                      widths: { ...tableLayout.layout.widths, [col.id]: width },
+                    })}
+                    onReset={() => {
+                      const nextWidths = { ...tableLayout.layout.widths };
+                      delete nextWidths[col.id];
+                      tableLayout.setLayout({ ...tableLayout.layout, widths: nextWidths });
+                    }}
+                  />
+                </TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <SortableReorderContext sortable={hostSortable} strategy="vertical">
+            <TableBody>
+              {displayHosts.map((host: any) => (
+                <SortableItem key={host.id} id={Number(host.id)} itemKind="row" disabled={!hostSortingEnabled}>
+                  {({ itemProps, handleProps, isDragging }) => (
+                    <TableRow
+                      {...itemProps}
+                      onClick={() => setAgentInfoHostId(Number(host.id))}
+                      className={cn(
+                        "group/sortable cursor-pointer transition-colors hover:bg-kumo-tint",
+                        isDragging && "opacity-60",
+                      )}
+                    >
+                      {hostSortingEnabled && (
+                        <TableCell className="w-8 px-1" onClick={(e) => e.stopPropagation()}>
+                          <SortableDragHandle dragHandleProps={handleProps} />
+                        </TableCell>
+                      )}
+                      {effectiveColumns.map((col) => (
+                        <TableCell
+                          key={col.id}
+                          className={cn(
+                            "overflow-hidden py-2.5",
+                            CENTERED_HOST_COLUMNS.has(col.id) && "text-center",
+                            col.id === "actions" && "text-right",
+                          )}
+                          onClick={col.id === "actions" ? (e) => e.stopPropagation() : undefined}
+                        >
+                          {renderHostTableCell(host, col.id)}
+                        </TableCell>
+                      ))}
+                    </TableRow>
+                  )}
+                </SortableItem>
+              ))}
+            </TableBody>
+          </SortableReorderContext>
+        </Table>
       ) : (
         <SortableReorderContext sortable={hostSortable}>
           <AutoAnimateContainer

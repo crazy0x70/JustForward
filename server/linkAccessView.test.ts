@@ -261,6 +261,11 @@ test("shared tunnel status does not expose hosts outside the user's host scope",
       { hostId: 1, connectHost: "192.0.2.1", host: { id: 1, name: "visible-exit", ip: "192.0.2.1", portRangeStart: 12000, portRangeEnd: 13000, portAllowlist: "12000", agentToken: "exit-secret-token" } },
       { hostId: 3, connectHost: "192.0.2.3", host: { id: 3, name: "hidden-exit", agentToken: "hidden-exit-token" } },
     ],
+    effectiveDialAddresses: [
+      { hostId: 1, hostName: "visible-exit", address: "10.0.0.1", isPrivate: true, primary: true },
+      { hostId: 2, hostName: "hidden", address: "10.99.0.2", isPrivate: true, primary: false },
+      { hostId: 3, hostName: "hidden-exit", address: "192.0.2.3", isPrivate: false, primary: false },
+    ],
     entryGroup: { id: 30, members: [{ id: 300, hostId: 2 }] },
     lastTestMessage: "TUNNEL_TEST_TARGET_INVALID target=hidden.example.test port=65432",
     latestLatencySeries: [{ seriesLabel: "hidden.example.test (host 2):65432", latencyMs: 42 }],
@@ -286,6 +291,9 @@ test("shared tunnel status does not expose hosts outside the user's host scope",
   assert.equal(filtered.loadBalanceExits[0].host.portRangeEnd, 13000);
   assert.equal("agentToken" in filtered.loadBalanceExits[0].host, false);
   assert.equal("portAllowlist" in filtered.loadBalanceExits[0].host, false);
+  assert.deepEqual(filtered.effectiveDialAddresses, [
+    { hostId: 1, hostName: "visible-exit", address: "10.0.0.1", isPrivate: true, primary: true },
+  ]);
   assert.equal("entryGroup" in filtered, false);
   assert.equal("lastTestMessage" in filtered, false);
   assert.equal("latestLatencySeries" in filtered, false);
@@ -296,6 +304,7 @@ test("shared tunnel status does not expose hosts outside the user's host scope",
   assert.equal(JSON.stringify(filtered).includes("hidden"), false);
   assert.equal(JSON.stringify(filtered).includes("secret-token"), false);
   assert.equal(JSON.stringify(filtered).includes("192.0.2.2"), false);
+  assert.equal(JSON.stringify(filtered).includes("10.99.0.2"), false);
   assert.equal(JSON.stringify(filtered).includes("hidden.example.test"), false);
   assert.equal(JSON.stringify(filtered).includes('"lastHeartbeat":200'), false);
 });

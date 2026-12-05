@@ -15,8 +15,9 @@ import { hostNetworkSpeed } from "@shared/hostNetworkSpeed";
 import { formatVersionLabel } from "@shared/versions";
 import {
   PulseIcon,
-  ArrowLineDownIcon,
-  ArrowLineUpIcon,
+  ArrowDownIcon,
+  ArrowsLeftRightIcon,
+  ArrowUpIcon,
   ClockIcon,
   CpuIcon,
   DownloadSimpleIcon,
@@ -76,6 +77,68 @@ function metricBytesOrNull(value: unknown) {
   if (value === null || value === undefined) return null;
   const bytes = Number(value);
   return Number.isFinite(bytes) ? Math.max(0, bytes) : null;
+}
+
+export function HostAgentTrafficCards({
+  speedIn,
+  speedOut,
+  totalIn,
+  totalOut,
+}: {
+  speedIn: string;
+  speedOut: string;
+  totalIn: string;
+  totalOut: string;
+}) {
+  return (
+    <>
+      <div className="rounded-lg border border-kumo-hairline bg-kumo-recessed p-3">
+        <div className="mb-2 flex items-center gap-1.5 text-xs text-kumo-subtle">
+          <PulseIcon className="h-3.5 w-3.5 shrink-0" />
+          <span>{translateText("实时上下行速率")}</span>
+        </div>
+        <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5 rounded bg-kumo-base px-2 py-1.5 ring-1 ring-kumo-hairline">
+            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-kumo-subtle">
+              <ArrowDownIcon className="h-3 w-3 shrink-0 text-chart-1" weight="bold" aria-hidden="true" />
+              <span>{translateText("入向")}</span>
+            </span>
+            <span className="ml-auto min-w-0 max-w-full truncate text-right font-mono font-medium tabular-nums" title={speedIn}>{speedIn}</span>
+          </div>
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5 rounded bg-kumo-base px-2 py-1.5 ring-1 ring-kumo-hairline">
+            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-kumo-subtle">
+              <ArrowUpIcon className="h-3 w-3 shrink-0 text-chart-2" weight="bold" aria-hidden="true" />
+              <span>{translateText("出向")}</span>
+            </span>
+            <span className="ml-auto min-w-0 max-w-full truncate text-right font-mono font-medium tabular-nums" title={speedOut}>{speedOut}</span>
+          </div>
+        </div>
+      </div>
+
+      <div className="rounded-lg border border-kumo-hairline bg-kumo-recessed p-3">
+        <div className="mb-2 flex items-center gap-1.5 text-xs text-kumo-subtle">
+          <ArrowsLeftRightIcon className="h-3.5 w-3.5 shrink-0" />
+          <span>{translateText("累计上下行流量")}</span>
+        </div>
+        <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5 rounded bg-kumo-base px-2 py-1.5 ring-1 ring-kumo-hairline">
+            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-kumo-subtle">
+              <ArrowDownIcon className="h-3 w-3 shrink-0 text-chart-1" weight="bold" aria-hidden="true" />
+              <span>{translateText("入向")}</span>
+            </span>
+            <span className="ml-auto min-w-0 max-w-full truncate text-right font-mono font-medium tabular-nums" title={totalIn}>{totalIn}</span>
+          </div>
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-1.5 gap-y-0.5 rounded bg-kumo-base px-2 py-1.5 ring-1 ring-kumo-hairline">
+            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-kumo-subtle">
+              <ArrowUpIcon className="h-3 w-3 shrink-0 text-chart-2" weight="bold" aria-hidden="true" />
+              <span>{translateText("出向")}</span>
+            </span>
+            <span className="ml-auto min-w-0 max-w-full truncate text-right font-mono font-medium tabular-nums" title={totalOut}>{totalOut}</span>
+          </div>
+        </div>
+      </div>
+    </>
+  );
 }
 
 export default function HostAgentInfoDialog({
@@ -193,51 +256,12 @@ export default function HostAgentInfoDialog({
               </div>
             </div>
 
-            <div className="rounded-lg border border-kumo-hairline bg-kumo-recessed p-3">
-              <div className="mb-2 flex items-center gap-1.5 text-xs text-kumo-subtle">
-                <PulseIcon className="h-3.5 w-3.5" />
-                <span>{translateText("实时上下行速率")}</span>
-              </div>
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="flex items-center justify-between rounded bg-kumo-base px-2 py-1.5 ring-1 ring-kumo-hairline">
-                  <span className="inline-flex items-center gap-1 text-kumo-subtle">
-                    <ArrowLineDownIcon className="h-3 w-3" />
-                    {translateText("下行")}
-                  </span>
-                  <span className="font-mono font-medium tabular-nums">{formatNetworkSpeed(networkSpeed.in)}</span>
-                </div>
-                <div className="flex items-center justify-between rounded bg-kumo-base px-2 py-1.5 ring-1 ring-kumo-hairline">
-                  <span className="inline-flex items-center gap-1 text-kumo-subtle">
-                    <ArrowLineUpIcon className="h-3 w-3" />
-                    {translateText("上行")}
-                  </span>
-                  <span className="font-mono font-medium tabular-nums">{formatNetworkSpeed(networkSpeed.out)}</span>
-                </div>
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-kumo-hairline bg-kumo-recessed p-3">
-              <div className="mb-2 flex items-center gap-1.5 text-xs text-kumo-subtle">
-                <PulseIcon className="h-3.5 w-3.5" />
-                <span>{translateText("累计上下行流量")}</span>
-              </div>
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <div className="flex items-center justify-between rounded bg-kumo-base px-2 py-1.5 ring-1 ring-kumo-hairline">
-                  <span className="inline-flex items-center gap-1 text-kumo-subtle">
-                    <ArrowLineDownIcon className="h-3 w-3" />
-                    {translateText("下行")}
-                  </span>
-                  <span className="font-mono font-medium tabular-nums">{totalNetworkIn === null ? "--" : formatBytes(totalNetworkIn)}</span>
-                </div>
-                <div className="flex items-center justify-between rounded bg-kumo-base px-2 py-1.5 ring-1 ring-kumo-hairline">
-                  <span className="inline-flex items-center gap-1 text-kumo-subtle">
-                    <ArrowLineUpIcon className="h-3 w-3" />
-                    {translateText("上行")}
-                  </span>
-                  <span className="font-mono font-medium tabular-nums">{totalNetworkOut === null ? "--" : formatBytes(totalNetworkOut)}</span>
-                </div>
-              </div>
-            </div>
+            <HostAgentTrafficCards
+              speedIn={formatNetworkSpeed(networkSpeed.in)}
+              speedOut={formatNetworkSpeed(networkSpeed.out)}
+              totalIn={totalNetworkIn === null ? "--" : formatBytes(totalNetworkIn)}
+              totalOut={totalNetworkOut === null ? "--" : formatBytes(totalNetworkOut)}
+            />
           </div>
 
           {/* Node Network & System Specs */}

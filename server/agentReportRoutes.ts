@@ -420,8 +420,28 @@ function sameProbeTarget(left: unknown, right: unknown) {
     === String(right || "").trim().replace(/^\[|\]$/g, "").toLowerCase();
 }
 
-export function summarizeTunnelBranches(branches: Array<{ latencyMs: number | null; isTimeout: boolean; probeCount?: number; probeSuccesses?: number }>) {
-  const successful = branches.filter((branch) => !branch.isTimeout && Number(branch.latencyMs || 0) > 0);
+function tunnelBranchPriorityRank(key: unknown, index: number): [number, number] {
+  const normalized = String(key || "").trim().toLowerCase();
+  if (normalized === "primary") return [0, 0];
+  const exitMatch = normalized.match(/^exit-(\d+)$/);
+  if (exitMatch) return [1, Number(exitMatch[1])];
+  const relayMatch = normalized.match(/^relay-(\d+)$/);
+  if (relayMatch) return [2, Number(relayMatch[1])];
+  return [3, index];
+}
+
+export function summarizeTunnelBranches(
+  branches: Array<{
+    key?: string;
+    latencyMs: number | null;
+    isTimeout: boolean;
+    probeCount?: number;
+    probeSuccesses?: number;
+  }>,
+  options?: { strategy?: string },
+) {
+  const indexed = branches.map((branch, index) => ({ branch, index }));
+  const successful = indexed.filter(({ branch }) => !branch.isTimeout && Number(branch.latencyMs || 0) > 0);
   const normalizeBranchCounts = (branch: typeof branches[number]) => {
     const rawCount = Number(branch.probeCount);
     const probeCount = Number.isInteger(rawCount) && rawCount >= 1 && rawCount <= 1024 ? rawCount : 1;
@@ -435,10 +455,19 @@ export function summarizeTunnelBranches(branches: Array<{ latencyMs: number | nu
     ));
     return { probeCount, probeSuccesses };
   };
+  const isFallback = String(options?.strategy || "").trim().toLowerCase() === "fallback";
+  const prioritizedSuccessful = isFallback
+    ? [...successful].sort((left, right) => {
+      const [leftGroup, leftOrder] = tunnelBranchPriorityRank(left.branch.key, left.index);
+      const [rightGroup, rightOrder] = tunnelBranchPriorityRank(right.branch.key, right.index);
+      return leftGroup - rightGroup || leftOrder - rightOrder || left.index - right.index;
+    })
+    : successful;
   const successfulCounts = successful
-    .map(normalizeBranchCounts)
+    .map(({ branch }) => normalizeBranchCounts(branch))
     .sort((left, right) => right.probeSuccesses / right.probeCount - left.probeSuccesses / left.probeCount);
   const allCounts = branches.map(normalizeBranchCounts);
+  const activeFallbackBranch = isFallback ? prioritizedSuccessful[0]?.branch : undefined;
   const result: {
     unavailable: boolean;
     partial: boolean;
@@ -448,11 +477,17 @@ export function summarizeTunnelBranches(branches: Array<{ latencyMs: number | nu
   } = {
     unavailable: successful.length === 0,
     partial: successful.length > 0 && successful.length < branches.length,
-    latencyMs: successful.length > 0 ? Math.max(...successful.map((branch) => Number(branch.latencyMs))) : null,
+    latencyMs: activeFallbackBranch
+      ? Number(activeFallbackBranch.latencyMs)
+      : successful.length > 0
+        ? Math.max(...successful.map(({ branch }) => Number(branch.latencyMs)))
+        : null,
   };
   let probeCount = 1;
   let probeSuccesses = result.unavailable ? 0 : 1;
-  if (successfulCounts.length > 0) {
+  if (activeFallbackBranch) {
+    ({ probeCount, probeSuccesses } = normalizeBranchCounts(activeFallbackBranch));
+  } else if (successfulCounts.length > 0) {
     ({ probeCount, probeSuccesses } = successfulCounts[0]);
   } else if (allCounts.length > 0) {
     probeCount = Math.max(...allCounts.map((counts) => counts.probeCount), 1);
@@ -1247,10 +1282,23 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
           recordedAt,
         }, { preserveMessage: true, updateTunnel: false });
       });
-      const summary = summarizeTunnelBranches(branches);
-      // The total is the maximum available alternative, not every branch
-      // concatenated. Its diagram must describe that same path and generation.
-      const representative = [...branches].sort((a, b) => Number(b.latencyMs || 0) - Number(a.latencyMs || 0))[0];
+      const branchStrategy = String(tunnel.loadBalanceStrategy || "");
+      const summary = summarizeTunnelBranches(branches, { strategy: branchStrategy });
+      // The total is the active fallback branch or maximum available alternative,
+      // not every branch concatenated. Its diagram must describe that same path and generation.
+      const isFallbackStrategy = branchStrategy.trim().toLowerCase() === "fallback";
+      const fallbackRepresentative = isFallbackStrategy
+        ? branches
+          .map((branch, index) => ({ branch, index }))
+          .filter(({ branch }) => !branch.isTimeout && Number(branch.latencyMs || 0) > 0)
+          .sort((left, right) => {
+            const [leftGroup, leftOrder] = tunnelBranchPriorityRank(left.branch.key, left.index);
+            const [rightGroup, rightOrder] = tunnelBranchPriorityRank(right.branch.key, right.index);
+            return leftGroup - rightGroup || leftOrder - rightOrder || left.index - right.index;
+          })[0]?.branch
+        : undefined;
+      const representative = fallbackRepresentative
+        ?? [...branches].sort((a, b) => Number(b.latencyMs || 0) - Number(a.latencyMs || 0))[0];
       const currentProbeMessage = multiEntry && representative
         ? liveProbeMessage(representative.key, relayFailover ? 2 : Math.max(1, hops.length - 1), summary.latencyMs)
         : undefined;

@@ -2724,19 +2724,19 @@ func agentMetricsScheduler(cfg Config) {
 	for {
 		select {
 		case <-ticker.C:
-			scheduleTrafficCollection(cfg)
 			force := agentMetricsForceTCPing.Swap(false)
 			if !scheduleAgentTCPing(cfg, force) && force {
 				retainForcedTCPingRequest()
 			}
+			scheduleTrafficCollection(cfg)
 		case <-agentMetricsWakeCh:
 			force := agentMetricsForceTCPing.Swap(false)
-			state := heartbeatStateSnapshotCopy()
-			prioritizeTrafficCollectionForRules(len(state.RunningRules))
-			scheduleTrafficCollection(cfg)
 			if force && !scheduleAgentTCPing(cfg, true) {
 				retainForcedTCPingRequest()
 			}
+			state := heartbeatStateSnapshotCopy()
+			prioritizeTrafficCollectionForRules(len(state.RunningRules))
+			scheduleTrafficCollection(cfg)
 		}
 	}
 }
@@ -3747,8 +3747,6 @@ func runLookingGlassTask(cfg Config, task lookingGlassTask) lookingGlassResult {
 	}
 	task.ResolvedAddress = resolvedHost
 	result.ResolvedAddress = resolvedHost
-	result.Output = fmt.Sprintf("Agent 已开始执行 %s 测试\n目标: %s", task.Method, resolvedHost)
-	reportLookingGlassProgress(cfg, result)
 	if task.Method == "tcp" {
 		port := task.Port
 		if port <= 0 {
@@ -3756,14 +3754,14 @@ func runLookingGlassTask(cfg Config, task lookingGlassTask) lookingGlassResult {
 		}
 		result.Port = port
 		result.Output = fmt.Sprintf("正在测试 TCP %s ...", net.JoinHostPort(task.ResolvedAddress, strconv.Itoa(port)))
-		result.DurationMs = int(time.Since(started).Milliseconds())
 		reportLookingGlassProgress(cfg, result)
+		execStarted := time.Now()
 		latency, ok := tcpLatency(task.ResolvedAddress, port, 10*time.Second)
-		result.DurationMs = int(time.Since(started).Milliseconds())
+		result.DurationMs = int(time.Since(execStarted).Milliseconds())
 		if ok {
 			code := 0
 			result.ExitCode = &code
-			result.Output = fmt.Sprintf("TCP %s 连接成功\n耗时: %d ms", net.JoinHostPort(task.ResolvedAddress, strconv.Itoa(port)), latency)
+			result.Output = fmt.Sprintf("TCP %s 连接成功\n连接延迟: %d ms", net.JoinHostPort(task.ResolvedAddress, strconv.Itoa(port)), latency)
 		} else {
 			code := 1
 			result.ExitCode = &code
@@ -3772,6 +3770,8 @@ func runLookingGlassTask(cfg Config, task lookingGlassTask) lookingGlassResult {
 		result.FinishedAt = time.Now().Format(time.RFC3339Nano)
 		return result
 	}
+	result.Output = fmt.Sprintf("Agent 已开始执行 %s 测试\n目标: %s", task.Method, resolvedHost)
+	reportLookingGlassProgress(cfg, result)
 
 	command, args, err := lookingGlassCommand(task.Method, task.ResolvedAddress)
 	if err != nil {
@@ -3798,6 +3798,7 @@ func runLookingGlassTask(cfg Config, task lookingGlassTask) lookingGlassResult {
 		result.DurationMs = durationMs
 		reportLookingGlassProgress(cfg, result)
 	}
+	execStarted := time.Now()
 	output, exitCode, timedOut := runLookingGlassCommand(command, args, 30*time.Second, progress)
 	result.Output = output
 	if strings.TrimSpace(result.Output) == "" {
@@ -3805,7 +3806,7 @@ func runLookingGlassTask(cfg Config, task lookingGlassTask) lookingGlassResult {
 	}
 	result.ExitCode = exitCode
 	result.TimedOut = timedOut
-	result.DurationMs = int(time.Since(started).Milliseconds())
+	result.DurationMs = int(time.Since(execStarted).Milliseconds())
 	result.FinishedAt = time.Now().Format(time.RFC3339Nano)
 	return result
 }

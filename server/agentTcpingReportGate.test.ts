@@ -161,3 +161,78 @@ test("TCPing gate partial commit only records validated reports and clear() drop
   gate.clear();
   assert.equal(gate.plan(input({ tunnels: [validTunnel] }), now + 6_000).tunnels.length, 1);
 });
+
+test("TCPing gate immediately passes downward spike recovery from >=100ms while keeping 10ms -> 99ms throttled", () => {
+  const gate = new AgentTcpingReportGate();
+  const now = Date.parse("2026-07-28T14:00:00Z");
+
+  // 260ms spike committed, then drops >=2x to 8ms -> bypasses steady window immediately without triggering failover.
+  const spikedRule = { ruleId: 61, latencyMs: 260, isTimeout: false, probeKey: "rule-61" };
+  const first = gate.plan(input({ results: [spikedRule] }), now);
+  assert.equal(first.results.length, 1);
+  first.commit();
+
+  const modest = gate.plan(input({ results: [{ ...spikedRule, latencyMs: 200 }] }), now + 5_000);
+  assert.equal(modest.results.length, 0, "drops smaller than 2x must stay throttled");
+
+  const recovered = gate.plan(input({ results: [{ ...spikedRule, latencyMs: 8 }] }), now + 10_000);
+  assert.equal(recovered.results.length, 1, "260ms -> 8ms recovery must bypass steady window immediately");
+  assert.deepEqual([...recovered.transitionRuleIds], [], "healthy latency recovery must not retrigger failover");
+  recovered.commit();
+
+  // Subsequent low-latency steady probes stay throttled.
+  assert.equal(gate.plan(input({ results: [{ ...spikedRule, latencyMs: 7 }] }), now + 15_000).results.length, 0);
+
+  // 10ms -> 99ms stays throttled.
+  const lowRule = { ruleId: 62, latencyMs: 10, isTimeout: false, probeKey: "rule-62" };
+  gate.plan(input({ results: [lowRule] }), now).commit();
+  assert.equal(
+    gate.plan(input({ results: [{ ...lowRule, latencyMs: 99 }] }), now + 15_000).results.length,
+    0,
+    "10ms -> 99ms fluctuation must stay throttled",
+  );
+
+  // Tunnel 240ms -> 6ms recovers immediately within the 30s steady window.
+  const tunnelSpike = { ...tunnelHop(0), latencyMs: 240 };
+  gate.plan(input({ tunnels: [tunnelSpike] }), now).commit();
+  const tunnelRecovered = gate.plan(input({ tunnels: [{ ...tunnelHop(0), latencyMs: 6 }] }), now + 5_000);
+  assert.equal(tunnelRecovered.tunnels.length, 1);
+});
+
+test("TCPing gate enforces strengthened downward spike-recovery thresholds without triggering failover", () => {
+  const now = Date.parse("2026-07-28T15:00:00Z");
+  const cases = [
+    { name: "DC sub-100ms spike 85ms -> 5ms bypasses", prevMs: 85, nextMs: 5, expectPass: true },
+    { name: "3-digit to 2-digit recovery 145ms -> 65ms bypasses", prevMs: 145, nextMs: 65, expectPass: true },
+    { name: "3-digit to 2-digit non-halving 145ms -> 80ms bypasses", prevMs: 145, nextMs: 80, expectPass: true },
+    { name: "upward 10ms -> 99ms stays throttled", prevMs: 10, nextMs: 99, expectPass: false },
+    { name: "upward 6ms -> 55ms stays throttled", prevMs: 6, nextMs: 55, expectPass: false },
+    { name: "minor drop 55ms -> 40ms stays throttled", prevMs: 55, nextMs: 40, expectPass: false },
+    { name: "minor drop 110ms -> 85ms stays throttled", prevMs: 110, nextMs: 85, expectPass: false },
+    { name: "odd halving boundary 71ms -> 35ms bypasses", prevMs: 71, nextMs: 35, expectPass: true },
+    { name: "odd halving boundary 71ms -> 36ms stays throttled", prevMs: 71, nextMs: 36, expectPass: false },
+    { name: "odd floor boundary 71ms -> 35.5ms stays throttled", prevMs: 71, nextMs: 35.5, expectPass: false },
+    { name: "exact halving boundary 70ms -> 35ms bypasses", prevMs: 70, nextMs: 35, expectPass: true },
+  ];
+
+  cases.forEach((tc, index) => {
+    const gate = new AgentTcpingReportGate();
+    const ruleId = 200 + index;
+    const base = { ruleId, latencyMs: tc.prevMs, isTimeout: false, probeKey: `rule-${ruleId}` };
+    const first = gate.plan(input({ results: [base] }), now);
+    assert.equal(first.results.length, 1, `${tc.name}: initial report must pass`);
+    first.commit();
+
+    const next = gate.plan(input({ results: [{ ...base, latencyMs: tc.nextMs }] }), now + 10_000);
+    assert.equal(
+      next.results.length,
+      tc.expectPass ? 1 : 0,
+      `${tc.name}: expected ${tc.expectPass ? "bypass" : "throttled"} for ${tc.prevMs}ms -> ${tc.nextMs}ms`,
+    );
+    assert.deepEqual(
+      [...next.transitionRuleIds],
+      [],
+      `${tc.name}: healthy latency change must never trigger failover transition`,
+    );
+  });
+});

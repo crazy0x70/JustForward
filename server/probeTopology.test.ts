@@ -45,6 +45,22 @@ test("tunnel probe topology follows the active exit strategy", () => {
   );
 });
 
+test("tunnel probe topology distinguishes public vs private networkType and treats unset as public", () => {
+  const base = {
+    id: 3,
+    isEnabled: true,
+    mode: "justforward",
+    entryHostId: 10,
+    exitHostId: 20,
+    listenPort: 3000,
+  };
+  const unsetKey = tunnelProbeTopologyKey(base);
+  const publicKey = tunnelProbeTopologyKey({ ...base, networkType: "public" });
+  const privateKey = tunnelProbeTopologyKey({ ...base, networkType: "private" });
+  assert.equal(unsetKey, publicKey);
+  assert.notEqual(publicKey, privateKey);
+});
+
 test("forward-chain topology is stable across probe ordering and changes with a target", () => {
   const probes = [
     { fromHostId: 1, hopIndex: 0, hopCount: 2, targetIp: "a.example", targetPort: 1000, method: "tcp" },

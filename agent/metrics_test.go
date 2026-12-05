@@ -1623,6 +1623,296 @@ func TestTCPLatencyWithProbesBoundsAttemptCount(t *testing.T) {
 	}
 }
 
+type slowCloseConn struct {
+	net.Conn
+	delay time.Duration
+}
+
+func (c *slowCloseConn) Close() error {
+	time.Sleep(c.delay)
+	return c.Conn.Close()
+}
+
+func TestTCPLatencyResolvedCapturesElapsedBeforeClose(t *testing.T) {
+	originalDial := dialNetworkTimeout
+	t.Cleanup(func() { dialNetworkTimeout = originalDial })
+
+	dialNetworkTimeout = func(string, string, time.Duration) (net.Conn, error) {
+		conn, peer := net.Pipe()
+		_ = peer.Close()
+		return &slowCloseConn{Conn: conn, delay: 80 * time.Millisecond}, nil
+	}
+
+	latency, reachable, _ := tcpLatencyResolved("192.0.2.1", 443, time.Second)
+	if !reachable {
+		t.Fatal("expected reachable connection")
+	}
+	if latency >= 50 {
+		t.Fatalf("tcpLatencyResolved included conn.Close() delay: latency=%dms", latency)
+	}
+}
+
+func TestTCPLatencyWithProbesRunsSequentially(t *testing.T) {
+	originalDial := dialNetworkTimeout
+	t.Cleanup(func() { dialNetworkTimeout = originalDial })
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var calls atomic.Int32
+	dialNetworkTimeout = func(string, string, time.Duration) (net.Conn, error) {
+		current := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if current <= prev || maxInFlight.CompareAndSwap(prev, current) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+		calls.Add(1)
+		time.Sleep(5 * time.Millisecond)
+		conn, peer := net.Pipe()
+		_ = peer.Close()
+		return conn, nil
+	}
+
+	measurement := tcpLatencyWithProbes("192.0.2.1", 443, 2*time.Second, 3)
+	if !measurement.Reachable || measurement.ProbeCount != 3 || measurement.ProbeSuccesses != 3 {
+		t.Fatalf("unexpected sequential TCP probe measurement: %+v", measurement)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("dial calls = %d, want 3", calls.Load())
+	}
+	if maxInFlight.Load() != 1 {
+		t.Fatalf("concurrent TCP dials observed: maxInFlight=%d, want 1", maxInFlight.Load())
+	}
+}
+
+func TestTCPLatencyWithProbesRejectsMedianOutlier(t *testing.T) {
+	cases := []struct {
+		name    string
+		samples []int
+		want    int
+	}{
+		{name: "single", samples: []int{12}, want: 12},
+		{name: "pair normal", samples: []int{5, 11}, want: 8},
+		{name: "pair outlier", samples: []int{5, 1005}, want: 5},
+		{name: "triple outlier", samples: []int{5, 6, 950}, want: 6},
+		{name: "triple genuinely high", samples: []int{145, 150, 155}, want: 150},
+	}
+	for _, tc := range cases {
+		if got := aggregateTCPProbeSamples(tc.samples); got != tc.want {
+			t.Fatalf("%s: aggregateTCPProbeSamples(%v) = %d, want %d", tc.name, tc.samples, got, tc.want)
+		}
+	}
+
+	originalDial := dialNetworkTimeout
+	t.Cleanup(func() { dialNetworkTimeout = originalDial })
+
+	delays := []time.Duration{5 * time.Millisecond, 6 * time.Millisecond, 950 * time.Millisecond}
+	var calls atomic.Int32
+	dialNetworkTimeout = func(string, string, time.Duration) (net.Conn, error) {
+		idx := int(calls.Add(1)) - 1
+		if idx < len(delays) {
+			time.Sleep(delays[idx])
+		}
+		conn, peer := net.Pipe()
+		_ = peer.Close()
+		return conn, nil
+	}
+
+	measurement := tcpLatencyWithProbes("192.0.2.1", 443, 2*time.Second, 3)
+	if !measurement.Reachable || measurement.ProbeCount != 3 || measurement.ProbeSuccesses != 3 {
+		t.Fatalf("unexpected median TCP probe measurement: %+v", measurement)
+	}
+	if measurement.LatencyMs >= 100 {
+		t.Fatalf("single 950ms outlier inflated median latency to %dms", measurement.LatencyMs)
+	}
+}
+
+func TestTCPLatencyWithProbesAllowsSlowReachableTarget(t *testing.T) {
+	originalDial := dialNetworkTimeout
+	t.Cleanup(func() { dialNetworkTimeout = originalDial })
+
+	// Verify attempt 0 gets 3/4 of a 2s shared deadline (~1500ms) instead of a
+	// 667ms fair slice, so targets with >667ms RTT or a 1s SYN RTO stay reachable.
+	var firstAttemptTimeout time.Duration
+	var calls atomic.Int32
+	dialNetworkTimeout = func(_ string, _ string, timeout time.Duration) (net.Conn, error) {
+		if calls.Add(1) == 1 {
+			firstAttemptTimeout = timeout
+		}
+		if timeout < 900*time.Millisecond {
+			return nil, errors.New("simulated timeout for 900ms RTT target")
+		}
+		conn, peer := net.Pipe()
+		_ = peer.Close()
+		return conn, nil
+	}
+	measurement := tcpLatencyWithProbes("192.0.2.1", 443, 2*time.Second, 3)
+	if !measurement.Reachable || measurement.ProbeSuccesses < 1 {
+		t.Fatalf("slow 900ms target should remain reachable within 2s deadline: %+v (firstAttemptTimeout=%s)", measurement, firstAttemptTimeout)
+	}
+	if firstAttemptTimeout < 1400*time.Millisecond || firstAttemptTimeout > 1500*time.Millisecond {
+		t.Fatalf("first attempt timeout = %s, want ~1500ms (3/4 of 2s)", firstAttemptTimeout)
+	}
+
+	// Fast real-delay test: delay = 140ms (> timeout/3 = 100ms) under timeout = 300ms.
+	dialNetworkTimeout = func(_ string, _ string, timeout time.Duration) (net.Conn, error) {
+		const delay = 140 * time.Millisecond
+		if timeout < delay {
+			time.Sleep(timeout)
+			return nil, errors.New("simulated dial timeout")
+		}
+		time.Sleep(delay)
+		conn, peer := net.Pipe()
+		_ = peer.Close()
+		return conn, nil
+	}
+	started := time.Now()
+	slowMeasurement := tcpLatencyWithProbes("192.0.2.1", 443, 300*time.Millisecond, 3)
+	if !slowMeasurement.Reachable || slowMeasurement.ProbeSuccesses < 1 {
+		t.Fatalf("slow-but-reachable 140ms target failed under 300ms deadline: %+v", slowMeasurement)
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("slow target probe exceeded shared deadline budget: %s", elapsed)
+	}
+}
+
+func TestWaitForTrafficCollectionQuietExitsWhenIdleOrCapped(t *testing.T) {
+	previousSnapshot := trafficLocalSnapshotRunning.Swap(false)
+	trafficCollectMu.Lock()
+	previousRunning := trafficCollectRunning
+	trafficCollectRunning = true
+	trafficCollectMu.Unlock()
+	t.Cleanup(func() {
+		trafficLocalSnapshotRunning.Store(previousSnapshot)
+		trafficCollectMu.Lock()
+		trafficCollectRunning = previousRunning
+		trafficCollectMu.Unlock()
+	})
+
+	// Remote panel upload phase (trafficCollectRunning=true, trafficLocalSnapshotRunning=false)
+	// must NOT block TCPing probes.
+	uploadStarted := time.Now()
+	waitForTrafficCollectionQuiet(350*time.Millisecond, 10*time.Millisecond)
+	if elapsed := time.Since(uploadStarted); elapsed > 20*time.Millisecond {
+		t.Fatalf("waitForTrafficCollectionQuiet blocked on remote traffic upload without active local snapshot: %s", elapsed)
+	}
+
+	// Active local kernel/conntrack snapshot must be waited on and wake promptly once done.
+	trafficLocalSnapshotRunning.Store(true)
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		trafficLocalSnapshotRunning.Store(false)
+	}()
+
+	started := time.Now()
+	waitForTrafficCollectionQuiet(350*time.Millisecond, 10*time.Millisecond)
+	if elapsed := time.Since(started); elapsed < 20*time.Millisecond || elapsed > 200*time.Millisecond {
+		t.Fatalf("waitForTrafficCollectionQuiet did not wake promptly after local snapshot finished: %s", elapsed)
+	}
+}
+
+func TestWaitForTCPingProbeQuietExitsPromptly(t *testing.T) {
+	previousProbe := tcpingProbeRunning.Swap(true)
+	t.Cleanup(func() { tcpingProbeRunning.Store(previousProbe) })
+
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		tcpingProbeRunning.Store(false)
+	}()
+
+	started := time.Now()
+	waited := waitForTCPingProbeQuiet(350*time.Millisecond, 10*time.Millisecond)
+	elapsed := time.Since(started)
+	if elapsed < 20*time.Millisecond || elapsed > 200*time.Millisecond || waited < 20*time.Millisecond {
+		t.Fatalf("waitForTCPingProbeQuiet did not wake promptly after probes finished: elapsed=%s waited=%s", elapsed, waited)
+	}
+}
+
+func TestResolveNetworkTargetIPsPrefersIPv4BeforeIPv6WithFallback(t *testing.T) {
+	networkTargetDNSMu.Lock()
+	previousCache := networkTargetDNSCache
+	previousCalls := networkTargetDNSCalls
+	previousLookup := lookupNetworkTargetIPs
+	networkTargetDNSCache = map[string]networkTargetDNSCacheEntry{}
+	networkTargetDNSCalls = map[string]*networkTargetDNSCall{}
+	networkTargetDNSMu.Unlock()
+
+	previousDial := dialNetworkTimeout
+	t.Cleanup(func() {
+		networkTargetDNSMu.Lock()
+		networkTargetDNSCache = previousCache
+		networkTargetDNSCalls = previousCalls
+		lookupNetworkTargetIPs = previousLookup
+		networkTargetDNSMu.Unlock()
+		dialNetworkTimeout = previousDial
+	})
+
+	lookupNetworkTargetIPs = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		switch host {
+		case "dual.example.test":
+			return []net.IPAddr{
+				{IP: net.ParseIP("2001:db8::2")},
+				{IP: net.ParseIP("198.51.100.20")},
+				{IP: net.ParseIP("2001:db8::1")},
+				{IP: net.ParseIP("198.51.100.10")},
+				{IP: net.ParseIP("198.51.100.20")},
+				{IP: net.ParseIP("2001:db8::2")},
+			}, nil
+		case "v6only.example.test":
+			return []net.IPAddr{
+				{IP: net.ParseIP("2001:db8::9")},
+				{IP: net.ParseIP("2001:db8::8")},
+			}, nil
+		default:
+			return nil, errors.New("unexpected host")
+		}
+	}
+
+	gotDual := resolveNetworkTargetIPs("Dual.Example.Test", time.Second)
+	wantDual := []string{"198.51.100.20", "198.51.100.10", "2001:db8::2", "2001:db8::1"}
+	if len(gotDual) != len(wantDual) {
+		t.Fatalf("resolveNetworkTargetIPs dual-stack = %v, want %v", gotDual, wantDual)
+	}
+	for i := range wantDual {
+		if gotDual[i] != wantDual[i] {
+			t.Fatalf("resolveNetworkTargetIPs dual-stack[%d] = %q, want %q (full=%v)", i, gotDual[i], wantDual[i], gotDual)
+		}
+	}
+
+	gotV6Only := resolveNetworkTargetIPs("v6only.example.test", time.Second)
+	wantV6Only := []string{"2001:db8::9", "2001:db8::8"}
+	if len(gotV6Only) != len(wantV6Only) || gotV6Only[0] != wantV6Only[0] || gotV6Only[1] != wantV6Only[1] {
+		t.Fatalf("resolveNetworkTargetIPs IPv6-only = %v, want %v", gotV6Only, wantV6Only)
+	}
+
+	// Verify tcpLatencyResolved dials IPv4 first and falls back to IPv6 when IPv4 fails.
+	var dialed []string
+	dialNetworkTimeout = func(network, address string, timeout time.Duration) (net.Conn, error) {
+		dialed = append(dialed, address)
+		if strings.HasPrefix(address, "[2001:db8::2]:") {
+			conn, peer := net.Pipe()
+			_ = peer.Close()
+			return conn, nil
+		}
+		return nil, errors.New("ipv4 path unavailable")
+	}
+	latency, ok, resolved := tcpLatencyResolved("dual.example.test", 443, time.Second)
+	if !ok || latency < 1 || resolved != "2001:db8::2" {
+		t.Fatalf("expected IPv6 fallback success, got latency=%d ok=%v resolved=%q", latency, ok, resolved)
+	}
+	wantDialOrder := []string{"198.51.100.20:443", "198.51.100.10:443", "[2001:db8::2]:443"}
+	if len(dialed) != len(wantDialOrder) {
+		t.Fatalf("dial order = %v, want %v", dialed, wantDialOrder)
+	}
+	for i := range wantDialOrder {
+		if dialed[i] != wantDialOrder[i] {
+			t.Fatalf("dial order[%d] = %q, want %q (full=%v)", i, dialed[i], wantDialOrder[i], dialed)
+		}
+	}
+}
+
 func TestExecuteTCPingTaskReportsPartialTCPFailures(t *testing.T) {
 	originalDial := dialNetworkTimeout
 	t.Cleanup(func() { dialNetworkTimeout = originalDial })

@@ -3,6 +3,7 @@ import { t as translateText } from "@/i18n";
 import { useAuth } from "@/_core/hooks/useAuth";
 import AnimatedStatValue from "@/components/AnimatedStatValue";
 import AutoAnimateContainer from "@/components/AutoAnimateContainer";
+import ColumnResizeHandle from "@/components/ColumnResizeHandle";
 import DashboardLayout from "@/components/DashboardLayout";
 import DatePickerInput, { formatDateInputValue, parseDateInputValue } from "@/components/DatePickerInput";
 import { PersistentPagination, usePersistentPageRequest, useServerPagination } from "@/components/PersistentPagination";
@@ -50,6 +51,8 @@ import { Progress } from "@/components/ui/progress";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import DataSectionLoading from "@/components/DataSectionLoading";
+import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
+import { useLocalTableLayout } from "@/hooks/useLocalTableLayout";
 import { pollingInterval } from "@/lib/polling";
 import { adaptivePollingInterval } from "@/lib/queryPolicy";
 import { getTunnelRouteText } from "@/lib/tunnelDisplay";
@@ -74,11 +77,25 @@ import {
   UsersIcon,
   XCircleIcon,
 } from "@phosphor-icons/react";
-import { useState, useEffect, type ElementType } from "react";
+import { useState, useEffect, useRef, type CSSProperties, type ElementType } from "react";
 import { toast } from "@/lib/localizedToast";
 import { useLocation } from "wouter";
 import { billingCalendarParts } from "@shared/billingTime";
 import { FORWARD_TYPES } from "@shared/forwardTypes";
+import type { TableColumn } from "@shared/tableLayout";
+
+type UserTableColumnId = "id" | "user" | "traffic" | "expiresAt" | "forwardSwitch" | "ruleLimits" | "status" | "actions";
+
+const USER_TABLE_COLUMNS: readonly TableColumn<UserTableColumnId>[] = [
+  { id: "id", label: "ID", width: 68, min: 56, max: 300 },
+  { id: "user", label: "用户", width: 220, min: 120, max: 1200 },
+  { id: "traffic", label: "流量使用", width: 196, min: 112, max: 1200 },
+  { id: "expiresAt", label: "到期时间", width: 128, min: 88, max: 1200 },
+  { id: "forwardSwitch", label: "转发总开关", width: 156, min: 96, max: 1200 },
+  { id: "ruleLimits", label: "规则限制", width: 220, min: 112, max: 1200 },
+  { id: "status", label: "账户状态", width: 108, min: 80, max: 1200 },
+  { id: "actions", label: "操作", width: 176, min: 108, max: 1200 },
+];
 
 function formatBytes(bytes: number | string | null | undefined): string {
   const num = Number(bytes);
@@ -309,6 +326,14 @@ function UsersContent() {
   });
   const pagedUsers = userPagination.items;
   const adminCount = Number((userSummary as any)?.adminCount ?? (users || []).filter((u: any) => u.role === "admin").length);
+  const userTableRef = useRef<HTMLTableElement | null>(null);
+  const userLayout = useLocalTableLayout("justforward.users.tableLayout", USER_TABLE_COLUMNS);
+  const effectiveUserColumns = useAutoFitTableColumns({
+    tableRef: userTableRef,
+    columns: userLayout.columns,
+    userWidths: userLayout.widths,
+    deps: [isLoading, pagedUsers, currentUser?.id],
+  });
 
   const patchCachedUser = (userId: number, patch: Record<string, unknown>) => {
     const current = utils.users.listPage.getData(userPageInput);
@@ -929,152 +954,168 @@ function UsersContent() {
               <DataSectionLoading label={translateText("正在加载用户数据")} />
             </div>
           ) : users && users.length > 0 ? (
-            <div className="overflow-x-auto">
-              <Table className="min-w-[720px] sm:min-w-[860px] lg:min-w-[1100px]">
-                <TableHeader>
-                  <TableRow className="hover:bg-transparent">
-                    <TableHead className="w-[60px] whitespace-nowrap">ID</TableHead>
-                    <TableHead className="w-[240px] whitespace-nowrap">{translateText("用户")}</TableHead>
-                    <TableHead className="w-[210px] whitespace-nowrap">{translateText("流量使用")}</TableHead>
-                    <TableHead className="hidden w-[140px] whitespace-nowrap md:table-cell">{translateText("到期时间")}</TableHead>
-                    <TableHead className="hidden w-[160px] whitespace-nowrap text-center lg:table-cell">{translateText("转发总开关")}</TableHead>
-                    <TableHead className="hidden w-[240px] whitespace-nowrap lg:table-cell">{translateText("规则限制")}</TableHead>
-                    <TableHead className="w-[140px] whitespace-nowrap text-center">{translateText("账户状态")}</TableHead>
-                    <TableHead className="w-[190px] whitespace-nowrap text-right">{translateText("操作")}</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <AutoAnimateContainer as={TableBody}>
-                  {pagedUsers.map((u: any) => {
-                    const limit = Number(u.trafficLimit) || 0;
-                    const used = Number(u.trafficUsed) || 0;
-                    const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
-                    const isExpired = u.expiresAt && new Date(u.expiresAt) <= new Date();
-                    const isOverLimit = limit > 0 && used >= limit;
+            <Table floatingScrollbar ref={userTableRef} className="table-fixed" style={{
+              ...Object.fromEntries(effectiveUserColumns.map((col) => [`--list-col-${col.id}`, `${col.width}px`])),
+              width: `max(100%, calc(${effectiveUserColumns.map((col) => `var(--list-col-${col.id})`).join(" + ")}))`,
+            } as CSSProperties}>
+              <colgroup>
+                {effectiveUserColumns.map((col) => (
+                  <col
+                    key={col.id}
+                    data-autofit-col={col.id}
+                    style={{ width: col.id === effectiveUserColumns.at(-1)?.id ? undefined : `var(--list-col-${col.id})` }}
+                  />
+                ))}
+              </colgroup>
+              <TableHeader>
+                <TableRow className="hover:bg-transparent">
+                  {effectiveUserColumns.map((col) => (
+                    <TableHead
+                      key={col.id}
+                      data-col-id={col.id}
+                      className="relative overflow-hidden whitespace-nowrap select-none"
+                    >
+                      <span className="block truncate" title={translateText(col.label)}>{translateText(col.label)}</span>
+                      <ColumnResizeHandle
+                        column={col}
+                        onResize={(width) => userLayout.setColumnWidth(col.id, width)}
+                        onReset={() => userLayout.resetColumnWidth(col.id)}
+                      />
+                    </TableHead>
+                  ))}
+                </TableRow>
+              </TableHeader>
+              <AutoAnimateContainer as={TableBody}>
+                {pagedUsers.map((u: any) => {
+                  const limit = Number(u.trafficLimit) || 0;
+                  const used = Number(u.trafficUsed) || 0;
+                  const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+                  const isExpired = u.expiresAt && new Date(u.expiresAt) <= new Date();
+                  const isOverLimit = limit > 0 && used >= limit;
 
-                    return (
-                      <TableRow key={u.id}>
-                        <TableCell>
-                          <span className="text-xs text-muted-foreground font-mono">#{u.id}</span>
-                        </TableCell>
-                        <TableCell className="py-3">
-                          <div className="flex items-center gap-2.5">
-                            <UserAvatar user={u} className="h-8 w-8 shrink-0" />
-                            <div className="min-w-0 py-0.5">
-                              <p className="truncate text-sm font-medium leading-5">{u.username || translateText("未命名")}</p>
-                              <div className="mt-1.5 flex min-w-0 items-center gap-1 whitespace-nowrap">
-                                <Badge variant={u.role === "admin" ? "default" : "outline"} className="h-5 w-fit shrink-0 px-1.5 text-[11px] leading-4">
-                                  {u.role === "admin" ? translateText("管理员") : translateText("普通用户")}
-                                </Badge>
-                                {u.accountEnabled === false && (
-                                  <Badge variant="destructive" className="h-5 w-fit shrink-0 px-1.5 text-[11px]">{translateText("账户禁用")}</Badge>
-                                )}
-                                {u.id === currentUser?.id && (
-                                  <span className="shrink-0 text-[11px] font-medium leading-4 text-primary">{translateText("当前登录")}</span>
-                                )}
-                              </div>
-                              {u.displayRemark && (
-                                <p className="mt-0.5 truncate text-xs text-muted-foreground">{u.displayRemark}</p>
+                  return (
+                    <TableRow key={u.id}>
+                      <TableCell className="overflow-hidden text-center whitespace-nowrap">
+                        <span className="text-xs text-muted-foreground font-mono">#{u.id}</span>
+                      </TableCell>
+                      <TableCell className="overflow-hidden py-3">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <UserAvatar user={u} className="h-8 w-8 shrink-0" />
+                          <div className="min-w-0 py-0.5">
+                            <p className="truncate whitespace-nowrap text-sm font-medium leading-5" title={u.username || translateText("未命名")}>{u.username || translateText("未命名")}</p>
+                            <div className="mt-1.5 flex min-w-0 items-center gap-1 whitespace-nowrap">
+                              <Badge variant={u.role === "admin" ? "default" : "outline"} className="h-5 w-fit shrink-0 px-1.5 text-[11px] leading-4">
+                                {u.role === "admin" ? translateText("管理员") : translateText("普通用户")}
+                              </Badge>
+                              {u.accountEnabled === false && (
+                                <Badge variant="destructive" className="h-5 w-fit shrink-0 px-1.5 text-[11px]">{translateText("账户禁用")}</Badge>
+                              )}
+                              {u.id === currentUser?.id && (
+                                <span className="shrink-0 text-[11px] font-medium leading-4 text-primary">{translateText("当前登录")}</span>
                               )}
                             </div>
+                            {u.displayRemark && (
+                              <p className="mt-0.5 truncate whitespace-nowrap text-xs text-muted-foreground" title={u.displayRemark}>{u.displayRemark}</p>
+                            )}
                           </div>
-                        </TableCell>
-                        <TableCell>
-                          <div className="min-w-[180px] space-y-2">
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex min-w-0 items-center gap-1">
-                                {isOverLimit && (
-                                  <Badge variant="destructive" className="h-3.5 shrink-0 px-1 py-0 text-[11px]">{translateText("超额")}</Badge>
-                                )}
-                                <span className="truncate text-xs tabular-nums">
-                                  {formatBytes(used)} / {limit > 0 ? formatBytes(limit) : translateText("不限")}
+                        </div>
+                      </TableCell>
+                      <TableCell className="overflow-hidden">
+                        <div className="min-w-0 space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1">
+                              {isOverLimit && (
+                                <Badge variant="destructive" className="h-3.5 shrink-0 px-1 py-0 text-[11px]">{translateText("超额")}</Badge>
+                              )}
+                              <span className="truncate whitespace-nowrap text-xs tabular-nums">
+                                {formatBytes(used)} / {limit > 0 ? formatBytes(limit) : translateText("不限")}
+                              </span>
+                            </div>
+                          </div>
+                          {limit > 0 && (
+                            <Progress value={pct} className="h-1.5" indicatorClassName={isOverLimit ? "bg-kumo-danger" : undefined} />
+                          )}
+                        </div>
+                      </TableCell>
+                      <TableCell className="overflow-hidden">
+                        <div className="flex min-w-0 flex-col items-start gap-1">
+                          {u.expiresAt ? (
+                            <>
+                              <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap">
+                                <CalendarDotsIcon className="h-3 w-3 shrink-0 text-muted-foreground" />
+                                <span className={`truncate text-xs ${isExpired ? "text-destructive" : "text-muted-foreground"}`}>
+                                  {new Date(u.expiresAt).toLocaleDateString(getFormatLocale())}
                                 </span>
                               </div>
-                            </div>
-                            {limit > 0 && (
-                              <Progress value={pct} className="h-1.5" indicatorClassName={isOverLimit ? "bg-kumo-danger" : undefined} />
-                            )}
-                          </div>
-                        </TableCell>
-                        <TableCell className="hidden md:table-cell">
-                          <div className="flex min-w-[120px] flex-col items-start gap-1">
-                            {u.expiresAt ? (
-                              <>
-                                <div className="flex items-center gap-1.5 whitespace-nowrap">
-                                  <CalendarDotsIcon className="h-3 w-3 text-muted-foreground" />
-                                  <span className={`text-xs ${isExpired ? "text-destructive" : "text-muted-foreground"}`}>
-                                    {new Date(u.expiresAt).toLocaleDateString(getFormatLocale())}
-                                  </span>
-                                </div>
-                                {isExpired && (
-                                  <Badge variant="destructive" className="h-4 px-1.5 py-0 text-[11px]">{translateText("已到期")}</Badge>
-                                )}
-                              </>
-                            ) : (
-                              <span className="text-xs text-muted-foreground">{translateText("不限")}</span>
-                            )}
-                          </div>
-                        </TableCell>
-                        <TableCell className="hidden min-w-[160px] text-center lg:table-cell">
-                          <div className="mx-auto flex w-fit min-w-[140px] flex-col items-center gap-1">
-                            <div className="flex items-center justify-center gap-2 whitespace-nowrap">
-                              <OptimisticSwitch
-                                checked={u.role === "admin" || !!u.canAddRules}
-                                disabled={u.role === "admin"}
-                                onCheckedChangeAsync={(checked) => updateForwardAccessMutation.mutateAsync({ userId: u.id, enabled: checked })}
-                                className="shrink-0"
-                              />
-                              {u.canAddRules || u.role === "admin" ? (
-                                <Badge variant="outline" className="h-5 w-fit shrink-0 whitespace-nowrap border-chart-2/30 px-2 py-0 text-[11px] text-chart-2">{translateText("转发启用")}</Badge>
-                              ) : (
-                                <Badge variant="outline" className="h-5 w-fit shrink-0 whitespace-nowrap border-muted-foreground/30 px-2 py-0 text-[11px] text-muted-foreground">{translateText("转发停用")}</Badge>
+                              {isExpired && (
+                                <Badge variant="destructive" className="h-4 px-1.5 py-0 text-[11px]">{translateText("已到期")}</Badge>
                               )}
-                            </div>
-                            {u.trafficAutoReset && (
-                              <span className="whitespace-nowrap text-center text-[11px] text-muted-foreground">{translateText("每月")}{u.trafficResetDay || 1}{translateText("日重置")}</span>
+                            </>
+                          ) : (
+                            <span className="whitespace-nowrap text-xs text-muted-foreground">{translateText("不限")}</span>
+                          )}
+                        </div>
+                      </TableCell>
+                      <TableCell className="overflow-hidden text-center">
+                        <div className="mx-auto flex min-w-0 max-w-full flex-col items-center gap-1">
+                          <div className="flex items-center justify-center gap-2 whitespace-nowrap">
+                            <OptimisticSwitch
+                              checked={u.role === "admin" || !!u.canAddRules}
+                              disabled={u.role === "admin"}
+                              onCheckedChangeAsync={(checked) => updateForwardAccessMutation.mutateAsync({ userId: u.id, enabled: checked })}
+                              className="shrink-0"
+                            />
+                            {u.canAddRules || u.role === "admin" ? (
+                              <Badge variant="outline" className="h-5 w-fit shrink-0 whitespace-nowrap border-chart-2/30 px-2 py-0 text-[11px] text-chart-2">{translateText("转发启用")}</Badge>
+                            ) : (
+                              <Badge variant="outline" className="h-5 w-fit shrink-0 whitespace-nowrap border-muted-foreground/30 px-2 py-0 text-[11px] text-muted-foreground">{translateText("转发停用")}</Badge>
                             )}
                           </div>
-                        </TableCell>
-                        <TableCell className="hidden min-w-[240px] lg:table-cell">
-                          {(() => {
-                            const ruleLimitBadges = buildUserRuleLimitBadges(u, translateText, formatForwardRateLimit);
-                            if (ruleLimitBadges.length === 0) {
-                              return <span className="text-xs text-muted-foreground">{translateText("无限制")}</span>;
-                            }
-                            return (
-                              <div className="flex min-w-[220px] flex-wrap items-center gap-1.5 text-[11px] leading-none text-muted-foreground">
-                                {ruleLimitBadges.map((label) => (
-                                  <span key={label} className="inline-flex h-6 items-center whitespace-nowrap rounded-md border border-kumo-hairline bg-kumo-recessed px-2.5">{label}</span>
-                                ))}
-                              </div>
-                            );
-                          })()}
-                        </TableCell>
-                        <TableCell className="text-center">
-                          <div className="flex justify-center">
-                            {renderAccountEnabledControl(u)}
-                          </div>
-                        </TableCell>
-                        <TableCell className="text-right">
-                          <div className="flex items-center justify-end gap-2">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              className="h-8 gap-1 px-2 text-xs"
-                              title={translateText("流量与权限")}
-                              onClick={() => openTrafficSettings(u)}
-                            >
-                              <PencilSimpleIcon className="h-3.5 w-3.5" />
-                              {translateText("编辑")}
-                            </Button>
-                            {renderUserMoreMenu(u, "h-8 gap-1 rounded-md border border-kumo-hairline px-2 text-xs")}
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </AutoAnimateContainer>
-              </Table>
-            </div>
+                          {u.trafficAutoReset && (
+                            <span className="whitespace-nowrap text-center text-[11px] text-muted-foreground">{translateText("每月")}{u.trafficResetDay || 1}{translateText("日重置")}</span>
+                          )}
+                        </div>
+                      </TableCell>
+                      <TableCell className="overflow-hidden">
+                        {(() => {
+                          const ruleLimitBadges = buildUserRuleLimitBadges(u, translateText, formatForwardRateLimit);
+                          if (ruleLimitBadges.length === 0) {
+                            return <span className="whitespace-nowrap text-xs text-muted-foreground">{translateText("无限制")}</span>;
+                          }
+                          return (
+                            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] leading-none text-muted-foreground">
+                              {ruleLimitBadges.map((label) => (
+                                <span key={label} className="inline-flex h-6 items-center whitespace-nowrap rounded-md border border-kumo-hairline bg-kumo-recessed px-2.5">{label}</span>
+                              ))}
+                            </div>
+                          );
+                        })()}
+                      </TableCell>
+                      <TableCell className="overflow-hidden text-center">
+                        <div className="flex justify-center">
+                          {renderAccountEnabledControl(u)}
+                        </div>
+                      </TableCell>
+                      <TableCell className="overflow-hidden text-right whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-2">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-8 gap-1 px-2 text-xs"
+                            title={translateText("流量与权限")}
+                            onClick={() => openTrafficSettings(u)}
+                          >
+                            <PencilSimpleIcon className="h-3.5 w-3.5" />
+                            {translateText("编辑")}
+                          </Button>
+                          {renderUserMoreMenu(u, "h-8 gap-1 rounded-md border border-kumo-hairline px-2 text-xs")}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </AutoAnimateContainer>
+            </Table>
           ) : (
             <div className="flex flex-col items-center justify-center py-20 text-muted-foreground">
               <div className="h-16 w-16 rounded-2xl bg-muted/30 flex items-center justify-center mb-4">

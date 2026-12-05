@@ -20,6 +20,9 @@ test("group badges follow account group order, deduplicate assignments and omit 
   assert.doesNotMatch(html, /测试|99/);
   assert.match(html, /truncate/);
   assert.match(html, /max-w-24/);
+  const fullHtml = renderToStaticMarkup(<RulePersonalGroupBadges groups={groups} groupIds={[1, 2]} fullLabel />);
+  assert.match(fullHtml, /max-w-full/);
+  assert.doesNotMatch(fullHtml, /max-w-24/);
 });
 
 test("many groups stay in one compact strip with a full-name hover title", () => {
@@ -36,7 +39,7 @@ test("cards and table cells share one presentational group badge component", () 
   const source = readFileSync("client/src/pages/Rules.tsx", "utf8");
   assert.equal((source.match(/\{renderRuleCardMetadata\(rule\)\}/g) || []).length, 2);
   assert.match(source, /routeBadges=\{renderRouteBadge\(rule, false, true\)\}/);
-  assert.match(source, /case "groups": return <RulePersonalGroupBadges[^>]+emptyPlaceholder/);
+  assert.match(source, /case "groups": return <RulePersonalGroupBadges[^>]+emptyPlaceholder fullLabel/);
   const badgeSource = readFileSync("client/src/components/rules/RulePersonalGroupBadges.tsx", "utf8");
   assert.doesNotMatch(badgeSource, /useQuery|fetch\(/);
 });

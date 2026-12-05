@@ -180,9 +180,28 @@ function formatLatencyMs(value: number | null | undefined) {
   return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)} ms`;
 }
 
-function shortNodeLabel(value: string, maxLength = 14) {
+export function shortNodeLabel(value: string, maxLength = 14) {
   const text = String(value || "").trim() || "-";
-  return text.length > maxLength ? `${text.slice(0, Math.max(1, maxLength - 1))}...` : text;
+  const chars = Array.from(text);
+  if (chars.length <= maxLength) return text;
+  if (maxLength <= 4) return `${chars.slice(0, Math.max(1, maxLength - 1)).join("")}…`;
+
+  const budget = maxLength - 1;
+  const maxTail = Math.min(7, Math.max(2, budget - 3));
+  const suffixMatch = text.match(/(?:[A-Za-z0-9]{1,6}[-_#]\d{1,4}|[-_#:]\s*[A-Za-z0-9]{1,6})$/);
+  let tailLength = Math.min(maxTail, Math.min(6, Math.max(5, Math.floor(budget * 0.45))));
+  if (suffixMatch) {
+    const matchedLen = Array.from(suffixMatch[0].trim()).length;
+    if (matchedLen >= 2 && matchedLen <= maxTail) {
+      tailLength = matchedLen >= 3 ? matchedLen : Math.max(matchedLen, Math.min(5, maxTail));
+    }
+  }
+  const headLength = Math.max(2, budget - tailLength);
+  tailLength = Math.max(1, budget - headLength);
+
+  const head = chars.slice(0, headLength).join("").trimEnd();
+  const tail = chars.slice(chars.length - tailLength).join("").trimStart();
+  return `${head || chars.slice(0, 1).join("")}…${tail}`;
 }
 
 function cleanNodeLabel(value: string) {
@@ -649,6 +668,188 @@ function buildProbeSegments(input: {
   }];
 }
 
+type ReconstructedChain = {
+  key: string;
+  entrySegments: ProbeSegment[];
+  convergenceLabel: string;
+  convergenceMeta?: LinkTestNodeMeta;
+  restSegments: ProbeSegment[];
+};
+
+type IndexedProbeEdge = {
+  index: number;
+  segment: ProbeSegment;
+  fromKey: string;
+  toKey: string;
+};
+
+function buildCanonicalNodeKeyResolver(segments: ProbeSegment[]) {
+  const hostIdsByLabel = new Map<string, Set<number>>();
+  const record = (hostId: number | null | undefined, label: string) => {
+    const id = positiveHostId(hostId);
+    const norm = normalizeEndpointLabel(label);
+    if (!id || !norm) return;
+    let ids = hostIdsByLabel.get(norm);
+    if (!ids) {
+      ids = new Set<number>();
+      hostIdsByLabel.set(norm, ids);
+    }
+    ids.add(id);
+  };
+  for (const segment of segments) {
+    record(segment.fromHostId, segment.from);
+    record(segment.toHostId, segment.to);
+  }
+  const uniqueHostIdByLabel = new Map<string, number>();
+  for (const [label, ids] of hostIdsByLabel) {
+    if (ids.size === 1) {
+      uniqueHostIdByLabel.set(label, Array.from(ids)[0]);
+    }
+  }
+  return (hostId: number | null | undefined, label: string) => {
+    const id = positiveHostId(hostId);
+    if (id) return `host:${id}`;
+    const norm = normalizeEndpointLabel(label);
+    const inferredId = norm ? uniqueHostIdByLabel.get(norm) : undefined;
+    if (inferredId) return `host:${inferredId}`;
+    return norm;
+  };
+}
+
+function reconstructMultiHopChains(segments: ProbeSegment[]): ReconstructedChain[] | null {
+  if (segments.length < 2) return null;
+  const resolveKey = buildCanonicalNodeKeyResolver(segments);
+  const edges: IndexedProbeEdge[] = [];
+  const outgoing = new Map<string, IndexedProbeEdge[]>();
+  const inDegree = new Map<string, number>();
+  const nodeOrder: string[] = [];
+  const seenNodes = new Set<string>();
+  const recordNode = (key: string) => {
+    if (!seenNodes.has(key)) {
+      seenNodes.add(key);
+      nodeOrder.push(key);
+      inDegree.set(key, 0);
+    }
+  };
+
+  segments.forEach((segment, index) => {
+    const fromKey = resolveKey(segment.fromHostId, segment.from) || normalizeEndpointLabel(segment.from);
+    let toKey = resolveKey(segment.toHostId, segment.to) || normalizeEndpointLabel(segment.to);
+    if (fromKey && toKey && fromKey === toKey && positiveHostId(segment.fromHostId) && !positiveHostId(segment.toHostId)) {
+      toKey = `label:${normalizeEndpointLabel(segment.to)}`;
+    }
+    if (!fromKey || !toKey || fromKey === toKey) return;
+    recordNode(fromKey);
+    recordNode(toKey);
+    const edge: IndexedProbeEdge = { index, segment, fromKey, toKey };
+    edges.push(edge);
+    const list = outgoing.get(fromKey);
+    if (list) list.push(edge);
+    else outgoing.set(fromKey, [edge]);
+    inDegree.set(toKey, (inDegree.get(toKey) || 0) + 1);
+  });
+
+  if (edges.length < 2) return null;
+
+  const MAX_PATHS = 64;
+  const MAX_DEPTH = 12;
+  const rawPaths: IndexedProbeEdge[][] = [];
+  const coveredEdgeIndexes = new Set<number>();
+  let overflowed = false;
+
+  const dfs = (nodeKey: string, path: IndexedProbeEdge[], visitedNodes: Set<string>) => {
+    if (overflowed) return;
+    const nextEdges = (outgoing.get(nodeKey) || []).filter((edge) => !visitedNodes.has(edge.toKey));
+    if (nextEdges.length === 0 || path.length >= MAX_DEPTH) {
+      if (path.length > 0) {
+        if (rawPaths.length >= MAX_PATHS) {
+          overflowed = true;
+          return;
+        }
+        rawPaths.push([...path]);
+        path.forEach((edge) => coveredEdgeIndexes.add(edge.index));
+      }
+      return;
+    }
+    for (const edge of nextEdges) {
+      visitedNodes.add(edge.toKey);
+      path.push(edge);
+      dfs(edge.toKey, path, visitedNodes);
+      path.pop();
+      visitedNodes.delete(edge.toKey);
+      if (overflowed) return;
+    }
+  };
+
+  const zeroInDegreeSources = nodeOrder.filter((key) => (inDegree.get(key) || 0) === 0);
+  for (const source of zeroInDegreeSources) {
+    dfs(source, [], new Set([source]));
+    if (overflowed) return null;
+  }
+
+  while (coveredEdgeIndexes.size < edges.length && !overflowed) {
+    const uncovered = edges
+      .filter((edge) => !coveredEdgeIndexes.has(edge.index))
+      .sort((a, b) => {
+        const aHop = a.segment.hopIndex ?? Number.MAX_SAFE_INTEGER;
+        const bHop = b.segment.hopIndex ?? Number.MAX_SAFE_INTEGER;
+        if (aHop !== bHop) return aHop - bHop;
+        return a.index - b.index;
+      });
+    if (uncovered.length === 0) break;
+    const startNode = uncovered[0].fromKey;
+    const beforeCount = coveredEdgeIndexes.size;
+    dfs(startNode, [], new Set([startNode]));
+    if (coveredEdgeIndexes.size === beforeCount) break;
+  }
+
+  if (overflowed || rawPaths.length === 0) return null;
+  if (!rawPaths.some((path) => path.length >= 2)) return null;
+
+  const groups = new Map<string, {
+    key: string;
+    entryEdges: IndexedProbeEdge[];
+    entryEdgeIndexSet: Set<number>;
+    restEdges: IndexedProbeEdge[];
+  }>();
+
+  for (const path of rawPaths) {
+    const firstEdge = path[0];
+    const restEdges = path.slice(1);
+    const groupKey = restEdges.length > 0
+      ? `downstream:${restEdges.map((edge) => edge.index).join(">")}`
+      : `single:${firstEdge.toKey}`;
+    let group = groups.get(groupKey);
+    if (!group) {
+      group = {
+        key: groupKey,
+        entryEdges: [],
+        entryEdgeIndexSet: new Set<number>(),
+        restEdges,
+      };
+      groups.set(groupKey, group);
+    }
+    if (!group.entryEdgeIndexSet.has(firstEdge.index)) {
+      group.entryEdgeIndexSet.add(firstEdge.index);
+      group.entryEdges.push(firstEdge);
+    }
+  }
+
+  return Array.from(groups.values()).map((group) => {
+    const entrySegments = group.entryEdges.map((edge) => edge.segment);
+    const restSegments = group.restEdges.map((edge) => edge.segment);
+    const convergenceLabel = entrySegments[0]?.to || restSegments[0]?.from || "";
+    const convergenceMeta = entrySegments.find((segment) => segment.toMeta)?.toMeta || restSegments[0]?.fromMeta;
+    return {
+      key: group.key,
+      entrySegments,
+      convergenceLabel,
+      convergenceMeta,
+      restSegments,
+    };
+  });
+}
+
 function getInitialConvergedEntryView(segments: ProbeSegment[]) {
   if (segments.length < 2) return null;
   const firstTarget = segments[0]?.to;
@@ -771,24 +972,38 @@ export function LinkTestProbeView({
   const isBranchView = branchSegments.length > 1;
   const convergedEntryView = !isBranchView ? getInitialConvergedEntryView(segments) : null;
   const isConvergedEntryView = !!convergedEntryView;
+  const isNonLinearSegments = segments.some((segment, index) => index > 0 && segment.from !== segments[index - 1].to);
+  const reconstructedChains = !isBranchView && !isConvergedEntryView && isNonLinearSegments
+    ? reconstructMultiHopChains(segments)
+    : null;
+  const chains: ReconstructedChain[] | null = convergedEntryView
+    ? [{
+      key: "converged-entry",
+      entrySegments: convergedEntryView.entrySegments,
+      convergenceLabel: convergedEntryView.convergenceLabel,
+      convergenceMeta: convergedEntryView.convergenceMeta,
+      restSegments: convergedEntryView.restSegments,
+    }]
+    : reconstructedChains;
+  const isChainView = !!chains && chains.length > 0;
+  const isMultiPathChainView = isChainView
+    && (chains.length > 1 || chains.some((chain) => chain.entrySegments.length > 1));
   // Separate alternatives must not look like one long chain. In particular,
   // never imply that exit A forwards to entry B between two independent probes.
-  const isIndependentEdgeView = !isBranchView && !isConvergedEntryView
-    && segments.some((segment, index) => index > 0 && segment.from !== segments[index - 1].to);
+  const isIndependentEdgeView = !isBranchView && !isChainView && isNonLinearSegments;
   const branchLatencyValues = branchSegments
     .filter((segment) => segment.success && hasUsableLatencyValue(segment.latencyMs))
     .map((segment) => Number(segment.latencyMs));
   const branchTotalLatency = isBranchView && !effectiveTesting && branchLatencyValues.length === branchSegments.length
     ? Math.max(...branchLatencyValues)
     : null;
-  const totalLatency = effectiveTesting ? null : branchTotalLatency ?? getLinkTestTotalLatency({ parsed, fallbackLatencyMs, isSuccess });
-  const partialPaths = (isBranchView || isConvergedEntryView)
+  const partialPaths = (isBranchView || isMultiPathChainView)
     && segments.some(segment => segment.idle || !segment.success || segment.message === "未收到探测结果");
   const hasSegments = segments.length > 0;
   const hasResult = effectiveTesting || segments.some((segment) => segmentHasConcreteResult(segment));
   const compactPath = segments.length >= compactFrom;
   const densePath = segments.length >= 6;
-  const shouldWrapDesktopRows = wrapDesktopRows && segments.length >= 4 && !isBranchView;
+  const shouldWrapDesktopRows = wrapDesktopRows && segments.length >= 5 && !isBranchView;
   const shouldStretchDesktopPath = !shouldWrapDesktopRows && segments.length <= Math.max(3, compactFrom);
   const segmentsPerDesktopRow = shouldWrapDesktopRows ? 2 : segments.length;
   const desktopRows = shouldWrapDesktopRows
@@ -839,6 +1054,63 @@ export function LinkTestProbeView({
             : "border-destructive/20 text-destructive",
     };
   };
+  const getChainSummary = (chain: ReconstructedChain) => {
+    const allChainSegments = [...chain.entrySegments, ...chain.restSegments];
+    const entryStates = chain.entrySegments.map((segment) => getSegmentState(segment));
+    const restStates = chain.restSegments.map((segment) => getSegmentState(segment));
+    const allStates = [...entryStates, ...restStates];
+    const testing = allStates.some((state) => state.testing);
+    const allIdle = allStates.every((state) => state.idle);
+    const restAllOkWithLatency = chain.restSegments.every((segment, index) => (
+      !restStates[index].testing
+      && !restStates[index].idle
+      && restStates[index].ok
+      && hasUsableLatencyValue(segment.latencyMs)
+    ));
+    const okEntryLatencies = chain.entrySegments
+      .filter((segment, index) => (
+        !entryStates[index].testing
+        && !entryStates[index].idle
+        && entryStates[index].ok
+        && hasUsableLatencyValue(segment.latencyMs)
+      ))
+      .map((segment) => Number(segment.latencyMs));
+    const restLatency = restAllOkWithLatency
+      ? chain.restSegments.reduce((sum, segment) => sum + Number(segment.latencyMs), 0)
+      : null;
+    const latencyMs = !testing && restLatency !== null && okEntryLatencies.length > 0
+      ? Math.max(...okEntryLatencies) + restLatency
+      : null;
+    const anyTimedOut = allChainSegments.some((segment, index) => (
+      !allStates[index].testing
+      && !allStates[index].idle
+      && !allStates[index].ok
+      && /(?:超时|timeout)/i.test(String(segment.message || ""))
+    ));
+    const failed = !testing && !allIdle && latencyMs === null && allStates.some((state) => !state.ok && !state.idle);
+    return {
+      testing,
+      allIdle,
+      latencyMs,
+      anyTimedOut,
+      failed,
+    };
+  };
+  const chainSummaries = chains ? chains.map((chain) => getChainSummary(chain)) : [];
+  const usableChainLatencies = chainSummaries
+    .filter((summary) => summary.latencyMs !== null)
+    .map((summary) => Number(summary.latencyMs));
+  const multiChainFallbackTotalLatency = !effectiveTesting
+    && isMultiPathChainView
+    && !hasUsableLatencyValue(parsed.totalLatencyMs)
+    && isSuccess
+    && segments.every((segment) => !segment.idle && !segment.pending)
+    && usableChainLatencies.length > 0
+    ? Math.max(...usableChainLatencies)
+    : null;
+  const totalLatency = effectiveTesting
+    ? null
+    : branchTotalLatency ?? multiChainFallbackTotalLatency ?? getLinkTestTotalLatency({ parsed, fallbackLatencyMs, isSuccess });
   const renderFlag = (meta?: LinkTestNodeMeta) => {
     const countryCode = String(meta?.countryCode || "").trim().toUpperCase();
     const flagUrl = /^[A-Z]{2}$/.test(countryCode) ? `https://flagcdn.com/24x18/${countryCode.toLowerCase()}.png` : "";
@@ -868,30 +1140,35 @@ export function LinkTestProbeView({
       </>
     );
   };
-  const renderNode = (label: string, segmentMeta?: LinkTestNodeMeta, options?: { wide?: boolean }) => {
+  const renderNode = (label: string, segmentMeta?: LinkTestNodeMeta, options?: { wide?: boolean; centered?: boolean }) => {
     const meta = segmentMeta || lookupNodeMeta(nodeMeta, label);
     const region = String(meta?.region || "").trim();
     const address = String(meta?.address || "").trim();
     const tooltipContent = lookupNodeTooltipContent(nodeTooltips, label, meta);
     const preferWideNode = options?.wide === true;
+    const centeredNode = options?.centered === true;
     const nodeWidthClass = preferWideNode
       ? roomyNodes ? "max-w-[228px]" : "max-w-[208px]"
-      : shouldStretchDesktopPath
-      ? segments.length >= 3
-        ? "max-w-[104px]"
-        : segments.length >= 2
-          ? "max-w-[144px]"
+      : centeredNode
+        ? roomyNodes ? "max-w-[168px]" : "max-w-[144px]"
+        : shouldStretchDesktopPath
+          ? segments.length >= 3
+            ? "max-w-[104px]"
+            : segments.length >= 2
+              ? "max-w-[144px]"
+              : roomyNodes
+                ? "max-w-[176px]"
+                : "max-w-[128px]"
           : roomyNodes
-            ? "max-w-[176px]"
-            : "max-w-[128px]"
-      : roomyNodes
-        ? shouldWrapDesktopRows ? "max-w-[128px]" : densePath ? "max-w-[128px]" : compactPath ? "max-w-[160px]" : "max-w-[176px]"
-        : densePath ? "max-w-[88px]" : compactPath ? "max-w-[104px]" : "max-w-[128px]";
+            ? shouldWrapDesktopRows ? "max-w-[128px]" : densePath ? "max-w-[128px]" : compactPath ? "max-w-[160px]" : "max-w-[176px]"
+            : densePath ? "max-w-[88px]" : compactPath ? "max-w-[104px]" : "max-w-[128px]";
     const labelMaxLength = preferWideNode
       ? roomyNodes ? 28 : 24
-      : shouldStretchDesktopPath
-      ? segments.length >= 3 ? 11 : segments.length >= 2 ? 14 : roomyNodes ? 18 : 14
-      : shouldWrapDesktopRows ? 15 : roomyNodes ? 18 : 14;
+      : centeredNode
+        ? roomyNodes ? 18 : 14
+        : shouldStretchDesktopPath
+          ? segments.length >= 3 ? 11 : segments.length >= 2 ? 14 : roomyNodes ? 18 : 14
+          : shouldWrapDesktopRows ? 15 : roomyNodes ? 18 : 14;
     const nodeCard = (
       <div
         className={cn(
@@ -907,7 +1184,7 @@ export function LinkTestProbeView({
       </div>
     );
     return (
-      <div className="flex shrink-0 flex-col items-center gap-1">
+      <div className={cn("flex shrink-0 flex-col items-center gap-1", centeredNode ? "pb-6" : "")}>
         <div className="flex h-5 items-center justify-center text-[11px] font-semibold leading-5 text-muted-foreground" title={region || undefined}>
           {renderFlag(meta)}
         </div>
@@ -981,10 +1258,16 @@ export function LinkTestProbeView({
     );
   };
 
-  const renderDesktopConnector = (segment: ProbeSegment, key: string, widthClass = "min-w-[88px] flex-1", showLabel = true) => {
+  const renderDesktopConnector = (
+    segment: ProbeSegment,
+    key: string,
+    widthClass = "min-w-[88px] flex-1",
+    showLabel = true,
+    centered = false,
+  ) => {
     const { testing, label, labelText, lineClass, badgeClass } = getSegmentState(segment);
     return (
-      <div key={key} className={cn("relative mt-[45px] h-px bg-border", widthClass)}>
+      <div key={key} className={cn("relative h-px bg-border", centered ? "self-center" : "mt-[45px]", widthClass)}>
         <div
           className={cn(
             "absolute inset-x-0 top-0 h-px",
@@ -1036,11 +1319,12 @@ export function LinkTestProbeView({
     <div className="space-y-0">
       {linearSegments.map((segment, index) => {
         const firstNode = showFirstNode && index === 0;
+        const toMeta = segment.toMeta || linearSegments[index + 1]?.fromMeta;
         return (
           <div key={`${keyPrefix}-${segment.from}-${segment.to}-${index}`}>
             {firstNode ? renderMobileNode(segment.from, segment.fromMeta) : null}
             {renderMobileConnector(segment, `${keyPrefix}-line-${index}`)}
-            {renderMobileNode(segment.to, segment.toMeta)}
+            {renderMobileNode(segment.to, toMeta)}
           </div>
         );
       })}
@@ -1051,14 +1335,16 @@ export function LinkTestProbeView({
     <div
       className={cn(
         "relative z-10 rounded-md border border-border/70 bg-background text-sm font-medium shadow-sm",
-        mobile ? "mx-auto w-full max-w-[18rem] px-3 py-2" : "mt-[9px] h-[72px] min-w-[188px] max-w-[248px] px-3 py-2",
+        mobile
+          ? "mx-auto w-full max-w-[18rem] px-3 py-2"
+          : "flex min-h-[72px] min-w-[208px] max-w-[264px] flex-col justify-center self-center px-3 py-2",
       )}
       title={entrySegments.map((segment) => segment.from).join(" / ")}
     >
-      <div className="max-h-[9.5rem] space-y-1 overflow-y-auto pr-1">
+      <div className="max-h-[12rem] space-y-1 overflow-y-auto pr-1">
         {entrySegments.map((segment, index) => {
           const { ok, label, textClass } = getSegmentState(segment);
-          const entryLabel = shortNodeLabel(segment.from, mobile ? 18 : 18);
+          const entryLabel = shortNodeLabel(segment.from, 18);
           return (
             <div
               key={`entry-group-${segment.from}-${segment.to}-${index}`}
@@ -1066,7 +1352,7 @@ export function LinkTestProbeView({
                 "flex min-w-0 items-center justify-between gap-2 rounded-sm px-1 py-0.5 leading-tight",
                 textClass,
               )}
-              title={segment.message ? translateText(segment.message) : segment.from}
+              title={segment.message ? `${segment.from} · ${translateText(segment.message)}` : segment.from}
             >
               <span className="flex min-w-0 items-center gap-1.5">
                 <span className="flex h-3.5 w-5 shrink-0 items-center justify-center">{renderFlag(segment.fromMeta)}</span>
@@ -1080,64 +1366,162 @@ export function LinkTestProbeView({
     </div>
   );
 
-  const renderConvergedEntryView = (mobile = false) => {
-    if (!convergedEntryView) return null;
-    const { entrySegments, restSegments, convergenceLabel, convergenceMeta } = convergedEntryView;
-    const entryStates = entrySegments.map((segment) => getSegmentState(segment));
-    const anyEntryTesting = entryStates.some((state) => state.testing);
-    const anyEntryOk = entryStates.some((state) => state.ok);
-    const allEntriesIdle = entryStates.every((state) => state.idle);
-    const entryConnectorSegment: ProbeSegment = {
-      ...entrySegments[0],
-      from: translateText("入口组"),
-      to: convergenceLabel,
-      toMeta: convergenceMeta,
-      success: anyEntryOk,
-      latencyMs: null,
-      message: null,
-      method: null,
-      pending: anyEntryTesting,
-      idle: allEntriesIdle,
-      groupKey: null,
-      groupLabel: null,
-      latencyLabel: null,
-    };
+  const renderChainHeader = (chainIndex: number) => {
+    const summary = chainSummaries[chainIndex];
+    if (!summary) return null;
+    const badgeClass = summary.testing
+      ? "border-primary/20 text-primary"
+      : summary.allIdle
+        ? "border-border/70 text-muted-foreground"
+        : summary.latencyMs !== null
+          ? "border-emerald-500/20 text-emerald-600 dark:text-emerald-400"
+          : summary.failed
+            ? "border-destructive/20 text-destructive"
+            : "border-border/70 text-muted-foreground";
+    const badgeContent = summary.testing ? (
+      <span className="inline-flex items-center gap-1">
+        <SpinnerGapIcon aria-hidden="true" className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none" />
+        {translateText("探测中")}
+      </span>
+    ) : summary.latencyMs !== null ? (
+      formatLatencyMs(summary.latencyMs)
+    ) : summary.allIdle ? (
+      translateText("等待探测")
+    ) : summary.anyTimedOut ? (
+      translateText("超时")
+    ) : summary.failed ? (
+      translateText("失败")
+    ) : (
+      "--"
+    );
+    return (
+      <div className="flex items-center justify-between gap-2 pb-1 text-xs">
+        <span className="font-medium text-muted-foreground">{translateText("路径 {0}", [chainIndex + 1])}</span>
+        <span className={cn("rounded-full border bg-background px-2 py-0.5 text-[11px] font-semibold leading-tight tabular-nums", badgeClass)}>
+          {badgeContent}
+        </span>
+      </div>
+    );
+  };
 
-    if (mobile) {
+  const renderChainRow = (chain: ReconstructedChain, chainIndex: number, mobile = false) => {
+    const { entrySegments, restSegments, convergenceLabel, convergenceMeta } = chain;
+    if (entrySegments.length >= 2) {
+      const entryStates = entrySegments.map((segment) => getSegmentState(segment));
+      const anyEntryTesting = entryStates.some((state) => state.testing);
+      const anyEntryOk = entryStates.some((state) => state.ok);
+      const allEntriesIdle = entryStates.every((state) => state.idle);
+      const entryConnectorSegment: ProbeSegment = {
+        ...entrySegments[0],
+        from: translateText("入口组"),
+        to: convergenceLabel,
+        toMeta: convergenceMeta,
+        success: anyEntryOk,
+        latencyMs: null,
+        message: null,
+        method: null,
+        pending: anyEntryTesting,
+        idle: allEntriesIdle,
+        groupKey: null,
+        groupLabel: null,
+        latencyLabel: null,
+      };
+      if (mobile) {
+        return (
+          <div className="space-y-0">
+            {renderEntryGroupNode(entrySegments, true)}
+            {renderMobileConnector(entryConnectorSegment, `mobile-chain-${chainIndex}-entry-group-line`, false)}
+            {renderMobileNode(convergenceLabel, convergenceMeta)}
+            {restSegments.length > 0 ? renderMobileLinearSegments(restSegments, `mobile-chain-${chainIndex}-rest`, false) : null}
+          </div>
+        );
+      }
+      const wideNodes = restSegments.length <= 1;
       return (
-        <div className="space-y-0 py-2 sm:hidden">
-          {renderEntryGroupNode(entrySegments, true)}
-          {renderMobileConnector(entryConnectorSegment, "mobile-entry-group-line", false)}
-          {renderMobileNode(convergenceLabel, convergenceMeta)}
-          {restSegments.length > 0 ? renderMobileLinearSegments(restSegments, "mobile-converged-rest", false) : null}
+        <div className="mx-auto flex min-w-full w-max items-center justify-center px-2 py-4">
+          {renderEntryGroupNode(entrySegments)}
+          {renderDesktopConnector(entryConnectorSegment, `chain-${chainIndex}-entry-group-line`, "w-[88px] shrink-0 flex-none", false, true)}
+          {renderNode(convergenceLabel, convergenceMeta, { wide: wideNodes, centered: true })}
+          {restSegments.map((segment, index) => {
+            const toMeta = segment.toMeta || restSegments[index + 1]?.fromMeta;
+            return (
+              <div key={`chain-${chainIndex}-rest-${segment.from}-${segment.to}-${index}`} className="contents">
+                {renderDesktopConnector(segment, `chain-${chainIndex}-rest-line-${index}`, index === 0 ? "w-[88px] shrink-0 flex-none" : "min-w-[80px] flex-1", true, true)}
+                {renderNode(segment.to, toMeta, { wide: wideNodes, centered: true })}
+              </div>
+            );
+          })}
+        </div>
+      );
+    }
+
+    const linearSegments = [entrySegments[0], ...restSegments];
+    if (mobile) {
+      return renderMobileLinearSegments(linearSegments, `mobile-chain-${chainIndex}-linear`, true);
+    }
+    const wideNodes = linearSegments.length <= 2;
+    return (
+      <div className="mx-auto flex min-w-full w-max items-center justify-center px-2 py-4">
+        {linearSegments.map((segment, index) => {
+          const toMeta = segment.toMeta || linearSegments[index + 1]?.fromMeta;
+          return (
+            <div key={`chain-${chainIndex}-linear-${segment.from}-${segment.to}-${index}`} className="contents">
+              {index === 0 ? renderNode(segment.from, segment.fromMeta, { wide: wideNodes, centered: true }) : null}
+              {renderDesktopConnector(segment, `chain-${chainIndex}-linear-line-${index}`, linearSegments.length <= 2 ? "min-w-[88px] flex-1" : "w-[72px] shrink-0 flex-none", true, true)}
+              {renderNode(segment.to, toMeta, { wide: wideNodes, centered: true })}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const renderChainView = (mobile = false) => {
+    if (!chains || chains.length === 0) return null;
+    if (mobile) {
+      if (chains.length === 1) {
+        return <div className="py-2 sm:hidden">{renderChainRow(chains[0], 0, true)}</div>;
+      }
+      return (
+        <div className="space-y-3 py-2 sm:hidden">
+          {chains.map((chain, chainIndex) => (
+            <div key={`mobile-chain-${chain.key}-${chainIndex}`} className="rounded-lg border border-border/60 bg-muted/20 px-3 py-2.5">
+              {renderChainHeader(chainIndex)}
+              <div className="pt-1">{renderChainRow(chain, chainIndex, true)}</div>
+            </div>
+          ))}
+        </div>
+      );
+    }
+    if (chains.length === 1) {
+      return (
+        <div className={cn("min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1", mobileStacked ? "hidden sm:block" : "")}>
+          <div data-topology-chain="0">{renderChainRow(chains[0], 0, false)}</div>
         </div>
       );
     }
     return (
-      <div className={cn("min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1", mobileStacked ? "hidden sm:block" : "")}>
-        <div className="mx-auto flex min-w-full w-max items-start justify-center px-2 py-7">
-          {renderEntryGroupNode(entrySegments)}
-          {renderDesktopConnector(entryConnectorSegment, "entry-group-line", "w-[96px] shrink-0 flex-none", false)}
-          {renderNode(convergenceLabel, convergenceMeta, { wide: true })}
-          {restSegments.length > 0 ? (
-            <div className="flex items-start">
-              {restSegments.map((segment, index) => (
-                <div key={`rest-${segment.from}-${segment.to}-${index}`} className="contents">
-                  {renderDesktopConnector(segment, `rest-line-${index}`, index === 0 ? "w-[96px] shrink-0 flex-none" : "min-w-[88px] flex-1")}
-                  {renderNode(segment.to, segment.toMeta, { wide: true })}
-                </div>
-              ))}
+      <div className={cn("space-y-3", mobileStacked ? "hidden sm:block" : "")}>
+        {chains.map((chain, chainIndex) => (
+          <div
+            key={`desktop-chain-${chain.key}-${chainIndex}`}
+            data-topology-chain={chainIndex}
+            className="rounded-lg border border-border/60 bg-muted/20 px-3 py-2.5"
+          >
+            {renderChainHeader(chainIndex)}
+            <div className="min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1">
+              {renderChainRow(chain, chainIndex, false)}
             </div>
-          ) : null}
-        </div>
+          </div>
+        ))}
       </div>
     );
   };
   return (
     <div className={cn("min-w-0 space-y-3", className)}>
       {mobileStacked ? (
-        isConvergedEntryView ? (
-          renderConvergedEntryView(true)
+        isChainView ? (
+          renderChainView(true)
         ) : isBranchView || isIndependentEdgeView ? (
           <div className="space-y-3 py-2 sm:hidden">
             <div className="text-center text-xs font-medium text-muted-foreground">{isIndependentEdgeView ? translateText("分段探测") : branchLabel}</div>
@@ -1176,8 +1560,8 @@ export function LinkTestProbeView({
         )
       ) : null}
 
-      {isConvergedEntryView ? (
-        renderConvergedEntryView(false)
+      {isChainView ? (
+        renderChainView(false)
       ) : isBranchView || isIndependentEdgeView ? (
         <div className={cn("min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1", mobileStacked ? "hidden sm:block" : "")}>
           <div className="mx-auto w-full max-w-[36rem] py-3">
@@ -1274,7 +1658,7 @@ export function LinkTestProbeView({
       <div className="flex items-center justify-between border-t border-border/70 pt-3 text-sm">
         <span className="text-muted-foreground">{partialPaths && totalLatency !== null
           ? translateText("可用路径最大延迟")
-          : isBranchView || isConvergedEntryView ? translateText("最大延迟") : translateText("合计")}</span>
+          : isBranchView || isMultiPathChainView ? translateText("最大延迟") : translateText("合计")}</span>
         <span className={cn(
           "font-semibold tabular-nums",
           totalLatency !== null ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground",

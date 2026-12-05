@@ -1,6 +1,7 @@
 import { t as translateText } from "@/i18n";
 import { useAuth } from "@/_core/hooks/useAuth";
 import AutoAnimateContainer from "@/components/AutoAnimateContainer";
+import ColumnResizeHandle from "@/components/ColumnResizeHandle";
 import DataSectionLoading from "@/components/DataSectionLoading";
 import { ForwardGroupMembers } from "@/components/ForwardGroupMembers";
 import { HostMultiSelect } from "@/components/HostMultiSelect";
@@ -42,6 +43,8 @@ import {
   hostPrimaryIp,
   validatePortRangeInputs,
 } from "@/lib/portRange";
+import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
+import { useLocalTableLayout } from "@/hooks/useLocalTableLayout";
 import { toast } from "@/lib/localizedToast";
 import { visiblePollingInterval } from "@/lib/polling";
 import { adaptivePollingInterval } from "@/lib/queryPolicy";
@@ -54,6 +57,7 @@ import {
   normalizeForwardProtocolSettings,
   type ForwardType,
 } from "@shared/forwardTypes";
+import type { TableColumn } from "@shared/tableLayout";
 import {
   formatTrafficMultiplier,
   trafficMultiplierFromInput,
@@ -72,9 +76,20 @@ import {
   TrashIcon,
   WarningIcon,
 } from "@phosphor-icons/react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
 type ForwardGroupViewMode = "card" | "table";
+type ForwardGroupTableColumnId = "name" | "entryHost" | "tool" | "portRange" | "limits" | "status" | "actions";
+
+const FORWARD_GROUP_TABLE_COLUMNS: readonly TableColumn<ForwardGroupTableColumnId>[] = [
+  { id: "name", label: "名称", width: 180, min: 96, max: 1200 },
+  { id: "entryHost", label: "入口主机", width: 240, min: 112, max: 1200 },
+  { id: "tool", label: "转发工具", width: 108, min: 80, max: 1200 },
+  { id: "portRange", label: "端口范围", width: 130, min: 88, max: 1200 },
+  { id: "limits", label: "限速 / 倍率", width: 136, min: 88, max: 1200 },
+  { id: "status", label: "状态", width: 140, min: 84, max: 1200 },
+  { id: "actions", label: "操作", width: 132, min: 96, max: 1200 },
+];
 
 type ForwardGroupsContentProps = {
   mode?: "port";
@@ -338,6 +353,18 @@ export function ForwardGroupsContent({
   });
 
   const sortingEnabled = isAdmin && !normalizedSearch && items.length > 1;
+  const groupTableRef = useRef<HTMLTableElement | null>(null);
+  const groupLayout = useLocalTableLayout("justforward.forwardGroups.tableLayout", FORWARD_GROUP_TABLE_COLUMNS);
+  const visibleGroupColumns = useMemo(
+    () => (isAdmin ? groupLayout.columns : groupLayout.columns.filter((col) => col.id !== "actions")),
+    [isAdmin, groupLayout.columns],
+  );
+  const effectiveGroupColumns = useAutoFitTableColumns({
+    tableRef: groupTableRef,
+    columns: visibleGroupColumns,
+    userWidths: groupLayout.widths,
+    deps: [viewMode, items, sortingEnabled, isAdmin, hosts],
+  });
   const sortable = useSortableReorder({
     items,
     getId: (group: any) => Number(group.id),
@@ -540,17 +567,37 @@ export function ForwardGroupsContent({
           </CardContent>
         </Card>
       ) : viewMode === "table" ? (
-          <Table>
+          <Table floatingScrollbar ref={groupTableRef} className="table-fixed" style={{
+            ...Object.fromEntries(effectiveGroupColumns.map((col) => [`--list-col-${col.id}`, `${col.width}px`])),
+            width: `max(100%, calc(${[...(sortingEnabled ? ["32px"] : []), ...effectiveGroupColumns.map((col) => `var(--list-col-${col.id})`)].join(" + ")}))`,
+          } as CSSProperties}>
+            <colgroup>
+              {sortingEnabled && <col className="w-8" />}
+              {effectiveGroupColumns.map((col) => (
+                <col
+                  key={col.id}
+                  data-autofit-col={col.id}
+                  style={{ width: col.id === effectiveGroupColumns.at(-1)?.id ? undefined : `var(--list-col-${col.id})` }}
+                />
+              ))}
+            </colgroup>
             <TableHeader>
               <TableRow>
                 {sortingEnabled && <TableHead className="w-8 px-1" />}
-                <TableHead>{translateText("名称")}</TableHead>
-                <TableHead>{translateText("入口主机")}</TableHead>
-                <TableHead>{translateText("转发工具")}</TableHead>
-                <TableHead>{translateText("端口范围")}</TableHead>
-                <TableHead>{translateText("限速 / 倍率")}</TableHead>
-                <TableHead>{translateText("状态")}</TableHead>
-                {isAdmin && <TableHead className="text-right">{translateText("操作")}</TableHead>}
+                {effectiveGroupColumns.map((col) => (
+                  <TableHead
+                    key={col.id}
+                    data-col-id={col.id}
+                    className="relative overflow-hidden whitespace-nowrap select-none"
+                  >
+                    <span className="block truncate" title={translateText(col.label)}>{translateText(col.label)}</span>
+                    <ColumnResizeHandle
+                      column={col}
+                      onResize={(width) => groupLayout.setColumnWidth(col.id, width)}
+                      onReset={() => groupLayout.resetColumnWidth(col.id)}
+                    />
+                  </TableHead>
+                ))}
               </TableRow>
             </TableHeader>
             <SortableReorderContext sortable={sortable} strategy="vertical">
@@ -560,6 +607,13 @@ export function ForwardGroupsContent({
                   const primaryHost = entryHostsList[0] || null;
                   const tool = String(group.forwardType || "realm");
                   const portRangeText = formatEffectivePortRange(group, entryHostsList);
+                  const limitsText = `${Number(group.rateLimitMbps || 0) > 0 ? `${group.rateLimitMbps} Mbps` : translateText("不限速")} · ${formatTrafficMultiplier(group.trafficMultiplier)}`;
+                  const entryHostLabel = primaryHost?.name || translateText("未绑定主机");
+                  const entryHostTitle = primaryHost && entryHostsList.length === 1
+                    ? `${entryHostLabel} (${hostPrimaryIp(primaryHost)})`
+                    : entryHostsList.length > 1
+                      ? `${entryHostLabel} +${entryHostsList.length - 1}`
+                      : entryHostLabel;
                   return (
                     <SortableItem key={group.id} id={Number(group.id)} itemKind="row" disabled={!sortingEnabled}>
                       {({ itemProps, handleProps, isDragging }) => (
@@ -569,36 +623,36 @@ export function ForwardGroupsContent({
                               <SortableDragHandle dragHandleProps={handleProps} />
                             </TableCell>
                           )}
-                          <TableCell className="font-medium">
+                          <TableCell className="overflow-hidden font-medium">
                             <div className="min-w-0">
-                              <div className="truncate">{group.name}</div>
-                              {group.remark && <p className="truncate text-xs text-muted-foreground">{group.remark}</p>}
+                              <div className="truncate whitespace-nowrap" title={group.name}>{group.name}</div>
+                              {group.remark && <p className="truncate whitespace-nowrap text-xs text-muted-foreground" title={group.remark}>{group.remark}</p>}
                             </div>
                           </TableCell>
-                          <TableCell>
-                            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                              <span className={cn("h-1.5 w-1.5 rounded-full", entryHostsList.some((h: any) => h?.isOnline) ? "bg-emerald-500" : "bg-destructive")} />
-                              <span className="font-medium">{primaryHost?.name || translateText("未绑定主机")}</span>
+                          <TableCell className="overflow-hidden">
+                            <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap text-xs" title={entryHostTitle}>
+                              <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", entryHostsList.some((h: any) => h?.isOnline) ? "bg-emerald-500" : "bg-destructive")} />
+                              <span className="min-w-0 truncate font-medium">{entryHostLabel}</span>
                               {primaryHost && entryHostsList.length === 1 && (
-                                <span className="font-mono text-muted-foreground">({hostPrimaryIp(primaryHost)})</span>
+                                <span className="shrink-0 font-mono text-muted-foreground">({hostPrimaryIp(primaryHost)})</span>
                               )}
                               {entryHostsList.length > 1 && (
-                                <Badge variant="secondary" className="h-4 px-1.5 text-[10px] font-normal">
+                                <Badge variant="secondary" className="h-4 shrink-0 px-1.5 text-[10px] font-normal">
                                   +{entryHostsList.length - 1}
                                 </Badge>
                               )}
                             </div>
                           </TableCell>
-                          <TableCell>
+                          <TableCell className="overflow-hidden text-center whitespace-nowrap">
                             <Badge variant="outline" className="font-mono text-xs">{tool}</Badge>
                           </TableCell>
-                          <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">
-                            {portRangeText}
+                          <TableCell className="overflow-hidden font-mono text-xs text-muted-foreground tabular-nums">
+                            <span className="block min-w-0 truncate whitespace-nowrap" title={portRangeText}>{portRangeText}</span>
                           </TableCell>
-                          <TableCell className="text-xs text-muted-foreground tabular-nums">
-                            {Number(group.rateLimitMbps || 0) > 0 ? `${group.rateLimitMbps} Mbps` : translateText("不限速")} · {formatTrafficMultiplier(group.trafficMultiplier)}
+                          <TableCell className="overflow-hidden text-xs text-muted-foreground tabular-nums">
+                            <span className="block min-w-0 truncate whitespace-nowrap" title={limitsText}>{limitsText}</span>
                           </TableCell>
-                          <TableCell>
+                          <TableCell className="overflow-hidden">
                             {(() => {
                               const opStatus = resolvePortForwardOperationalStatus({
                                 isEnabled: group.isEnabled !== false,
@@ -606,20 +660,20 @@ export function ForwardGroupsContent({
                                 entryRuntime: group.entryRuntime,
                               });
                               return (
-                                <div className="flex flex-wrap items-center gap-1.5" title={opStatus.title}>
+                                <div className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap" title={opStatus.title}>
                                   {group.isEnabled !== false && (
-                                    <Badge variant="outline" className="border-emerald-500/35 text-emerald-600 dark:text-emerald-400">
+                                    <Badge variant="outline" className="shrink-0 border-emerald-500/35 text-emerald-600 dark:text-emerald-400">
                                       {translateText("已启用")}
                                     </Badge>
                                   )}
-                                  <Badge variant="outline" className={operationalBadgeClass(opStatus.tone)}>
+                                  <Badge variant="outline" className={cn("shrink-0", operationalBadgeClass(opStatus.tone))}>
                                     {opStatus.label}
                                   </Badge>
                                 </div>
                               );
                             })()}
                           </TableCell>
-                          {isAdmin && <TableCell className="text-right">{renderActions(group)}</TableCell>}
+                          {isAdmin && <TableCell className="overflow-hidden text-right whitespace-nowrap">{renderActions(group)}</TableCell>}
                         </TableRow>
                       )}
                     </SortableItem>

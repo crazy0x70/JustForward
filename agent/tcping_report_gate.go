@@ -32,8 +32,14 @@ type tcpingProbeCounter struct {
 
 type tcpingReportGateState struct {
 	signature  string
+	latencyMs  int
 	reportedAt time.Time
 	lastSeenAt time.Time
+}
+
+type tcpingUnitLatency struct {
+	maxLatencyMs int
+	hasTimeout   bool
 }
 
 type tcpingReportGate struct {
@@ -202,22 +208,47 @@ func tcpingReportUnitSignatures(groups map[string][]string) map[string]string {
 	return signatures
 }
 
-func addTCPingReportUnits(groups map[string][]string, kind string, reports []map[string]any, bypassTunnelRules bool) {
+func addTCPingReportUnits(
+	groups map[string][]string,
+	latencies map[string]tcpingUnitLatency,
+	kind string,
+	reports []map[string]any,
+	bypassTunnelRules bool,
+) {
 	for _, report := range reports {
 		if bypassTunnelRules && tcpingReportInt(report, "tunnelId") > 0 {
 			continue
 		}
 		unitKey := tcpingReportUnitKey(kind, report)
+		isTimeout := tcpingReportStatus(report)
 		state := fmt.Sprintf(
 			"%s=%t:%s:%d/%d",
 			tcpingProbeStateKey(kind, report),
-			tcpingReportStatus(report),
+			isTimeout,
 			tcpingReportText(report, "healthStatus"),
 			tcpingReportInt(report, "probeCount"),
 			tcpingReportInt(report, "probeSuccesses"),
 		)
 		groups[unitKey] = append(groups[unitKey], state)
+		info := latencies[unitKey]
+		if isTimeout {
+			info.hasTimeout = true
+		} else if latency := tcpingReportInt(report, "latencyMs"); latency > info.maxLatencyMs {
+			info.maxLatencyMs = latency
+		}
+		latencies[unitKey] = info
 	}
+}
+
+func tcpingUnitLatencyRecovered(previousLatencyMs int, current tcpingUnitLatency) bool {
+	if current.hasTimeout || current.maxLatencyMs <= 0 || previousLatencyMs <= current.maxLatencyMs {
+		return false
+	}
+	drop := previousLatencyMs - current.maxLatencyMs
+	if previousLatencyMs >= 50 && current.maxLatencyMs <= previousLatencyMs/2 && drop >= 35 {
+		return true
+	}
+	return previousLatencyMs >= 100 && current.maxLatencyMs < 100 && drop >= 40
 }
 
 func filterTCPingReports(reports []map[string]any, kind string, selected map[string]bool, bypassTunnelRules bool) []map[string]any {
@@ -240,9 +271,10 @@ func (gate *tcpingReportGate) plan(
 	now time.Time,
 ) tcpingReportGatePlan {
 	groups := map[string][]string{}
-	addTCPingReportUnits(groups, "rule", results, true)
-	addTCPingReportUnits(groups, "tunnel", tunnels, false)
-	addTCPingReportUnits(groups, "forwardGroup", forwardGroups, false)
+	latencies := map[string]tcpingUnitLatency{}
+	addTCPingReportUnits(groups, latencies, "rule", results, true)
+	addTCPingReportUnits(groups, latencies, "tunnel", tunnels, false)
+	addTCPingReportUnits(groups, latencies, "forwardGroup", forwardGroups, false)
 	signatures := tcpingReportUnitSignatures(groups)
 	tunnelUnits := map[string]bool{}
 	for _, report := range tunnels {
@@ -294,9 +326,16 @@ func (gate *tcpingReportGate) plan(
 		if healthUnits[key] {
 			reportEvery = tcpingHealthReportEvery
 		}
-		if force || !exists || state.signature != signature || now.Sub(state.reportedAt) >= reportEvery {
+		unitLatency := latencies[key]
+		latencyRecovered := exists && tcpingUnitLatencyRecovered(state.latencyMs, unitLatency)
+		if force || !exists || state.signature != signature || latencyRecovered || now.Sub(state.reportedAt) >= reportEvery {
 			selected[key] = true
-			updates[key] = tcpingReportGateState{signature: signature, reportedAt: now, lastSeenAt: now}
+			updates[key] = tcpingReportGateState{
+				signature:  signature,
+				latencyMs:  unitLatency.maxLatencyMs,
+				reportedAt: now,
+				lastSeenAt: now,
+			}
 		}
 	}
 	gate.mu.Unlock()

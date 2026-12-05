@@ -33,13 +33,13 @@ var agentStateDir = "/var/lib/justforward-agent"
 const (
 	tcpingRuleBatchSize  = 24
 	tcpingProbeBatchSize = 12
-	tcpingMaxConcurrency = 32
+	tcpingMaxConcurrency = 16
 	tcpingProbeTimeout   = 2 * time.Second
-	// TCP connect probes are sampled in a small bounded batch so the UI can
-	// report intermittent failures instead of every sample being 1/1.  The
-	// probes share one deadline and run concurrently, keeping the existing
-	// per-target timeout and avoiding a serial 3x slowdown.
-	tcpingTCPProbeCount = 3
+	// TCP connect probes are sampled sequentially in a small bounded batch
+	// under one shared deadline so the UI can report intermittent failures
+	// without triggering same-target SYN burst policing or letting a single
+	// SYN-RTO outlier skew the reported latency.
+	tcpingTCPProbeCount  = 3
 	tcpingPingProbeCount = 5
 	systemPingConcurrency      = 8
 	networkTargetDNSTTL        = 30 * time.Second
@@ -54,29 +54,31 @@ const (
 )
 
 var (
-	tcpingCursorMu           sync.Mutex
-	tcpingRuleCursor         int
-	tcpingTunnelCursor       int
-	tcpingForwardGroupCursor int
-	tcpingCollectRunning     int32
-	systemPingSlots          = make(chan struct{}, systemPingConcurrency)
-	networkTargetDNSMu       sync.Mutex
-	networkTargetDNSCache    = map[string]networkTargetDNSCacheEntry{}
-	networkTargetDNSCalls    = map[string]*networkTargetDNSCall{}
-	lookupNetworkTargetIPs   = net.DefaultResolver.LookupIPAddr
-	dialNetworkTimeout       = net.DialTimeout
-	trafficPrevMu            sync.Mutex
-	trafficPrevCache         = map[string]trafficPrevState{}
-	conntrackFlowMu          sync.Mutex
-	conntrackFlowsByPort     = map[string]map[string]struct{}{}
-	conntrackTotalsByPort    = map[string]uint64{}
-	freshProcessConnMu       sync.Mutex
-	freshProcessConnRule     = map[string]int{}
-	trafficStateDir          = agentStateDir
-	lastRuleTrafficReportAt  time.Time
-	lastHostTrafficReportAt  time.Time
-	activeTrafficReportNanos atomic.Int64
-	trafficReportSequence    atomic.Uint64
+	tcpingCursorMu              sync.Mutex
+	tcpingRuleCursor            int
+	tcpingTunnelCursor          int
+	tcpingForwardGroupCursor    int
+	tcpingCollectRunning        int32
+	tcpingProbeRunning          atomic.Bool
+	trafficLocalSnapshotRunning atomic.Bool
+	systemPingSlots             = make(chan struct{}, systemPingConcurrency)
+	networkTargetDNSMu          sync.Mutex
+	networkTargetDNSCache       = map[string]networkTargetDNSCacheEntry{}
+	networkTargetDNSCalls       = map[string]*networkTargetDNSCall{}
+	lookupNetworkTargetIPs      = net.DefaultResolver.LookupIPAddr
+	dialNetworkTimeout          = net.DialTimeout
+	trafficPrevMu               sync.Mutex
+	trafficPrevCache            = map[string]trafficPrevState{}
+	conntrackFlowMu             sync.Mutex
+	conntrackFlowsByPort        = map[string]map[string]struct{}{}
+	conntrackTotalsByPort       = map[string]uint64{}
+	freshProcessConnMu          sync.Mutex
+	freshProcessConnRule        = map[string]int{}
+	trafficStateDir             = agentStateDir
+	lastRuleTrafficReportAt     time.Time
+	lastHostTrafficReportAt     time.Time
+	activeTrafficReportNanos    atomic.Int64
+	trafficReportSequence       atomic.Uint64
 )
 
 func markFreshProcessConnectionCounter(port int, ruleID int) {
@@ -1175,11 +1177,19 @@ func prioritizeTrafficCollectionForRules(ruleCount int) {
 
 func collectTraffic(cfg Config) time.Duration {
 	started := time.Now()
+	var quietWait time.Duration
+	activeElapsed := func() time.Duration {
+		elapsed := time.Since(started) - quietWait
+		if elapsed < 0 {
+			return 0
+		}
+		return elapsed
+	}
 	discoveredStates := readLocalRuleStates()
 	states := collectableRuleTrafficStates(discoveredStates)
 	nextInterval := trafficCollectionIntervalForRuleCount(len(states))
 	defer func() {
-		elapsed := time.Since(started)
+		elapsed := activeElapsed()
 		if elapsed >= nextInterval/2 {
 			if shouldLogAgentReport("traffic-collect-slow", 5*time.Minute) {
 				logf("traffic collect slow rules=%d discovered=%d duration=%s nextInterval=%s", len(states), len(discoveredStates), elapsed.Truncate(time.Millisecond), trafficCollectBackoffInterval(nextInterval, elapsed))
@@ -1228,6 +1238,11 @@ func collectTraffic(cfg Config) time.Duration {
 		nextInterval = trafficCollectionIntervalForRuleCount(len(states))
 		return trafficCollectBackoffInterval(nextInterval, time.Since(started))
 	}
+	if len(states) > 0 {
+		quietWait = waitForTCPingProbeQuiet(1500*time.Millisecond, 20*time.Millisecond)
+	}
+	trafficLocalSnapshotRunning.Store(true)
+	defer trafficLocalSnapshotRunning.Store(false)
 	if len(states) > 0 {
 		kernelUnavailable := kernelTrafficUnavailable()
 		requirements := trafficSnapshotRequirementsForStates(states)
@@ -1373,6 +1388,7 @@ func collectTraffic(cfg Config) time.Duration {
 	}
 	if reportRuleTraffic || hostTraffic != nil {
 		sourceRows, sourceStatus := collectSourceAnalytics(discoveredStates)
+		trafficLocalSnapshotRunning.Store(false)
 		if sourceAnalyticsEnabled.Load() {
 			payload["sourceSamples"] = sourceRows
 			payload["sourceStatus"] = sourceStatus
@@ -1390,7 +1406,7 @@ func collectTraffic(cfg Config) time.Duration {
 				logf("traffic report pending state failed stats=%d: %v", len(stats), err)
 			}
 			nextInterval = trafficCollectionIntervalForRuleCount(len(states))
-			return trafficCollectBackoffInterval(nextInterval, time.Since(started))
+			return trafficCollectBackoffInterval(nextInterval, activeElapsed())
 		}
 		response := map[string]any{}
 		if err := postToPanelURL(cfg, reportPanelURL, "/api/agent/traffic", payload, &response); err != nil {
@@ -1413,12 +1429,14 @@ func collectTraffic(cfg Config) time.Duration {
 				logf("traffic report ok watched=%d collectable=%d stats=%d bytes=%d/%d hostTraffic=%v", watched, len(states), len(stats), reportBytesIn, reportBytesOut, hostTraffic != nil)
 			}
 		}
+	} else {
+		trafficLocalSnapshotRunning.Store(false)
 	}
 	if len(states) > 0 && len(stats) == 0 && hostTraffic == nil && shouldLogAgentReport("traffic-collect-empty", 5*time.Minute) {
 		logf("traffic collect no deltas watched=%d collectable=%d discovered=%d", watched, len(states), len(discoveredStates))
 	}
 	nextInterval = trafficCollectionIntervalForRuleCount(len(states))
-	return trafficCollectBackoffInterval(nextInterval, time.Since(started))
+	return trafficCollectBackoffInterval(nextInterval, activeElapsed())
 }
 
 func trafficCollectionIntervalForRuleCount(count int) time.Duration {
@@ -1467,7 +1485,48 @@ func trafficCollectBackoffInterval(base time.Duration, elapsed time.Duration) ti
 	return next
 }
 
+func isTrafficCollectionRunning() bool {
+	return trafficLocalSnapshotRunning.Load()
+}
+
+func isTCPingProbeRunning() bool {
+	return tcpingProbeRunning.Load()
+}
+
+func waitForFlagQuiet(check func() bool, maxWait, step time.Duration) time.Duration {
+	if maxWait <= 0 || !check() {
+		return 0
+	}
+	if step <= 0 {
+		step = 20 * time.Millisecond
+	}
+	started := time.Now()
+	deadline := started.Add(maxWait)
+	for check() {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return time.Since(started)
+		}
+		sleepFor := step
+		if remaining < sleepFor {
+			sleepFor = remaining
+		}
+		time.Sleep(sleepFor)
+	}
+	return time.Since(started)
+}
+
+func waitForTrafficCollectionQuiet(maxWait, step time.Duration) {
+	waitForFlagQuiet(isTrafficCollectionRunning, maxWait, step)
+}
+
+func waitForTCPingProbeQuiet(maxWait, step time.Duration) time.Duration {
+	return waitForFlagQuiet(isTCPingProbeRunning, maxWait, step)
+}
+
 func collectTCPing(cfg Config, ruleProbes []ruleLatencyProbe, probes []tunnelProbe, groupProbes []forwardGroupProbe, force bool, startActionEpoch uint64, startedWithActionsPending bool) {
+	defer tcpingProbeRunning.Store(false)
+	waitForTrafficCollectionQuiet(1500*time.Millisecond, 20*time.Millisecond)
 	directProbeByRuleID := map[int]ruleLatencyProbe{}
 	for _, probe := range ruleProbes {
 		if probe.RuleID > 0 && probe.TunnelID <= 0 {
@@ -1558,6 +1617,7 @@ func collectTCPing(cfg Config, ruleProbes []ruleLatencyProbe, probes []tunnelPro
 	}
 
 	results, tunnels, forwardGroups := runTCPingTasks(selected)
+	tcpingProbeRunning.Store(false)
 	results, tunnels, forwardGroups = filterRuntimeProbeResultsAfterActions(
 		startActionEpoch,
 		startedWithActionsPending,
@@ -1774,6 +1834,7 @@ func scheduleTCPingCollection(cfg Config, ruleProbes []ruleLatencyProbe, probes 
 		logVerbosef("tcping collect skip because previous run is still active")
 		return false
 	}
+	tcpingProbeRunning.Store(true)
 	ruleProbesCopy := append([]ruleLatencyProbe(nil), ruleProbes...)
 	probesCopy := append([]tunnelProbe(nil), probes...)
 	groupProbesCopy := append([]forwardGroupProbe(nil), groupProbes...)
@@ -1789,6 +1850,7 @@ func scheduleTCPingCollection(cfg Config, ruleProbes []ruleLatencyProbe, probes 
 }
 
 func finishTCPingCollection() {
+	tcpingProbeRunning.Store(false)
 	atomic.StoreInt32(&tcpingCollectRunning, 0)
 	if agentMetricsForceTCPing.Load() {
 		wakeAgentMetricsScheduler()
@@ -1978,9 +2040,9 @@ func tcpingTaskConcurrency(taskCount int) int {
 	if taskCount <= 0 {
 		return 0
 	}
-	limit := runtime.NumCPU() * 8
-	if limit < 16 {
-		limit = 16
+	limit := runtime.NumCPU() * 4
+	if limit < 8 {
+		limit = 8
 	}
 	if limit > tcpingMaxConcurrency {
 		limit = tcpingMaxConcurrency
@@ -2092,17 +2154,34 @@ func executeTCPingTaskWithProbes(
 	return tcpingTaskResult{Kind: task.Kind, Payload: payload}
 }
 
-// tcpLatencyWithProbes performs a bounded batch of TCP connection attempts
-// under one timeout window.  A TCP connect is intentionally used here rather
-// than an application request: it preserves the existing health-check
-// semantics while exposing partial TCP loss (for example 2/3 successful
-// connects) to the panel.  DNS resolution and the dial timeout remain inside
-// tcpLatencyResolved, so each attempt follows the same target handling as the
-// legacy single-probe path.
+func aggregateTCPProbeSamples(samples []int) int {
+	if len(samples) == 0 {
+		return 0
+	}
+	sorted := append([]int(nil), samples...)
+	sort.Ints(sorted)
+	switch len(sorted) {
+	case 1:
+		return sorted[0]
+	case 2:
+		if sorted[1] >= sorted[0]*3 && sorted[1]-sorted[0] >= 80 {
+			return sorted[0]
+		}
+		return (sorted[0] + sorted[1]) / 2
+	default:
+		return sorted[len(sorted)/2]
+	}
+}
+
+// tcpLatencyWithProbes performs a bounded sequential batch of TCP connection
+// attempts under one shared deadline. Sequential probing avoids concurrent
+// SYN bursts to the same host:port, and median/outlier-resistant aggregation
+// prevents a single SYN-RTO spike from inflating single-digit latency into
+// 3-digit values.
 func tcpLatencyWithProbes(host string, port int, timeout time.Duration, count int) probeMeasurement {
 	// Do not allow a caller/configuration mistake to turn this helper into an
-	// unbounded goroutine factory. Runtime TCPing currently requests three
-	// attempts; retaining a small hard cap keeps future call sites safe too.
+	// unbounded probe loop. Runtime TCPing currently requests three attempts;
+	// retaining a small hard cap keeps future call sites safe too.
 	if count < 1 {
 		count = 1
 	}
@@ -2112,47 +2191,36 @@ func tcpLatencyWithProbes(host string, port int, timeout time.Duration, count in
 	if timeout <= 0 {
 		timeout = tcpingProbeTimeout
 	}
-	type result struct {
-		latency   int
-		reachable bool
-	}
-	results := make(chan result, count)
 	deadline := time.Now().Add(timeout)
-	var wg sync.WaitGroup
+	samples := make([]int, 0, count)
 	for i := 0; i < count; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				results <- result{}
-				return
-			}
-			latency, reachable, _ := tcpLatencyResolved(host, port, remaining)
-			results <- result{latency: latency, reachable: reachable}
-		}()
-	}
-	wg.Wait()
-	close(results)
-
-	latencyTotal := 0
-	successes := 0
-	for item := range results {
-		if !item.reachable {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		fairSlice := remaining / time.Duration(count-i)
+		attemptTimeout := fairSlice
+		if len(samples) == 0 && count-i > 1 {
+			attemptTimeout = min(remaining, max(fairSlice, timeout*3/4))
+		} else if attemptTimeout < 650*time.Millisecond && remaining > attemptTimeout {
+			attemptTimeout = min(remaining, 650*time.Millisecond)
+		}
+		latency, reachable, _ := tcpLatencyResolved(host, port, attemptTimeout)
+		if !reachable {
 			continue
 		}
-		successes++
-		if item.latency > 0 {
-			latencyTotal += item.latency
+		if latency < 1 {
+			latency = 1
 		}
+		samples = append(samples, latency)
 	}
 	measurement := probeMeasurement{
 		ProbeCount:     count,
-		ProbeSuccesses: successes,
-		Reachable:      successes > 0,
+		ProbeSuccesses: len(samples),
+		Reachable:      len(samples) > 0,
 	}
-	if successes > 0 {
-		measurement.LatencyMs = latencyTotal / successes
+	if len(samples) > 0 {
+		measurement.LatencyMs = aggregateTCPProbeSamples(samples)
 		if measurement.LatencyMs < 1 {
 			measurement.LatencyMs = 1
 		}
@@ -2210,8 +2278,9 @@ func tcpLatencyResolved(host string, port int, timeout time.Duration) (int, bool
 		if err != nil {
 			continue
 		}
+		elapsed := time.Since(start)
 		_ = conn.Close()
-		latency := int(time.Since(start).Milliseconds())
+		latency := int(elapsed.Milliseconds())
 		if latency < 1 {
 			latency = 1
 		}
@@ -2259,15 +2328,23 @@ func resolveNetworkTargetIPs(host string, timeout time.Duration) []string {
 		addrs = nil
 	}
 	seen := map[string]bool{}
-	targets := make([]string, 0, len(addrs))
+	ipv4Targets := make([]string, 0, len(addrs))
+	ipv6Targets := make([]string, 0, len(addrs))
 	for _, addr := range addrs {
 		value := strings.TrimSpace(addr.String())
 		if value == "" || seen[value] {
 			continue
 		}
 		seen[value] = true
-		targets = append(targets, value)
+		if addr.IP != nil && addr.IP.To4() != nil {
+			ipv4Targets = append(ipv4Targets, value)
+		} else {
+			ipv6Targets = append(ipv6Targets, value)
+		}
 	}
+	targets := make([]string, 0, len(ipv4Targets)+len(ipv6Targets))
+	targets = append(targets, ipv4Targets...)
+	targets = append(targets, ipv6Targets...)
 	ttl := networkTargetDNSTTL
 	if len(targets) == 0 {
 		ttl = networkTargetDNSFailureTTL

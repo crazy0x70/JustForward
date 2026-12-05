@@ -2,6 +2,7 @@ import { getFormatLocale } from "@/i18n";
 import { t as translateText } from "@/i18n";
 import DashboardLayout from "@/components/DashboardLayout";
 import HostStatusLabel from "@/components/HostStatusLabel";
+import { getLatencyRating, LatencyRating } from "@/components/LatencyRating";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -13,7 +14,7 @@ import { copyTextToClipboard } from "@/lib/clipboard";
 import { getHostPortPolicyView, isPortInHostPolicy } from "@/lib/portRange";
 import { trpc } from "@/lib/trpc";
 import NetworkDiagnostics from "@/components/NetworkDiagnostics";
-import { networkTestSummary } from "@shared/networkTestSummary";
+import { getNetworkTestHeadlineLatencyMs, networkTestSummary } from "@shared/networkTestSummary";
 import { cn } from "@/lib/utils";
 import {
   PulseIcon,
@@ -107,6 +108,19 @@ function resultOk(result?: LookingGlassResult | null) {
   return !!result && !result.timedOut && result.exitCode === 0;
 }
 
+export function formatExecutionDuration(durationMs: number): string {
+  if (!Number.isFinite(durationMs) || durationMs <= 0) return "1 ms";
+  if (durationMs >= 1000) return `${(durationMs / 1000).toFixed(1)} s`;
+  return `${Math.max(1, Math.round(durationMs))} ms`;
+}
+
+function formatPrimaryLatencyValue(latencyMs: number, method: NetworkMethod): string {
+  if (method === "tcp") {
+    return Number.isInteger(latencyMs) ? String(latencyMs) : latencyMs.toFixed(1);
+  }
+  return latencyMs.toFixed(2);
+}
+
 export function buildPendingOutput(method: NetworkMethod, hostName: string, target: string, port?: string) {
   const lines = [
     `[${new Date().toLocaleTimeString(getFormatLocale(), { hour12: false })}] ${translateText("已创建网络测试任务")}`,
@@ -149,25 +163,41 @@ export function ResultOutput({
     <Card className="flex h-[480px] min-w-0 flex-col overflow-hidden border-kumo-hairline bg-kumo-base sm:h-[520px] xl:h-[560px]">
       <CardHeader className="shrink-0 border-b border-kumo-hairline bg-kumo-recessed px-4 py-3">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <CardTitle className="flex min-w-0 items-center gap-2 text-sm">
+          <CardTitle className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
             {isRunning ? (
-              <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 text-primary" />
+              <SpinnerGapIcon className="justforward-icon-spin h-4 w-4 shrink-0 text-primary" />
             ) : result ? (
-              ok ? <CheckCircleIcon className="h-4 w-4 text-emerald-500" /> : <WarningIcon className="h-4 w-4 text-amber-500" />
+              ok ? <CheckCircleIcon className="h-4 w-4 shrink-0 text-emerald-500" /> : <WarningIcon className="h-4 w-4 shrink-0 text-amber-500" />
             ) : (
-              <TerminalWindowIcon className="h-4 w-4 text-primary" />
+              <TerminalWindowIcon className="h-4 w-4 shrink-0 text-primary" />
             )}
             <span className="truncate">{title}</span>
-            <Badge variant={ok && !isRunning ? "success" : "outline"}>
+            <Badge variant={ok && !isRunning ? "success" : "outline"} className="shrink-0">
               {statusLabel}
             </Badge>
+            {summary?.avgMs !== undefined && ok && !isRunning && result && (
+              <Badge
+                variant="outline"
+                className={cn(
+                  "shrink-0 border-current/25 bg-current/5 font-mono tabular-nums",
+                  getLatencyRating(summary.avgMs).className,
+                )}
+              >
+                {result.method === "tcp"
+                  ? translateText("延迟 {0} ms", [formatPrimaryLatencyValue(summary.avgMs, result.method)])
+                  : translateText("平均 {0} ms", [formatPrimaryLatencyValue(summary.avgMs, result.method)])}
+              </Badge>
+            )}
           </CardTitle>
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             {result && (
               <>
-                <span className="flex items-center gap-1">
+                <span
+                  className="flex items-center gap-1 tabular-nums text-muted-foreground"
+                  title={translateText("测试命令总运行耗时（非网络延迟）")}
+                >
                   <ClockIcon className="h-3.5 w-3.5" />
-                  {result.durationMs} ms
+                  {translateText("耗时 {0}", [formatExecutionDuration(result.durationMs)])}
                 </span>
                 <span className="max-w-32 truncate">{result.sourceHostName || translateText("Agent 主机")}</span>
                 <span className="max-w-40 truncate font-mono">{result.resolvedAddress}</span>
@@ -758,6 +788,9 @@ export default function LookingGlass() {
               {history.map((item, index) => {
                 const meta = methodMeta(item.method);
                 const ItemIcon = meta.icon;
+                const ok = resultOk(item);
+                const itemSummary = networkTestSummary(item.method, item.output);
+                const headlineLatency = getNetworkTestHeadlineLatencyMs(item.method, item.output);
                 return (
                   <button
                     key={`${item.startedAt}-${index}`}
@@ -765,7 +798,7 @@ export default function LookingGlass() {
                     onClick={() => {
                       setLatestResult(item);
                       setMethod(item.method);
-                      setRunState(resultOk(item) ? "success" : "warning");
+                      setRunState(ok ? "success" : "warning");
                     }}
                     className="rounded-lg border border-kumo-hairline bg-kumo-recessed p-3 text-left transition-colors hover:border-kumo-line hover:bg-kumo-tint"
                   >
@@ -774,12 +807,39 @@ export default function LookingGlass() {
                         <ItemIcon className="h-4 w-4 shrink-0 text-primary" />
                         <span className="truncate">{item.target}{item.port ? `:${item.port}` : ""}</span>
                       </span>
-                      <Badge variant={resultOk(item) ? "secondary" : "outline"} className="shrink-0">
-                        {item.durationMs} ms
-                      </Badge>
+                      {headlineLatency !== null && ok ? (
+                        <LatencyRating
+                          latencyMs={Math.round(headlineLatency * 10) / 10}
+                          icon="none"
+                          className="shrink-0"
+                        />
+                      ) : !ok ? (
+                        <Badge variant="outline" className="shrink-0">
+                          {item.timedOut ? translateText("超时") : translateText("异常")}
+                        </Badge>
+                      ) : itemSummary.hops.length > 0 ? (
+                        <Badge variant="secondary" className="shrink-0 tabular-nums">
+                          {translateText("{0} 跳", [itemSummary.hops.length])}
+                        </Badge>
+                      ) : (
+                        <Badge variant="secondary" className="shrink-0">
+                          {translateText("完成")}
+                        </Badge>
+                      )}
                     </div>
                     <p className="mt-2 truncate font-mono text-xs text-muted-foreground">{item.resolvedAddress}</p>
-                    <p className="mt-1 text-xs text-muted-foreground">{item.sourceHostName || translateText("Agent 主机")} / {formatDateTime(item.startedAt)}</p>
+                    <p className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
+                      <span className="truncate">{item.sourceHostName || translateText("Agent 主机")}</span>
+                      <span aria-hidden="true">/</span>
+                      <span>{formatDateTime(item.startedAt)}</span>
+                      <span aria-hidden="true">·</span>
+                      <span
+                        className="tabular-nums"
+                        title={translateText("测试命令总运行耗时（非网络延迟）")}
+                      >
+                        {translateText("耗时 {0}", [formatExecutionDuration(item.durationMs)])}
+                      </span>
+                    </p>
                     <p className="mt-1 break-all font-mono text-[11px] text-muted-foreground">{translateText("访问 IP: ")}{item.clientIp || clientInfo.data?.ip || "-"}</p>
                   </button>
                 );

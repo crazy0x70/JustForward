@@ -2,6 +2,7 @@ import { t as translateText } from "@/i18n";
 import { translateErrorNotificationText } from "@/i18n/messages";
 import { useAuth } from "@/_core/hooks/useAuth";
 import AutoAnimateContainer from "@/components/AutoAnimateContainer";
+import ColumnResizeHandle from "@/components/ColumnResizeHandle";
 import DashboardLayout from "@/components/DashboardLayout";
 import DataSectionLoading from "@/components/DataSectionLoading";
 import { HostMultiSelect } from "@/components/HostMultiSelect";
@@ -41,6 +42,9 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
+import { useLocalTableLayout } from "@/hooks/useLocalTableLayout";
 import { useUrlTab } from "@/hooks/useUrlTab";
 import { toast } from "@/lib/localizedToast";
 import { visiblePollingInterval } from "@/lib/polling";
@@ -76,6 +80,7 @@ import {
   type TunnelEngine,
   type TunnelProtocol,
 } from "@shared/forwardTypes";
+import type { TableColumn } from "@shared/tableLayout";
 import {
   formatTrafficMultiplier,
   trafficMultiplierFromInput,
@@ -87,6 +92,7 @@ import {
   GaugeIcon,
   GraphIcon,
   HardDrivesIcon,
+  InfoIcon,
   MagnifyingGlassIcon,
   PencilSimpleIcon,
   PlusIcon,
@@ -94,11 +100,24 @@ import {
   SpinnerGapIcon,
   TrashIcon,
 } from "@phosphor-icons/react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
 type TunnelViewMode = "card" | "table";
 type DeleteRuleAction = "migrate" | "delete";
 type TunnelLoadBalanceStrategy = "round_robin" | "fallback" | "random" | "ip_hash";
+type TunnelNetworkType = "public" | "private";
+type TunnelTableColumnId = "name" | "route" | "protocol" | "portRange" | "latency" | "limits" | "status" | "actions";
+
+const TUNNEL_TABLE_COLUMNS: readonly TableColumn<TunnelTableColumnId>[] = [
+  { id: "name", label: "隧道名称", width: 180, min: 96, max: 1200 },
+  { id: "route", label: "转发路径", width: 260, min: 120, max: 1200 },
+  { id: "protocol", label: "转发协议", width: 200, min: 100, max: 1200 },
+  { id: "portRange", label: "端口范围", width: 130, min: 88, max: 1200 },
+  { id: "latency", label: "连通延迟", width: 112, min: 84, max: 1200 },
+  { id: "limits", label: "限速 / 倍率", width: 136, min: 88, max: 1200 },
+  { id: "status", label: "状态", width: 140, min: 84, max: 1200 },
+  { id: "actions", label: "操作", width: 180, min: 100, max: 1200 },
+];
 
 const TUNNEL_LB_OPTIONS: Array<{ value: TunnelLoadBalanceStrategy; label: string }> = [
   { value: "round_robin", label: translateText("轮询模式 - 依次轮换") },
@@ -120,6 +139,7 @@ type TunnelForm = {
   certDomain: string;
   entryHostIds: number[];
   exitHostIds: number[];
+  networkType: TunnelNetworkType;
   loadBalanceStrategy: TunnelLoadBalanceStrategy;
   portRangeStart: string;
   portRangeEnd: string;
@@ -161,12 +181,49 @@ function defaultTunnelForm(defaultProtocol: TunnelProtocol = "tls"): TunnelForm 
     certDomain: "",
     entryHostIds: [],
     exitHostIds: [],
+    networkType: "public",
     loadBalanceStrategy: "round_robin",
     portRangeStart: "",
     portRangeEnd: "",
     rateLimitMbps: "0",
     trafficMultiplier: "1",
   };
+}
+
+const PLACEHOLDER_TUNNEL_ADDRESSES = new Set(["", "unknown", "0.0.0.0", "::", "[::]", "[::0]", "::0"]);
+
+function normalizeTunnelAddress(value: unknown): string {
+  const trimmed = String(value ?? "").trim();
+  if (!trimmed || PLACEHOLDER_TUNNEL_ADDRESSES.has(trimmed.toLowerCase())) return "";
+  return trimmed;
+}
+
+function resolveExitHostPreviewAddress(host: any, networkType: TunnelNetworkType): {
+  address: string;
+  isPrivate: boolean;
+  hasPrivateIp: boolean;
+} {
+  const privateIp = normalizeTunnelAddress(host?.tunnelEntryIp);
+  const publicIp = [
+    host?.entryIp,
+    host?.preferredIpv4,
+    host?.ipv4,
+    host?.preferredIpv6,
+    host?.ipv6,
+    host?.ip,
+  ]
+    .map(normalizeTunnelAddress)
+    .find(Boolean) || "";
+  if (networkType === "private" && privateIp) {
+    return { address: privateIp, isPrivate: true, hasPrivateIp: true };
+  }
+  if (publicIp) {
+    return { address: publicIp, isPrivate: false, hasPrivateIp: Boolean(privateIp) };
+  }
+  if (privateIp) {
+    return { address: privateIp, isPrivate: true, hasPrivateIp: true };
+  }
+  return { address: "-", isPrivate: false, hasPrivateIp: false };
 }
 
 function normalizeLoadBalanceStrategy(value: unknown): TunnelLoadBalanceStrategy {
@@ -252,6 +309,7 @@ function TunnelsContent() {
   // Dialog state
   const [showDialog, setShowDialog] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [networkTypeTouched, setNetworkTypeTouched] = useState(false);
   const [form, setForm] = useState<TunnelForm>(() => defaultTunnelForm(defaultProtocol));
 
   // Delete + migration modal state
@@ -317,6 +375,7 @@ function TunnelsContent() {
       invalidateAll();
       setShowDialog(false);
       setEditingId(null);
+      setNetworkTypeTouched(false);
       setForm(defaultTunnelForm(defaultProtocol));
       toast.success(translateText("隧道已创建"));
     },
@@ -328,6 +387,7 @@ function TunnelsContent() {
       invalidateAll();
       setShowDialog(false);
       setEditingId(null);
+      setNetworkTypeTouched(false);
       setForm(defaultTunnelForm(defaultProtocol));
       toast.success(translateText("隧道已更新"));
     },
@@ -435,6 +495,18 @@ function TunnelsContent() {
   });
 
   const sortingEnabled = isAdmin && !normalizedSearch && items.length > 1;
+  const tunnelTableRef = useRef<HTMLTableElement | null>(null);
+  const tunnelLayout = useLocalTableLayout("justforward.tunnels.tableLayout", TUNNEL_TABLE_COLUMNS);
+  const visibleTunnelColumns = useMemo(
+    () => (isAdmin ? tunnelLayout.columns : tunnelLayout.columns.filter((col) => col.id !== "actions")),
+    [isAdmin, tunnelLayout.columns],
+  );
+  const effectiveTunnelColumns = useAutoFitTableColumns({
+    tableRef: tunnelTableRef,
+    columns: visibleTunnelColumns,
+    userWidths: tunnelLayout.widths,
+    deps: [activeSection, viewMode, items, sortingEnabled, isAdmin, hosts],
+  });
   const sortable = useSortableReorder({
     items,
     getId: (t: any) => Number(t.id),
@@ -461,12 +533,14 @@ function TunnelsContent() {
 
   const openCreateTunnel = () => {
     setEditingId(null);
+    setNetworkTypeTouched(false);
     setForm(defaultTunnelForm(defaultProtocol));
     setShowDialog(true);
   };
 
   const openEditTunnel = (tunnel: any) => {
     setEditingId(Number(tunnel.id));
+    setNetworkTypeTouched(true);
     const entryHostIds: number[] = Array.isArray(tunnel.entryHostIds) && tunnel.entryHostIds.length > 0
       ? tunnel.entryHostIds.map((id: any) => Number(id)).filter((id: number) => id > 0)
       : (tunnel.entryHostId ? [Number(tunnel.entryHostId)] : []);
@@ -479,6 +553,7 @@ function TunnelsContent() {
       certDomain: tunnel.certDomain || "",
       entryHostIds,
       exitHostIds,
+      networkType: tunnel.networkType === "private" ? "private" : "public",
       loadBalanceStrategy: normalizeLoadBalanceStrategy(tunnel.loadBalanceStrategy),
       portRangeStart: tunnel.portRangeStart != null ? String(tunnel.portRangeStart) : "",
       portRangeEnd: tunnel.portRangeEnd != null ? String(tunnel.portRangeEnd) : "",
@@ -533,6 +608,7 @@ function TunnelsContent() {
       exitHostId: exitHostIds[0],
       entryHostIds,
       exitHostIds,
+      networkType: form.networkType,
       loadBalanceStrategy: form.loadBalanceStrategy,
       hopHostIds: [entryHostIds[0], exitHostIds[0]],
       entryGroupId: null,
@@ -637,6 +713,44 @@ function TunnelsContent() {
 
   const selectedEntryHostIdSet = useMemo(() => new Set(form.entryHostIds), [form.entryHostIds]);
   const selectedExitHostIdSet = useMemo(() => new Set(form.exitHostIds), [form.exitHostIds]);
+  const selectedExitPreviews = useMemo(
+    () =>
+      form.exitHostIds
+        .map((id) => {
+          const host = hostById.get(id);
+          if (!host) return null;
+          const resolved = resolveExitHostPreviewAddress(host, form.networkType);
+          return {
+            id,
+            name: String(host.name || `#${id}`),
+            ...resolved,
+          };
+        })
+        .filter((item): item is NonNullable<typeof item> => item !== null),
+    [form.exitHostIds, form.networkType, hostById],
+  );
+
+  const tunnelLatencyTooltip = translateText(
+    "入口主机至出口隧道端口的 TCP 握手延迟；规则延迟 = 隧道延迟 + 出口至目标延迟；内网互通节点可在编辑隧道中选择「内网优先」",
+  );
+
+  const renderLatencyLabel = (label: string) => (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          className="inline-flex items-center justify-center gap-1 min-w-0 max-w-full cursor-help rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+          aria-label={tunnelLatencyTooltip}
+        >
+          <span className="truncate">{label}</span>
+          <InfoIcon className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="top" className="max-w-72 text-xs leading-relaxed">
+        {tunnelLatencyTooltip}
+      </TooltipContent>
+    </Tooltip>
+  );
 
   return (
     <div className="space-y-4">
@@ -750,18 +864,43 @@ function TunnelsContent() {
           </CardContent>
         </Card>
       ) : viewMode === "table" ? (
-          <Table>
+          <Table floatingScrollbar ref={tunnelTableRef} className="table-fixed" style={{
+            ...Object.fromEntries(effectiveTunnelColumns.map((col) => [`--list-col-${col.id}`, `${col.width}px`])),
+            width: `max(100%, calc(${[...(sortingEnabled ? ["32px"] : []), ...effectiveTunnelColumns.map((col) => `var(--list-col-${col.id})`)].join(" + ")}))`,
+          } as CSSProperties}>
+            <colgroup>
+              {sortingEnabled && <col className="w-8" />}
+              {effectiveTunnelColumns.map((col) => (
+                <col
+                  key={col.id}
+                  data-autofit-col={col.id}
+                  style={{ width: col.id === effectiveTunnelColumns.at(-1)?.id ? undefined : `var(--list-col-${col.id})` }}
+                />
+              ))}
+            </colgroup>
             <TableHeader>
               <TableRow>
                 {sortingEnabled && <TableHead className="w-8 px-1" />}
-                <TableHead>{translateText("隧道名称")}</TableHead>
-                <TableHead>{translateText("转发路径")}</TableHead>
-                <TableHead>{translateText("转发协议")}</TableHead>
-                <TableHead>{translateText("端口范围")}</TableHead>
-                <TableHead>{translateText("延迟")}</TableHead>
-                <TableHead>{translateText("限速 / 倍率")}</TableHead>
-                <TableHead>{translateText("状态")}</TableHead>
-                {isAdmin && <TableHead className="text-right">{translateText("操作")}</TableHead>}
+                {effectiveTunnelColumns.map((col) => (
+                  <TableHead
+                    key={col.id}
+                    data-col-id={col.id}
+                    className="relative overflow-hidden whitespace-nowrap select-none"
+                  >
+                    {col.id === "latency" ? (
+                      <div className="flex min-w-0 items-center justify-center">
+                        {renderLatencyLabel(translateText(col.label))}
+                      </div>
+                    ) : (
+                      <span className="block truncate" title={translateText(col.label)}>{translateText(col.label)}</span>
+                    )}
+                    <ColumnResizeHandle
+                      column={col}
+                      onResize={(width) => tunnelLayout.setColumnWidth(col.id, width)}
+                      onReset={() => tunnelLayout.resetColumnWidth(col.id)}
+                    />
+                  </TableHead>
+                ))}
               </TableRow>
             </TableHeader>
             <SortableReorderContext sortable={sortable} strategy="vertical">
@@ -775,10 +914,15 @@ function TunnelsContent() {
                     : [hostById.get(Number(tunnel.exitHostId)) || tunnel.exitHost].filter(Boolean);
                   const entryHost = entryHostsList[0];
                   const exitHost = exitHostsList[0];
+                  const entryLabel = entryHost?.name || tunnelEndpointName(tunnel, "entry", hosts as any[]);
+                  const exitLabel = exitHost?.name || tunnelEndpointName(tunnel, "exit", hosts as any[]);
+                  const routeTitle = `${entryLabel}${entryHostsList.length > 1 ? ` +${entryHostsList.length - 1}` : ""} → ${exitLabel}${exitHostsList.length > 1 ? ` +${exitHostsList.length - 1}` : ""}`;
                   const proto = normalizeGostProtocol(tunnel.mode);
                   const engineLabel = getTunnelEngineByMode(proto) === "realm" ? "Realm" : "GOST";
                   const shortProtoLabel = formatTunnelProtocolShort(proto);
                   const portRangeText = formatEffectivePortRange(tunnel, entryHostsList);
+                  const limitsText = `${Number(tunnel.rateLimitMbps || 0) > 0 ? `${tunnel.rateLimitMbps} Mbps` : translateText("不限速")} · ${formatTrafficMultiplier(tunnel.trafficMultiplier)}`;
+                  const hasEffectivePrivateDialAddress = Array.isArray(tunnel.effectiveDialAddresses) && tunnel.effectiveDialAddresses.some((d: any) => d?.isPrivate);
                   const opStatus = resolveTunnelOperationalStatus({
                     isEnabled: tunnel.isEnabled !== false,
                     entryHosts: entryHostsList,
@@ -796,67 +940,72 @@ function TunnelsContent() {
                               <SortableDragHandle dragHandleProps={handleProps} />
                             </TableCell>
                           )}
-                          <TableCell className="font-medium">
-                            <div className="min-w-0">
-                              <div className="truncate">{tunnel.name}</div>
-                            </div>
+                          <TableCell className="overflow-hidden font-medium">
+                            <div className="min-w-0 truncate whitespace-nowrap" title={tunnel.name}>{tunnel.name}</div>
                           </TableCell>
-                          <TableCell>
-                            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                              <span className="inline-flex items-center gap-1">
-                                <span className={cn("h-1.5 w-1.5 rounded-full", entryHostsList.some((h) => h?.isOnline) ? "bg-emerald-500" : "bg-destructive")} />
-                                <span>{entryHost?.name || tunnelEndpointName(tunnel, "entry", hosts as any[])}</span>
+                          <TableCell className="overflow-hidden">
+                            <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap text-xs" title={routeTitle}>
+                              <span className="inline-flex min-w-0 items-center gap-1">
+                                <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", entryHostsList.some((h) => h?.isOnline) ? "bg-emerald-500" : "bg-destructive")} />
+                                <span className="min-w-0 truncate">{entryLabel}</span>
                                 {entryHostsList.length > 1 && (
-                                  <Badge variant="secondary" className="h-4 px-1 text-[10px] font-normal">+{entryHostsList.length - 1}</Badge>
+                                  <Badge variant="secondary" className="h-4 shrink-0 px-1 text-[10px] font-normal">+{entryHostsList.length - 1}</Badge>
                                 )}
                               </span>
-                              <ArrowRightIcon className="h-3 w-3 text-muted-foreground" />
-                              <span className="inline-flex items-center gap-1">
-                                <span className={cn("h-1.5 w-1.5 rounded-full", exitHostsList.some((h) => h?.isOnline) ? "bg-emerald-500" : "bg-destructive")} />
-                                <span>{exitHost?.name || tunnelEndpointName(tunnel, "exit", hosts as any[])}</span>
+                              <ArrowRightIcon className="h-3 w-3 shrink-0 text-muted-foreground" />
+                              <span className="inline-flex min-w-0 items-center gap-1">
+                                <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", exitHostsList.some((h) => h?.isOnline) ? "bg-emerald-500" : "bg-destructive")} />
+                                <span className="min-w-0 truncate">{exitLabel}</span>
                                 {exitHostsList.length > 1 && (
-                                  <Badge variant="secondary" className="h-4 px-1 text-[10px] font-normal">+{exitHostsList.length - 1}</Badge>
+                                  <Badge variant="secondary" className="h-4 shrink-0 px-1 text-[10px] font-normal">+{exitHostsList.length - 1}</Badge>
                                 )}
                               </span>
                             </div>
                           </TableCell>
-                          <TableCell>
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Badge variant="secondary" className="text-[11px] font-medium">{engineLabel}</Badge>
-                              <Badge variant="outline" className="font-mono text-xs">{shortProtoLabel}</Badge>
-                              <Badge variant="outline" className="text-[11px] font-normal">
+                          <TableCell className="overflow-hidden">
+                            <div className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">
+                              <Badge variant="secondary" className="shrink-0 text-[11px] font-medium">{engineLabel}</Badge>
+                              <Badge variant="outline" className="shrink-0 font-mono text-xs">{shortProtoLabel}</Badge>
+                              <Badge variant="outline" className="shrink-0 text-[11px] font-normal">
                                 {TUNNEL_LB_SHORT_LABELS[normalizeLoadBalanceStrategy(tunnel.loadBalanceStrategy)]}
                               </Badge>
+                              {hasEffectivePrivateDialAddress && (
+                                <Badge variant="outline" className="shrink-0 border-emerald-500/35 bg-emerald-500/10 text-[11px] font-normal text-emerald-700 dark:text-emerald-400">
+                                  {translateText("内网优先")}
+                                </Badge>
+                              )}
                             </div>
                           </TableCell>
-                          <TableCell className="font-mono text-xs text-muted-foreground tabular-nums">
-                            {portRangeText}
+                          <TableCell className="overflow-hidden font-mono text-xs text-muted-foreground tabular-nums">
+                            <span className="block min-w-0 truncate whitespace-nowrap" title={portRangeText}>{portRangeText}</span>
                           </TableCell>
-                          <TableCell>
-                            <LatencyRating
-                              latencyMs={tunnel.latestLatencyMs}
-                              isTimeout={!!tunnel.latestLatencyIsTimeout}
-                              emptyText={translateText("未测试")}
-                              timeoutText={translateText("超时")}
-                              icon="none"
-                            />
+                          <TableCell className="overflow-hidden text-center">
+                            <div className="flex min-w-0 items-center justify-center whitespace-nowrap">
+                              <LatencyRating
+                                latencyMs={tunnel.latestLatencyMs}
+                                isTimeout={!!tunnel.latestLatencyIsTimeout}
+                                emptyText={translateText("未测试")}
+                                timeoutText={translateText("超时")}
+                                icon="none"
+                              />
+                            </div>
                           </TableCell>
-                          <TableCell className="text-xs text-muted-foreground tabular-nums">
-                            {Number(tunnel.rateLimitMbps || 0) > 0 ? `${tunnel.rateLimitMbps} Mbps` : translateText("不限速")} · {formatTrafficMultiplier(tunnel.trafficMultiplier)}
+                          <TableCell className="overflow-hidden text-xs text-muted-foreground tabular-nums">
+                            <span className="block min-w-0 truncate whitespace-nowrap" title={limitsText}>{limitsText}</span>
                           </TableCell>
-                          <TableCell>
-                            <div className="flex flex-wrap items-center gap-1.5" title={opStatus.title}>
+                          <TableCell className="overflow-hidden">
+                            <div className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap" title={opStatus.title}>
                               {tunnel.isEnabled !== false && (
-                                <Badge variant="outline" className="border-emerald-500/35 text-emerald-600 dark:text-emerald-400">
+                                <Badge variant="outline" className="shrink-0 border-emerald-500/35 text-emerald-600 dark:text-emerald-400">
                                   {translateText("已启用")}
                                 </Badge>
                               )}
-                              <Badge variant="outline" className={operationalBadgeClass(opStatus.tone)}>
+                              <Badge variant="outline" className={cn("shrink-0", operationalBadgeClass(opStatus.tone))}>
                                 {opStatus.label}
                               </Badge>
                             </div>
                           </TableCell>
-                          {isAdmin && <TableCell className="text-right">{renderTunnelActions(tunnel)}</TableCell>}
+                          {isAdmin && <TableCell className="overflow-hidden text-right whitespace-nowrap">{renderTunnelActions(tunnel)}</TableCell>}
                         </TableRow>
                       )}
                     </SortableItem>
@@ -898,6 +1047,14 @@ function TunnelsContent() {
                 latestLatencyIsTimeout: !!tunnel.latestLatencyIsTimeout,
                 lastTestStatus: tunnel.lastTestStatus,
               });
+              const effectiveDialByHostId = new Map<number, { address: string; isPrivate: boolean }>(
+                (Array.isArray(tunnel.effectiveDialAddresses) ? tunnel.effectiveDialAddresses : [])
+                  .filter((entry: any) => Number(entry?.hostId || 0) > 0 && entry?.address)
+                  .map((entry: any) => [
+                    Number(entry.hostId),
+                    { address: String(entry.address), isPrivate: !!entry.isPrivate },
+                  ]),
+              );
               return (
                 <SortableItem key={tunnel.id} id={Number(tunnel.id)} disabled={!sortingEnabled}>
                   {({ itemProps, handleProps, isDragging }) => (
@@ -963,7 +1120,7 @@ function TunnelsContent() {
                                         <span className="truncate">{xh.name}</span>
                                       </span>
                                       <span className="shrink-0 font-mono text-muted-foreground">
-                                        {hostPrimaryIp(xh)}
+                                        {effectiveDialByHostId.get(Number(xh.id))?.address || hostPrimaryIp(xh)}
                                       </span>
                                     </div>
                                   ))}
@@ -982,7 +1139,7 @@ function TunnelsContent() {
                           </div>
 
                           <div className="flex items-center justify-between text-xs">
-                            <span className="text-muted-foreground">{translateText("连通延迟")}</span>
+                            {renderLatencyLabel(translateText("连通延迟"))}
                             <LatencyRating
                               latencyMs={tunnel.latestLatencyMs}
                               isTimeout={!!tunnel.latestLatencyIsTimeout}
@@ -1003,6 +1160,11 @@ function TunnelsContent() {
                             <Badge variant="outline" className="h-5 rounded px-1.5 text-[11px] font-normal">
                               {TUNNEL_LB_SHORT_LABELS[normalizeLoadBalanceStrategy(tunnel.loadBalanceStrategy)]}
                             </Badge>
+                            {Array.isArray(tunnel.effectiveDialAddresses) && tunnel.effectiveDialAddresses.some((d: any) => d?.isPrivate) && (
+                              <Badge variant="outline" className="h-5 rounded border-emerald-500/35 bg-emerald-500/10 px-1.5 text-[11px] font-normal text-emerald-700 dark:text-emerald-400">
+                                {translateText("内网优先")}
+                              </Badge>
+                            )}
                           </div>
 
                           {isAdmin && (
@@ -1027,7 +1189,16 @@ function TunnelsContent() {
 
       {/* Create / Edit Tunnel Dialog (GOST & Realm + Multi-Entry / Multi-Exit Host Select) */}
       {isAdmin && (
-      <Dialog open={showDialog} onOpenChange={(open) => { setShowDialog(open); if (!open) setEditingId(null); }}>
+      <Dialog
+        open={showDialog}
+        onOpenChange={(open) => {
+          setShowDialog(open);
+          if (!open) {
+            setEditingId(null);
+            setNetworkTypeTouched(false);
+          }
+        }}
+      >
         <DialogContent className="max-h-[88svh] overflow-y-auto sm:max-w-xl">
           <DialogHeader>
             <DialogTitle>{editingId ? translateText("编辑隧道转发") : translateText("新建隧道转发")}</DialogTitle>
@@ -1128,11 +1299,20 @@ function TunnelsContent() {
                 value={form.entryHostIds}
                 onChange={(nextIds) => {
                   const nextSet = new Set(nextIds);
-                  setForm((prev) => ({
-                    ...prev,
-                    entryHostIds: nextIds,
-                    exitHostIds: prev.exitHostIds.filter((id) => !nextSet.has(id)),
-                  }));
+                  setForm((prev) => {
+                    const nextExitHostIds = prev.exitHostIds.filter((id) => !nextSet.has(id));
+                    let nextNetworkType = prev.networkType;
+                    if (!editingId && !networkTypeTouched) {
+                      const hasPrivateExit = nextExitHostIds.some((id) => Boolean(normalizeTunnelAddress(hostById.get(id)?.tunnelEntryIp)));
+                      nextNetworkType = hasPrivateExit ? "private" : "public";
+                    }
+                    return {
+                      ...prev,
+                      entryHostIds: nextIds,
+                      exitHostIds: nextExitHostIds,
+                      networkType: nextNetworkType,
+                    };
+                  });
                 }}
                 disabledHostIds={selectedExitHostIdSet}
                 disabledReason={translateText("已选为出口")}
@@ -1146,13 +1326,74 @@ function TunnelsContent() {
                 hosts={hosts as any[]}
                 value={form.exitHostIds}
                 onChange={(nextIds) => {
-                  setForm((prev) => ({ ...prev, exitHostIds: nextIds }));
+                  setForm((prev) => {
+                    let nextNetworkType = prev.networkType;
+                    if (!editingId && !networkTypeTouched) {
+                      const hasPrivateExit = nextIds.some((id) => Boolean(normalizeTunnelAddress(hostById.get(id)?.tunnelEntryIp)));
+                      nextNetworkType = hasPrivateExit ? "private" : "public";
+                    }
+                    return { ...prev, exitHostIds: nextIds, networkType: nextNetworkType };
+                  });
                 }}
                 disabledHostIds={selectedEntryHostIdSet}
                 disabledReason={translateText("已选为入口")}
                 placeholder={translateText("请选择至少 1 台出口主机")}
               />
             </div>
+
+            {(selectedExitPreviews.some((item) => item.hasPrivateIp) || form.networkType === "private") && (
+              <div className="space-y-2">
+                <div className="flex min-h-5 flex-wrap items-center justify-between gap-2">
+                  <Label>{translateText("连接地址")}</Label>
+                  <span className="text-xs text-muted-foreground">
+                    {form.networkType === "private"
+                      ? translateText("优先使用出口主机的专用内网/隧道地址，未配置时回退默认入口地址")
+                      : translateText("使用出口主机的默认入口地址建立隧道")}
+                  </span>
+                </div>
+                <Select
+                  value={form.networkType}
+                  onValueChange={(value) => {
+                    setNetworkTypeTouched(true);
+                    setForm((prev) => ({ ...prev, networkType: value === "private" ? "private" : "public" }));
+                  }}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="public">{translateText("默认入口地址")}</SelectItem>
+                    <SelectItem value="private">{translateText("专用内网地址优先")}</SelectItem>
+                  </SelectContent>
+                </Select>
+                {selectedExitPreviews.length > 0 && (
+                  <div className="space-y-1.5 rounded-md border border-kumo-hairline bg-kumo-recessed/70 px-3 py-2 text-xs">
+                    {selectedExitPreviews.map((item) => (
+                      <div key={item.id} className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium text-foreground">{item.name}</span>
+                        <span
+                          className={cn(
+                            "shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px]",
+                            item.isPrivate
+                              ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                              : "border border-kumo-hairline bg-kumo-base text-muted-foreground",
+                          )}
+                        >
+                          {item.isPrivate
+                            ? translateText("内网: {0}", [item.address])
+                            : translateText("入口: {0}", [item.address])}
+                        </span>
+                      </div>
+                    ))}
+                    {form.networkType === "private" && selectedExitPreviews.some((item) => !item.hasPrivateIp) && (
+                      <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                        {translateText("部分出口主机未配置专用内网地址，将自动回退使用默认入口地址。")}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="space-y-2">
               <div className="flex min-h-5 items-center justify-between gap-2">

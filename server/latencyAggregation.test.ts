@@ -51,6 +51,62 @@ test("multi-exit tunnel summary preserves partial probe counters from the select
   });
 });
 
+test("fallback strategy tunnel summary uses active priority branch instead of standby backup latency", () => {
+  const primaryActive = summarizeTunnelBranches([
+    { key: "exit-2", latencyMs: 180, isTimeout: false, probeCount: 3, probeSuccesses: 3 },
+    { key: "primary", latencyMs: 6, isTimeout: false, probeCount: 3, probeSuccesses: 2 },
+  ], { strategy: "fallback" });
+  assert.deepEqual(primaryActive, {
+    unavailable: false,
+    partial: false,
+    latencyMs: 6,
+    probeCount: 3,
+    probeSuccesses: 2,
+  });
+
+  const backupActive = summarizeTunnelBranches([
+    { key: "primary", latencyMs: null, isTimeout: true, probeCount: 3, probeSuccesses: 0 },
+    { key: "exit-2", latencyMs: 180, isTimeout: false, probeCount: 3, probeSuccesses: 3 },
+  ], { strategy: "fallback" });
+  assert.deepEqual(backupActive, {
+    unavailable: false,
+    partial: true,
+    latencyMs: 180,
+    probeCount: 3,
+    probeSuccesses: 3,
+  });
+
+  const relayFallback = summarizeTunnelBranches([
+    { key: "relay-2", latencyMs: 165, isTimeout: false },
+    { key: "relay-1", latencyMs: 7, isTimeout: false },
+  ], { strategy: "fallback" });
+  assert.deepEqual(relayFallback, {
+    unavailable: false,
+    partial: false,
+    latencyMs: 7,
+  });
+
+  const keylessFallback = summarizeTunnelBranches([
+    { latencyMs: 6, isTimeout: false },
+    { latencyMs: 180, isTimeout: false },
+  ], { strategy: "fallback" });
+  assert.deepEqual(keylessFallback, {
+    unavailable: false,
+    partial: false,
+    latencyMs: 6,
+  });
+
+  const roundRobin = summarizeTunnelBranches([
+    { key: "primary", latencyMs: 6, isTimeout: false },
+    { key: "exit-2", latencyMs: 180, isTimeout: false },
+  ], { strategy: "round_robin" });
+  assert.deepEqual(roundRobin, {
+    unavailable: false,
+    partial: false,
+    latencyMs: 180,
+  });
+});
+
 test("composed tunnel rule probe uses the lower segment success ratio", () => {
   assert.deepEqual(combineTunnelRuleProbeCounts({
     target: { probeCount: 5, probeSuccesses: 5, isTimeout: false },

@@ -282,3 +282,92 @@ func TestTCPingReportGateForceAndTunnelRulesBypassSuppression(t *testing.T) {
 		t.Fatalf("force TCPing must include every rule, got %d", len(forced.results))
 	}
 }
+
+func TestTCPingReportGateImmediateRecoveryFromHighLatencySpike(t *testing.T) {
+	gate := newTCPingReportGate()
+	now := time.Date(2026, 7, 24, 10, 0, 0, 0, time.UTC)
+
+	// Committed 260ms spike recovers immediately to 8ms within steady window.
+	spike := tcpingGateResult(11, false, 260)
+	first := gate.plan([]map[string]any{spike}, nil, nil, false, now)
+	if len(first.results) != 1 {
+		t.Fatalf("initial spike report should be sent: %+v", first)
+	}
+	gate.commit(first)
+
+	// Modest drop (<2x) stays throttled.
+	modest := tcpingGateResult(11, false, 200)
+	if got := gate.plan([]map[string]any{modest}, nil, nil, false, now.Add(5*time.Second)); len(got.results) != 0 {
+		t.Fatalf("modest latency change should stay throttled: %+v", got)
+	}
+
+	// >=2x drop from >=100ms bypasses throttle immediately.
+	recovered := tcpingGateResult(11, false, 8)
+	recoveryPlan := gate.plan([]map[string]any{recovered}, nil, nil, false, now.Add(10*time.Second))
+	if len(recoveryPlan.results) != 1 || tcpingReportInt(recoveryPlan.results[0], "latencyMs") != 8 {
+		t.Fatalf("downward spike recovery should bypass steady window immediately: %+v", recoveryPlan)
+	}
+	gate.commit(recoveryPlan)
+
+	// Once recovered below 100ms, 10ms -> 99ms (and 8ms -> 99ms) remains throttled.
+	low := tcpingGateResult(12, false, 10)
+	gate.commit(gate.plan([]map[string]any{low}, nil, nil, false, now))
+	jitter := tcpingGateResult(12, false, 99)
+	if got := gate.plan([]map[string]any{jitter}, nil, nil, false, now.Add(15*time.Second)); len(got.results) != 0 {
+		t.Fatalf("10ms -> 99ms fluctuation must stay throttled: %+v", got)
+	}
+
+	// Tunnel spike recovery also passes immediately.
+	tunnelSpike := []map[string]any{
+		tcpingGateHop("tunnel", 22, 0, "spike-topo", false),
+	}
+	tunnelSpike[0]["latencyMs"] = 240
+	gate.commit(gate.plan(nil, tunnelSpike, nil, false, now))
+	tunnelRecovered := []map[string]any{
+		tcpingGateHop("tunnel", 22, 0, "spike-topo", false),
+	}
+	tunnelRecovered[0]["latencyMs"] = 6
+	if got := gate.plan(nil, tunnelRecovered, nil, false, now.Add(5*time.Second)); len(got.tunnels) != 1 {
+		t.Fatalf("tunnel spike recovery 240ms -> 6ms should bypass steady window: %+v", got)
+	}
+}
+
+func TestTCPingReportGateDownwardSpikeRecoveryThresholds(t *testing.T) {
+	now := time.Date(2026, 7, 24, 10, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name     string
+		prevMs   int
+		nextMs   int
+		wantPass bool
+	}{
+		{name: "dc sub-100ms spike 85ms -> 5ms bypasses", prevMs: 85, nextMs: 5, wantPass: true},
+		{name: "3-digit to 2-digit recovery 145ms -> 65ms bypasses", prevMs: 145, nextMs: 65, wantPass: true},
+		{name: "3-digit to 2-digit non-halving 145ms -> 80ms bypasses", prevMs: 145, nextMs: 80, wantPass: true},
+		{name: "upward 10ms -> 99ms stays throttled", prevMs: 10, nextMs: 99, wantPass: false},
+		{name: "upward 6ms -> 55ms stays throttled", prevMs: 6, nextMs: 55, wantPass: false},
+		{name: "minor drop 55ms -> 40ms stays throttled", prevMs: 55, nextMs: 40, wantPass: false},
+		{name: "minor drop across 100ms 110ms -> 85ms stays throttled", prevMs: 110, nextMs: 85, wantPass: false},
+		{name: "odd halving boundary 71ms -> 35ms bypasses", prevMs: 71, nextMs: 35, wantPass: true},
+		{name: "odd halving boundary 71ms -> 36ms stays throttled", prevMs: 71, nextMs: 36, wantPass: false},
+		{name: "exact halving boundary 70ms -> 35ms bypasses", prevMs: 70, nextMs: 35, wantPass: true},
+	}
+
+	for idx, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := newTCPingReportGate()
+			ruleID := 100 + idx
+			first := gate.plan([]map[string]any{tcpingGateResult(ruleID, false, tc.prevMs)}, nil, nil, false, now)
+			if len(first.results) != 1 {
+				t.Fatalf("initial report should be sent: %+v", first)
+			}
+			gate.commit(first)
+
+			next := gate.plan([]map[string]any{tcpingGateResult(ruleID, false, tc.nextMs)}, nil, nil, false, now.Add(10*time.Second))
+			gotPass := len(next.results) == 1
+			if gotPass != tc.wantPass {
+				t.Fatalf("%dms -> %dms pass=%v, want %v (plan=%+v)", tc.prevMs, tc.nextMs, gotPass, tc.wantPass, next)
+			}
+		})
+	}
+}

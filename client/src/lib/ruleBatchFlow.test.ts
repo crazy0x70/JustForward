@@ -141,3 +141,38 @@ test("group changes reset selected rules and page; header controls align without
   assert.match(source, /flex min-h-5 items-center/);
   assert.match(source, /className="flex h-9 w-full min-w-0 items-center justify-between/);
 });
+
+test("rules table centers headers, exposes autofit hooks, avoids crushing entry chips and supports direct selection batch bar", () => {
+  const source = readFileSync(new URL("../pages/Rules.tsx", import.meta.url), "utf8");
+  const tableStart = source.indexOf("<Table floatingScrollbar");
+  const table = source.slice(tableStart, source.indexOf("</Table>", tableStart));
+  assert.match(table, /<col className="w-\[44px\]" \/>/);
+  assert.match(table, /<col className="w-\[36px\]" \/>/);
+  assert.match(table, /data-autofit-col=\{column\.id\}/);
+  assert.match(table, /data-col-id=\{column\.id\} className="relative overflow-hidden whitespace-nowrap px-3\.5 text-center"/);
+  assert.doesNotMatch(table, /column\.id === "actions" && "text-right"/);
+  assert.match(table, /aria-label=\{translateText\("全选当前页"\)\}/);
+  assert.match(table, /colSpan=\{tableLayout\.columns\.length \+ 2\}/);
+
+  const entryStart = source.indexOf("const renderTableTransferEntry =");
+  const entry = source.slice(entryStart, source.indexOf("const renderTableTransferExit =", entryStart));
+  assert.match(entry, /flex-wrap/);
+  assert.doesNotMatch(entry, /overflow-hidden/);
+
+  assert.match(source, /onOpenBulkAssign=\{openBulkGroupAssign\}/);
+  assert.match(source, /openCopyDialog\("groups"\)/);
+  assert.match(source, /<QuickRuleGroupDialog/);
+  assert.match(source, /已选 \{0\} 条规则/);
+  assert.match(source, /全选筛选结果 \(\{0\}\)/);
+  assert.match(source, /translateText\("设置分组"\)/);
+  assert.match(source, /translateText\("清空选择"\)/);
+  assert.match(source, /handleSelectedRuleOperation\("enable"\)/);
+  assert.match(source, /handleSelectedRuleOperation\("pause"\)/);
+  assert.match(source, /handleSelectedRuleOperation\("restart"\)/);
+  assert.match(source, /handleSelectedDeleteRules/);
+  assert.match(source, /const writableSelectedRuleIds = useMemo/);
+  assert.match(source, /selectedRuleIds\.filter\(\(id\) => !adminManagedRuleIdSet\.has\(id\)\)/);
+  assert.match(source, /disabled=\{inlineBatchWorking \|\| selectingAllFiltered \|\| copyActionPending \|\| writableSelectedRuleIds\.length === 0\}/);
+  assert.match(source, /selectAllFilteredRequestRef\.current \+= 1;[\s\S]*?\}, \[rulePageFilterKey\]\);/);
+  assert.match(source, /disabled=\{selectablePagedRuleIds\.length === 0 \|\| inlineBatchWorking \|\| selectingAllFiltered \|\| copyActionPending\}/);
+});

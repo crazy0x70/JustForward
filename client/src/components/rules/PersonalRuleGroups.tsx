@@ -20,6 +20,123 @@ import { useConfirmDialog } from "@/components/ui/confirm-dialog";
 import { SortableDragHandle, SortableItem, SortableReorderContext, useOptimisticSortableOrder, useSortableReorder } from "@/components/SortableDragHandle";
 
 const EMPTY_GROUPS: PersonalRuleGroup[] = [];
+export const MAX_RULE_GROUP_BATCH_SELECTION = 500;
+
+export function selectPageRuleIds(
+  currentIds: readonly number[],
+  pageRuleIds: readonly number[],
+  max = MAX_RULE_GROUP_BATCH_SELECTION,
+): { ids: number[]; capped: boolean } {
+  const next = Array.from(new Set(currentIds.map(Number).filter(id => Number.isInteger(id) && id > 0)));
+  const seen = new Set(next);
+  let capped = false;
+  for (const rawId of pageRuleIds) {
+    const id = Number(rawId);
+    if (!Number.isInteger(id) || id <= 0 || seen.has(id)) continue;
+    if (next.length >= max) {
+      capped = true;
+      break;
+    }
+    seen.add(id);
+    next.push(id);
+  }
+  return { ids: next, capped };
+}
+
+export function deselectPageRuleIds(currentIds: readonly number[], pageRuleIds: readonly number[]): number[] {
+  const toRemove = new Set(pageRuleIds.map(Number));
+  return currentIds.filter(id => !toRemove.has(Number(id)));
+}
+
+export function applyEditorPageSelection(
+  currentChanges: Record<number, boolean>,
+  items: readonly { id: number; personalGroupIds?: number[] }[],
+  groupId: number | null | undefined,
+  selected: boolean,
+  max = MAX_RULE_GROUP_BATCH_SELECTION,
+): { changes: Record<number, boolean>; capped: boolean } {
+  const next: Record<number, boolean> = { ...currentChanges };
+  const pendingAdds: number[] = [];
+  for (const rule of items) {
+    const original = groupId ? !!rule.personalGroupIds?.includes(groupId) : false;
+    if (selected === original) {
+      delete next[rule.id];
+    } else {
+      pendingAdds.push(rule.id);
+    }
+  }
+  let capped = false;
+  for (const id of pendingAdds) {
+    if (id in next) {
+      next[id] = selected;
+      continue;
+    }
+    if (Object.keys(next).length >= max) {
+      capped = true;
+      break;
+    }
+    next[id] = selected;
+  }
+  return { changes: next, capped };
+}
+
+function RuleGroupCategorySelect({
+  value,
+  onChange,
+  disabled = false,
+}: {
+  value: PersonalRuleGroupCategory;
+  onChange: (value: PersonalRuleGroupCategory) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <Select value={value} onValueChange={next => onChange(next as PersonalRuleGroupCategory)} disabled={disabled}>
+      <SelectTrigger aria-label={t("规则类型")} className="h-9 text-xs">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value="all">{t("全部规则")}</SelectItem>
+        <SelectItem value="tunnel">{t("隧道转发")}</SelectItem>
+        <SelectItem value="local">{t("端口转发")}</SelectItem>
+        <SelectItem value="chain">{t("转发链")}</SelectItem>
+        <SelectItem value="group">{t("转发组")}</SelectItem>
+      </SelectContent>
+    </Select>
+  );
+}
+
+export function RuleGroupBulkToolbar({
+  disabled = false,
+  loading = false,
+  canSelectPage,
+  canDeselectPage,
+  canClear = false,
+  onSelectPage,
+  onDeselectPage,
+  onClear,
+  summary,
+}: {
+  disabled?: boolean;
+  loading?: boolean;
+  canSelectPage: boolean;
+  canDeselectPage: boolean;
+  canClear?: boolean;
+  onSelectPage: () => void;
+  onDeselectPage: () => void;
+  onClear?: () => void;
+  summary?: string;
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={disabled || loading || !canSelectPage} onClick={onSelectPage}>{t("全选本页")}</Button>
+        <Button type="button" variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={disabled || loading || !canDeselectPage} onClick={onDeselectPage}>{t("取消本页")}</Button>
+        {onClear && <Button type="button" variant="ghost" size="sm" className="h-7 px-2 text-xs" disabled={disabled || !canClear} onClick={onClear}>{t("清空已选")}</Button>}
+      </div>
+      {summary && <span className="text-xs tabular-nums text-muted-foreground">{summary}</span>}
+    </div>
+  );
+}
 
 export function useRefreshPersonalRuleGroups() {
   const utils = trpc.useUtils();
@@ -31,16 +148,24 @@ export function useRefreshPersonalRuleGroups() {
 function RuleGroupEditorDialog({ group, onClose }: { group: PersonalRuleGroup | null; onClose: () => void }) {
   const [name, setName] = useState(group?.name || "");
   const [search, setSearch] = useState("");
+  const [category, setCategory] = useState<PersonalRuleGroupCategory>("all");
   const [page, setPage] = useState(1);
   const [changes, setChanges] = useState<Record<number, boolean>>({});
   const refresh = useRefreshPersonalRuleGroups();
-  const query = trpc.rules.listPage.useQuery({ scope: "self", page, pageSize: 20, category: "all", search }, { staleTime: 10_000, refetchOnWindowFocus: false });
+  const query = trpc.rules.listPage.useQuery({ scope: "self", page, pageSize: 20, category, search }, { staleTime: 10_000, refetchOnWindowFocus: false });
   const save = trpc.rules.savePersonalGroup.useMutation({
     onSuccess: async () => { await refresh(); toast.success(t("分组已更新")); onClose(); },
     onError: error => toast.error(error.message),
   });
   const items = (query.data?.items || []) as (Record<string, any> & { id: number; name: string; personalGroupIds?: number[] })[];
   const changeCount = Object.keys(changes).length;
+  const allPageSelected = items.length > 0 && items.every(rule => changes[rule.id] ?? (group ? !!rule.personalGroupIds?.includes(group.id) : false));
+  const somePageSelected = items.some(rule => changes[rule.id] ?? (group ? !!rule.personalGroupIds?.includes(group.id) : false));
+  const applyPageSelection = (selected: boolean) => {
+    const result = applyEditorPageSelection(changes, items, group?.id, selected);
+    setChanges(result.changes);
+    if (result.capped) toast.info(t("每次最多调整 500 条规则"));
+  };
   const submit = () => save.mutate({
     id: group?.id, name: name.trim(),
     addRuleIds: Object.entries(changes).filter(([, selected]) => selected).map(([id]) => Number(id)),
@@ -51,7 +176,19 @@ function RuleGroupEditorDialog({ group, onClose }: { group: PersonalRuleGroup | 
       <DialogHeader className="shrink-0"><DialogTitle>{t(group ? "编辑分组" : "新增分组")}</DialogTitle><DialogDescription>{t("勾选加入，取消勾选移出，不影响其他分组。")}</DialogDescription></DialogHeader>
       <div className="-mx-1 min-h-0 flex-1 space-y-3 overflow-y-auto px-1 py-0.5">
         <div className="space-y-2"><Label htmlFor="rule-group-editor-name">{t("分组名")}</Label><Input id="rule-group-editor-name" autoFocus value={name} disabled={save.isPending} maxLength={64} onChange={event => setName(event.target.value)} /></div>
-        <div className="relative"><MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input aria-label={t("搜索规则")} placeholder={t("搜索规则")} value={search} className="pl-9" disabled={save.isPending} onChange={event => { setSearch(event.target.value); setPage(1); }} /></div>
+        <div className="grid min-w-0 gap-2 sm:grid-cols-[9rem_minmax(0,1fr)]">
+          <RuleGroupCategorySelect value={category} onChange={next => { setCategory(next); setPage(1); }} disabled={save.isPending} />
+          <div className="relative min-w-0"><MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input aria-label={t("搜索规则")} placeholder={t("搜索规则")} value={search} className="pl-9" disabled={save.isPending} onChange={event => { setSearch(event.target.value); setPage(1); }} /></div>
+        </div>
+        <RuleGroupBulkToolbar
+          disabled={save.isPending}
+          loading={query.isFetching}
+          canSelectPage={items.length > 0 && !allPageSelected}
+          canDeselectPage={somePageSelected}
+          onSelectPage={() => applyPageSelection(true)}
+          onDeselectPage={() => applyPageSelection(false)}
+          summary={changeCount > 0 ? t("已变更 {0} 条", [changeCount]) : undefined}
+        />
         <div className="max-h-[38dvh] space-y-1 overflow-y-auto rounded-lg border p-2">
           {items.map(rule => {
             const original = group ? !!rule.personalGroupIds?.includes(group.id) : false;
@@ -178,7 +315,17 @@ export function RuleGroupMultiSelect({ value, onChange, disabled = false }: { va
   </div>;
 }
 
-export function RuleGroupBar({ value, onChange, category = "all" }: { value: number | null; onChange: (id: number | null) => void; category?: PersonalRuleGroupCategory }) {
+export function RuleGroupBar({
+  value,
+  onChange,
+  category = "all",
+  onOpenBulkAssign,
+}: {
+  value: number | null;
+  onChange: (id: number | null) => void;
+  category?: PersonalRuleGroupCategory;
+  onOpenBulkAssign?: () => void;
+}) {
   const query = trpc.rules.personalGroups.useQuery({ category }, { staleTime: 10_000, refetchInterval: adaptivePollingInterval(pollingInterval("normal")) });
   const [manager, setManager] = useState(false);
   useEffect(() => {
@@ -194,6 +341,18 @@ export function RuleGroupBar({ value, onChange, category = "all" }: { value: num
       const Icon = group.id === 0 ? FolderIcon : FoldersIcon;
       return <button key={group.id ?? "all"} type="button" aria-pressed={active} title={group.name} className={cn("inline-flex h-9 max-w-56 shrink-0 items-center gap-2 rounded-md border px-3 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", active ? "border-chart-1/35 bg-chart-1/10 text-chart-1 shadow-sm" : "border-kumo-hairline bg-kumo-base text-muted-foreground hover:bg-kumo-tint hover:text-foreground")} onClick={() => onChange(group.id)}><Icon className="size-3.5 shrink-0" /><span className="truncate">{group.name}</span><span className={cn("rounded px-1.5 py-0.5 text-[11px] tabular-nums", active ? "bg-chart-1/15 text-chart-1" : "bg-kumo-recessed text-muted-foreground")}>{group.count ?? "–"}</span></button>;
     })}</div>
+    {onOpenBulkAssign && (
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        className="h-9 shrink-0 gap-1.5 border-kumo-hairline bg-kumo-base px-3 text-xs text-foreground"
+        onClick={onOpenBulkAssign}
+      >
+        <FoldersIcon className="size-4" />
+        <span>{t("批量分组")}</span>
+      </Button>
+    )}
     <Button type="button" variant="outline" size="icon" className="size-9 shrink-0 border-kumo-hairline bg-kumo-base text-muted-foreground" title={t("管理分组")} aria-label={t("管理分组")} onClick={() => setManager(true)}><FolderOpenIcon className="size-4" /></Button>
     <RuleGroupManagerDialog open={manager} onOpenChange={setManager} />
   </div>;
@@ -202,9 +361,14 @@ export function RuleGroupBar({ value, onChange, category = "all" }: { value: num
 export function useRuleGroupBulkEditor({ enabled }: { enabled: boolean }) {
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState("");
+  const [category, updateCategory] = useState<PersonalRuleGroupCategory>("all");
   const [ids, setIds] = useState<number[]>([]);
   const [groupIds, updateGroupIds] = useState<number[]>([]);
   const [mode, updateMode] = useState<"replace" | "add" | "remove">("add");
+  const setCategory = (next: PersonalRuleGroupCategory) => {
+    updateCategory(next);
+    setPage(1);
+  };
   const setGroupIds = (next: number[]) => {
     updateGroupIds(next);
     setPage(1);
@@ -218,7 +382,7 @@ export function useRuleGroupBulkEditor({ enabled }: { enabled: boolean }) {
   const refresh = useRefreshPersonalRuleGroups();
   const confirm = useConfirmDialog();
   const query = trpc.rules.listPage.useQuery({
-    scope: "self", page, pageSize: 20, category: "all", search,
+    scope: "self", page, pageSize: 20, category, search,
     personalGroupChange: mode === "replace" ? undefined : { mode, groupIds },
   }, { enabled, staleTime: 10_000, refetchOnWindowFocus: false });
   const move = trpc.rules.moveToPersonalGroups.useMutation({ onSuccess: async () => { setIds([]); await refresh(); toast.success(t("分组已更新")); }, onError: error => toast.error(error.message) });
@@ -226,6 +390,7 @@ export function useRuleGroupBulkEditor({ enabled }: { enabled: boolean }) {
     if (enabled) return;
     setPage(1);
     setSearch("");
+    updateCategory("all");
     setIds([]);
     updateGroupIds([]);
     updateMode("add");
@@ -237,13 +402,24 @@ export function useRuleGroupBulkEditor({ enabled }: { enabled: boolean }) {
     if (mode === "replace" && !(await confirm({ title: t("替换分组"), description: t("所选规则原有的分组归属将被替换。"), confirmText: t("继续") }))) return;
     move.mutate({ ids, groupIds, mode });
   };
-  return { page, setPage, search, setSearch, ids, setIds, groupIds, setGroupIds, mode, setMode, query, items, isPending: move.isPending, canApply, apply };
+  return { page, setPage, search, setSearch, category, setCategory, ids, setIds, groupIds, setGroupIds, mode, setMode, query, items, isPending: move.isPending, canApply, apply };
 }
 
 type RuleGroupBulkEditorState = ReturnType<typeof useRuleGroupBulkEditor>;
 
 export function RuleGroupBulkEditor({ editor }: { editor: RuleGroupBulkEditorState }) {
-  const { search, setSearch, setPage, ids, setIds, groupIds, setGroupIds, mode, setMode, query, items, isPending } = editor;
+  const { search, setSearch, category, setCategory, setPage, ids, setIds, groupIds, setGroupIds, mode, setMode, query, items, isPending } = editor;
+  const pageIds = items.map(rule => Number(rule.id)).filter(id => Number.isInteger(id) && id > 0);
+  const allPageSelected = pageIds.length > 0 && pageIds.every(id => ids.includes(id));
+  const somePageSelected = pageIds.some(id => ids.includes(id));
+  const handleSelectPage = () => {
+    const result = selectPageRuleIds(ids, pageIds);
+    setIds(result.ids);
+    if (result.capped) toast.info(t("单次最多选择 500 条规则"));
+  };
+  const handleDeselectPage = () => {
+    setIds(current => deselectPageRuleIds(current, pageIds));
+  };
   return <div className="space-y-3">
     <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_8rem] items-start gap-2">
       <RuleGroupMultiSelect value={groupIds} onChange={setGroupIds} disabled={isPending} />
@@ -252,7 +428,21 @@ export function RuleGroupBulkEditor({ editor }: { editor: RuleGroupBulkEditorSta
         <Select value={mode} onValueChange={value => setMode(value as typeof mode)} disabled={isPending}><SelectTrigger><SelectValue /></SelectTrigger><SelectContent><SelectItem value="add">{t("加入分组")}</SelectItem><SelectItem value="remove">{t("移出分组")}</SelectItem><SelectItem value="replace">{t("替换分组")}</SelectItem></SelectContent></Select>
       </div>
     </div>
-    <div className="relative"><MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input value={search} disabled={isPending} onChange={event => { setSearch(event.target.value); setPage(1); }} placeholder={t("搜索规则")} className="pl-9" /></div>
+    <div className="grid min-w-0 gap-2 sm:grid-cols-[9rem_minmax(0,1fr)]">
+      <RuleGroupCategorySelect value={category} onChange={setCategory} disabled={isPending} />
+      <div className="relative min-w-0"><MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input value={search} disabled={isPending} onChange={event => { setSearch(event.target.value); setPage(1); }} placeholder={t("搜索规则")} className="pl-9" /></div>
+    </div>
+    <RuleGroupBulkToolbar
+      disabled={isPending}
+      loading={query.isFetching}
+      canSelectPage={pageIds.length > 0 && !allPageSelected}
+      canDeselectPage={somePageSelected}
+      canClear={ids.length > 0}
+      onSelectPage={handleSelectPage}
+      onDeselectPage={handleDeselectPage}
+      onClear={() => setIds([])}
+      summary={t("已选 {0} 条", [ids.length])}
+    />
     <div aria-busy={query.isFetching} className="min-h-48 space-y-1 rounded-lg border p-2">
       {items.map(rule => <label key={rule.id} className="flex cursor-pointer items-center gap-2 rounded p-2 text-sm hover:bg-kumo-tint"><Checkbox aria-label={rule.name} disabled={isPending || (!ids.includes(rule.id) && ids.length >= 500)} checked={ids.includes(rule.id)} onCheckedChange={checked => setIds(current => checked ? [...new Set([...current, rule.id])] : current.filter(id => id !== rule.id))} /><span className="min-w-0 flex-1 truncate">{rule.name}</span><span className="text-xs text-muted-foreground">#{rule.id}</span></label>)}
       {query.isLoading && <p className="p-2 text-sm text-muted-foreground">{t("加载中...")}</p>}
@@ -274,4 +464,81 @@ export function RuleGroupBulkPagination({ editor }: { editor: RuleGroupBulkEdito
 
 export function RuleGroupBulkApplyButton({ editor }: { editor: RuleGroupBulkEditorState }) {
   return <Button type="button" disabled={!editor.canApply} onClick={editor.apply}>{t("应用到 {0} 条规则", [editor.ids.length])}</Button>;
+}
+
+export function QuickRuleGroupDialog({
+  open,
+  onOpenChange,
+  ruleIds,
+  onSuccess,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  ruleIds: number[];
+  onSuccess?: () => void;
+}) {
+  const [targetGroupIds, setTargetGroupIds] = useState<number[]>([]);
+  const [assignMode, setAssignMode] = useState<"add" | "remove" | "replace">("add");
+  const refresh = useRefreshPersonalRuleGroups();
+  const confirm = useConfirmDialog();
+  const normalizedIds = Array.from(
+    new Set(ruleIds.map(Number).filter(id => Number.isInteger(id) && id > 0)),
+  ).slice(0, MAX_RULE_GROUP_BATCH_SELECTION);
+  useEffect(() => {
+    if (open) return;
+    setTargetGroupIds([]);
+    setAssignMode("add");
+  }, [open]);
+  const move = trpc.rules.moveToPersonalGroups.useMutation({
+    onSuccess: async () => {
+      await refresh();
+      toast.success(t("分组已更新"));
+      onOpenChange(false);
+      onSuccess?.();
+    },
+    onError: error => toast.error(error.message),
+  });
+  const canSubmit = open && normalizedIds.length > 0 && !move.isPending && (assignMode === "replace" || targetGroupIds.length > 0);
+  const submit = async () => {
+    if (!canSubmit) return;
+    if (assignMode === "replace" && !(await confirm({ title: t("替换分组"), description: t("所选规则原有的分组归属将被替换。"), confirmText: t("继续") }))) return;
+    move.mutate({ ids: normalizedIds, groupIds: targetGroupIds, mode: assignMode });
+  };
+  return (
+    <Dialog open={open} onOpenChange={value => !move.isPending && onOpenChange(value)}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{t("批量设置分组")}</DialogTitle>
+          <DialogDescription>{t("将为已选的 {0} 条规则设置分组", [normalizedIds.length])}</DialogDescription>
+        </DialogHeader>
+        <div className="space-y-4 py-1">
+          <div className="space-y-2">
+            <Label htmlFor="quick-rule-group-mode">{t("操作方式")}</Label>
+            <Select value={assignMode} onValueChange={value => setAssignMode(value as typeof assignMode)} disabled={move.isPending}>
+              <SelectTrigger id="quick-rule-group-mode">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="add">{t("加入分组")}</SelectItem>
+                <SelectItem value="remove">{t("移出分组")}</SelectItem>
+                <SelectItem value="replace">{t("替换分组")}</SelectItem>
+              </SelectContent>
+            </Select>
+            <p className="text-xs leading-5 text-muted-foreground">
+              {assignMode === "add"
+                ? t("保留规则原有分组，并额外加入到所选分组。")
+                : assignMode === "remove"
+                  ? t("仅从所选分组中移出，不影响其他分组。")
+                  : t("清空所选规则原有分组并替换为当前选中的分组；不选任何分组时将移至未分组。")}
+            </p>
+          </div>
+          <RuleGroupMultiSelect value={targetGroupIds} onChange={setTargetGroupIds} disabled={move.isPending} />
+        </div>
+        <DialogFooter>
+          <Button type="button" variant="outline" disabled={move.isPending} onClick={() => onOpenChange(false)}>{t("取消")}</Button>
+          <Button type="button" disabled={!canSubmit} onClick={submit}>{t("应用到 {0} 条规则", [normalizedIds.length])}</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
 }

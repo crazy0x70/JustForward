@@ -13,8 +13,9 @@ import { Progress } from "@/components/ui/progress";
 import { trpc } from "@/lib/trpc";
 import {
   PulseIcon,
-  ArrowLineDownIcon,
-  ArrowLineUpIcon,
+  ArrowDownIcon,
+  ArrowsLeftRightIcon,
+  ArrowUpIcon,
   ClockIcon,
   CpuIcon,
   DownloadSimpleIcon,
@@ -245,36 +246,46 @@ export default function HostCard({
     writeCachedHostMetrics(host.id, metrics);
   }, [host.id, metrics]);
 
-  const renderTrafficRow = (Icon: typeof ArrowLineDownIcon, value: string) => (
-    <div className="flex min-w-0 items-center justify-between gap-2 text-xs">
-      <span className="inline-flex shrink-0 items-center text-muted-foreground">
-        <Icon className="h-3 w-3 shrink-0" />
-      </span>
-      <span className="min-w-0 truncate text-right font-medium tabular-nums" title={value}>{value}</span>
-    </div>
-  );
+  const renderTrafficRow = (direction: "in" | "out", value: string) => {
+    const isInbound = direction === "in";
+    const Icon = isInbound ? ArrowDownIcon : ArrowUpIcon;
+    const label = isInbound ? translateText("入向") : translateText("出向");
+    return (
+      <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-1.5 gap-y-0.5 text-xs">
+        <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-muted-foreground">
+          <Icon
+            aria-hidden="true"
+            className={cn("h-3 w-3 shrink-0", isInbound ? "text-chart-1" : "text-chart-2")}
+            weight="bold"
+          />
+          <span>{label}</span>
+        </span>
+        <span className="ml-auto min-w-0 max-w-full truncate text-right font-medium tabular-nums" title={value}>{value}</span>
+      </div>
+    );
+  };
 
   const renderTrafficSplitBox = () => (
-    <div className={`pearl-readout rounded-lg border p-3 ${trafficPanelClass}`}>
+    <div className={`pearl-readout rounded-lg border p-2.5 ${trafficPanelClass}`}>
       <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,1fr)] divide-x divide-kumo-hairline">
-        <div className="min-w-0 pr-3">
+        <div className="min-w-0 pr-2.5">
           <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
             <PulseIcon className="h-3 w-3 shrink-0" />
             <span className="min-w-0 truncate">{translateText("实时速率")}</span>
           </div>
           <div className={compact ? "mt-1.5 space-y-1" : "mt-2 space-y-1.5"}>
-            {renderTrafficRow(ArrowLineDownIcon, currentTrafficInLabel)}
-            {renderTrafficRow(ArrowLineUpIcon, currentTrafficOutLabel)}
+            {renderTrafficRow("in", currentTrafficInLabel)}
+            {renderTrafficRow("out", currentTrafficOutLabel)}
           </div>
         </div>
-        <div className="min-w-0 pl-3">
+        <div className="min-w-0 pl-2.5">
           <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-            <PulseIcon className="h-3 w-3 shrink-0" />
+            <ArrowsLeftRightIcon className="h-3 w-3 shrink-0" />
             <span className="min-w-0 truncate">{translateText("累计流量")}</span>
           </div>
           <div className={compact ? "mt-1.5 space-y-1" : "mt-2 space-y-1.5"}>
-            {renderTrafficRow(ArrowLineDownIcon, systemTrafficInLabel)}
-            {renderTrafficRow(ArrowLineUpIcon, systemTrafficOutLabel)}
+            {renderTrafficRow("in", systemTrafficInLabel)}
+            {renderTrafficRow("out", systemTrafficOutLabel)}
           </div>
         </div>
       </div>

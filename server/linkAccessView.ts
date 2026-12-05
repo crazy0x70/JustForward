@@ -437,6 +437,7 @@ export function filterTunnelFieldsForUser(tunnel: any, scope: LinkAccessScope) {
     // They must not cross the shared-tunnel ACL boundary.
     lastTestMessage,
     latestLatencySeries,
+    effectiveDialAddresses,
     ...rest
   } = tunnel || {};
   const rawHopIds = Array.isArray(rest.hopHostIds) ? rest.hopHostIds : [];
@@ -446,6 +447,9 @@ export function filterTunnelFieldsForUser(tunnel: any, scope: LinkAccessScope) {
     .filter((index: number) => index >= 0);
   const visibleExits = (Array.isArray(rest.loadBalanceExits) ? rest.loadBalanceExits : [])
     .filter((exit: any) => allowedHost(scope, exit?.hostId));
+  const visibleEffectiveDialAddresses = Array.isArray(effectiveDialAddresses)
+    ? effectiveDialAddresses.filter((entry: any) => allowedHost(scope, entry?.hostId))
+    : undefined;
   const entryHostVisible = allowedHost(scope, rest.entryHostId);
   const exitHostVisible = allowedHost(scope, rest.exitHostId);
   const visibleEntryGroup = filterTunnelEndpointGroup(entryGroup, scope);
@@ -485,6 +489,7 @@ export function filterTunnelFieldsForUser(tunnel: any, scope: LinkAccessScope) {
     ...(visibleEntryHosts !== undefined ? { entryHosts: visibleEntryHosts } : {}),
     ...(visibleExitHostIds !== undefined ? { exitHostIds: visibleExitHostIds } : {}),
     ...(visibleExitHosts !== undefined ? { exitHosts: visibleExitHosts } : {}),
+    ...(visibleEffectiveDialAddresses !== undefined ? { effectiveDialAddresses: visibleEffectiveDialAddresses } : {}),
     ...(visibleEntryGroup ? { entryGroup: visibleEntryGroup } : {}),
     hopHostIds: visibleHopIndexes.map((index: number) => Number(rawHopIds[index])),
     hopConnectHosts: visibleHopIndexes.map((index: number) => rawHopConnectHosts[index] ?? null),

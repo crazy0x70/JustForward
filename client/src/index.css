@@ -726,6 +726,20 @@
   .pearl-table tbody tr { transition: background-color 140ms; }
   .pearl-table tbody tr:hover { background: var(--color-kumo-tint); }
   .pearl-table tbody tr[data-state="selected"] { background: color-mix(in srgb, var(--primary) 8%, var(--color-kumo-base)); }
+  .pearl-table[data-autofit-measure="1"] th,
+  .pearl-table[data-autofit-measure="1"] td {
+    white-space: nowrap !important;
+    overflow: visible !important;
+    max-width: none !important;
+  }
+  .pearl-table[data-autofit-measure="1"] th *,
+  .pearl-table[data-autofit-measure="1"] td * {
+    max-width: none !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+    flex-shrink: 0 !important;
+    flex-wrap: nowrap !important;
+  }
 
   .pearl-select-content,
   .action-menu-content,
