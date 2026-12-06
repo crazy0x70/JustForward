@@ -1,10 +1,13 @@
 import { t as translateText } from "@/i18n";
 import { useMotionEnabled } from "@/components/MotionPolicy";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip as RTooltip, XAxis, YAxis } from "recharts";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { LatencyChartDialogHeader } from "@/components/LatencyChartDialogHeader";
 import { LatencyPeakCutToggle } from "@/components/LatencyPeakCutToggle";
+import { ChainedRouteBanner, formatChainedNodeTooltipLines } from "@/components/rules/ChainedRouteBanner";
+import { LinkTestProbeView, parseLinkTestMessage } from "@/components/LinkTestLatencySummary";
+import { addNodeMetaAliases, targetGeoNodeMeta } from "@/lib/linkTestNodeMeta";
 import {
   DEFAULT_LATENCY_TIME_RANGE_HOURS,
   latencyTimeRangeLabel,
@@ -127,6 +130,78 @@ function TcpingDetailDialog({
   );
   const daily = trpc.rules.tcpingSeries.useQuery({ ruleId, ...history.summaryInput },
     { enabled: open, staleTime: 60_000, refetchInterval: adaptivePollingInterval(open ? 300_000 : false), refetchOnWindowFocus: false });
+  const { data: linkTopology } = trpc.rules.linkTopology.useQuery(
+    { ruleId },
+    { enabled: open, staleTime: 10_000, refetchOnMount: "always", refetchOnWindowFocus: false },
+  );
+  const isChainedTopology = !!linkTopology?.isChained && Array.isArray(linkTopology.plannedSegments) && linkTopology.plannedSegments.length > 0;
+  const { data: latestChainedTest } = trpc.rules.latestTest.useQuery(
+    { ruleId, includeActive: false },
+    { enabled: open && isChainedTopology, staleTime: 10_000, refetchOnMount: "always", refetchInterval: seriesRefetchInterval, refetchOnWindowFocus: false },
+  );
+  const chainedFinalTargetIp = isChainedTopology ? String(linkTopology?.finalTargetIp || "").trim() : "";
+  const { data: chainedTargetGeoRows } = trpc.rules.targetGeoBatch.useQuery(
+    { targets: chainedFinalTargetIp ? [chainedFinalTargetIp] : [] },
+    { enabled: open && isChainedTopology && !!chainedFinalTargetIp, staleTime: 24 * 60 * 60 * 1000, refetchOnWindowFocus: false },
+  );
+  const chainedNodeMeta = useMemo(() => {
+    if (!isChainedTopology || !linkTopology) return undefined;
+    const next: Record<string, any> = { ...(linkTopology.nodeMeta || {}) };
+    const geoRow = (chainedTargetGeoRows || []).find((row: any) => (
+      String(row?.target || "").trim().toLowerCase() === chainedFinalTargetIp.toLowerCase()
+    ));
+    if (geoRow?.geo && linkTopology.targetLabel) {
+      const existing = next[linkTopology.targetLabel] || next[linkTopology.targetLabel.toLowerCase()];
+      if (!existing?.countryCode) {
+        const enriched = targetGeoNodeMeta(
+          linkTopology.targetLabel,
+          linkTopology.finalTarget || chainedFinalTargetIp,
+          geoRow.geo,
+        );
+        addNodeMetaAliases(next, [
+          linkTopology.targetLabel,
+          linkTopology.finalTarget,
+          chainedFinalTargetIp,
+          linkTopology.finalTarget ? `目标 ${linkTopology.finalTarget}` : "",
+        ], enriched);
+      }
+    }
+    return next;
+  }, [chainedFinalTargetIp, chainedTargetGeoRows, isChainedTopology, linkTopology]);
+  const chainedNodeTooltips = useMemo<Record<string, ReactNode> | undefined>(() => {
+    const raw = isChainedTopology ? linkTopology?.nodeTooltips : undefined;
+    if (!raw || typeof raw !== "object") return undefined;
+    const map: Record<string, ReactNode> = {};
+    for (const [key, value] of Object.entries(raw)) {
+      const formattedLines = formatChainedNodeTooltipLines(value as any);
+      if (!value || formattedLines.length === 0) continue;
+      map[key] = (
+        <div className="space-y-1">
+          <div className="font-semibold text-foreground">{value.title}</div>
+          {formattedLines.map((line: string, lineIndex: number) => (
+            <div key={`${key}-${lineIndex}`} className="text-muted-foreground">{line}</div>
+          ))}
+        </div>
+      );
+    }
+    return Object.keys(map).length > 0 ? map : undefined;
+  }, [isChainedTopology, linkTopology]);
+  const parsedChainedTest = useMemo(
+    () => parseLinkTestMessage(latestChainedTest?.message),
+    [latestChainedTest?.message],
+  );
+  const chainedPlannedSegments = useMemo(() => {
+    if (!isChainedTopology || !linkTopology) return undefined;
+    return linkTopology.plannedSegments.map((segment: any) => ({
+      ...segment,
+      fromMeta: (segment.fromHostId ? chainedNodeMeta?.[String(segment.fromHostId)] : undefined)
+        || chainedNodeMeta?.[segment.from]
+        || segment.fromMeta,
+      toMeta: (segment.toHostId ? chainedNodeMeta?.[String(segment.toHostId)] : undefined)
+        || chainedNodeMeta?.[segment.to]
+        || segment.toMeta,
+    }));
+  }, [chainedNodeMeta, isChainedTopology, linkTopology]);
   // React Query already caches each rule/range separately. An entity-only
   // fallback cache could show a previous 24h response as a monthly result.
   const rawSeriesData = data as TcpingSeriesDatum[] | undefined;
@@ -195,6 +270,28 @@ function TcpingDetailDialog({
           <LatencyPeakCutToggle id={`tcping-peak-cut-${ruleId}`} checked={peakCutEnabled} onCheckedChange={setPeakCutEnabled} className="shrink-0" />
         </LatencyChartDialogHeader>
         <div className="-mx-1 min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-1 py-0.5">
+          {isChainedTopology && linkTopology ? (
+            <div className="space-y-2">
+              <ChainedRouteBanner items={linkTopology.chainItems} finalTarget={linkTopology.finalTarget} />
+              <div className="rounded-lg border border-border/60 bg-muted/15 px-3 py-2">
+                <LinkTestProbeView
+                  parsed={parsedChainedTest}
+                  fallbackLatencyMs={typeof latestChainedTest?.latencyMs === "number" && latestChainedTest.latencyMs > 0 ? latestChainedTest.latencyMs : null}
+                  isSuccess={latestChainedTest?.status === "success"}
+                  isTesting={latestChainedTest?.status === "pending" || latestChainedTest?.status === "running"}
+                  sourceLabel={linkTopology.sourceLabel}
+                  targetLabel={linkTopology.targetLabel}
+                  nodeMeta={chainedNodeMeta}
+                  nodeTooltips={chainedNodeTooltips}
+                  plannedSegments={chainedPlannedSegments}
+                  ignorePlannedResultsWhenDetailsPresent
+                  compactFrom={3}
+                  mobileStacked
+                  wrapDesktopRows
+                />
+              </div>
+            </div>
+          ) : null}
           <div className="h-[42svh] min-h-[220px] w-full sm:h-72">
             {showInitialLoading ? (
               <Skeleton className="h-full w-full" />

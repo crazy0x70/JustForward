@@ -4,6 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { handoffManualTestResult, hasQuerySnapshotAfter } from "@/lib/manualTestCache";
 import { getLinkTestDetailEndpointIds, getLinkTestTotalLatency, LinkTestProbeView, parseLinkTestMessage, shortNodeLabel } from "./LinkTestLatencySummary";
+import { ChainedRouteBanner } from "@/components/rules/ChainedRouteBanner";
 import { addTunnelHostNodeMeta, type LinkTestNodeMeta } from "@/lib/linkTestNodeMeta";
 
 const plannedSegments = [{ from: "入口节点", to: "出口节点" }];
@@ -838,4 +839,68 @@ test("multi-chain partial failure computes max usable chain latency and keeps 3+
   // 3+ hop centered nodes use max-w-[144px] (not squished to max-w-[88px] by global segments.length >= 6).
   assert.match(html, /max-w-\[144px\]/);
   assert.doesNotMatch(html, /max-w-\[88px\]/);
+});
+
+test("chained cross-host and same-host tunnel-to-port-forward topologies render cleanly with ChainedRouteBanner", () => {
+  const bannerHtml = renderToStaticMarkup(
+    <ChainedRouteBanner
+      items={[
+        { ruleId: 101, ruleName: "深港日专线", routeType: "tunnel", sourcePort: 10001, targetIp: "198.51.100.3", targetPort: 20001 },
+        { ruleId: 200, ruleName: "东京落地转发", routeType: "port", sourcePort: 20001, targetIp: "1.1.1.1", targetPort: 443 },
+      ]}
+      finalTarget="1.1.1.1:443"
+    />,
+  );
+  assert.match(bannerHtml, /data-chained-route-banner="true"/);
+  assert.match(bannerHtml, /串联链路/);
+  assert.match(bannerHtml, /深港日专线/);
+  assert.match(bannerHtml, /东京落地转发/);
+  assert.match(bannerHtml, /:20001/);
+  assert.match(bannerHtml, /1\.1\.1\.1:443/);
+
+  const crossHostPlanned = [
+    { from: "深圳入口", to: "香港中转", fromHostId: 1, toHostId: 2, hopIndex: 0, hopCount: 3 },
+    { from: "香港中转", to: "东京节点", fromHostId: 2, toHostId: 3, hopIndex: 1, hopCount: 3 },
+    { from: "东京节点", to: "目标 1.1.1.1:443", fromHostId: 3, toHostId: null, hopIndex: 2, hopCount: 3 },
+  ];
+  const crossHostDetails = [
+    { fromHostId: 1, toHostId: 2, hopIndex: 0, hopCount: 3, hopLabel: "1/3 1->2", routeLabel: "深圳入口 -> 香港中转", success: true, latencyMs: 11 },
+    { fromHostId: 2, toHostId: 3, hopIndex: 1, hopCount: 3, hopLabel: "2/3 2->3", routeLabel: "香港中转 -> 东京节点", success: true, latencyMs: 38 },
+    { fromHostId: 3, toHostId: null, hopIndex: 2, hopCount: 3, hopLabel: "3/3 3->target", routeLabel: "东京节点 -> 目标 1.1.1.1:443", success: true, latencyMs: 7 },
+  ];
+  const crossHtml = renderToStaticMarkup(
+    <LinkTestProbeView
+      parsed={parseLinkTestMessage(JSON.stringify({ kind: "forward-via-tunnel", details: crossHostDetails, totalLatencyMs: 56 }))}
+      plannedSegments={crossHostPlanned}
+      ignorePlannedResultsWhenDetailsPresent
+      isSuccess
+      isTesting={false}
+      mobileStacked={false}
+    />,
+  );
+  assert.match(crossHtml, /深圳入口.*11 ms.*香港中转.*38 ms.*东京节点.*7 ms.*56 ms/);
+  assert.doesNotMatch(crossHtml, /分段探测/);
+
+  const sameHostPlanned = [
+    { from: "深圳入口", to: "香港中转", fromHostId: 1, toHostId: 2, hopIndex: 0, hopCount: 3 },
+    { from: "香港中转", to: "香港本机落地 (:20003)", fromHostId: 2, toHostId: null, hopIndex: 1, hopCount: 3 },
+    { from: "香港本机落地 (:20003)", to: "洛杉矶落地", fromHostId: null, toHostId: 4, hopIndex: 2, hopCount: 3 },
+  ];
+  const sameHostDetails = [
+    { fromHostId: 1, toHostId: 2, hopIndex: 0, hopCount: 3, hopLabel: "1/3 1->2", routeLabel: "深圳入口 -> 香港中转", success: true, latencyMs: 11 },
+    { fromHostId: 2, toHostId: null, hopIndex: 1, hopCount: 3, hopLabel: "2/3 2->target", routeLabel: "香港中转 -> 香港本机落地 (:20003)", success: true, latencyMs: 1 },
+    { fromHostId: null, toHostId: 4, hopIndex: 2, hopCount: 3, hopLabel: "3/3 rule->4", routeLabel: "香港本机落地 (:20003) -> 洛杉矶落地", success: true, latencyMs: 138 },
+  ];
+  const sameHostHtml = renderToStaticMarkup(
+    <LinkTestProbeView
+      parsed={parseLinkTestMessage(JSON.stringify({ kind: "forward-via-tunnel", details: sameHostDetails, totalLatencyMs: 150 }))}
+      plannedSegments={sameHostPlanned}
+      ignorePlannedResultsWhenDetailsPresent
+      isSuccess
+      isTesting={false}
+      mobileStacked={false}
+    />,
+  );
+  assert.match(sameHostHtml, /深圳入口.*11 ms.*香港中转.*1 ms.*香港本机.*138 ms.*洛杉矶落地.*150 ms/);
+  assert.doesNotMatch(sameHostHtml, /分段探测/);
 });

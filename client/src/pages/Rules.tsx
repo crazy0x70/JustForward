@@ -166,6 +166,7 @@ import { useMotionEnabled } from "@/components/MotionPolicy";
 import { toast } from "@/lib/localizedToast";
 import { useLocation, useSearch } from "wouter";
 import { TcpingDetailDialog } from "@/components/rules/TcpingDetailDialog";
+import { ChainedRouteBanner, formatChainedNodeTooltipLines } from "@/components/rules/ChainedRouteBanner";
 import {
   addHostNodeMeta,
   addTunnelHostNodeMeta,
@@ -7677,6 +7678,24 @@ function SelfTestDialog({
       refetchOnWindowFocus: false,
     }
   );
+  const { data: linkTopology } = trpc.rules.linkTopology.useQuery(
+    { ruleId },
+    {
+      enabled: open,
+      staleTime: 10_000,
+      refetchOnMount: "always",
+      refetchOnWindowFocus: false,
+    },
+  );
+  const chainedFinalTargetIp = linkTopology?.isChained ? String(linkTopology.finalTargetIp || "").trim() : "";
+  const { data: chainedTargetGeoRows } = trpc.rules.targetGeoBatch.useQuery(
+    { targets: chainedFinalTargetIp ? [chainedFinalTargetIp] : [] },
+    {
+      enabled: open && !!linkTopology?.isChained && !!chainedFinalTargetIp,
+      staleTime: 24 * 60 * 60 * 1000,
+      refetchOnWindowFocus: false,
+    },
+  );
   const startMutation = trpc.rules.startSelfTest.useMutation({
     onSuccess: (data) => {
       const nextTestId = Number(data?.id) || 0;
@@ -7688,6 +7707,7 @@ function SelfTestDialog({
         manualTestRef.current = false;
       }
       utils.rules.latestTest.invalidate({ ruleId });
+      utils.rules.linkTopology.invalidate({ ruleId });
     },
     onError: (e) => {
       setOptimisticTesting(false);
@@ -7742,14 +7762,80 @@ function SelfTestDialog({
   const displayedMessage = awaitingNewTest ? null : latest?.message;
   const parsedMessage = useMemo(() => parseLinkTestMessage(displayedMessage), [displayedMessage]);
   const testSource = forwardGroupSelfTestSource(latest);
-  const testSegments: LinkTestPlannedSegment[] | undefined = parsedMessage.kind === "port-entry-summary" ? undefined : testSource ? [{
-    from: testSource.label,
-    to: testSource.targetLabel || targetLabel || ruleName,
-    fromHostId: testSource.hostId,
-    toHostId: null,
-    fromMeta: nodeMeta?.[String(testSource.hostId)],
-    toMeta: nodeMeta?.[testSource.targetLabel || targetLabel || ruleName],
-  }] : plannedSegments;
+  const isChainedTopology = !!linkTopology?.isChained && Array.isArray(linkTopology.plannedSegments) && linkTopology.plannedSegments.length > 0;
+  const mergedNodeMeta = useMemo(() => {
+    if (!isChainedTopology || !linkTopology) return nodeMeta;
+    const next: Record<string, any> = {
+      ...(nodeMeta || {}),
+      ...(linkTopology.nodeMeta || {}),
+    };
+    const geoRow = (chainedTargetGeoRows || []).find((row: any) => (
+      String(row?.target || "").trim().toLowerCase() === chainedFinalTargetIp.toLowerCase()
+    ));
+    if (geoRow?.geo && linkTopology.targetLabel) {
+      const existing = next[linkTopology.targetLabel] || next[linkTopology.targetLabel.toLowerCase()];
+      if (!existing?.countryCode) {
+        const enriched = targetGeoNodeMeta(
+          linkTopology.targetLabel,
+          linkTopology.finalTarget || chainedFinalTargetIp,
+          geoRow.geo,
+        );
+        addNodeMetaAliases(next, [
+          linkTopology.targetLabel,
+          linkTopology.finalTarget,
+          chainedFinalTargetIp,
+          linkTopology.finalTarget ? `目标 ${linkTopology.finalTarget}` : "",
+        ], enriched);
+      }
+    }
+    return next;
+  }, [chainedFinalTargetIp, chainedTargetGeoRows, isChainedTopology, linkTopology, nodeMeta]);
+  const mergedNodeTooltips = useMemo<Record<string, ReactNode> | undefined>(() => {
+    const raw = linkTopology?.isChained ? linkTopology.nodeTooltips : undefined;
+    if (!raw || typeof raw !== "object") return undefined;
+    const entries = Object.entries(raw);
+    if (!entries.length) return undefined;
+    const map: Record<string, ReactNode> = {};
+    for (const [key, value] of entries) {
+      const formattedLines = formatChainedNodeTooltipLines(value as any);
+      if (!value || formattedLines.length === 0) continue;
+      map[key] = (
+        <div className="space-y-1">
+          <div className="font-semibold text-foreground">{value.title}</div>
+          {formattedLines.map((line: string, lineIndex: number) => (
+            <div key={`${key}-${lineIndex}`} className="text-muted-foreground">{line}</div>
+          ))}
+        </div>
+      );
+    }
+    return Object.keys(map).length > 0 ? map : undefined;
+  }, [linkTopology]);
+  const testSegments: LinkTestPlannedSegment[] | undefined = parsedMessage.kind === "port-entry-summary"
+    ? undefined
+    : isChainedTopology && linkTopology
+      ? linkTopology.plannedSegments.map((segment: any) => ({
+        ...segment,
+        fromMeta: (segment.fromHostId ? mergedNodeMeta?.[String(segment.fromHostId)] : undefined)
+          || mergedNodeMeta?.[segment.from]
+          || segment.fromMeta,
+        toMeta: (segment.toHostId ? mergedNodeMeta?.[String(segment.toHostId)] : undefined)
+          || mergedNodeMeta?.[segment.to]
+          || segment.toMeta,
+      }))
+      : testSource ? [{
+        from: testSource.label,
+        to: testSource.targetLabel || targetLabel || ruleName,
+        fromHostId: testSource.hostId,
+        toHostId: null,
+        fromMeta: nodeMeta?.[String(testSource.hostId)],
+        toMeta: nodeMeta?.[testSource.targetLabel || targetLabel || ruleName],
+      }] : plannedSegments;
+  const effectiveSourceLabel = isChainedTopology && linkTopology?.sourceLabel
+    ? linkTopology.sourceLabel
+    : testSource?.label || sourceLabel;
+  const effectiveTargetLabel = isChainedTopology && linkTopology?.targetLabel
+    ? linkTopology.targetLabel
+    : targetLabel;
   const plannedSegmentCount = testSegments?.length || parsedMessage.details.length || 0;
   const hasMultiHopChain = useMemo(() => {
     const hasConnectedMultiHop = (
@@ -7824,14 +7910,19 @@ function SelfTestDialog({
 
         {isUdpOnly && <p className="text-xs leading-5 text-muted-foreground">{translateText("UDP 延迟仅供参考，不代表实际延迟。")}</p>}
 
+        {isChainedTopology && linkTopology?.chainItems?.length >= 2 && (
+          <ChainedRouteBanner items={linkTopology.chainItems} finalTarget={linkTopology.finalTarget} />
+        )}
+
         <LinkTestProbeView
           parsed={parsedMessage}
           fallbackLatencyMs={!awaitingNewTest && typeof latest?.latencyMs === "number" && latest.latencyMs > 0 ? latest.latencyMs : null}
           isSuccess={isSuccess}
           isTesting={isTesting}
-          sourceLabel={testSource?.label || sourceLabel}
-          targetLabel={targetLabel}
-          nodeMeta={nodeMeta}
+          sourceLabel={effectiveSourceLabel}
+          targetLabel={effectiveTargetLabel}
+          nodeMeta={mergedNodeMeta}
+          nodeTooltips={mergedNodeTooltips}
           plannedSegments={testSegments}
           ignorePlannedResultsWhenDetailsPresent
           compactFrom={3}
@@ -7851,7 +7942,7 @@ function SelfTestDialog({
               startMutation.mutate({ ruleId });
             }}
           >
-            <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+            <span aria-hidden="true" className="pointer-events-none inline-flex h-4 w-4 shrink-0 items-center justify-center">
               {isTesting ? <SpinnerGapIcon className="h-4 w-4 animate-spin" /> : <PulseIcon className="h-4 w-4" />}
             </span>
             {isTesting ? translateText("探测中...") : translateText("检测链路延迟")}

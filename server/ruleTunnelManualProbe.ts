@@ -9,6 +9,7 @@ import { isProbeRowSettled, tunnelProbeMethod } from "./linkTestMessages";
 import { linkProbeMethodForRule } from "../shared/latencyProbe";
 import { clearRuleLatencyQueryCaches } from "./ruleLatencyQueryCache";
 import { appendPanelLog } from "./_core/panelLogger";
+import type { ResolvedRuleChainedPlan } from "./ruleChainedTopology";
 
 export async function queueRuleTunnelProbeBatch(rule: any, tunnel: any, probes: ManualTunnelProbe[], hosts: Map<number, any>) {
   if (!probes.length) throw new Error("隧道没有可测试的有效链路");
@@ -39,6 +40,61 @@ export async function queueRuleTunnelProbeBatch(rule: any, tunnel: any, probes: 
     appendPanelLog("info", `[SelfTest] rule=${rule.id} tunnel=${tunnel.id} batch=${batchId} queued segments=${requests.length}`);
     return { id, queued: requests.length, hostIds: [...new Set(requests.map(request => Number(request.fromHostId)))] };
   });
+}
+
+export async function queueChainedRuleTunnelProbeBatch(rule: any, rootTunnel: any, plan: ResolvedRuleChainedPlan) {
+  if (!plan.probes.length) throw new Error("隧道没有可测试的有效链路");
+  const batchId = `rt-${randomUUID()}`;
+  const activeHostIds = new Set<number>();
+  const queued = await withDatabaseTransaction(async () => {
+    let id = 0;
+    for (const probe of plan.probes) {
+      const payload = JSON.stringify({
+        edgeKey: probe.edgeKey,
+        kind: probe.kind,
+        fromHostId: probe.fromHostId,
+        toHostId: probe.toHostId,
+        dispatchHostId: probe.dispatchHostId,
+        targetIp: probe.targetIp,
+        targetPort: probe.targetPort,
+        method: probe.method,
+        hopIndex: probe.hopIndex,
+        hopCount: probe.hopCount,
+        hopLabel: probe.hopLabel,
+        routeLabel: probe.routeLabel,
+        pathKeys: probe.pathKeys,
+        ...(probe.dnatPassthrough ? { dnatPassthrough: true, nextEdgeKeys: probe.nextEdgeKeys || [] } : {}),
+        ...(probe.downstreamRuleId ? { downstreamRuleId: probe.downstreamRuleId } : {}),
+        tunnelId: Number(probe.probeTunnelId || rootTunnel.id),
+        entryHostId: Number(rootTunnel.entryHostId),
+        exitHostId: Number(rootTunnel.exitHostId),
+        batchId,
+      });
+      const preFailed = typeof probe.preFailedError === "string" && probe.preFailedError.trim().length > 0;
+      id = Number(await createForwardTest({
+        ruleId: Number(rule.id),
+        userId: Number(rule.userId),
+        hostId: probe.dispatchHostId,
+        batchId,
+        requestMessage: payload,
+        message: preFailed ? probe.preFailedError!.trim() : payload,
+        status: preFailed ? "failed" : "pending",
+        listenOk: false,
+        targetReachable: false,
+        forwardOk: false,
+      }));
+      if (!preFailed) activeHostIds.add(probe.dispatchHostId);
+    }
+    appendPanelLog(
+      "info",
+      `[SelfTest] rule=${rule.id} chained-tunnel=${rootTunnel.id} batch=${batchId} chainRules=${plan.chainItems.map((item) => item.ruleId).join("->")} queued segments=${plan.probes.length} activeHosts=${activeHostIds.size}`,
+    );
+    return { id, queued: plan.probes.length, hostIds: Array.from(activeHostIds) };
+  });
+  if (queued.hostIds.length === 0) {
+    await settleRuleTunnelProbeBatch(batchId);
+  }
+  return queued;
 }
 
 export async function settleRuleTunnelProbeBatch(batchId: string) {

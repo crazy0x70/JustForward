@@ -2840,5 +2840,13 @@
   "忽略告警": "Dismiss Alert",
   "Agent 连接地址格式无效，请填写不包含账号、查询参数或锚点的 http:// 或 https:// 地址": "Invalid Agent connection URL. Enter an http:// or https:// URL without credentials, query parameters, or fragments.",
   "请先保存有效的 Agent 连接地址": "Please save a valid Agent connection URL first",
-  "Agent 连接地址必须是有效的 http:// 或 https:// 地址": "Agent connection URL must be a valid http:// or https:// URL"
+  "Agent 连接地址必须是有效的 http:// 或 https:// 地址": "Agent connection URL must be a valid http:// or https:// URL",
+  "串联链路": "Chained Route",
+  "下游端口转发规则已停用": "Downstream port forwarding rule is disabled",
+  "下游端口转发规则尚未同步": "Downstream port forwarding rule is not synced yet",
+  "下游隧道转发规则已停用": "Downstream tunnel forwarding rule is disabled",
+  "下游隧道没有可测试的有效链路": "Downstream tunnel has no testable link",
+  "{0}：{1} (:{2} → {3})": "{0}: {1} (:{2} → {3})",
+  "{0} · {1} :{2} → {3}": "{0} · {1} :{2} → {3}",
+  "本机串联 {0}：{1} (:{2} → {3})": "Local chain {0}: {1} (:{2} → {3})"
 }

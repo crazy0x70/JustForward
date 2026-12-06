@@ -4,7 +4,8 @@ import * as db from "../db";
 import { appendPanelLog } from "../_core/panelLogger";
 import { pushAgentRefresh } from "../agentEvents";
 import { planManualTunnelProbes } from "../tunnelManualProbe";
-import { queueRuleTunnelProbeBatch } from "../ruleTunnelManualProbe";
+import { queueChainedRuleTunnelProbeBatch, queueRuleTunnelProbeBatch } from "../ruleTunnelManualProbe";
+import { resolveRuleChainedPlan } from "../ruleChainedTopology";
 import { requireRuleProtocolEnabled } from "../forwardProtocolSettings";
 import { randomUUID } from "node:crypto";
 import { linkProbeMethodForRule } from "@shared/latencyProbe";
@@ -177,6 +178,16 @@ export const selfTestRulesRouter = router({
         if (!tunnel) throw new Error("隧道不存在");
         const targetIp = runtimeRule.targetIp;
         if (!targetIp) throw new Error("目标地址不可用，请检查规则目标地址");
+        const chainedPlan = await resolveRuleChainedPlan(rule, ctx.user, { runtimeRule });
+        if (chainedPlan.isChained) {
+          const queued = await queueChainedRuleTunnelProbeBatch(
+            { ...runtimeRule, id: rule.id, userId: rule.userId },
+            tunnel,
+            chainedPlan,
+          );
+          for (const id of queued.hostIds) pushAgentRefresh(id, "forward-selftest-via-tunnel", { urgent: true });
+          return { id: queued.id, queued: queued.queued };
+        }
         const [hops, exits, entryGroup] = await Promise.all([
           db.getTunnelHops(Number(tunnel.id)), db.getTunnelExitNodes(Number(tunnel.id)),
           tunnel.entryGroupId ? db.getForwardGroupById(Number(tunnel.entryGroupId)) : null,
@@ -212,6 +223,28 @@ export const selfTestRulesRouter = router({
         appendPanelLog("info", `[SelfTest] rule=${rule.id} queued direct test=${id} from host=${hostId} to target=${rule.targetIp}:${rule.targetPort}`);
       }
       return { id };
+    }),
+
+  linkTopology: protectedProcedure
+    .input(z.object({ ruleId: z.number().int().positive() }))
+    .query(async ({ input, ctx }) => {
+      const rule = await db.getForwardRuleById(input.ruleId);
+      if (!rule) return null;
+      if (ctx.user.role !== "admin" && rule.userId !== ctx.user.id) {
+        return null;
+      }
+      const plan = await resolveRuleChainedPlan(rule, ctx.user);
+      return {
+        isChained: plan.isChained,
+        chainItems: plan.chainItems,
+        finalTarget: plan.finalTarget,
+        finalTargetIp: plan.finalTargetIp,
+        sourceLabel: plan.sourceLabel,
+        targetLabel: plan.targetLabel,
+        nodeMeta: plan.nodeMeta,
+        nodeTooltips: plan.nodeTooltips,
+        plannedSegments: plan.plannedSegments,
+      };
     }),
 
   latestTest: protectedProcedure

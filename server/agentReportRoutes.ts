@@ -44,6 +44,7 @@ import {
   combineTunnelRuleLatencySample,
   validateTunnelRuleLatencyReport,
 } from "./ruleLatency";
+import { resolveChainedPeriodicDownstreamLatency } from "./ruleChainedTopology";
 import { clearRuleLatencyQueryCaches } from "./ruleLatencyQueryCache";
 import { agentTcpingReportGate } from "./agentTcpingReportGate";
 import { selectAgentTrafficReportInterval } from "./agentHeartbeatGate";
@@ -1447,7 +1448,7 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
       })) return null;
       collectCounter("rule", ruleId, report);
       const latestTunnelLatency = report.isTimeout ? null : await getLatestTunnelLatency(tunnelId);
-      const combined = combineTunnelRuleLatencySample({
+      let combined = combineTunnelRuleLatencySample({
         targetLatencyMs: baseLatency,
         targetIsTimeout: !!report.isTimeout,
         tunnelLatencyMs: latestTunnelLatency?.latencyMs,
@@ -1455,6 +1456,16 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
         tunnelRecordedAt: latestTunnelLatency?.recordedAt,
       });
       if (!combined) return null;
+      if (!combined.isTimeout && combined.latencyMs !== null) {
+        const downstream = await resolveChainedPeriodicDownstreamLatency(rule);
+        if (downstream) {
+          if (downstream.isTimeout) {
+            combined = { latencyMs: null, isTimeout: true };
+          } else if (downstream.latencyMs !== null) {
+            combined = { latencyMs: Math.round(combined.latencyMs + downstream.latencyMs), isTimeout: false };
+          }
+        }
+      }
       const tunnelIntroducedTimeout = combined.isTimeout && !report.isTimeout;
       // Compose target and tunnel counters. If the tunnel path timed out,
       // no end-to-end packet can be considered successful; otherwise retain
