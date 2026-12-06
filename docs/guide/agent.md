@@ -41,7 +41,7 @@ journalctl -u justforward-agent -n 100 --no-pager
 在已安装过 Agent 的主机上再次执行安装脚本时，安装器会通过互斥锁（`/run/justforward-agent-installer.lock`）防止并发执行冲突，并对 `--panel` 地址做统一规范化（去除首尾空白与末尾斜杠、协议与主机名转小写、省略 `http:80` / `https:443` 默认端口），按面板身份自动管理实例槽位：
 
 - **同面板、同 Token 覆盖安装**：自动定位该 `panelUrl` 所属槽位，仅停止该槽位系统服务与对应的 `justforward-agent` 进程后覆盖更新，严格保证同一规范化 `panelUrl` 在单机上只运行唯一一个 Agent 实例。
-- **同面板更换 Token 重装（重新绑定主机）**：若检测到同一 `panelUrl` 槽位中的 `token` 发生变化（例如原主机已在同一面板删除后重新添加），安装器仅停止并清理**当前面板槽位**关联的 `justforward-agent`、`justforward-runtime`、`realm`、`socat` 转发进程、本地配置与状态目录以及该槽位命名空间下的 `nftables` / `iptables` 防火墙规则，并重新生成 `installation.json` 安装身份，绝不中断同机其他面板的运行实例。
+- **同面板更换 Token 重装（重新绑定主机）**：若检测到同一 `panelUrl` 槽位中的 `token` 发生变化（例如原主机已在同一面板删除后重新添加），安装器仅停止并清理**当前面板槽位**关联的 `justforward-agent`、`justforward-runtime`、`realm`、`socat` 转发进程、本地配置与状态目录以及该槽位命名空间下的 `nftables` / `iptables` 防火墙规则（含宿主机放行链 `JF_INPUT` / `JF_<KEY6>_IN` 及 `jf-hostfw-` 注释规则），并重新生成 `installation.json` 安装身份，绝不中断同机其他面板的运行实例。
 - **同机接入多个不同面板（多实例隔离共存）**：当主机主槽位（`justforward-agent`）已被面板 A 占用，再次执行指向面板 B（不同规范化 `panelUrl`）的安装命令时，安装器会自动根据 `SHA-256(canonicalPanelUrl)` 前 12 位生成 `panelKey`，将新实例安装至独立命名槽位 `justforward-agent-<panelKey>`（独立配置目录 `/etc/justforward/instances/<panelKey>/`、独立二进制 `/usr/local/lib/justforward/<panelKey>/`、独立运行态与独立防火墙表/注释前缀），无需停用或影响已有面板实例。
 - **与 `--upgrade` 的区别**：`--upgrade` 用于日常版本升级，仅替换目标槽位二进制并重启对应 `justforward-agent` 控制进程，保留本机 `config.json`、`installation.json` 以及正在承载流量的 `justforward-runtime` / `realm` 转发进程与配置。
 

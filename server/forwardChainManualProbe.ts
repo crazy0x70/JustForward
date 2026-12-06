@@ -2,7 +2,12 @@ import { executeRaw, getDatabaseKind, nowDate, queryRaw, rawAffectedRows, withDa
 import { boolLiteral, quoteIdentifier as q } from "./dbCompat";
 import { parseSelfTestMeta } from "./agentRouteUtils";
 import { aggregateHopTestResults, type HopTestLatencyMode, type HopTestResult } from "./hopTestState";
-import { structuredLinkTestMessage } from "./linkTestMessages";
+import {
+  isProbeRowPending,
+  isProbeRowSettled,
+  probeRowOutcomeMessage,
+  structuredLinkTestMessage,
+} from "./linkTestMessages";
 import { normalizeLinkProbeMethod } from "../shared/latencyProbe";
 import { insertForwardGroupLatencyStat } from "./repositories/metricsRepository";
 import { clearRuleLatencyQueryCaches } from "./ruleLatencyQueryCache";
@@ -40,18 +45,13 @@ export function buildForwardChainProbeResult(rows: any[]) {
     } else if (request?.latencyMode === "remaining-path" && latencyMode === "sum") {
       latencyMode = "remaining-path";
     }
-    const pending = row.status === "pending" || row.status === "running";
+    const pending = isProbeRowPending(row);
     const success = row.status === "success" && Number(row.latencyMs) > 0;
-    const rawMessage = row.message === row.requestMessage ? null : (row.message ?? null);
     return {
       success,
       pending,
       latencyMs: success ? Number(row.latencyMs) : null,
-      message: pending
-        ? null
-        : row.status === "timeout"
-          ? "探测超时：未在截止时间内收到 Agent 结果"
-          : rawMessage,
+      message: probeRowOutcomeMessage(row),
       hopLabel: String(request?.hopLabel || `hop-${index + 1}`),
       routeLabel: typeof request?.routeLabel === "string" ? request.routeLabel : null,
       method: normalizeLinkProbeMethod(request?.method),
@@ -118,10 +118,10 @@ export async function settleForwardChainProbeBatch(batchId: string) {
       `SELECT * FROM ${q("forward_tests")} WHERE ${q("batchId")} = ? ORDER BY ${q("id")}${lock}`,
       [batchId],
     );
-    if (!rows.length || rows.every((row) => row.batchSettled === true || Number(row.batchSettled) === 1)) {
+    if (!rows.length || rows.every(isProbeRowSettled)) {
       return false;
     }
-    if (rows.some((row) => row.status === "pending" || row.status === "running")) {
+    if (rows.some(isProbeRowPending)) {
       return false;
     }
     const result = buildForwardChainProbeResult(rows);

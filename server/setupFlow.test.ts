@@ -165,5 +165,36 @@ test("initial password change allows renaming admin username, prevents collision
     await resetAdminPassword({ selector: "opsadmin", newPassword: "RecoveredPassword99!" });
     const recovered = await db.getUserById(seeded.id);
     assert.equal(Boolean(recovered.mustChangePassword), false);
+
+    // auth.changePassword revokes previous sessions and rotates a fresh cookie for the active caller.
+    await db.setSetting("authCaptchaEnabled", "false");
+    const changeCookies = [];
+    const changeCtx = {
+      req: { headers: {}, socket: { remoteAddress: "127.0.0.1" }, ip: "127.0.0.1", protocol: "http", get: () => "127.0.0.1:54321" },
+      res: { cookie: (...args) => changeCookies.push(args), clearCookie: () => {}, setHeader: () => {} },
+      user: null,
+      authSession: null,
+      authFailureReason: null,
+    };
+    const pub = appRouter.createCaller(changeCtx);
+    await pub.auth.login({ username: "opsadmin", password: "RecoveredPassword99!" });
+    const oldSessions = await runtime.queryRaw('SELECT "sid", "revokedAt" FROM "auth_sessions" WHERE "userId" = ? AND "revokedAt" IS NULL', [seeded.id]);
+    assert.equal(oldSessions.length, 1);
+    const oldSid = oldSessions[0].sid;
+
+    const authed = appRouter.createCaller({
+      ...changeCtx,
+      user: await db.getUserById(seeded.id),
+      authSession: { kind: "browser", sid: oldSid, token: "t", legacy: false, source: "cookie" },
+    });
+    const res = await authed.auth.changePassword({ oldPassword: "RecoveredPassword99!", newPassword: "RotatedPassword99!" });
+    assert.equal(res.success, true);
+    assert.equal(changeCookies.length, 2, "changePassword should rotate the caller session cookie");
+    const revokedOld = await runtime.queryRaw('SELECT "revokedAt", "revokeReason" FROM "auth_sessions" WHERE "sid" = ?', [oldSid]);
+    assert.ok(revokedOld[0]?.revokedAt, "previous session must be revoked");
+    assert.equal(revokedOld[0]?.revokeReason, "password_changed");
+    const activeAfter = await runtime.queryRaw('SELECT "sid" FROM "auth_sessions" WHERE "userId" = ? AND "revokedAt" IS NULL', [seeded.id]);
+    assert.equal(activeAfter.length, 1, "exactly one rotated session should remain active");
+    assert.notEqual(activeAfter[0].sid, oldSid);
   `);
 });

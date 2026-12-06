@@ -5,13 +5,24 @@ import { quoteIdentifier as q, boolLiteral } from "./dbCompat";
 import { executeRaw, queryRaw, getDb, getDatabaseKind, rawAffectedRows, withDatabaseTransaction, nowDate } from "./dbRuntime";
 import { createForwardTest } from "./repositories/forwardTestRepository";
 import { insertTunnelLatencyStat } from "./repositories/metricsRepository";
-import { structuredLinkTestMessage } from "./linkTestMessages";
+import {
+  aggregateManualTunnelProbes,
+  isProbeRowPending,
+  isProbeRowSettled,
+  parseJsonObject,
+  probeRowOutcomeMessage,
+  resolveSegmentProbeMethod,
+  structuredLinkTestMessage,
+  tunnelProbeMethod,
+} from "./linkTestMessages";
 import { selectTunnelDialAddress, selectTunnelHopDialAddress } from "./tunnelAddressSelection";
 import { isTunnelRelayFailover, tunnelRelayCandidates } from "../shared/tunnelRelay";
 import { normalizeExitGroupStrategy } from "../shared/exitStrategy";
 import { isReverseTunnel } from "../shared/tunnelDirection";
 import { selfTestSweepActivity, SELF_TEST_MAX_LIFETIME_SECONDS } from "./selfTestTiming";
 import { appendPanelLog } from "./_core/panelLogger";
+
+export { aggregateManualTunnelProbes };
 
 export type ManualTunnelProbe = {
   fromHostId: number; toHostId: number; targetIp: string; targetPort: number;
@@ -89,29 +100,14 @@ export function planManualTunnelProbes(input: {
   return Array.from(edges.values()).sort((a, b) => a.hopIndex - b.hopIndex);
 }
 
-export function aggregateManualTunnelProbes(details: any[]) {
-  const paths = new Map<string, any[]>();
-  for (const detail of details) {
-    for (const key of detail.pathKeys || []) {
-      const rows = paths.get(key) || [];
-      rows.push(detail); paths.set(key, rows);
-    }
-  }
-  const successful = Array.from(paths.values()).filter(rows => rows.length && rows.every(row => row.success));
-  return {
-    success: successful.length > 0,
-    latencyMs: successful.length ? Math.max(...successful.map(rows => rows.reduce((sum, row) => sum + row.latencyMs, 0))) : null,
-    available: successful.length, total: paths.size,
-  };
-}
-
 export async function queueManualTunnelProbeBatch(tunnel: any, probes: ManualTunnelProbe[]) {
   if (!probes.length) throw new Error("隧道没有可测试的有效链路");
+  const probeMethod = tunnelProbeMethod(tunnel);
   const batchId = `tp-${randomUUID()}`;
   const message = JSON.stringify({
-    ...JSON.parse(structuredLinkTestMessage({ kind: "tunnel-hop-pending", tunnelId: tunnel.id,
+    ...parseJsonObject(structuredLinkTestMessage({ kind: "tunnel-hop-pending", tunnelId: tunnel.id,
       message: `隧道逐段探测中：${probes.length} 段`, totalLatencyMs: null,
-      details: probes.map(probe => ({ ...probe, success: false, pending: true, latencyMs: null, method: "tcp" })),
+      details: probes.map(probe => ({ ...probe, success: false, pending: true, latencyMs: null, method: probeMethod })),
     })), batchId, deadlineAt: Date.now() + SELF_TEST_MAX_LIFETIME_SECONDS * 1000,
   });
   return withDatabaseTransaction(async () => {
@@ -120,10 +116,11 @@ export async function queueManualTunnelProbeBatch(tunnel: any, probes: ManualTun
     const lock = getDatabaseKind() === "sqlite" ? "" : " FOR UPDATE";
     const [current] = await queryRaw<any>(`SELECT ${q("lastTestStatus")}, ${q("lastTestMessage")} FROM ${q("tunnels")} WHERE ${q("id")} = ?${lock}`, [Number(tunnel.id)]);
     if (!current) throw new Error("隧道不存在");
-    let pending: any; try { pending = JSON.parse(current.lastTestMessage || "{}"); } catch { pending = {}; }
+    const pending = parseJsonObject(current.lastTestMessage);
     const sameProbes = Array.isArray(pending.details) && pending.details.length === probes.length
       && probes.every(probe => pending.details.some((detail: any) => detail.fromHostId === probe.fromHostId
         && detail.toHostId === probe.toHostId && detail.targetIp === probe.targetIp && detail.targetPort === probe.targetPort
+        && resolveSegmentProbeMethod(detail.method, "tcp") === probeMethod
         && JSON.stringify(detail.pathKeys) === JSON.stringify(probe.pathKeys)));
     if (["pending", "running"].includes(current.lastTestStatus) && pending.deadlineAt > Date.now()
       && String(pending.batchId || "").startsWith("tp-") && sameProbes) {
@@ -133,7 +130,7 @@ export async function queueManualTunnelProbeBatch(tunnel: any, probes: ManualTun
     // Old batches may still report, but can never complete this new generation.
     for (const probe of probes) await createForwardTest({
       ruleId: 0, userId: Number(tunnel.userId), hostId: probe.fromHostId, batchId,
-      message: JSON.stringify({ kind: "tunnel-hop", tunnelId: Number(tunnel.id), batchId, ...probe }),
+      message: JSON.stringify({ ...probe, kind: "tunnel-hop", tunnelId: Number(tunnel.id), batchId, method: probeMethod }),
     });
     await db.update(tunnels).set({ lastTestStatus: "pending", lastTestMessage: message, lastTestAt: nowDate() })
       .where(eq(tunnels.id, Number(tunnel.id)));
@@ -150,24 +147,30 @@ export async function settleManualTunnelProbeBatch(batchId: string) {
     // other backends serialize partial/final publication in the same order.
     const lock = getDatabaseKind() === "sqlite" ? "" : " FOR UPDATE";
     const rows = await queryRaw<any>(`SELECT * FROM ${q("forward_tests")} WHERE ${q("batchId")} = ? ORDER BY ${q("id")}${lock}`, [batchId]);
-    if (!rows.length || rows.every(row => row.batchSettled === true || Number(row.batchSettled) === 1)) return false;
-    const meta = JSON.parse(rows[0].requestMessage);
+    if (!rows.length || rows.every(isProbeRowSettled)) return false;
+    const meta = parseJsonObject(rows[0].requestMessage);
     const tunnelId = Number(meta.tunnelId);
+    if (!Number.isInteger(tunnelId) || tunnelId <= 0) return false;
     const db = await getDb();
     if (!db) throw new Error("DB not available");
     const [tunnel] = await db.select().from(tunnels).where(eq(tunnels.id, tunnelId)).limit(1);
-    let pending: any;
-    try { pending = JSON.parse(tunnel?.lastTestMessage || "{}"); } catch { pending = {}; }
-    const complete = rows.every(row => !["pending", "running"].includes(row.status));
+    const pending = parseJsonObject(tunnel?.lastTestMessage);
+    const complete = rows.every(row => !isProbeRowPending(row));
+    const fallbackMethod = tunnelProbeMethod(tunnel);
     const details = rows.map(row => {
-      const request = JSON.parse(row.requestMessage);
+      const request = parseJsonObject(row.requestMessage);
       const success = row.status === "success" && Number(row.latencyMs) > 0;
-      return { ...request, success, latencyMs: success ? Number(row.latencyMs) : null,
-        pending: ["pending", "running"].includes(row.status), method: "tcp",
-        message: row.status === "timeout" ? "探测超时：未在截止时间内收到 Agent 结果" : row.message === row.requestMessage ? null : row.message };
+      return {
+        ...request,
+        success,
+        latencyMs: success ? Number(row.latencyMs) : null,
+        pending: isProbeRowPending(row),
+        method: resolveSegmentProbeMethod(request.method, fallbackMethod),
+        message: probeRowOutcomeMessage(row),
+      };
     });
     if (!complete) {
-      if (pending.batchId === batchId) {
+      if (tunnel && pending.batchId === batchId) {
         await db.update(tunnels).set({ lastTestMessage: JSON.stringify({ ...pending, details }) })
           .where(and(eq(tunnels.id, tunnelId), eq(tunnels.lastTestMessage, tunnel.lastTestMessage!)));
       }
@@ -176,7 +179,7 @@ export async function settleManualTunnelProbeBatch(batchId: string) {
     // Claim finalization in the same transaction as publishing the result.
     const claimed = await executeRaw(`UPDATE ${q("forward_tests")} SET ${q("batchSettled")} = ${boolLiteral(true)}
       WHERE ${q("batchId")} = ? AND ${q("batchSettled")} = ${boolLiteral(false)}`, [batchId]);
-    if (!rawAffectedRows(claimed) || pending.batchId !== batchId) return false;
+    if (!rawAffectedRows(claimed) || !tunnel || pending.batchId !== batchId) return false;
     const summary = aggregateManualTunnelProbes(details);
     const message = structuredLinkTestMessage({ kind: "tunnel-hop-summary", tunnelId, details,
       totalLatencyMs: summary.latencyMs, message: summary.success
@@ -199,14 +202,21 @@ export async function settleManualTunnelProbeBatch(batchId: string) {
   });
 }
 
-export async function recoverManualTunnelProbeBatches() {
+export async function recoverUnsettledProbeBatches(
+  prefix: "tp-" | "rt-" | "fc-",
+  settle: (batchId: string) => Promise<boolean>,
+) {
   // Only completed batches need recovery. An offline batch must not starve
   // completed ones at the head of this bounded recovery queue.
   const batches = await queryRaw<{ batchId: string }>(`SELECT ${q("batchId")} FROM ${q("forward_tests")}
-    WHERE ${q("batchSettled")} = ${boolLiteral(false)} AND ${q("batchId")} LIKE 'tp-%'
-    GROUP BY ${q("batchId")} HAVING SUM(CASE WHEN ${q("status")} IN ('pending', 'running') THEN 1 ELSE 0 END) = 0 LIMIT 100`);
-  for (const { batchId } of batches) await settleManualTunnelProbeBatch(batchId);
+    WHERE ${q("batchSettled")} = ${boolLiteral(false)} AND ${q("batchId")} LIKE ?
+    GROUP BY ${q("batchId")} HAVING SUM(CASE WHEN ${q("status")} IN ('pending', 'running') THEN 1 ELSE 0 END) = 0 LIMIT 100`, [`${prefix}%`]);
+  for (const { batchId } of batches) await settle(batchId);
   if (batches.length === 100) selfTestSweepActivity.markActive();
+}
+
+export async function recoverManualTunnelProbeBatches() {
+  await recoverUnsettledProbeBatches("tp-", settleManualTunnelProbeBatch);
   // Also settle pre-upgrade memory-only/orphan batches instead of preserving
   // pending:true forever. This changes probe state only, never runtime state.
   const cutoff = Math.floor(Date.now() / 1000) - SELF_TEST_MAX_LIFETIME_SECONDS;
@@ -214,7 +224,7 @@ export async function recoverManualTunnelProbeBatches() {
     WHERE ${q("lastTestStatus")} IN ('pending', 'running') OR ${q("lastTestMessage")} LIKE '%"kind":"tunnel-hop-pending"%'`);
   if (candidates.length) selfTestSweepActivity.markActive();
   const stale = candidates.filter(row => {
-    let old: any; try { old = JSON.parse(row.lastTestMessage || "{}"); } catch { old = {}; }
+    const old = parseJsonObject(row.lastTestMessage);
     if (String(old.batchId || "").startsWith("tp-")) return false;
     // Automatic samples in old versions could refresh lastTestAt while keeping
     // the pending message. Its own timestamp is the reliable deadline.
@@ -222,7 +232,7 @@ export async function recoverManualTunnelProbeBatches() {
     return (Number.isFinite(started) ? started : Number(row.lastTestAt)) < cutoff;
   });
   for (const row of stale) {
-    let old: any; try { old = JSON.parse(row.lastTestMessage || "{}"); } catch { old = {}; }
+    const old = parseJsonObject(row.lastTestMessage);
     const message = structuredLinkTestMessage({ kind: "tunnel-hop-summary", tunnelId: Number(row.id),
       message: "探测超时或任务状态已失效，请重新发起探测",
       details: (old.details || []).map((detail: any) => detail.pending

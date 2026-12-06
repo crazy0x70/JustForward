@@ -20,7 +20,7 @@ const desiredRuntimeReadyCacheTTL = 2 * time.Second
 // Bump this only when an Agent release must rebuild otherwise unchanged local
 // runtime configuration. It is intentionally independent from Version so
 // ordinary binary upgrades keep their idempotent restart behavior.
-const currentDesiredActionApplySchema = 1
+const currentDesiredActionApplySchema = 3
 
 // desiredActionRecords 的内存缓存。所有读写直接操作此 map，
 // 避免在 rememberDesiredActionResult（每个 worker 完成时调用）的关键路径上
@@ -604,9 +604,6 @@ func canAdoptDesiredAction(a action) bool {
 }
 
 func desiredActionLocalRuntimeReady(a action) bool {
-	if a.KnownRunning {
-		return desiredKnownRunningActionReady(a)
-	}
 	if a.Failover != nil && a.Failover.Enabled {
 		return false
 	}
@@ -622,8 +619,9 @@ func desiredActionLocalRuntimeReady(a action) bool {
 		return desiredGuardActionReady(a)
 	case "gost", "gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop":
 		return desiredGostRuntimeReady(listenPort, a.Protocol, a.ForwardType)
+	default:
+		return a.KnownRunning
 	}
-	return false
 }
 
 func desiredGuardActionReady(a action) bool {
@@ -634,42 +632,6 @@ func desiredGuardActionReady(a action) bool {
 		ForwardType: "guard",
 		Protocol:    a.Protocol,
 	}, &readiness)
-}
-
-func desiredKnownRunningActionReady(a action) bool {
-	if a.Failover != nil && a.Failover.Enabled {
-		return false
-	}
-	listenPort := effectiveActionListenPort(a)
-	switch strings.TrimSpace(a.ForwardType) {
-	case "realm", "socat":
-		readiness := readLocalRuntimeReadinessCached()
-		return managedRuleServiceListenReady(a.ForwardType, listenPort, a.Protocol, &readiness)
-	case "iptables", "nftables":
-		return newKernelForwardSnapshot().actionApplyReady(a)
-	case "guard":
-		return desiredGuardActionReady(a)
-	case "gost", "gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop":
-		return desiredGostRuntimeReady(listenPort, a.Protocol, a.ForwardType)
-	default:
-		return true
-	}
-}
-
-func desiredRuntimeServicesHealthy() bool {
-	services := requiredRuntimeServicesFromLocalConfig()
-	if len(services) == 0 {
-		return false
-	}
-	for _, name := range services {
-		if !managedServiceActive(name) {
-			if shouldLogAgentReport("desired-runtime-service-inactive:"+name, agentReportLogInterval) {
-				logf("desired runtime service inactive service=%s", name)
-			}
-			return false
-		}
-	}
-	return true
 }
 
 const (
@@ -1207,48 +1169,6 @@ func resolveActionJobHandoffResult(job actionJob, ok bool) {
 		return
 	}
 	finalizeActionHandoffState(job.action, state, actionHandoffCommit)
-}
-
-func resolveActionJobPrerequisites(job actionJob, ok bool) {
-	resolve := func() {
-		for _, prerequisite := range job.resultPrereqs {
-			prerequisite.wait()
-			prerequisite.resolveDependent(ok)
-		}
-	}
-	if !job.resultReady && len(job.resultPrereqs) > 0 {
-		go resolve()
-		return
-	}
-	resolve()
-}
-
-func resolveActionJobHandoff(job actionJob, ok bool) {
-	state := job.previousRuntime.handoffState
-	if state == nil || job.action.HandoffOnly {
-		return
-	}
-	if job.resultReady {
-		if ok {
-			finalizeActionHandoffState(job.action, state, actionHandoffCommit)
-		} else {
-			finalizeActionHandoffState(job.action, state, actionHandoffRollback)
-		}
-		return
-	}
-	go func() {
-		prerequisitesOK := true
-		for _, prerequisite := range job.resultPrereqs {
-			if !prerequisite.wait() {
-				prerequisitesOK = false
-			}
-		}
-		if prerequisitesOK && sharedRuntimeOwnsDesiredActionListener(job.action) && desiredActionLocalRuntimeReady(job.action) {
-			finalizeActionHandoffState(job.action, state, actionHandoffCommit)
-			return
-		}
-		finalizeActionHandoffState(job.action, state, actionHandoffRollback)
-	}()
 }
 
 type actionHandoffFinalization uint8

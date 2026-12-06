@@ -1,18 +1,16 @@
 import { and, asc, desc, eq, or, isNull, notInArray, sql } from "drizzle-orm";
 import {
   hostMetrics, InsertHostMetric,
-  trafficStats, InsertTrafficStat,
+  InsertTrafficStat,
   forwardRules,
   forwardGroups,
   forwardGroupMembers,
-  hosts,
   tunnels,
-  forwardTests, InsertForwardTest,
   tcpingStats, InsertTcpingStat,
   tunnelLatencyStats, InsertTunnelLatencyStat,
   forwardGroupLatencyStats, InsertForwardGroupLatencyStat,
 } from "../../drizzle/schema";
-import { afterDatabaseCommit, executeRaw, getDb, getDatabaseKind, nowDate, queryRaw, rawAffectedRows, withDatabaseTransaction } from "../dbRuntime";
+import { afterDatabaseCommit, executeRaw, getDb, getDatabaseKind, nowDate, queryRaw, rawAffectedRows, registerDatabaseCloseHook, withDatabaseTransaction } from "../dbRuntime";
 import { boolLiteral, bucketExpression, limitOffset, quoteIdentifier } from "../dbCompat";
 import { clampPositiveInt, epochSeconds, sqlBool } from "./repositoryUtils";
 import { getSetting, setSetting } from "./settingsRepository";
@@ -344,6 +342,10 @@ type HostTrafficSample = {
 export type HostTrafficMeasureMode = "outbound" | "both" | "max";
 
 const hostTrafficBaselineCache = new Map<number, { bytesIn: number; bytesOut: number }>();
+registerDatabaseCloseHook(() => {
+  hostTrafficBaselineCache.clear();
+  trafficBucketsReadyState = null;
+});
 
 function nonNegativeCounter(value: unknown) {
   const n = Number(value);
@@ -550,28 +552,28 @@ async function resetHostTrafficImpl(hostId: number) {
   const nowSec = epochSeconds(nowDate());
   const q = quoteIdentifier;
   const table = q("host_traffic_counters");
-  const existing = await getHostTrafficRow(id);
+  const kind = getDatabaseKind();
   await executeRaw(`UPDATE ${q("hosts")} SET ${q("trafficShutdownTriggered")} = ${boolLiteral(false)} WHERE ${q("id")} = ?`, [id]);
-  if (existing) {
-    await executeRaw(
-      `UPDATE ${table}
-          SET ${q("bytesIn")} = 0,
-              ${q("bytesOut")} = 0,
-              ${q("lastDeltaIn")} = 0,
-              ${q("lastDeltaOut")} = 0,
-              ${q("resetAt")} = ?,
-              ${q("updatedAt")} = ?
-        WHERE ${q("hostId")} = ?`,
-      [nowSec, nowSec, id],
-    );
-    await reconcileHostTrafficPolicy(id);
-    return getHostTraffic(id);
-  }
   const cols = ["hostId", "bytesIn", "bytesOut", "lastDeltaIn", "lastDeltaOut", "resetAt", "createdAt", "updatedAt"];
+  const conflictSql = kind === "mysql"
+    ? `ON DUPLICATE KEY UPDATE
+         ${q("bytesIn")} = 0,
+         ${q("bytesOut")} = 0,
+         ${q("lastDeltaIn")} = 0,
+         ${q("lastDeltaOut")} = 0,
+         ${q("resetAt")} = VALUES(${q("resetAt")}),
+         ${q("updatedAt")} = VALUES(${q("updatedAt")})`
+    : `ON CONFLICT (${q("hostId")}) DO UPDATE SET
+         ${q("bytesIn")} = 0,
+         ${q("bytesOut")} = 0,
+         ${q("lastDeltaIn")} = 0,
+         ${q("lastDeltaOut")} = 0,
+         ${q("resetAt")} = excluded.${q("resetAt")},
+         ${q("updatedAt")} = excluded.${q("updatedAt")}`;
   await executeRaw(
-    `INSERT INTO ${table} (${cols.map(q).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
+    `INSERT INTO ${table} (${cols.map(q).join(", ")}) VALUES (${cols.map(() => "?").join(", ")}) ${conflictSql}`,
     [id, 0, 0, 0, 0, nowSec, nowSec, nowSec],
-  ).catch(() => undefined);
+  );
   await reconcileHostTrafficPolicy(id);
   return getHostTraffic(id);
 }
@@ -1134,13 +1136,22 @@ export async function resetRuleTrafficStats(ruleIds: number[]) {
     });
   }
   if (clearedRuleIds.length > 0) {
-    const forwardGroupIds = Array.from(new Set((await queryRaw<any>(
-      `SELECT DISTINCT ${q("forwardGroupId")} AS ${q("forwardGroupId")}
-         FROM ${q("forward_rules")}
-        WHERE ${q("id")} IN (${clearedRuleIds.map(() => "?").join(",")})
-          AND ${q("forwardGroupId")} IS NOT NULL`,
-      clearedRuleIds,
-    )).map((row: any) => Number(row.forwardGroupId)).filter((id: number) => Number.isInteger(id) && id > 0)));
+    const forwardGroupIdSet = new Set<number>();
+    for (let index = 0; index < clearedRuleIds.length; index += 400) {
+      const batch = clearedRuleIds.slice(index, index + 400);
+      const groupRows = await queryRaw<any>(
+        `SELECT DISTINCT ${q("forwardGroupId")} AS ${q("forwardGroupId")}
+           FROM ${q("forward_rules")}
+          WHERE ${q("id")} IN (${batch.map(() => "?").join(",")})
+            AND ${q("forwardGroupId")} IS NOT NULL`,
+        batch,
+      );
+      for (const row of groupRows) {
+        const gid = Number(row.forwardGroupId);
+        if (Number.isInteger(gid) && gid > 0) forwardGroupIdSet.add(gid);
+      }
+    }
+    const forwardGroupIds = Array.from(forwardGroupIdSet);
     for (let index = 0; index < forwardGroupIds.length; index += 500) {
       const batch = forwardGroupIds.slice(index, index + 500);
       if (batch.length === 0) continue;
@@ -1242,28 +1253,31 @@ export async function ensureTrafficStatBucketsBackfilled(options: {
   const startedAt = Date.now();
   const q = quoteIdentifier;
   const bucketSql = bucketExprSql("ts", TRAFFIC_BUCKET_SECONDS);
-  await executeRaw(`DELETE FROM ${q("traffic_stat_buckets")}`);
-  const result = await executeRaw(
-    `INSERT INTO ${q("traffic_stat_buckets")}
-       (${q("bucketStart")}, ${q("bucketMinutes")}, ${q("userId")}, ${q("ruleId")}, ${q("hostId")}, ${q("bytesIn")}, ${q("bytesOut")}, ${q("connections")}, ${q("updatedAt")})
-     SELECT ${bucketSql} AS ${q("bucketStart")},
-            ? AS ${q("bucketMinutes")},
-             COALESCE(parent.${q("userId")}, fr.${q("userId")}) AS ${q("userId")},
-            ts.${q("ruleId")} AS ${q("ruleId")},
-            ts.${q("hostId")} AS ${q("hostId")},
-            COALESCE(SUM(ts.${q("bytesIn")}), 0) AS ${q("bytesIn")},
-            COALESCE(SUM(ts.${q("bytesOut")}), 0) AS ${q("bytesOut")},
-            COALESCE(SUM(ts.${q("connections")}), 0) AS ${q("connections")},
-            ? AS ${q("updatedAt")}
-       FROM ${q("traffic_stats")} ts
-       INNER JOIN ${q("forward_rules")} fr ON fr.${q("id")} = ts.${q("ruleId")}
-       ${managedParentRuleJoin("fr")}
-      GROUP BY ${bucketSql}, COALESCE(parent.${q("userId")}, fr.${q("userId")}), ts.${q("ruleId")}, ts.${q("hostId")}`,
-    [TRAFFIC_BUCKET_MINUTES, epochSeconds(nowDate())],
-  );
-  const rows = rawAffectedRows(result);
-  await setSetting(TRAFFIC_BUCKET_BACKFILL_SETTING, TRAFFIC_BUCKET_BACKFILL_MARKER);
-  await setSetting("trafficStatBucketsBackfilledAt", String(epochSeconds(nowDate())));
+  const rows = await withDatabaseTransaction(async () => {
+    await executeRaw(`DELETE FROM ${q("traffic_stat_buckets")}`);
+    const result = await executeRaw(
+      `INSERT INTO ${q("traffic_stat_buckets")}
+         (${q("bucketStart")}, ${q("bucketMinutes")}, ${q("userId")}, ${q("ruleId")}, ${q("hostId")}, ${q("bytesIn")}, ${q("bytesOut")}, ${q("connections")}, ${q("updatedAt")})
+       SELECT ${bucketSql} AS ${q("bucketStart")},
+              ? AS ${q("bucketMinutes")},
+               COALESCE(parent.${q("userId")}, fr.${q("userId")}) AS ${q("userId")},
+              ts.${q("ruleId")} AS ${q("ruleId")},
+              ts.${q("hostId")} AS ${q("hostId")},
+              COALESCE(SUM(ts.${q("bytesIn")}), 0) AS ${q("bytesIn")},
+              COALESCE(SUM(ts.${q("bytesOut")}), 0) AS ${q("bytesOut")},
+              COALESCE(SUM(ts.${q("connections")}), 0) AS ${q("connections")},
+              ? AS ${q("updatedAt")}
+         FROM ${q("traffic_stats")} ts
+         INNER JOIN ${q("forward_rules")} fr ON fr.${q("id")} = ts.${q("ruleId")}
+         ${managedParentRuleJoin("fr")}
+        GROUP BY ${bucketSql}, COALESCE(parent.${q("userId")}, fr.${q("userId")}), ts.${q("ruleId")}, ts.${q("hostId")}`,
+      [TRAFFIC_BUCKET_MINUTES, epochSeconds(nowDate())],
+    );
+    const affected = rawAffectedRows(result);
+    await setSetting(TRAFFIC_BUCKET_BACKFILL_SETTING, TRAFFIC_BUCKET_BACKFILL_MARKER);
+    await setSetting("trafficStatBucketsBackfilledAt", String(epochSeconds(nowDate())));
+    return affected;
+  });
   trafficBucketsReadyState = true;
   logger.info?.(`[TrafficSummary] Bucket backfill complete marker=${TRAFFIC_BUCKET_BACKFILL_MARKER} rows=${rows} elapsedMs=${Date.now() - startedAt}`);
   return { skipped: false, rows };
@@ -1819,22 +1833,26 @@ async function normalizeTrafficSummaryRowsForRules(
 
   let visibleRequestedRows: RuleTrafficIdentity[] = [];
   if (requestedRuleIds.length > 0) {
-    const requestedConds: any[] = [
-      sql`${forwardRules.id} IN (${sql.join(requestedRuleIds.map(id => sql`${id}`), sql`, `)})`,
-      eq(forwardRules.pendingDelete, false),
-    ];
-    if (opts.userId) requestedConds.push(eq(forwardRules.userId, opts.userId));
-    if (opts.hostId) requestedConds.push(eq(forwardRules.hostId, opts.hostId));
-    const requestedRows = await db
-      .select({
-        id: forwardRules.id,
-        hostId: forwardRules.hostId,
-        sourcePort: forwardRules.sourcePort,
-        userId: forwardRules.userId,
-      })
-      .from(forwardRules)
-      .where(and(...requestedConds));
-    visibleRequestedRows = (requestedRows as any[]).map((row) => ({
+    const requestedRows: any[] = [];
+    for (let offset = 0; offset < requestedRuleIds.length; offset += 400) {
+      const batch = requestedRuleIds.slice(offset, offset + 400);
+      const requestedConds: any[] = [
+        sql`${forwardRules.id} IN (${sql.join(batch.map(id => sql`${id}`), sql`, `)})`,
+        eq(forwardRules.pendingDelete, false),
+      ];
+      if (opts.userId) requestedConds.push(eq(forwardRules.userId, opts.userId));
+      if (opts.hostId) requestedConds.push(eq(forwardRules.hostId, opts.hostId));
+      requestedRows.push(...await db
+        .select({
+          id: forwardRules.id,
+          hostId: forwardRules.hostId,
+          sourcePort: forwardRules.sourcePort,
+          userId: forwardRules.userId,
+        })
+        .from(forwardRules)
+        .where(and(...requestedConds)));
+    }
+    visibleRequestedRows = requestedRows.map((row) => ({
       id: Number(row.id),
       hostId: Number(row.hostId),
       sourcePort: Number(row.sourcePort),
@@ -1848,8 +1866,10 @@ async function normalizeTrafficSummaryRowsForRules(
       if (key) requestedByIdentity.set(key, row);
     }
     const resultRuleIds = Array.from(new Set(result.map((item) => item.ruleId).filter((id) => id > 0)));
-    const resultRuleRows = resultRuleIds.length > 0
-      ? await db
+    const resultRuleRows: any[] = [];
+    for (let offset = 0; offset < resultRuleIds.length; offset += 400) {
+      const batch = resultRuleIds.slice(offset, offset + 400);
+      resultRuleRows.push(...await db
         .select({
           id: forwardRules.id,
           hostId: forwardRules.hostId,
@@ -1857,8 +1877,8 @@ async function normalizeTrafficSummaryRowsForRules(
           userId: forwardRules.userId,
         })
         .from(forwardRules)
-        .where(sql`${forwardRules.id} IN (${sql.join(resultRuleIds.map(id => sql`${id}`), sql`, `)})`)
-      : [];
+        .where(sql`${forwardRules.id} IN (${sql.join(batch.map(id => sql`${id}`), sql`, `)})`));
+    }
     const identityByRuleId = new Map<number, RuleTrafficIdentity>();
     for (const row of resultRuleRows as any[]) {
       identityByRuleId.set(Number(row.id), {
@@ -3064,11 +3084,12 @@ export async function getGlobalTcpingSeries(opts: { bucketMinutes?: number; sinc
   const q = quoteIdentifier;
   const conditions = [`s.${q("recordedAt")} >= ?`];
   const params: any[] = [epochSeconds(since)];
+  const userJoin = opts.userId
+    ? `INNER JOIN ${q("forward_rules")} fr ON fr.${q("id")} = s.${q("ruleId")}`
+    : "";
   if (opts.userId) {
-    const ruleIds = await getRuleIdsByUser(opts.userId);
-    if (ruleIds.length === 0) return [];
-    conditions.push(`s.${q("ruleId")} IN (${ruleIds.map(() => "?").join(",")})`);
-    params.push(...ruleIds);
+    conditions.push(`fr.${q("userId")} = ?`);
+    params.push(opts.userId);
   }
   const bucketExpr = bucketExprSql("s", bucketSec);
   const effectiveProbeCount = `CASE WHEN s.${q("probeCount")} BETWEEN 1 AND 1024 THEN s.${q("probeCount")} ELSE 1 END`;
@@ -3089,6 +3110,7 @@ export async function getGlobalTcpingSeries(opts: { bucketMinutes?: number; sinc
             SUM((${effectiveProbeCount}) - (${effectiveProbeSuccesses})) AS ${q("timeoutCount")},
             SUM(${effectiveProbeCount}) AS ${q("totalCount")}
        FROM ${q("tcping_stats")} s
+       ${userJoin}
       WHERE ${conditions.join(" AND ")}
       GROUP BY ${bucketExpr}
       ORDER BY ${q("bucket")} ASC`,

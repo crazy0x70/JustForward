@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { setBoundedMapValue } from "./boundedCache";
 
 export type Iperf3TaskOp = "start" | "stop";
 export type Iperf3ServerState = "idle" | "queued" | "starting" | "running" | "stopping" | "stopped" | "error";
@@ -39,6 +40,7 @@ type Iperf3State = Iperf3Status & {
 };
 
 const AUTO_IPERF3_PORT = 0;
+const MAX_IPERF3_STATES = 4096;
 const queues = new Map<number, Iperf3AgentTask[]>();
 const states = new Map<number, Iperf3State>();
 
@@ -96,6 +98,7 @@ export function enqueueIperf3AgentTask(hostId: number, input: { op: Iperf3TaskOp
   queues.set(hostId, queue.slice(-10));
 
   const timer = setTimeout(() => markTimeout(hostId, task.taskId), timeoutMs);
+  timer.unref?.();
   const state: Iperf3State = {
     hostId,
     taskId: task.taskId,
@@ -107,7 +110,7 @@ export function enqueueIperf3AgentTask(hostId: number, input: { op: Iperf3TaskOp
   };
   const previous = states.get(hostId);
   if (previous?.timer) clearTimeout(previous.timer);
-  states.set(hostId, state);
+  setBoundedMapValue(states, hostId, state, MAX_IPERF3_STATES);
 
   return { task, status: toStatus(state) };
 }
@@ -134,6 +137,9 @@ export function hasQueuedIperf3AgentTasks(hostId: number) {
 
 export function completeIperf3AgentTask(hostId: number, result: Iperf3AgentResult) {
   const previous = states.get(hostId);
+  if (previous?.taskId && result.taskId && previous.taskId !== result.taskId) {
+    return false;
+  }
   if (previous?.timer) clearTimeout(previous.timer);
   const updatedAt = String(result.updatedAt || nowIso());
   const state: Iperf3State = {
@@ -147,7 +153,7 @@ export function completeIperf3AgentTask(hostId: number, result: Iperf3AgentResul
     updatedAt,
     error: result.error ? String(result.error) : undefined,
   };
-  states.set(hostId, state);
+  setBoundedMapValue(states, hostId, state, MAX_IPERF3_STATES);
   return true;
 }
 

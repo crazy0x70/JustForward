@@ -240,6 +240,7 @@ async function startServer() {
     void Promise.all([
       new Promise<void>((resolve) => {
         server.close(() => resolve());
+        server.closeIdleConnections?.();
       }),
       closeBackendListener().catch((error) => {
         console.error("[Server] Error closing agent backend listener:", error);

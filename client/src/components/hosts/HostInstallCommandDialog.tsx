@@ -13,7 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { CheckIcon, CopyIcon, GearSixIcon, InfoIcon, TerminalWindowIcon, WarningIcon } from "@phosphor-icons/react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation } from "wouter";
 import { toast } from "@/lib/localizedToast";
 
@@ -34,7 +34,13 @@ export function InstallCommandBlocks({
   onNavigateSettings?: () => void;
 }) {
   const [copiedKey, setCopiedKey] = useState<"install" | "uninstall" | null>(null);
+  const copiedResetTimerRef = useRef<number | null>(null);
   const [, setLocation] = useLocation();
+  useEffect(() => () => {
+    if (copiedResetTimerRef.current !== null) {
+      window.clearTimeout(copiedResetTimerRef.current);
+    }
+  }, []);
   const { data, isLoading, error } = trpc.hosts.getInstallCommand.useQuery(
     { hostId },
     { enabled: enabled && hostId > 0, retry: false }
@@ -50,7 +56,13 @@ export function InstallCommandBlocks({
     if (copied) {
       setCopiedKey(key);
       toast.success(translateText("已复制到剪贴板"));
-      window.setTimeout(() => setCopiedKey((current) => (current === key ? null : current)), 1800);
+      if (copiedResetTimerRef.current !== null) {
+        window.clearTimeout(copiedResetTimerRef.current);
+      }
+      copiedResetTimerRef.current = window.setTimeout(() => {
+        copiedResetTimerRef.current = null;
+        setCopiedKey((current) => (current === key ? null : current));
+      }, 1800);
     } else {
       toast.error(translateText("复制未成功。请检查浏览器权限；HTTP 访问建议使用 HTTPS，也可手动复制。"));
     }

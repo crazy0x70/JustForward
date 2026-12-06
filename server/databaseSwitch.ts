@@ -663,11 +663,12 @@ async function syncTargetPostgresqlSequences(session: TargetSession) {
     const tableDef = tableDefs.get(table);
     if (!tableDef?.columns.some((column) => column.type === "id")) continue;
     const tableName = quote("postgresql", table);
+    const maxId = `(SELECT COALESCE(MAX(${quote("postgresql", "id")}), 0) FROM ${tableName})`;
     await targetExecute(
       session,
-      `SELECT setval(pg_get_serial_sequence(?, 'id')::regclass, GREATEST((SELECT COALESCE(MAX(${quote("postgresql", "id")}), 0) FROM ${tableName}), 1), (SELECT COALESCE(MAX(${quote("postgresql", "id")}), 0) FROM ${tableName}) > 0)`,
-      [table],
-    ).catch(() => undefined);
+      `SELECT CASE WHEN pg_get_serial_sequence(?, 'id') IS NOT NULL THEN setval(pg_get_serial_sequence(?, 'id')::regclass, GREATEST(${maxId}, 1), ${maxId} > 0) END`,
+      [table, table],
+    );
   }
 }
 
@@ -755,7 +756,7 @@ async function copySnapshotIntoTarget(
     processedTables,
     totalTables: populatedTables.length,
   });
-  await targetExecute(session, `DELETE FROM ${quote(session.kind, "auth_sessions")}`).catch(() => undefined);
+  await targetExecute(session, `DELETE FROM ${quote(session.kind, "auth_sessions")}`);
   for (const sessionRow of activeSessions) {
     await insertTargetRow(session, "auth_sessions", sessionRow);
   }

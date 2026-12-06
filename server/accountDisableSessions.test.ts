@@ -88,7 +88,6 @@ test("deleting a user purges sessions and forward rules, releases host/tunnel po
       );
       await runtime.executeRaw('INSERT INTO "user_host_permissions" ("userId", "hostId") VALUES (2, 10)');
       await runtime.executeRaw('INSERT INTO "user_tunnel_permissions" ("userId", "tunnelId") VALUES (2, 20)');
-      await runtime.executeRaw('INSERT INTO "rule_groups" ("id", "userId", "name") VALUES (30, 2, \'g1\')');
 
       await runtime.executeRaw(
         'INSERT INTO "forward_rules" ("id", "hostId", "name", "forwardType", "protocol", "sourcePort", "targetIp", "targetPort", "userId", "isEnabled", "isRunning", "pendingDelete") VALUES (101, 10, \'direct-r\', \'iptables\', \'tcp\', 14001, \'203.0.113.1\', 80, 2, 1, 1, 0)',
@@ -99,7 +98,6 @@ test("deleting a user purges sessions and forward rules, releases host/tunnel po
       await runtime.executeRaw(
         'INSERT INTO "forward_rule_tunnel_exits" ("ruleId", "tunnelId", "exitNodeId", "exitSeq", "exitHostId", "tunnelExitPort") VALUES (102, 20, 201, 1, 12, 19003)',
       );
-      await runtime.executeRaw('INSERT INTO "rule_group_members" ("userId", "ruleId", "groupId") VALUES (2, 101, 30)');
 
       assert.equal(await db.isPortUsedOnHost(10, 14001, undefined, "tcp"), true);
       assert.equal(await db.isPortUsedOnHost(10, 14002, undefined, "tcp"), true);
@@ -136,8 +134,6 @@ test("deleting a user purges sessions and forward rules, releases host/tunnel po
       assert.equal((await runtime.queryRaw('SELECT COUNT(*) AS c FROM "auth_sessions" WHERE "userId" = 2'))[0].c, 0);
       assert.equal((await runtime.queryRaw('SELECT COUNT(*) AS c FROM "forward_rules" WHERE "userId" = 2'))[0].c, 0);
       assert.equal((await runtime.queryRaw('SELECT COUNT(*) AS c FROM "forward_rule_tunnel_exits"'))[0].c, 0);
-      assert.equal((await runtime.queryRaw('SELECT COUNT(*) AS c FROM "rule_groups" WHERE "userId" = 2'))[0].c, 0);
-      assert.equal((await runtime.queryRaw('SELECT COUNT(*) AS c FROM "rule_group_members" WHERE "userId" = 2'))[0].c, 0);
       assert.equal(await db.isPortUsedOnHost(10, 14001, undefined, "tcp"), false);
       assert.equal(await db.isPortUsedOnHost(10, 14002, undefined, "tcp"), false);
       assert.equal(await db.isPortUsedOnHost(11, 19002, undefined, "tcp"), false);

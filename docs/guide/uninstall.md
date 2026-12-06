@@ -119,13 +119,14 @@ ls -la docker-compose.yml ./data
 
 ## 清理转发规则
 
-正常卸载 Agent 时会仅清理被卸载实例维护的转发规则与流量统计规则。如果怀疑仍有残留，可检查（多面板命名实例使用 `justforward_<key8>` 表名及 `jf-<key6>-` 注释前缀）：
+正常卸载 Agent 时会仅清理被卸载实例维护的转发规则、宿主机防火墙放行链（主槽位 `JF_INPUT` / 命名槽位 `JF_<KEY6>_IN` 与 `jf-hostfw-` 注释）及流量统计规则。如果怀疑仍有残留，可检查（多面板命名实例使用 `justforward_<key8>` 表名及 `jf-<key6>-` 注释前缀）：
 
 ```bash
 nft list tables inet | grep justforward
 nft -a list table inet justforward
 iptables -t nat -S | grep -E 'jf-([0-9a-f]{6}-)?rule-'
 ip6tables -t nat -S | grep -E 'jf-([0-9a-f]{6}-)?rule-'
+iptables -t filter -S | grep -E 'JF_([0-9A-F]{6}_)?IN|jf-([0-9a-f]{6}-)?hostfw-'
 ```
 
 存在残留时先核对每条规则的归属与业务依赖，再针对具体条目处理；不要把删除整张表作为通用清理步骤。
@@ -138,7 +139,7 @@ ip6tables -t nat -S | grep -E 'jf-([0-9a-f]{6}-)?rule-'
 
 如果你保留了数据库和配置，重新安装时注意：
 
-- 面板公开地址要填写当前可访问的域名或 IP，端口默认为 `54321`。
+- 面板后端地址要填写当前 Agent 可达的域名或 IP（直连默认为 Agent 通信端口 `54322`，Web 管理界面默认为 `54321`）。
 - 如果使用 HTTPS 反代，公开地址也要写 `https://`。
 - Agent 失联时，在 Agent 主机重新执行当前面板提供的安装或升级命令。
 - 外部数据库地址要从面板运行环境能访问；Docker 环境不要把 `127.0.0.1` 当成宿主机数据库地址。

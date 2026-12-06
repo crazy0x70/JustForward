@@ -3,6 +3,7 @@ import { deleteExpiredHistoryRows } from "./historyRetention";
 import { and, asc, desc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import {
   forwardGroupEvents,
+  forwardGroupLatencyStats,
   forwardGroupMembers,
   forwardGroups,
   forwardRules,
@@ -14,7 +15,7 @@ import {
 } from "../../drizzle/schema";
 import { pushAgentRefresh } from "../agentEvents";
 import { appendPanelLog } from "../_core/panelLogger";
-import { forwardGroupDdnsHostValue, forwardGroupDdnsRecordSets, normalizeForwardGroupRecordType, splitForwardGroupDdnsValues, type ForwardGroupRecordType } from "../../shared/forwardGroupDdns";
+import { forwardGroupDdnsHostValue, normalizeForwardGroupRecordType, splitForwardGroupDdnsValues, type ForwardGroupRecordType } from "../../shared/forwardGroupDdns";
 
 async function getDdnsSettings() {
   return { enabled: false, provider: "disabled", ttl: 600 };
@@ -23,8 +24,11 @@ async function getDdnsSettings() {
 async function updateForwardGroupDdnsRecordValues(_input: any) {
   return { updated: false, skipped: true };
 }
-import { afterDatabaseCommit, afterDatabaseTransactionSettled, executeRaw, getDb, insertAndGetId, isDatabaseTransactionActive, nowDate, queryRaw, withDatabaseTransaction } from "../dbRuntime";
-import { boolValue, countAll, inList, quoteIdentifier } from "../dbCompat";
+import { afterDatabaseCommit, afterDatabaseTransactionSettled, executeRaw, getDb, insertAndGetId, isDatabaseTransactionActive, nowDate, queryRaw, registerDatabaseCloseHook, withDatabaseTransaction } from "../dbRuntime";
+import { clearLinkAccessScopeCache } from "../linkAccessView";
+import { displayQueries } from "../displayQueryCache";
+import { dashboardSummaries } from "../backgroundSummaryCache";
+import { inList, quoteIdentifier } from "../dbCompat";
 import { pageResult, pageWindowForTotal, type PageRequest } from "../../shared/pagination";
 import {
   createForwardRule,
@@ -42,7 +46,6 @@ import {
   disableForwardRulesByTunnel,
   ensureTunnelListenerPortPolicy,
   findAvailablePort,
-  findAvailableTunnelExitPort,
   getUsedPortsOnHost,
   getTunnelById,
   getTunnelsByIds,
@@ -59,7 +62,6 @@ import {
   usesSharedTunnelPrimaryListener,
   usesSharedGostTunnelListener,
 } from "./tunnelRepository";
-import { setUserForwardAccess } from "./userRepository";
 import { combineHostPortPolicyWithRange, combinePortPolicies, isPortAllowedByPolicy, portPolicyErrorMessage, portPolicyFrom, type PortPolicy } from "../portPolicy";
 import { clearTunnelRuntimeStatus } from "../tunnelRuntimeStatus";
 import { linkProbeMethodForProtocol, type LinkProbeMethod } from "@shared/latencyProbe";
@@ -75,7 +77,7 @@ import {
   nextForwardGroupHealthRecheckAt,
 } from "../forwardGroupHealthRecheck";
 import { notifyForwardGroupSwitch } from "../forwardGroupSwitchNotifier";
-import { trafficBillingUserLockKey, withKeyedTaskLock } from "../keyedTaskLock";
+import { withKeyedTaskLock } from "../keyedTaskLock";
 import {
   releaseHostPortReservations,
   reserveAvailableHostPort,
@@ -329,6 +331,16 @@ export async function primeForwardGroupHostLivenessDeadlines() {
 const DEFAULT_CHINA_HEALTH_TARGET = "www.189.cn:80";
 const lastDdnsEventByKey = new Map<string, string>();
 const exactDdnsReconciledGroups = new Map<number, string>();
+const MAX_DDNS_EVENT_KEYS = 2_000;
+const MAX_DDNS_RECONCILED_GROUPS = 2_000;
+
+registerDatabaseCloseHook(() => {
+  lastDdnsEventByKey.clear();
+  exactDdnsReconciledGroups.clear();
+  pendingRuleSync.clear();
+  portEntryReconcileErrors.clear();
+  portEntryRetryLogs.clear();
+});
 
 export function normalizeChinaHealthTarget(raw: unknown) {
   const source = String(raw || "").trim() || DEFAULT_CHINA_HEALTH_TARGET;
@@ -1022,6 +1034,8 @@ function forwardGroupListCondition(input: {
   for (const token of tokens) {
     const pattern = `%${escapeForwardGroupSearchToken(token)}%`;
     const numeric = /^\d+$/.test(token) ? Number(token) : 0;
+    const validInt32 = Number.isSafeInteger(numeric) && numeric > 0 && numeric <= 2_147_483_647;
+    const validPort = validInt32 && numeric <= 65535;
     const entryAlias = "entry_group_search";
     conditions.push(or(
       ...[
@@ -1037,10 +1051,12 @@ function forwardGroupListCondition(input: {
         forwardGroups.lastStatus,
         forwardGroups.lastMessage,
       ].map((column) => sql`LOWER(COALESCE(${column}, '')) LIKE ${pattern} ESCAPE '!'`),
-      ...(numeric > 0 ? [
+      ...(validInt32 ? [
         eq(forwardGroups.id, numeric),
-        eq(forwardGroups.sourcePort, numeric),
-        eq(forwardGroups.targetPort, numeric),
+        ...(validPort ? [
+          eq(forwardGroups.sourcePort, numeric),
+          eq(forwardGroups.targetPort, numeric),
+        ] : []),
       ] : []),
       sql`EXISTS (
         SELECT 1
@@ -1178,11 +1194,12 @@ export async function getForwardGroupById(id: number) {
     .from(forwardGroupMembers)
     .where(eq(forwardGroupMembers.groupId, id))
     .orderBy(asc(forwardGroupMembers.priority));
-  const hydratedMembers = await Promise.all((members as any[]).map(async (member: any) => ({
+  const recordType = normalizeForwardGroupRecordType(group.recordType);
+  const batchedMembers = await hydrateForwardGroupMemberEntryAddresses(members as any[]);
+  const hydratedMembers = batchedMembers.map(({ host, ...member }: any) => ({
     ...member,
-    entryAddress: await memberEntryAddress(member).catch(() => ""),
-    ddnsValue: await memberDdnsValue(member, normalizeForwardGroupRecordType(group.recordType)).catch(() => ""),
-  })));
+    ddnsValue: host ? ddnsValueForHostByRecordType(host, recordType) : "",
+  }));
   return { ...group, groupMode: groupModeOf(group), members: hydratedMembers };
 }
 
@@ -1813,7 +1830,7 @@ async function insertForwardGroupEvent(groupId: number, memberId: number | null,
     if (lastDdnsEventByKey.get(key) === truncated) {
       return;
     }
-    lastDdnsEventByKey.set(key, truncated);
+    setBoundedMapValue(lastDdnsEventByKey, key, truncated, MAX_DDNS_EVENT_KEYS);
     message = truncated;
   }
   const level = type.includes("error") ? "error" : type.includes("skip") ? "warn" : "info";
@@ -1825,20 +1842,6 @@ async function insertForwardGroupEvent(groupId: number, memberId: number | null,
     message: message.slice(0, 500),
     createdAt: nowDate(),
   });
-}
-
-async function memberEntryAddress(member: any) {
-  if (member.memberType === "host") {
-    const host = await getHostById(Number(member.hostId));
-    return entryAddressForHost(host);
-  }
-  if (member.memberType === "tunnel") {
-    const tunnel = await getTunnelById(Number(member.tunnelId));
-    if (!tunnel) return "";
-    const entry = await getHostById(Number(tunnel.entryHostId));
-    return entryAddressForHost(entry);
-  }
-  return "";
 }
 
 async function hydrateForwardGroupMemberEntryAddresses(members: any[], options: { includePortRange?: boolean } = {}) {
@@ -2774,14 +2777,21 @@ export function filterForwardGroupFieldsForUse(
 
 async function refreshRuleEndpoints(rule: any, reason: string) {
   if (!rule) return;
-  await afterDatabaseCommit(() => { pushAgentRefresh(Number(rule.hostId), reason, { urgent: true }); });
+  const hostId = Number(rule.hostId);
+  let tunnelEntryHostId = 0;
+  let tunnelExitHostId = 0;
   if ((rule as any).tunnelId) {
     const tunnel = await getTunnelById(Number((rule as any).tunnelId));
     if (tunnel) {
-      pushAgentRefresh(Number(tunnel.entryHostId), `${reason}-entry`, { urgent: true });
-      pushAgentRefresh(Number(tunnel.exitHostId), `${reason}-exit`, { urgent: true });
+      tunnelEntryHostId = Number(tunnel.entryHostId || 0);
+      tunnelExitHostId = Number(tunnel.exitHostId || 0);
     }
   }
+  await afterDatabaseCommit(() => {
+    pushAgentRefresh(hostId, reason, { urgent: true });
+    if (tunnelEntryHostId > 0) pushAgentRefresh(tunnelEntryHostId, `${reason}-entry`, { urgent: true });
+    if (tunnelExitHostId > 0) pushAgentRefresh(tunnelExitHostId, `${reason}-exit`, { urgent: true });
+  });
 }
 
 async function refreshForwardChainRuntime(groupId: number, reason: string) {
@@ -3888,40 +3898,42 @@ export async function createForwardGroup(data: InsertForwardGroup, members: Forw
   const sortOrder = (data as any).sortOrder === undefined
     ? await nextForwardGroupSortOrder(Number((data as any).userId || 0), groupMode)
     : Math.max(0, Math.floor(Number((data as any).sortOrder) || 0));
-  const id = await insertAndGetId("forward_groups", {
-    ...data,
-    failoverRuntimeInheritanceEnabled: (data as any).failoverRuntimeInheritanceEnabled ?? true,
-    groupMode,
-    sortOrder,
-    forwardType: (data as any).forwardType || "iptables",
-    sourcePort: Number((data as any).sourcePort || 1),
-    protocol: (data as any).protocol || "both",
-    targetIp: (data as any).targetIp || "0.0.0.0",
-    targetPort: Number((data as any).targetPort || 1),
-    createdAt: nowDate(),
-    updatedAt: nowDate(),
-  } as any);
-  for (const [index, member] of normalizedMembers.entries()) {
-    await insertAndGetId("forward_group_members", {
-      groupId: id,
-      memberType: member.memberType,
-      hostId: member.memberType === "host" ? member.hostId : null,
-      tunnelId: member.memberType === "tunnel" ? member.tunnelId : null,
-      connectHost: member.connectHost ?? null,
-      priority: member.priority ?? index,
-      isEnabled: dbBool(member.isEnabled, true),
+  return withDatabaseTransaction(async () => {
+    const id = await insertAndGetId("forward_groups", {
+      ...data,
+      failoverRuntimeInheritanceEnabled: (data as any).failoverRuntimeInheritanceEnabled ?? true,
+      groupMode,
+      sortOrder,
+      forwardType: (data as any).forwardType || "iptables",
+      sourcePort: Number((data as any).sourcePort || 1),
+      protocol: (data as any).protocol || "both",
+      targetIp: (data as any).targetIp || "0.0.0.0",
+      targetPort: Number((data as any).targetPort || 1),
       createdAt: nowDate(),
       updatedAt: nowDate(),
-    });
-  }
-  await insertForwardGroupEvent(id, null, "created", groupMode === "chain"
-    ? "Port forwarding chain created; rules will generate hop routes when this chain is selected."
-    : groupMode === "entry"
-      ? "入口组已创建；开启自动解析后会把入口主机同步到同一个入口域名。"
-      : groupMode === "exit"
-        ? "出口组已创建；可在隧道中作为出口组选择。"
-        : "Forward group created; use it from forwarding rules to generate member routes.");
-  return id;
+    } as any);
+    for (const [index, member] of normalizedMembers.entries()) {
+      await insertAndGetId("forward_group_members", {
+        groupId: id,
+        memberType: member.memberType,
+        hostId: member.memberType === "host" ? member.hostId : null,
+        tunnelId: member.memberType === "tunnel" ? member.tunnelId : null,
+        connectHost: member.connectHost ?? null,
+        priority: member.priority ?? index,
+        isEnabled: dbBool(member.isEnabled, true),
+        createdAt: nowDate(),
+        updatedAt: nowDate(),
+      });
+    }
+    await insertForwardGroupEvent(id, null, "created", groupMode === "chain"
+      ? "Port forwarding chain created; rules will generate hop routes when this chain is selected."
+      : groupMode === "entry"
+        ? "入口组已创建；开启自动解析后会把入口主机同步到同一个入口域名。"
+        : groupMode === "exit"
+          ? "出口组已创建；可在隧道中作为出口组选择。"
+          : "Forward group created; use it from forwarding rules to generate member routes.");
+    return id;
+  });
 }
 
 type RuleProtocol = "tcp" | "udp" | "both";
@@ -3961,9 +3973,11 @@ export async function reorderForwardGroups(groupMode: ForwardGroupMode, ids: num
   if ((rows as any[]).some((row) => groupModeOf(row) !== mode)) throw new Error("排序项目类型不一致");
   const q = quoteIdentifier;
   const normalizedStartIndex = Math.max(0, Math.floor(Number(startIndex) || 0));
-  for (const [index, id] of orderedIds.entries()) {
-    await executeRaw(`UPDATE ${q("forward_groups")} SET ${q("sortOrder")} = ? WHERE ${q("id")} = ?`, [normalizedStartIndex + index, id]);
-  }
+  await withDatabaseTransaction(async () => {
+    for (const [index, id] of orderedIds.entries()) {
+      await executeRaw(`UPDATE ${q("forward_groups")} SET ${q("sortOrder")} = ? WHERE ${q("id")} = ?`, [normalizedStartIndex + index, id]);
+    }
+  });
 }
 
 export async function updateForwardGroup(id: number, data: Partial<InsertForwardGroup>, options: { skipSync?: boolean } = {}) {
@@ -4061,37 +4075,53 @@ export async function replaceForwardGroupMembers(
 }
 
 export async function deleteForwardGroup(id: number) {
-  const db = await getDb();
-  const dependents = await db.select({ id: forwardGroups.id }).from(forwardGroups).where(and(
-    eq(forwardGroups.entryGroupId, id), eq(forwardGroups.groupMode, "port"),
-  ));
-  if (dependents.length) throw new Error("入口组仍被端口转发引用，请先修改或删除关联端口转发");
-  const childRules = await getForwardGroupChildRules(id);
-  for (const rule of childRules as any[]) await removeManagedRule(Number(rule.id));
-  const templates = await getForwardGroupTemplateRules(id);
-  for (const template of templates as any[]) {
-    await settleAndMarkForwardGroupRulePendingDelete(template);
-  }
-  const members = await db.select().from(forwardGroupMembers).where(eq(forwardGroupMembers.groupId, id));
-  for (const member of members as any[]) {
-    if (member.ruleId) await removeManagedRule(Number(member.ruleId));
-  }
-  await db.delete(forwardGroupEvents).where(eq(forwardGroupEvents.groupId, id));
-  await db.delete(forwardGroupMembers).where(eq(forwardGroupMembers.groupId, id));
-  await db.delete(userForwardGroupPermissions).where(eq(userForwardGroupPermissions.forwardGroupId, id));
-  await executeRaw(`DELETE FROM ${quoteIdentifier("resource_traffic_baselines")} WHERE ${quoteIdentifier("groupId")} = ?`, [id]);
-  await db.delete(forwardGroups).where(eq(forwardGroups.id, id));
+  await withDatabaseTransaction(async () => {
+    const db = await getDb();
+    if (!db) return;
+    const dependents = await db.select({ id: forwardGroups.id }).from(forwardGroups).where(and(
+      eq(forwardGroups.entryGroupId, id), eq(forwardGroups.groupMode, "port"),
+    ));
+    if (dependents.length) throw new Error("入口组仍被端口转发引用，请先修改或删除关联端口转发");
+    const childRules = await getForwardGroupChildRules(id);
+    for (const rule of childRules as any[]) await removeManagedRule(Number(rule.id));
+    const templates = await getForwardGroupTemplateRules(id);
+    for (const template of templates as any[]) {
+      await settleAndMarkForwardGroupRulePendingDelete(template);
+    }
+    const members = await db.select().from(forwardGroupMembers).where(eq(forwardGroupMembers.groupId, id));
+    for (const member of members as any[]) {
+      if (member.ruleId) await removeManagedRule(Number(member.ruleId));
+    }
+    await db.delete(forwardGroupEvents).where(eq(forwardGroupEvents.groupId, id));
+    await db.delete(forwardGroupMembers).where(eq(forwardGroupMembers.groupId, id));
+    await db.delete(userForwardGroupPermissions).where(eq(userForwardGroupPermissions.forwardGroupId, id));
+    await db.delete(forwardGroupLatencyStats).where(eq(forwardGroupLatencyStats.groupId, id));
+    await executeRaw(`DELETE FROM ${quoteIdentifier("resource_traffic_baselines")} WHERE ${quoteIdentifier("groupId")} = ?`, [id]);
+    await db.delete(forwardGroups).where(eq(forwardGroups.id, id));
+    await afterDatabaseCommit(() => {
+      forwardGroupHealthRechecks.replace(id, null);
+      portEntryReconcileErrors.delete(id);
+      portEntryRetryLogs.delete(id);
+      exactDdnsReconciledGroups.delete(id);
+      clearLinkAccessScopeCache();
+      displayQueries.invalidate();
+      dashboardSummaries.clear();
+    });
+  });
 }
 
 export async function reorderForwardGroupMembers(groupId: number, memberIds: number[]) {
-  const db = await getDb();
-  for (const [index, memberId] of memberIds.entries()) {
-    await db.update(forwardGroupMembers).set({ priority: index, updatedAt: nowDate() }).where(and(
-      eq(forwardGroupMembers.groupId, groupId),
-      eq(forwardGroupMembers.id, memberId),
-    ));
-  }
-  await insertForwardGroupEvent(groupId, null, "reorder", "Member priority updated.");
+  await withDatabaseTransaction(async () => {
+    const db = await getDb();
+    if (!db) return;
+    for (const [index, memberId] of memberIds.entries()) {
+      await db.update(forwardGroupMembers).set({ priority: index, updatedAt: nowDate() }).where(and(
+        eq(forwardGroupMembers.groupId, groupId),
+        eq(forwardGroupMembers.id, memberId),
+      ));
+    }
+    await insertForwardGroupEvent(groupId, null, "reorder", "Member priority updated.");
+  });
 }
 
 export async function syncForwardChainsForHost(hostId: number, previousHost?: any) {
@@ -4116,7 +4146,6 @@ export async function syncForwardChainsForHost(hostId: number, previousHost?: an
       const members = sortedMembers(group) as any[];
       const entryMembers = await chainEntryMembers(group);
       const hasExternalEntry = entryMembers.length > 0;
-      const currentPublic = entryAddressForHost(currentHost);
       const currentPrivate = privateAddressForHost(currentHost);
       const currentIpv6 = ipv6AddressForConnectHost(currentHost);
       const previousPublic = entryAddressForHost(previousHost);
@@ -4446,7 +4475,7 @@ function exactDdnsReconciliationDue(group: any, value: string) {
 }
 
 function rememberExactDdnsReconciliation(group: any, value: string) {
-  exactDdnsReconciledGroups.set(Number(group?.id || 0), exactDdnsSignature(group, value));
+  setBoundedMapValue(exactDdnsReconciledGroups, Number(group?.id || 0), exactDdnsSignature(group, value), MAX_DDNS_RECONCILED_GROUPS);
 }
 
 async function forwardGroupDdnsFallbackValue(group: any, recordType: ForwardGroupRecordType) {
@@ -5040,7 +5069,6 @@ async function runForwardGroupFailoverForGroups(
 ) {
   const db = await getDb();
   const ddnsSettings = context?.ddnsSettings ?? await getDdnsSettings();
-  const hostById = context?.hostById ?? new Map((await getHosts() as any[]).map((host: any) => [Number(host.id), host]));
   for (const group of groups as any[]) {
     if (!dbBool(group?.isEnabled)) continue;
     const mode = groupModeOf(group);

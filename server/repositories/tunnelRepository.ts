@@ -14,7 +14,6 @@ import {
   forwardGroupMembers,
   forwardGroups,
   tunnelLatencyStats,
-  ruleGroupMembers,
   forwardTests,
   tcpingStats,
   forwardRuleTrafficCounters,
@@ -51,6 +50,7 @@ import { resolveRuleProxyProtocolOptions } from "../gostProxyProtocol";
 import { HOST_ONLINE_TTL_MS } from "../hostHeartbeatPolicy";
 import { LINK_PROBE_FRESH_MS, LINK_PROBE_MAX_FUTURE_SKEW_MS } from "../../shared/linkProbePolicy";
 import { pushAgentRefresh } from "../agentEvents";
+import { clearLinkAccessScopeCache } from "../linkAccessView";
 
 async function isSequentialPortAllocationEnabled(): Promise<boolean> {
   return true;
@@ -210,6 +210,8 @@ function tunnelListCondition(input: Omit<TunnelListQuery, keyof PageRequest>) {
   for (const token of tokens) {
     const pattern = `%${escapeTunnelSearchToken(token)}%`;
     const numeric = /^\d+$/.test(token) ? Number(token) : 0;
+    const validInt32 = Number.isSafeInteger(numeric) && numeric > 0 && numeric <= 2_147_483_647;
+    const validPort = validInt32 && numeric <= 65535;
     conditions.push(or(
       ...[
         tunnels.name,
@@ -226,11 +228,13 @@ function tunnelListCondition(input: Omit<TunnelListQuery, keyof PageRequest>) {
         tunnels.connectionDirection,
         tunnels.certDomain,
       ].map((column) => sql`LOWER(COALESCE(${column}, '')) LIKE ${pattern} ESCAPE '!'`),
-      ...(numeric > 0 ? [
+      ...(validInt32 ? [
         eq(tunnels.id, numeric),
-        eq(tunnels.listenPort, numeric),
-        eq(tunnels.mimicPort, numeric),
-        eq(tunnels.reverseListenPort, numeric),
+        ...(validPort ? [
+          eq(tunnels.listenPort, numeric),
+          eq(tunnels.mimicPort, numeric),
+          eq(tunnels.reverseListenPort, numeric),
+        ] : []),
       ] : []),
       sql`EXISTS (
         SELECT 1 FROM ${hosts}
@@ -592,9 +596,11 @@ export async function reorderTunnels(ids: number[], startIndex = 0) {
   if (rows.length !== orderedIds.length) throw new Error("排序中包含不存在的隧道");
   const q = quoteIdentifier;
   const normalizedStartIndex = Math.max(0, Math.floor(Number(startIndex) || 0));
-  for (const [index, id] of orderedIds.entries()) {
-    await executeRaw(`UPDATE ${q("tunnels")} SET ${q("sortOrder")} = ? WHERE ${q("id")} = ?`, [normalizedStartIndex + index, id]);
-  }
+  await withDatabaseTransaction(async () => {
+    for (const [index, id] of orderedIds.entries()) {
+      await executeRaw(`UPDATE ${q("tunnels")} SET ${q("sortOrder")} = ? WHERE ${q("id")} = ?`, [normalizedStartIndex + index, id]);
+    }
+  });
 }
 
 function hostEntryAddress(host: any) {
@@ -738,7 +744,6 @@ export async function deleteTunnel(id: number) {
     const affectedUserIds = Array.from(affectedUserIdSet);
     for (let index = 0; index < ruleIds.length; index += 400) {
       const chunk = ruleIds.slice(index, index + 400);
-      await db.delete(ruleGroupMembers).where(inArray(ruleGroupMembers.ruleId, chunk));
       await db.delete(forwardRuleTunnelExits).where(inArray(forwardRuleTunnelExits.ruleId, chunk));
       await executeRaw(
         `DELETE FROM ${quoteIdentifier("resource_traffic_baselines")} WHERE ${quoteIdentifier("ruleId")} IN (${chunk.map(() => "?").join(", ")})`,
@@ -786,6 +791,7 @@ export async function deleteTunnel(id: number) {
       });
     }
     await afterDatabaseCommit(() => {
+      clearLinkAccessScopeCache();
       displayQueries.invalidate();
       if (affectedUserIds.length > 0) dashboardSummaries.clear(affectedUserIds);
       else dashboardSummaries.clear();
@@ -1170,15 +1176,6 @@ export async function findAvailableTunnelExitPort(
     eq(forwardRules.pendingDelete, false),
   ];
   if (excludeRulesSql) usedRuleConds.push(excludeRulesSql);
-  const usedRulePorts = await db.select({ port: forwardRules.sourcePort }).from(forwardRules).where(and(...usedRuleConds));
-  const usedTunnelPorts = await db.select({ port: tunnels.listenPort }).from(tunnels).where(eq(tunnels.exitHostId, exitHostId));
-  const usedTunnelMimicPorts = await db.select({ port: tunnels.mimicPort }).from(tunnels).where(eq(tunnels.exitHostId, exitHostId));
-  const usedReversePorts = await db.select({ port: tunnels.reverseListenPort }).from(tunnels)
-    .where(and(eq(tunnels.entryHostId, exitHostId), eq(tunnels.connectionDirection, "reverse")));
-  const usedExtraTunnelPorts = await db.select({ port: tunnelExitNodes.listenPort }).from(tunnelExitNodes).where(eq(tunnelExitNodes.hostId, exitHostId));
-  const usedExtraTunnelMimicPorts = await db.select({ port: tunnelExitNodes.mimicPort }).from(tunnelExitNodes).where(eq(tunnelExitNodes.hostId, exitHostId));
-  const usedHopPorts = await db.select({ port: tunnelHops.listenPort }).from(tunnelHops).where(eq(tunnelHops.hostId, exitHostId));
-  const usedHopMimicPorts = await db.select({ port: tunnelHops.mimicPort }).from(tunnelHops).where(eq(tunnelHops.hostId, exitHostId));
   const usedExitConds: any[] = [
     eq(tunnels.exitHostId, exitHostId),
     notInArray(tunnels.mode, ["justforward", ...SHARED_GOST_LISTENER_MODES]),
@@ -1187,20 +1184,42 @@ export async function findAvailableTunnelExitPort(
     eq(forwardRules.pendingDelete, false),
   ];
   if (excludeRulesSql) usedExitConds.push(excludeRulesSql);
-  const usedExitPorts = await db.select({ port: forwardRules.tunnelExitPort })
-    .from(forwardRules)
-    .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
-    .where(and(...usedExitConds));
   const usedMappedExitConds: any[] = [
     eq(forwardRuleTunnelExits.exitHostId, exitHostId),
     notInArray(tunnels.mode, ["justforward", ...SHARED_GOST_LISTENER_MODES]),
   ];
   if (excludeMappingsSql) usedMappedExitConds.push(excludeMappingsSql);
-  const usedMappedExitPorts = await db.select({ port: forwardRuleTunnelExits.tunnelExitPort })
-    .from(forwardRuleTunnelExits)
-    .innerJoin(forwardRules, eq(forwardRuleTunnelExits.ruleId, forwardRules.id))
-    .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
-    .where(and(...usedMappedExitConds));
+  const [
+    usedRulePorts,
+    usedTunnelPorts,
+    usedTunnelMimicPorts,
+    usedReversePorts,
+    usedExtraTunnelPorts,
+    usedExtraTunnelMimicPorts,
+    usedHopPorts,
+    usedHopMimicPorts,
+    usedExitPorts,
+    usedMappedExitPorts,
+  ] = await Promise.all([
+    db.select({ port: forwardRules.sourcePort }).from(forwardRules).where(and(...usedRuleConds)),
+    db.select({ port: tunnels.listenPort }).from(tunnels).where(eq(tunnels.exitHostId, exitHostId)),
+    db.select({ port: tunnels.mimicPort }).from(tunnels).where(eq(tunnels.exitHostId, exitHostId)),
+    db.select({ port: tunnels.reverseListenPort }).from(tunnels)
+      .where(and(eq(tunnels.entryHostId, exitHostId), eq(tunnels.connectionDirection, "reverse"))),
+    db.select({ port: tunnelExitNodes.listenPort }).from(tunnelExitNodes).where(eq(tunnelExitNodes.hostId, exitHostId)),
+    db.select({ port: tunnelExitNodes.mimicPort }).from(tunnelExitNodes).where(eq(tunnelExitNodes.hostId, exitHostId)),
+    db.select({ port: tunnelHops.listenPort }).from(tunnelHops).where(eq(tunnelHops.hostId, exitHostId)),
+    db.select({ port: tunnelHops.mimicPort }).from(tunnelHops).where(eq(tunnelHops.hostId, exitHostId)),
+    db.select({ port: forwardRules.tunnelExitPort })
+      .from(forwardRules)
+      .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
+      .where(and(...usedExitConds)),
+    db.select({ port: forwardRuleTunnelExits.tunnelExitPort })
+      .from(forwardRuleTunnelExits)
+      .innerJoin(forwardRules, eq(forwardRuleTunnelExits.ruleId, forwardRules.id))
+      .innerJoin(tunnels, eq(forwardRules.tunnelId, tunnels.id))
+      .where(and(...usedMappedExitConds)),
+  ]);
   const used = new Set<number>();
   reservedPorts.forEach((port) => {
     const n = Number(port);
@@ -1554,7 +1573,7 @@ export async function syncTunnelListenerPortReferences(
     .orderBy(desc(tunnelHops.seq));
   const finalHop = hops[0];
   if (finalHop && (!options.hostId || Number(finalHop.hostId) === Number(options.hostId))) {
-    await db.update(tunnelHops).set({ listenPort, updatedAt: nowDate() } as any)
+    await db.update(tunnelHops).set({ listenPort } as any)
       .where(eq(tunnelHops.id, Number(finalHop.id)));
   }
 
@@ -2811,19 +2830,21 @@ export async function clearForwardRuleTunnelExitsByTunnel(tunnelId: number) {
 }
 
 export async function replaceForwardRuleTunnelExits(ruleId: number, rows: Array<Omit<InsertForwardRuleTunnelExit, "id" | "ruleId" | "createdAt" | "updatedAt">>) {
-  const db = await getDb();
-  if (!db) return;
-  await db.delete(forwardRuleTunnelExits).where(eq(forwardRuleTunnelExits.ruleId, ruleId));
-  for (const row of rows) {
-    await upsertForwardRuleTunnelExit({
-      ruleId,
-      tunnelId: Number(row.tunnelId),
-      exitNodeId: Number(row.exitNodeId),
-      exitSeq: Number(row.exitSeq),
-      exitHostId: Number(row.exitHostId),
-      tunnelExitPort: Number(row.tunnelExitPort),
-    });
-  }
+  await withDatabaseTransaction(async () => {
+    const db = await getDb();
+    if (!db) return;
+    await db.delete(forwardRuleTunnelExits).where(eq(forwardRuleTunnelExits.ruleId, ruleId));
+    for (const row of rows) {
+      await upsertForwardRuleTunnelExit({
+        ruleId,
+        tunnelId: Number(row.tunnelId),
+        exitNodeId: Number(row.exitNodeId),
+        exitSeq: Number(row.exitSeq),
+        exitHostId: Number(row.exitHostId),
+        tunnelExitPort: Number(row.tunnelExitPort),
+      });
+    }
+  });
 }
 
 async function upsertForwardRuleTunnelExit(row: Omit<InsertForwardRuleTunnelExit, "id" | "createdAt" | "updatedAt">) {
@@ -2841,20 +2862,8 @@ async function upsertForwardRuleTunnelExit(row: Omit<InsertForwardRuleTunnelExit
   const q = quoteIdentifier;
   const table = q("forward_rule_tunnel_exits");
   const columns = [q("ruleId"), q("tunnelId"), q("exitNodeId"), q("exitSeq"), q("exitHostId"), q("tunnelExitPort"), q("createdAt"), q("updatedAt")].join(", ");
-  if (getDatabaseKind() === "sqlite") {
-    await executeRaw(
-      `INSERT INTO ${table} (${columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(${q("ruleId")}, ${q("exitNodeId")}) DO UPDATE SET
-         ${q("tunnelId")} = excluded.${q("tunnelId")},
-         ${q("exitSeq")} = excluded.${q("exitSeq")},
-         ${q("exitHostId")} = excluded.${q("exitHostId")},
-         ${q("tunnelExitPort")} = excluded.${q("tunnelExitPort")},
-         ${q("updatedAt")} = excluded.${q("updatedAt")}`,
-      values,
-    );
-    return;
-  }
-  if (getDatabaseKind() === "postgresql") {
+  const kind = getDatabaseKind();
+  if (kind === "sqlite" || kind === "postgresql") {
     await executeRaw(
       `INSERT INTO ${table} (${columns}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (${q("ruleId")}, ${q("exitNodeId")}) DO UPDATE SET

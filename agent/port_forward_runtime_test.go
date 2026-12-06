@@ -163,7 +163,7 @@ func TestNativeIptablesAndNftablesForwardUseDirectArgvZeroShell(t *testing.T) {
 		"-t nat -A PREROUTING -p tcp --dport 22022 -j DNAT --to-destination 203.0.113.10:443",
 		"-t nat -A PREROUTING -p udp --dport 22022 -j DNAT --to-destination 203.0.113.10:443",
 		"-t nat -A POSTROUTING -p tcp -d 203.0.113.10 --dport 443 -j MASQUERADE",
-		"-A FORWARD -p tcp -d 203.0.113.10 --dport 443 -j ACCEPT",
+		"-I FORWARD 1 -p tcp -d 203.0.113.10 --dport 443 -j ACCEPT",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("iptables direct argv missing %q:\n%s", want, joined)
@@ -499,5 +499,224 @@ func TestEnsureProcSysFlagSkipsWriteWhenAlreadyEnabled(t *testing.T) {
 	}
 	if !sysctlCalled {
 		t.Fatal("expected sysctl fallback when write fails and flag is 0")
+	}
+}
+
+func TestNftablesForwardInstallsAndCleansCompanionIptablesForwardAccept(t *testing.T) {
+	prevExec := forwardExecCommand
+	t.Cleanup(func() { forwardExecCommand = prevExec })
+
+	var calls []string
+	var deletedFilterRules []string
+	forwardExecCommand = func(_ context.Context, binary string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, binary+" "+joined)
+		if strings.HasSuffix(binary, "nft") {
+			if len(args) >= 2 && args[0] == "-a" && args[1] == "list" && args[2] == "chain" && args[len(args)-1] == "prerouting" {
+				return []byte(`table inet justforward {
+  chain prerouting {
+    tcp dport 10001 dnat ip to 1.2.3.4:58615 comment "jf-rule-71" # handle 11
+  }
+}`), nil
+			}
+			return []byte{}, nil
+		}
+		if strings.Contains(joined, "-t filter -S FORWARD") {
+			return []byte(strings.Join([]string{
+				`-P FORWARD DROP`,
+				`-A FORWARD -j DOCKER-USER`,
+				`-A FORWARD -p tcp -d 1.2.3.4 --dport 58615 -j ACCEPT -m comment --comment jf-rule-71`,
+				`-A FORWARD -p tcp -s 1.2.3.4 --sport 58615 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT -m comment --comment jf-rule-71`,
+				`-A FORWARD -p tcp -d 5.6.7.8 --dport 443 -j ACCEPT -m comment --comment jf-rule-72`,
+			}, "\n")), nil
+		}
+		if strings.Contains(joined, " -C ") {
+			return nil, fmt.Errorf("not present")
+		}
+		if strings.Contains(joined, "-t filter -D FORWARD") {
+			deletedFilterRules = append(deletedFilterRules, joined)
+		}
+		return []byte{}, nil
+	}
+
+	if err := applyNftablesForward(PortForwardSpec{
+		RuleID:     71,
+		Tool:       "nftables",
+		Protocol:   "tcp",
+		ListenPort: 10001,
+		TargetHost: "1.2.3.4",
+		TargetPort: 58615,
+	}); err != nil {
+		t.Fatalf("applyNftablesForward failed: %v", err)
+	}
+	joined := strings.Join(calls, "\n")
+	for _, want := range []string{
+		"-t filter -I FORWARD 1 -p tcp -d 1.2.3.4 --dport 58615 -j ACCEPT -m comment --comment jf-rule-71",
+		"-t filter -I FORWARD 1 -p tcp -s 1.2.3.4 --sport 58615 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT -m comment --comment jf-rule-71",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected companion iptables FORWARD insert %q:\n%s", want, joined)
+		}
+	}
+
+	deletedFilterRules = nil
+	removeNftablesForwardForPort(71, 10001, "tcp")
+	delJoined := strings.Join(deletedFilterRules, "\n")
+	if !strings.Contains(delJoined, "jf-rule-71") {
+		t.Fatalf("expected removeNftablesForwardForPort to clean companion iptables FORWARD rules:\n%s", delJoined)
+	}
+	if strings.Contains(delJoined, "jf-rule-72") {
+		t.Fatalf("removeNftablesForwardForPort wrongly deleted unrelated rule 72:\n%s", delJoined)
+	}
+}
+
+func TestNftablesForwardInstallsAndCleansExternalNftForwardChainAccept(t *testing.T) {
+	prevExec := forwardExecCommand
+	t.Cleanup(func() { forwardExecCommand = prevExec })
+
+	var calls []string
+	var deletedExternal []string
+	externalRuleset := strings.Join([]string{
+		`table inet filter { # handle 1`,
+		`	chain forward { # handle 2`,
+		`		type filter hook forward priority filter; policy drop;`,
+		`	}`,
+		`}`,
+		`table inet justforward { # handle 3`,
+		`	chain prerouting { # handle 4`,
+		`		type nat hook prerouting priority dstnat; policy accept;`,
+		`	}`,
+		`}`,
+	}, "\n")
+	populatedExternalRuleset := strings.Join([]string{
+		`table inet filter { # handle 1`,
+		`	chain forward { # handle 2`,
+		`		type filter hook forward priority filter; policy drop;`,
+		`		ip daddr 1.2.3.4 tcp dport 58615 ct original proto-dst 10001 accept comment "jf-rule-73-in" # handle 91`,
+		`		ip saddr 1.2.3.4 tcp sport 58615 ct original proto-dst 10001 ct state established,related accept comment "jf-rule-73-out" # handle 92`,
+		`		ip daddr 9.9.9.9 tcp dport 443 accept comment "jf-rule-74-in" # handle 99`,
+		`	}`,
+		`}`,
+	}, "\n")
+
+	deleting := false
+	forwardExecCommand = func(_ context.Context, binary string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		calls = append(calls, binary+" "+joined)
+		if strings.HasSuffix(binary, "nft") {
+			if joined == "-a list ruleset" {
+				if deleting {
+					return []byte(populatedExternalRuleset), nil
+				}
+				return []byte(externalRuleset), nil
+			}
+			if strings.HasPrefix(joined, "delete rule inet filter forward handle ") {
+				deletedExternal = append(deletedExternal, args[len(args)-1])
+			}
+			return []byte{}, nil
+		}
+		return []byte{}, nil
+	}
+
+	if err := applyNftablesForward(PortForwardSpec{
+		RuleID:     73,
+		Tool:       "nftables",
+		Protocol:   "tcp",
+		ListenPort: 10001,
+		TargetHost: "1.2.3.4",
+		TargetPort: 58615,
+	}); err != nil {
+		t.Fatalf("applyNftablesForward failed: %v", err)
+	}
+	joined := strings.Join(calls, "\n")
+	for _, want := range []string{
+		`insert rule inet filter forward meta l4proto tcp ip daddr 1.2.3.4 tcp dport 58615 ct original proto-dst 10001 accept comment "jf-rule-73-in"`,
+		`insert rule inet filter forward meta l4proto tcp ip saddr 1.2.3.4 tcp sport 58615 ct original proto-dst 10001 ct state established,related accept comment "jf-rule-73-out"`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected companion external nft insert %q:\n%s", want, joined)
+		}
+	}
+
+	deleting = true
+	removeNftablesForwardForPort(73, 10001, "tcp")
+	delJoined := strings.Join(deletedExternal, ",")
+	if !strings.Contains(delJoined, "91") || !strings.Contains(delJoined, "92") {
+		t.Fatalf("expected handles 91 and 92 deleted from inet filter forward, got %v", deletedExternal)
+	}
+	if strings.Contains(delJoined, "99") {
+		t.Fatalf("wrongly deleted unrelated handle 99 from inet filter forward: %v", deletedExternal)
+	}
+}
+
+func TestNftablesForwardPropagatesMasqueradeError(t *testing.T) {
+	prevExec := forwardExecCommand
+	t.Cleanup(func() { forwardExecCommand = prevExec })
+
+	forwardExecCommand = func(_ context.Context, binary string, args ...string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		if strings.HasSuffix(binary, "nft") && strings.Contains(joined, "jf-dnat-masquerade") && strings.HasPrefix(joined, "add rule") {
+			return []byte("Error: Could not process rule: No such file or directory"), fmt.Errorf("exit status 1")
+		}
+		return []byte{}, nil
+	}
+
+	err := applyNftablesForward(PortForwardSpec{
+		RuleID:     75,
+		Tool:       "nftables",
+		Protocol:   "tcp",
+		ListenPort: 10001,
+		TargetHost: "1.2.3.4",
+		TargetPort: 58615,
+	})
+	if err == nil || !strings.Contains(err.Error(), "masquerade") {
+		t.Fatalf("expected masquerade failure to propagate, got %v", err)
+	}
+}
+
+func TestNftForwardRulePresentRequiresMasqueradeForwardAndCompanionAccept(t *testing.T) {
+	baseTable := strings.Join([]string{
+		`table inet justforward {`,
+		`  chain prerouting {`,
+		`    tcp dport 10001 dnat ip to 1.2.3.4:58615 comment "jf-rule-81" # handle 5`,
+		`  }`,
+		`  chain postrouting {`,
+		`    ct status dnat masquerade comment "jf-dnat-masquerade" # handle 4`,
+		`  }`,
+		`  chain forward {`,
+		`    ip daddr 1.2.3.4 tcp dport 58615 ct original proto-dst 10001 counter accept comment "jf-rule-81-in" # handle 6`,
+		`    ip saddr 1.2.3.4 tcp sport 58615 ct original proto-dst 10001 ct state established,related counter accept comment "jf-rule-81-out" # handle 7`,
+		`  }`,
+		`}`,
+	}, "\n")
+
+	makeSnap := func(nftTable, iptFwd, ruleset string) *kernelForwardSnapshot {
+		return &kernelForwardSnapshot{
+			nftLoaded:             true,
+			nftTable:              nftTable,
+			nftRulesetLoaded:      true,
+			nftRuleset:            ruleset,
+			iptablesFilterLoaded:  map[string]bool{"iptables": true},
+			iptablesFilterForward: map[string]string{"iptables": iptFwd},
+		}
+	}
+
+	if makeSnap(strings.ReplaceAll(baseTable, "jf-dnat-masquerade", "other"), "-P FORWARD ACCEPT\n", "").nftForwardRulePresent(81, 10001, "1.2.3.4", 58615, "tcp") {
+		t.Fatal("expected false when jf-dnat-masquerade is missing")
+	}
+	if makeSnap(strings.ReplaceAll(baseTable, "jf-rule-81-out", "other"), "-P FORWARD ACCEPT\n", "").nftForwardRulePresent(81, 10001, "1.2.3.4", 58615, "tcp") {
+		t.Fatal("expected false when forward-out rule is missing")
+	}
+	if makeSnap(baseTable, "-P FORWARD DROP\n-A FORWARD -j DOCKER-USER\n", "").nftForwardRulePresent(81, 10001, "1.2.3.4", 58615, "tcp") {
+		t.Fatal("expected false when restrictive iptables FORWARD chain lacks jf-rule-81")
+	}
+	extDropOnly := "table inet filter {\n  chain forward {\n    type filter hook forward priority filter; policy drop;\n  }\n}\n"
+	if makeSnap(baseTable, "-P FORWARD ACCEPT\n", extDropOnly).nftForwardRulePresent(81, 10001, "1.2.3.4", 58615, "tcp") {
+		t.Fatal("expected false when external inet filter forward drop chain lacks jf-rule-81")
+	}
+	extWithRule := "table inet filter {\n  chain forward {\n    type filter hook forward priority filter; policy drop;\n    ip daddr 1.2.3.4 accept comment \"jf-rule-81-in\"\n    ip saddr 1.2.3.4 accept comment \"jf-rule-81-out\"\n  }\n}\n"
+	iptWithRule := "-P FORWARD DROP\n-A FORWARD -p tcp -d 1.2.3.4 --dport 58615 -j ACCEPT -m comment --comment jf-rule-81\n"
+	if !makeSnap(baseTable, iptWithRule, extWithRule).nftForwardRulePresent(81, 10001, "1.2.3.4", 58615, "tcp") {
+		t.Fatal("expected true when prerouting, masquerade, forward, and companion accept rules are all present")
 	}
 }

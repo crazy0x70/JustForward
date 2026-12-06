@@ -12,12 +12,25 @@ const rootId = (rule: any) => Number(rule.forwardGroupRuleId || rule.id);
 export async function getRuleLimitPolicies(ids?: number[]): Promise<any[]> {
   const connection = await db.getDb();
   if (!connection || (ids && ids.length === 0)) return [];
-  return connection.select().from(forwardRules).where(and(
-    eq(forwardRules.pendingDelete, false), or(isNull(forwardRules.forwardGroupRuleId), eq(forwardRules.forwardGroupRuleId, 0)),
-    ids ? inArray(forwardRules.id, [...new Set(ids)]) : or(
-      gt(forwardRules.trafficLimit, 0), isNotNull(forwardRules.expiresAt), isNotNull(forwardRules.ruleLimitReason),
-    ),
-  ));
+  const baseCondition = and(
+    eq(forwardRules.pendingDelete, false),
+    or(isNull(forwardRules.forwardGroupRuleId), eq(forwardRules.forwardGroupRuleId, 0)),
+  );
+  if (!ids) {
+    return connection.select().from(forwardRules).where(and(
+      baseCondition,
+      or(gt(forwardRules.trafficLimit, 0), isNotNull(forwardRules.expiresAt), isNotNull(forwardRules.ruleLimitReason)),
+    ));
+  }
+  const uniqueIds = [...new Set(ids)];
+  const rows: any[] = [];
+  for (let offset = 0; offset < uniqueIds.length; offset += 400) {
+    rows.push(...await connection.select().from(forwardRules).where(and(
+      baseCondition,
+      inArray(forwardRules.id, uniqueIds.slice(offset, offset + 400)),
+    )));
+  }
+  return rows;
 }
 
 async function reasonsForPolicies(policies: any[]) {
@@ -87,9 +100,13 @@ export async function recordRuleQuotaTraffic(items: db.TrafficStatBatchItem[], c
 export async function resetRuleQuotaCounters(ids: number[]) {
   const connection = await db.getDb();
   if (!connection || !ids.length) return;
-  await connection.update(forwardRules).set({ quotaUsedIn: 0, quotaUsedOut: 0 }).where(and(
-    inArray(forwardRules.id, ids), or(isNotNull(forwardRules.quotaUsedIn), gt(forwardRules.trafficLimit, 0)),
-  ));
+  const uniqueIds = [...new Set(ids)];
+  for (let offset = 0; offset < uniqueIds.length; offset += 400) {
+    await connection.update(forwardRules).set({ quotaUsedIn: 0, quotaUsedOut: 0 }).where(and(
+      inArray(forwardRules.id, uniqueIds.slice(offset, offset + 400)),
+      or(isNotNull(forwardRules.quotaUsedIn), gt(forwardRules.trafficLimit, 0)),
+    ));
+  }
 }
 
 export async function applyRuleLimitsForRuntime<T extends Record<string, any>>(rules: T[]): Promise<T[]> {

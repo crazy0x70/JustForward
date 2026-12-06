@@ -9,7 +9,8 @@ test("missing, invalid and oversized host layouts use compact defaults", () => {
   const defaults = hostTableColumns(defaultHostTableLayout());
   assert.ok(defaults.some(column => column.id === "name"));
   assert.ok(defaults.some(column => column.id === "actions"));
-  assert.ok(!defaults.some(column => column.id === "version"));
+  assert.ok(defaults.some(column => column.id === "version"));
+  assert.ok(!defaults.some(column => column.id === "uptime"));
   assert.equal(hostTableColumns(defaultHostTableLayout(), true).length, HOST_TABLE_COLUMNS.length);
 });
 

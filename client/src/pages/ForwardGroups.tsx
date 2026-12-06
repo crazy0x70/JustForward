@@ -1,10 +1,12 @@
 import { t as translateText } from "@/i18n";
+import { translateErrorNotificationText } from "@/i18n/messages";
 import { useAuth } from "@/_core/hooks/useAuth";
 import AutoAnimateContainer from "@/components/AutoAnimateContainer";
 import ColumnResizeHandle from "@/components/ColumnResizeHandle";
 import DataSectionLoading from "@/components/DataSectionLoading";
 import { ForwardGroupMembers } from "@/components/ForwardGroupMembers";
 import { HostMultiSelect } from "@/components/HostMultiSelect";
+import HostViewSelect from "@/components/hosts/HostViewSelect";
 import { PersistentPagination, usePersistentPageRequest, useServerPagination } from "@/components/PersistentPagination";
 import { PortEntryRuntimeSummary } from "@/components/PortEntryRuntimeSummary";
 import { SortableDragHandle, SortableItem, SortableReorderContext, useSortableReorder } from "@/components/SortableDragHandle";
@@ -67,9 +69,7 @@ import {
   ArrowsClockwiseIcon,
   ArrowsLeftRightIcon,
   GaugeIcon,
-  GridFourIcon,
   HardDrivesIcon,
-  ListBulletsIcon,
   PencilSimpleIcon,
   PlusIcon,
   SpinnerGapIcon,
@@ -459,11 +459,11 @@ export function ForwardGroupsContent({
       .filter(Boolean);
   };
 
-  const renderActions = (group: any, options: { includeSwitch?: boolean } = {}) => {
+  const renderActions = (group: any, options: { includeSwitch?: boolean; centered?: boolean } = {}) => {
     if (!isAdmin) return null;
     const includeSwitch = options.includeSwitch !== false;
     return (
-      <div className="flex shrink-0 items-center justify-end gap-1">
+      <div className={cn("flex shrink-0 items-center gap-1", options.centered ? "justify-center" : "justify-end")}>
         {includeSwitch && (
           <Switch
             checked={group.isEnabled !== false}
@@ -513,14 +513,7 @@ export function ForwardGroupsContent({
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <div className="flex items-center overflow-hidden rounded-md border border-kumo-hairline bg-kumo-recessed">
-              <Button variant={viewMode === "card" ? "secondary" : "ghost"} size="icon" className="h-8 w-8 rounded-none" onClick={() => setViewMode("card")}>
-                <GridFourIcon className="h-4 w-4" />
-              </Button>
-              <Button variant={viewMode === "table" ? "secondary" : "ghost"} size="icon" className="h-8 w-8 rounded-none" onClick={() => setViewMode("table")}>
-                <ListBulletsIcon className="h-4 w-4" />
-              </Button>
-            </div>
+            <HostViewSelect value={viewMode} onChange={setViewMode} />
             <Button variant="outline" size="sm" onClick={() => void groupPageQuery.refetch()}>
               <ArrowsClockwiseIcon className="h-3.5 w-3.5" />
               {translateText("刷新")}
@@ -630,7 +623,7 @@ export function ForwardGroupsContent({
                             </div>
                           </TableCell>
                           <TableCell className="overflow-hidden">
-                            <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap text-xs" title={entryHostTitle}>
+                            <div className="flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap text-xs" title={entryHostTitle}>
                               <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", entryHostsList.some((h: any) => h?.isOnline) ? "bg-emerald-500" : "bg-destructive")} />
                               <span className="min-w-0 truncate font-medium">{entryHostLabel}</span>
                               {primaryHost && entryHostsList.length === 1 && (
@@ -660,7 +653,7 @@ export function ForwardGroupsContent({
                                 entryRuntime: group.entryRuntime,
                               });
                               return (
-                                <div className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap" title={opStatus.title}>
+                                <div className="flex min-w-0 items-center justify-center gap-1.5 overflow-hidden whitespace-nowrap" title={opStatus.title}>
                                   {group.isEnabled !== false && (
                                     <Badge variant="outline" className="shrink-0 border-emerald-500/35 text-emerald-600 dark:text-emerald-400">
                                       {translateText("已启用")}
@@ -673,7 +666,7 @@ export function ForwardGroupsContent({
                               );
                             })()}
                           </TableCell>
-                          {isAdmin && <TableCell className="overflow-hidden text-right whitespace-nowrap">{renderActions(group)}</TableCell>}
+                          {isAdmin && <TableCell className="overflow-hidden whitespace-nowrap">{renderActions(group, { centered: true })}</TableCell>}
                         </TableRow>
                       )}
                     </SortableItem>
@@ -941,6 +934,15 @@ export function ForwardGroupsContent({
               <SpinnerGapIcon className="h-4 w-4 animate-spin" />
               <span>{translateText("正在检查关联规则...")}</span>
             </div>
+          ) : deleteImpactQuery.isError ? (
+            <div role="alert" className="space-y-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+              <p className="break-words">
+                {translateErrorNotificationText(deleteImpactQuery.error?.message || "获取端口转发关联规则失败，请重试")}
+              </p>
+              <Button type="button" size="sm" variant="outline" disabled={deleteImpactQuery.isFetching} onClick={() => void deleteImpactQuery.refetch()}>
+                {translateText("重新检查")}
+              </Button>
+            </div>
           ) : (
             <div className="space-y-2 text-sm">
               {Number(deleteImpactQuery.data?.forwardRuleCount || 0) > 0 ? (
@@ -961,7 +963,7 @@ export function ForwardGroupsContent({
             </Button>
             <Button
               variant="destructive"
-              disabled={deleteMutation.isPending || deleteImpactQuery.isLoading}
+              disabled={deleteMutation.isPending || deleteImpactQuery.isFetching || deleteImpactQuery.isError || !deleteImpactQuery.data}
               onClick={() => deletingGroup && deleteMutation.mutate({
                 id: Number(deletingGroup.id),
                 confirmRules: Number(deleteImpactQuery.data?.forwardRuleCount || 0) > 0,

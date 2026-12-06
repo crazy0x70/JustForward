@@ -43,6 +43,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --config-dir=*)
       CONFIG_DIR="${1#--config-dir=}"
+      if [ -z "$CONFIG_DIR" ]; then
+        echo "[ERROR] --config-dir requires a directory" >&2
+        exit 1
+      fi
       shift
       ;;
     --legacy-dir)
@@ -55,6 +59,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --legacy-dir=*)
       LEGACY_CONFIG_DIR="${1#--legacy-dir=}"
+      if [ -z "$LEGACY_CONFIG_DIR" ]; then
+        echo "[ERROR] --legacy-dir requires a directory" >&2
+        exit 1
+      fi
       shift
       ;;
     --help|-h)
@@ -329,8 +337,16 @@ read_panel_url_canonical() {
   '
 }
 
+_mal_strip_slashes() {
+  _mss_val="$1"
+  while [ "${_mss_val%/}" != "$_mss_val" ] && [ "$_mss_val" != "/" ]; do
+    _mss_val="${_mss_val%/}"
+  done
+  printf '%s' "$_mss_val"
+}
+
 if [ -z "$EXPLICIT_STATE_DIR" ]; then
-  _mal_clean_cfg="${CONFIG_DIR%/}"
+  _mal_clean_cfg="$(_mal_strip_slashes "$CONFIG_DIR")"
   case "$_mal_clean_cfg" in
     */instances/*/agent)
       _mal_tmp="${_mal_clean_cfg%/agent}"
@@ -369,7 +385,7 @@ fi
 
 _mal_legacy_panel="$(read_panel_url_canonical "$LEGACY_CFG")"
 if [ -n "$_mal_legacy_panel" ]; then
-  _mal_cfg_trimmed="${CONFIG_DIR%/}"
+  _mal_cfg_trimmed="$(_mal_strip_slashes "$CONFIG_DIR")"
   _mal_target_norm="${_mal_cfg_trimmed}/config.json"
   case "$_mal_cfg_trimmed" in
     */instances/*/agent)
@@ -412,6 +428,15 @@ fi
 
 mkdir -p "$CONFIG_DIR" "$STATE_ROOT"
 chmod 700 "$CONFIG_DIR"
+tmp=""
+marker_tmp=""
+_mal_cleanup_tmp() {
+  [ -n "${tmp:-}" ] && rm -f "$tmp" 2>/dev/null || true
+  [ -n "${marker_tmp:-}" ] && rm -f "$marker_tmp" 2>/dev/null || true
+}
+trap _mal_cleanup_tmp EXIT
+trap '_mal_cleanup_tmp; exit 130' INT
+trap '_mal_cleanup_tmp; exit 143' TERM HUP
 tmp="$(mktemp "$CONFIG_DIR/.config.json.tmp.XXXXXX")"
 if command -v jq >/dev/null 2>&1; then
   if ! jq '.' "$LEGACY_CFG" > "$tmp"; then
@@ -428,6 +453,7 @@ else
 fi
 chmod 600 "$tmp"
 mv -f -- "$tmp" "$TARGET_CFG"
+tmp=""
 
 marker="${STATE_ROOT}/${MIGRATION_ID}.json"
 marker_tmp="$(mktemp "${marker}.tmp.XXXXXX")"
@@ -448,6 +474,7 @@ else
 fi
 chmod 644 "$marker_tmp"
 mv -f -- "$marker_tmp" "$marker"
+marker_tmp=""
 
 if command -v restorecon >/dev/null 2>&1; then
   restorecon -RF "$CONFIG_DIR" "$STATE_ROOT" 2>/dev/null || true

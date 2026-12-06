@@ -23,6 +23,7 @@ import { databaseHealth, describeDatabaseError, isDatabaseBusyError } from "../d
 import { DATABASE_UNAVAILABLE_MESSAGE, SERVICE_BUSY_MESSAGE } from "../../shared/databaseHealth";
 import { isDatabaseGuardRequestError } from "../databaseNetworkGuard";
 import { createRequestWorkPool } from "../requestWorkPool";
+import { registerDatabaseCloseHook } from "../dbRuntime";
 
 export interface AuthSession {
   kind: SessionKind;
@@ -54,6 +55,13 @@ export function updateMultiDeviceLoginSettingCache(value: boolean) {
   multiDeviceLoginLoad = undefined;
 }
 
+export function resetMultiDeviceLoginSettingCache() {
+  allowMultiDeviceLoginCache = { value: false, loadedAt: 0 };
+  multiDeviceLoginLoad = undefined;
+}
+
+registerDatabaseCloseHook(() => resetMultiDeviceLoginSettingCache());
+
 function getRequestToken(req: Request): { token: string; source: TokenSource | null } {
   const authHeader = req.headers.authorization;
   const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.substring(7).trim() : "";
@@ -69,7 +77,7 @@ function clearSessionCookie(res: Response, req: Request) {
   res.clearCookie(COOKIE_NAME, { ...getSessionCookieOptions(req), maxAge: -1 });
 }
 
-function normalizeSessionPayload(req: Request, payload: unknown) {
+function normalizeSessionPayload(payload: unknown) {
   if (!payload || typeof payload !== "object") return null;
   const data = payload as Record<string, any>;
   const userId = Number(data.userId);
@@ -134,7 +142,7 @@ async function resolveSessionFromToken(req: Request, res: Response, token: strin
     return { user: null, authSession: null, failureReason: null };
   }
   try {
-    const normalized = normalizeSessionPayload(req, payload);
+    const normalized = normalizeSessionPayload(payload);
     if (!normalized) return { user: null, authSession: null, failureReason: null };
     if (!normalized.sid) {
       if (source === "cookie") clearSessionCookie(res, req);

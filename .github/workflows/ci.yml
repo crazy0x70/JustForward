@@ -93,7 +93,6 @@ jobs:
           pnpm test:i18n
           pnpm test:migration
           pnpm test:selftest-dispatch
-          pnpm test:rule-groups
           pnpm test:server
 
   agent:

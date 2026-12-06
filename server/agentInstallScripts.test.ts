@@ -338,14 +338,14 @@ while true; do sleep 1; done
       .replaceAll("/var/log/", `${logDir.replace(/\\/g, "/")}/`);
 
     const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
-    const repoServiceFn = sliceBetween(installSh, "write_agent_service() {", "start_background_nohup() {")
+    const repoServiceFn = sliceBetween(installSh, "write_agent_sysv_service() {", "start_background_nohup() {")
       .replaceAll("/etc/init.d/", `${initDir.replace(/\\/g, "/")}/`)
       .replaceAll("/var/run/", `${runDir.replace(/\\/g, "/")}/`)
       .replaceAll("/var/log/", `${logDir.replace(/\\/g, "/")}/`);
 
     const cases = [
       { label: "generated", serviceName: "justforward-gen", snippet: `${genSysvFn}\nwrite_agent_sysv_service` },
-      { label: "repo", serviceName: "justforward-repo", snippet: `detect_service_manager() { echo "sysv"; }\nlog_info() { :; }\n${repoServiceFn}\nwrite_agent_service` },
+      { label: "repo", serviceName: "justforward-repo", snippet: `current_service_manager() { echo "sysv"; }\n${repoServiceFn}\nwrite_agent_service` },
     ];
 
     for (const c of cases) {
@@ -425,7 +425,7 @@ test("generated and repo scripts reject unknown --* flags, conflicting actions, 
     fs.writeFileSync(cfgFile, originalConfig);
 
     const generated = generateInstallScript("https://panel.example.com", { defaultToken: "default_should_not_overwrite" });
-    const parseSection = sliceBetween(generated, 'PANEL_URL=', 'read_json_string_field() {');
+    const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
     const badInvocations = [
       ["--upgrade", "--unknown-flag"],
       ["--upgrade", "--uninstall"],
@@ -438,25 +438,14 @@ test("generated and repo scripts reject unknown --* flags, conflicting actions, 
       ["--version="],
     ];
 
-    for (const args of badInvocations) {
-      const res = spawnSync("/bin/sh", ["-e", "-c", `
-${parseSection}
-` , "install-agent.sh", ...args], {
-        encoding: "utf8",
-        timeout: 5000,
-      });
-      assert.notEqual(res.status, 0, `generated parser should reject: ${args.join(" ")}`);
-      assert.equal(fs.readFileSync(cfgFile, "utf8"), originalConfig);
-    }
-
-    const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
-    const repoParseSection = sliceBetween(installSh, "is_enabled_value() {", "show_help() {");
-    for (const args of badInvocations) {
-      const res = spawnSync("/bin/sh", ["-e", "-c", `
+    for (const [label, scriptSource] of [["generated", generated], ["repo", installSh]] as const) {
+      const parseSection = sliceBetween(scriptSource, "is_enabled_value() {", "show_help() {");
+      for (const args of badInvocations) {
+        const res = spawnSync("/bin/sh", ["-e", "-c", `
 CONFIG_DIR="${cfgDir.replace(/\\/g, "/")}"
 LEGACY_CONFIG_DIR="${path.join(dir, "legacy").replace(/\\/g, "/")}"
 PANEL_URL=""
-PANEL_EXPLICIT="false"
+PANEL_URL_EXPLICIT="false"
 TOKEN_EXPLICIT="false"
 PROXY_EXPLICIT="false"
 NO_SERVICE="false"
@@ -464,15 +453,15 @@ RELEASE_VERSION=""
 GITHUB_ACCELERATOR_URL=""
 GITHUB_ACCELERATOR_ENABLED="false"
 show_help() { echo "HELP"; }
-log_error() { printf 'ERR: %s\\n' "$*" >&2; }
-${repoParseSection}
+${parseSection}
 configure_options_and_proxy "$@"
 ` , "install-agent.sh", ...args], {
-        encoding: "utf8",
-        timeout: 5000,
-      });
-      assert.notEqual(res.status, 0, `repo parser should reject: ${args.join(" ")}`);
-      assert.equal(fs.readFileSync(cfgFile, "utf8"), originalConfig);
+          encoding: "utf8",
+          timeout: 5000,
+        });
+        assert.notEqual(res.status, 0, `${label} parser should reject: ${args.join(" ")}`);
+        assert.equal(fs.readFileSync(cfgFile, "utf8"), originalConfig);
+      }
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -483,8 +472,8 @@ test("read_json_string_field awk fallback and config updates fail closed and une
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-json-field-"));
   try {
     const generated = generateInstallScript("https://panel.example.com", { defaultToken: "tok" });
-    const readJsonGen = sliceBetween(generated, "read_json_string_field() {", "configure_proxy_env() {");
-    const configProxyGen = sliceBetween(generated, "configure_proxy_env() {", "is_enabled_value() {");
+    const readJsonGen = sliceBetween(generated, "read_json_string_field() {", "validate_proxy_url() {");
+    const configProxyGen = sliceBetween(generated, "validate_proxy_url() {", "configure_options_and_proxy() {");
 
     const validFile = path.join(dir, "valid.json");
     const emptyFile = path.join(dir, "empty.json");
@@ -536,17 +525,16 @@ configure_proxy_env
 
 test("socks5h proxy does not export http_proxy/https_proxy or pass proxy vars to wget, and BusyBox wget fallback works", () => {
   const generated = generateInstallScript("https://panel.example.com", { defaultToken: "tok" });
-  const exportProxyGen = sliceBetween(generated, "configure_proxy_env() {", "is_enabled_value() {");
-  const netHelpersGen = sliceBetween(generated, "run_wget() {", "fetch_expected_sha256() {");
+  const exportProxyGen = sliceBetween(generated, "validate_proxy_url() {", "configure_options_and_proxy() {");
+  const netHelpersGen = sliceBetween(generated, "run_wget() {", "extract_release_tags_from_json() {");
 
   const proxyEnvRes = spawnSync("/bin/sh", ["-e", "-c", `
-log_error() { printf '%s\\n' "$*" >&2; }
 ACTION="install"
 PROXY_EXPLICIT="true"
 CONFIG_DIR="/nonexistent"
 LEGACY_CONFIG_DIR="/nonexistent"
 JUSTFORWARD_AGENT_PROXY="socks5h://127.0.0.1:1080"
-${sliceBetween(generated, "read_json_string_field() {", "configure_proxy_env() {")}
+${sliceBetween(generated, "read_json_string_field() {", "validate_proxy_url() {")}
 ${exportProxyGen}
 configure_proxy_env
 printf 'http=%s|https=%s|HTTP=%s|HTTPS=%s|all=%s|ALL=%s' "\${http_proxy:-UNSET}" "\${https_proxy:-UNSET}" "\${HTTP_PROXY:-UNSET}" "\${HTTPS_PROXY:-UNSET}" "\${all_proxy:-UNSET}" "\${ALL_PROXY:-UNSET}"
@@ -742,18 +730,13 @@ test("install_realm pins v2.9.6 SHA-256 per arch, rejects mismatches before tar 
     const tamperedPath = path.join(dir, "tampered-realm.tar.gz");
     fs.writeFileSync(tamperedPath, "tampered-not-matching-sha256");
 
-    const genSection = [
-      sliceBetween(generated, "is_enabled_value() {", "run_wget() {"),
-      sliceBetween(generated, "github_url() {", "github_repo_slug() {"),
-      sliceBetween(generated, "verify_binary_sha256() {", "download_url_binary() {"),
-      sliceBetween(generated, "install_realm() {", "write_agent_openrc_service() {"),
+    const buildRealmSection = (src: string) => [
+      sliceBetween(src, "is_enabled_value() {", "http_get_stdout() {"),
+      sliceBetween(src, "compute_sha256() {", "fetch_expected_sha256() {"),
+      sliceBetween(src, "install_realm() {", "is_alpine_host() {"),
     ].join("\n");
-
-    const repoSection = [
-      sliceBetween(installSh, "is_enabled_value() {", "http_get_stdout() {"),
-      sliceBetween(installSh, "compute_sha256() {", "fetch_expected_sha256() {"),
-      sliceBetween(installSh, "install_realm() {", "detect_service_manager() {"),
-    ].join("\n");
+    const genSection = buildRealmSection(generated);
+    const repoSection = buildRealmSection(installSh);
 
     for (const [label, snippet] of [["generated", genSection], ["repo", repoSection]] as const) {
       const runCase = (envVars: Record<string, string>, mockBody = "") => {
@@ -1315,15 +1298,10 @@ test("concurrent installer execution lock prevents parallel clobbering and recov
       holderPid = 0;
 
       // Test acquire_installer_lock + EXIT trap cleanup directly against the stale lock.
-      const lockSlice = label === "repo"
-        ? [
-          sliceBetween(scriptContent, "cleanup_tmp() {", "is_enabled_value() {"),
-          sliceBetween(scriptContent, "is_pid_running() {", "list_process_commands() {"),
-        ].join("\n")
-        : [
-          sliceBetween(scriptContent, "cleanup_tmp() {", "shell_quote() {"),
-          sliceBetween(scriptContent, "is_pid_running() {", "remove_service_by_name() {"),
-        ].join("\n");
+      const lockSlice = [
+        sliceBetween(scriptContent, "cleanup_tmp() {", "is_enabled_value() {"),
+        sliceBetween(scriptContent, "is_pid_running() {", "list_process_commands() {"),
+      ].join("\n");
 
       const recovered = spawnSync("/bin/sh", ["-e", "-c", `
 SHA256_CACHE_DIR=""
@@ -2875,6 +2853,224 @@ echo "LOCK_CLEANUP_OK"
     } finally {
       fs.rmSync(lockDir, { recursive: true, force: true });
     }
+  }
+});
+
+test("esbuild-bundled agentInstallScripts generates valid scripts without scripts/install-agent.sh on disk", async () => {
+  const { build } = await import("esbuild");
+  const { pathToFileURL } = await import("node:url");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-bundle-installer-"));
+  try {
+    const outFile = path.join(dir, "bundle.mjs");
+    const canonicalScript = fs
+      .readFileSync(path.resolve("scripts/install-agent.sh"), "utf8")
+      .replace(/\r\n/g, "\n");
+    await build({
+      entryPoints: [path.resolve("server/agentInstallScripts.ts")],
+      bundle: true,
+      platform: "node",
+      target: "node22",
+      format: "esm",
+      outfile: outFile,
+      define: {
+        __JUSTFORWARD_APP_VERSION__: JSON.stringify("2.3.4"),
+        __JUSTFORWARD_AGENT_VERSION__: JSON.stringify("2.3.4"),
+        __JUSTFORWARD_INSTALL_AGENT_SH__: JSON.stringify(canonicalScript),
+      },
+    });
+    // Execute the bundled file in a child Node process from an isolated temp directory with zero scripts/ tree present.
+    assert.equal(fs.existsSync(path.join(dir, "scripts")), false);
+    const outUrl = pathToFileURL(outFile).href;
+    const runBundledGenerate = (extraEnv: Record<string, string>) => {
+      const env: Record<string, string> = {};
+      for (const [key, value] of Object.entries(process.env)) {
+        if (value !== undefined && !key.startsWith("JUSTFORWARD_")) {
+          env[key] = value;
+        }
+      }
+      Object.assign(env, extraEnv);
+      const res = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { generateInstallScript } from ${JSON.stringify(outUrl)};
+process.stdout.write(generateInstallScript("https://bundled-panel.example.com", {
+  defaultToken: "tok_bundled_1",
+  githubAcceleratorEnabled: true,
+  githubAcceleratorUrl: "https://mirror.example.com/",
+}));`,
+        ],
+        { cwd: dir, env, encoding: "utf8", timeout: 15_000 },
+      );
+      assert.equal(res.status, 0, res.stderr || res.stdout);
+      return res.stdout;
+    };
+
+    const bundledScript = runBundledGenerate({});
+    assert.ok(bundledScript.startsWith("#!/bin/sh\n"));
+    assert.ok(bundledScript.includes("PANEL_URL_DEFAULT='https://bundled-panel.example.com'"));
+    assert.ok(bundledScript.includes("TOKEN_DEFAULT='tok_bundled_1'"));
+    assert.ok(bundledScript.includes('RELEASE_VERSION="${JUSTFORWARD_AGENT_RELEASE_VERSION:-2.3.4}"'));
+    assert.ok(bundledScript.includes('FALLBACK_RELEASE_VERSION="${FALLBACK_RELEASE_VERSION:-2.3.3}"'));
+    assert.ok(bundledScript.includes('GITHUB_ACCELERATOR_DEFAULT_ENABLED="true"'));
+    assert.ok(bundledScript.includes("GITHUB_ACCELERATOR_DEFAULT_URL='https://mirror.example.com'"));
+    const syntax = spawnSync("/bin/sh", ["-n"], { input: bundledScript, encoding: "utf8", timeout: 5000 });
+    assert.equal(syntax.status, 0, syntax.stderr);
+
+    // Runtime overlay env vars must override build-time defaults cleanly when present.
+    const overlayEnvScript = runBundledGenerate({
+      JUSTFORWARD_VERSION: "0.0.3",
+      JUSTFORWARD_AGENT_VERSION: "0.0.3",
+    });
+    assert.ok(overlayEnvScript.startsWith("#!/bin/sh\n"));
+    assert.ok(overlayEnvScript.includes('RELEASE_VERSION="${JUSTFORWARD_AGENT_RELEASE_VERSION:-0.0.3}"'));
+    assert.ok(overlayEnvScript.includes('FALLBACK_RELEASE_VERSION="${FALLBACK_RELEASE_VERSION:-0.0.2}"'));
+    const overlaySyntax = spawnSync("/bin/sh", ["-n"], { input: overlayEnvScript, encoding: "utf8", timeout: 5000 });
+    assert.equal(overlaySyntax.status, 0, overlaySyntax.stderr);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("cleanup_previous_host_forwarding_state cleans slot-scoped JF_INPUT/jf-hostfw iptables chains and external nftables rules without cross-slot contamination", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-hostfw-cleanup-"));
+  try {
+    const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
+    const cleanupFn = sliceBetween(installSh, "cleanup_previous_host_forwarding_state() {", "uninstall_active_slot() {");
+    const slotKey = "abcdef012345";
+    const key6 = "abcdef";
+    const ukey6 = "ABCDEF";
+    const fwLog = path.join(dir, "fw.log");
+    const mockBin = path.join(dir, "bin");
+    fs.mkdirSync(mockBin, { recursive: true });
+
+    fs.writeFileSync(path.join(mockBin, "nft"), `#!/bin/sh
+if [ "\${1:-}" = "-a" ] && [ "\${2:-}" = "list" ] && [ "\${3:-}" = "ruleset" ]; then
+  cat <<'EOF'
+table inet firewalld {
+  chain filter_INPUT {
+    type filter hook input priority filter + 10; policy accept;
+    meta l4proto tcp tcp dport 10001 accept comment "jf-hostfw-tcp-10001" # handle 11
+    meta l4proto tcp tcp dport 20001 accept comment "jf-${key6}-hostfw-tcp-20001" # handle 22
+    meta l4proto tcp tcp dport 22 accept # handle 99
+  }
+}
+EOF
+  exit 0
+fi
+printf 'nft %s\\n' "$*" >> "${fwLog.replace(/\\/g, "/")}"
+`, { mode: 0o755 });
+
+    fs.writeFileSync(path.join(mockBin, "iptables"), `#!/bin/sh
+if [ "\${3:-}" = "-S" ]; then
+  if [ "\${2:-}" = "filter" ] && [ -z "\${4:-}" ]; then
+    echo "-A INPUT -j JF_INPUT -m comment --comment jf-hostfw-input"
+    echo "-A INPUT -j JF_${ukey6}_IN -m comment --comment jf-${key6}-hostfw-input"
+  fi
+  exit 0
+fi
+printf 'iptables %s\\n' "$*" >> "${fwLog.replace(/\\/g, "/")}"
+`, { mode: 0o755 });
+    fs.writeFileSync(path.join(mockBin, "ip6tables"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+    const runSlot = (slotId: string, activeKey: string) => {
+      fs.rmSync(fwLog, { force: true });
+      const res = spawnSync("/bin/sh", ["-e", "-c", `
+PATH="${mockBin.replace(/\\/g, "/")}:$PATH"
+ACTIVE_SLOT_ID="${slotId}"
+ACTIVE_SLOT_KEY="${activeKey}"
+RUNTIME_CONFIG_DIR="${path.join(dir, "rt").replace(/\\/g, "/")}"
+REALM_CONFIG_DIR="${path.join(dir, "rlm").replace(/\\/g, "/")}"
+STATE_DIR="${path.join(dir, "st").replace(/\\/g, "/")}"
+AGENT_RUN_DIR="${path.join(dir, "run").replace(/\\/g, "/")}"
+LEGACY_CONFIG_DIR="${path.join(dir, "leg").replace(/\\/g, "/")}"
+CONFIG_DIR="${path.join(dir, "cfg").replace(/\\/g, "/")}"
+count_other_installed_slots() { printf '1'; }
+find_forwarding_pids() { :; }
+terminate_pids_gracefully() { :; }
+remove_service_by_name() { :; }
+${cleanupFn}
+cleanup_previous_host_forwarding_state
+`], { encoding: "utf8", timeout: 10_000 });
+      assert.equal(res.status, 0, res.stderr);
+      return fs.readFileSync(fwLog, "utf8");
+    };
+
+    const primaryLog = runSlot("primary", "");
+    assert.match(primaryLog, /nft delete rule inet firewalld filter_INPUT handle 11/);
+    assert.doesNotMatch(primaryLog, /handle 22|handle 99/);
+    assert.match(primaryLog, /iptables -w 5 -t filter -D INPUT -j JF_INPUT -m comment --comment jf-hostfw-input/);
+    assert.match(primaryLog, /iptables -w 5 -t filter -F JF_INPUT/);
+    assert.match(primaryLog, /iptables -w 5 -t filter -X JF_INPUT/);
+    assert.doesNotMatch(primaryLog, new RegExp(`JF_${ukey6}_IN|jf-${key6}-hostfw`));
+
+    const namedLog = runSlot(slotKey, slotKey);
+    assert.match(namedLog, /nft delete rule inet firewalld filter_INPUT handle 22/);
+    assert.doesNotMatch(namedLog, /handle 11|handle 99/);
+    assert.match(namedLog, new RegExp(`iptables -w 5 -t filter -D INPUT -j JF_${ukey6}_IN -m comment --comment jf-${key6}-hostfw-input`));
+    assert.match(namedLog, new RegExp(`iptables -w 5 -t filter -F JF_${ukey6}_IN`));
+    assert.match(namedLog, new RegExp(`iptables -w 5 -t filter -X JF_${ukey6}_IN`));
+    assert.doesNotMatch(namedLog, /JF_INPUT|jf-hostfw-input/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("download_release_binary and fetch_expected_sha256 fall back to direct GitHub when accelerator fails or returns tampered payload", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-accel-fallback-"));
+  try {
+    const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
+    const helpers = [
+      sliceBetween(installSh, "is_enabled_value() {", "http_get_stdout() {"),
+      sliceBetween(installSh, "compute_sha256() {", "runtime_self_check() {"),
+    ].join("\n");
+    const validBin = path.join(dir, "valid-agent");
+    fs.writeFileSync(validBin, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    const validSha = crypto.createHash("sha256").update(fs.readFileSync(validBin)).digest("hex");
+    const tamperedBin = path.join(dir, "tampered-agent");
+    fs.writeFileSync(tamperedBin, "bad-payload");
+    const sumsFile = path.join(dir, "SHA256SUMS");
+    fs.writeFileSync(sumsFile, `${validSha}  justforward-agent-linux-amd64\n`);
+    const destBin = path.join(dir, "out", "justforward-agent");
+    const urlsLog = path.join(dir, "urls.log");
+
+    const res = spawnSync("/bin/sh", ["-e", "-c", `
+GITHUB_REPO="https://github.com/crazy0x70/JustForward"
+RELEASE_VERSION="1.5.0"
+FALLBACK_RELEASE_VERSION=""
+GITHUB_ACCELERATOR_ENABLED="true"
+GITHUB_ACCELERATOR_URL="https://mirror.example.com"
+SHA256_CACHE_DIR="${path.join(dir, "cache").replace(/\\/g, "/")}"
+mkdir -p "$SHA256_CACHE_DIR"
+${helpers}
+elf_binary_healthy() { [ -s "$1" ]; }
+restore_selinux_context() { :; }
+http_get_stdout() { return 1; }
+http_download_file() {
+  printf '%s\\n' "$1" >> "${urlsLog.replace(/\\/g, "/")}"
+  case "$1" in
+    https://mirror.example.com/*/SHA256SUMS) return 22 ;;
+    https://github.com/*/SHA256SUMS) cp "${sumsFile.replace(/\\/g, "/")}" "$2"; return 0 ;;
+    https://mirror.example.com/*) cp "${tamperedBin.replace(/\\/g, "/")}" "$2"; return 0 ;;
+    https://github.com/*) cp "${validBin.replace(/\\/g, "/")}" "$2"; return 0 ;;
+  esac
+  return 1
+}
+download_release_binary "justforward-agent-linux-amd64" "${destBin.replace(/\\/g, "/")}" "JustForward Agent" ""
+`], { encoding: "utf8", timeout: 10_000 });
+
+    assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+    assert.equal(fs.existsSync(destBin), true);
+    const tried = fs.readFileSync(urlsLog, "utf8").trim().split("\n");
+    assert.deepEqual(tried, [
+      "https://mirror.example.com/https://github.com/crazy0x70/JustForward/releases/download/v1.5.0/SHA256SUMS",
+      "https://github.com/crazy0x70/JustForward/releases/download/v1.5.0/SHA256SUMS",
+      "https://mirror.example.com/https://github.com/crazy0x70/JustForward/releases/download/v1.5.0/justforward-agent-linux-amd64",
+      "https://github.com/crazy0x70/JustForward/releases/download/v1.5.0/justforward-agent-linux-amd64",
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

@@ -39,8 +39,10 @@ var (
 	activeAgentRunDir      = primaryAgentRunDir
 	activeAgentPidFilePath = primaryAgentPidFilePath
 
-	jfRuleCommentPrefix = "jf-rule-"
-	jfStatCommentPrefix = "jf-stat-"
+	jfRuleCommentPrefix   = "jf-rule-"
+	jfStatCommentPrefix   = "jf-stat-"
+	jfHostFwCommentPrefix = "jf-hostfw-"
+	jfHostFwInputChain    = "JF_INPUT"
 
 	portLimitDispatchPrefix = "JF_PD_"
 	portLimitCounterPrefix  = "JF_PC_"
@@ -50,7 +52,7 @@ var (
 	ipLimitSetV6Prefix      = "JF_IB_"
 	limitChainHashHexLen    = 20
 
-	otherNamedInstanceIptablesCommentPattern = regexp.MustCompile(`jf-[0-9a-f]{6}-(?:rule|stat)-`)
+	otherNamedInstanceIptablesCommentPattern = regexp.MustCompile(`jf-[0-9a-f]{6}-(?:rule|stat|hostfw)-`)
 	ownedSocatPortsMu                        sync.RWMutex
 	ownedSocatPortsMem                       = map[int]bool{}
 )
@@ -371,6 +373,8 @@ func applyAgentInstanceLayout(layout agentInstanceLayout) {
 		connectionLimitTable = "jf_connlimit_" + key8
 		jfRuleCommentPrefix = "jf-" + key6 + "-rule-"
 		jfStatCommentPrefix = "jf-" + key6 + "-stat-"
+		jfHostFwCommentPrefix = "jf-" + key6 + "-hostfw-"
+		jfHostFwInputChain = "JF_" + ukey6 + "_IN"
 		portLimitDispatchPrefix = "JF" + ukey6 + "PD_"
 		portLimitCounterPrefix = "JF" + ukey6 + "PC_"
 		ipLimitDispatchPrefix = "JF" + ukey6 + "ID_"
@@ -385,6 +389,8 @@ func applyAgentInstanceLayout(layout agentInstanceLayout) {
 		connectionLimitTable = "justforward_connection_limits"
 		jfRuleCommentPrefix = "jf-rule-"
 		jfStatCommentPrefix = "jf-stat-"
+		jfHostFwCommentPrefix = "jf-hostfw-"
+		jfHostFwInputChain = "JF_INPUT"
 		portLimitDispatchPrefix = "JF_PD_"
 		portLimitCounterPrefix = "JF_PC_"
 		ipLimitDispatchPrefix = "JF_ID_"

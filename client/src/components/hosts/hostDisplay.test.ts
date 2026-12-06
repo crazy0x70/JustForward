@@ -13,6 +13,7 @@ import { HostTrafficSummaryCard, HostListFlowPair } from "../../pages/Hosts";
 import { HostAgentTrafficCards } from "./HostAgentInfoDialog";
 import HostCard from "./HostCard";
 import { HostDeleteUninstallControl, resolveHostDeletePayload } from "./HostDeleteDialog";
+import { formatBytesInGB } from "../../lib/formatBytes";
 import { formatBytes, formatHostPortRange, metricUsageIndicatorClass } from "./hostDisplay";
 
 test("metricUsageIndicatorClass uses Kumo brand blue when online and neutral when offline", () => {
@@ -26,9 +27,14 @@ test("formatBytes clamps values at the largest supported unit", () => {
   assert.equal(formatBytes(1024 ** 6), "1024 PB");
 });
 
-test("formatBytes handles non-finite values", () => {
+test("formatBytes handles non-finite and sub-byte values, and formatBytesInGB formats quotas", () => {
   assert.equal(formatBytes(Number.POSITIVE_INFINITY), "0 B");
   assert.equal(formatBytes(Number.NaN), "0 B");
+  assert.equal(formatBytes(0.4), "0 B");
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytesInGB(0), "0 GB");
+  assert.equal(formatBytesInGB(Number.NaN), "0 GB");
+  assert.equal(formatBytesInGB(1.5 * 1024 ** 3), "1.5 GB");
 });
 
 test("formatHostPortRange formats range, allowlist, and unrestricted hosts", () => {

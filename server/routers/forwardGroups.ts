@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { adminProcedure, protectedProcedure, router } from "../_core/trpc";
 import * as db from "../db";
+import { registerDatabaseCloseHook } from "../dbRuntime";
 import { createQueryCache } from "../queryCache";
 import { displayQueries } from "../displayQueryCache";
 import { latencyHistoryQueryCache } from "../ruleLatencyQueryCache";
@@ -42,6 +43,7 @@ const memberSchema = z.object({
 });
 
 const forwardGroupQueryCache = createQueryCache(300);
+registerDatabaseCloseHook(() => forwardGroupQueryCache.clear());
 
 const forwardTypeSchema = z.enum(["iptables", "nftables", "realm", "socat", "gost"]);
 
@@ -305,6 +307,7 @@ export const forwardGroupsRouter = router({
     .input(baseSchema.extend({ id: z.number() }))
     .mutation(async ({ input }) => withKeyedTaskLock(`forward-group:${input.id}`, async () => {
       const group = await updateForwardGroupFromInput(input.id, input);
+      forwardGroupQueryCache.clear();
       return { success: true, group };
     })),
 
@@ -318,6 +321,7 @@ export const forwardGroupsRouter = router({
       if (typeof current.failoverTargets === "string") current.failoverTargets = JSON.parse(current.failoverTargets);
       const merged = baseSchema.parse({ ...current, ...input });
       const group = await updateForwardGroupFromInput(input.id, merged);
+      forwardGroupQueryCache.clear();
       return { success: true, group };
     })),
 
@@ -338,7 +342,9 @@ export const forwardGroupsRouter = router({
   delete: adminProcedure
     .input(z.object({ id: z.number(), confirmRules: z.boolean().optional() }))
     .mutation(async ({ input }) => withKeyedTaskLock(`forward-group:${input.id}`, async () => {
-      return deleteForwardGroupWithImpact(input.id, input.confirmRules);
+      const result = await deleteForwardGroupWithImpact(input.id, input.confirmRules);
+      forwardGroupQueryCache.clear();
+      return result;
     })),
 
   reorder: adminProcedure

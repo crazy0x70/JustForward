@@ -31,8 +31,6 @@ export const MIGRATION_TABLES = [
   "tunnel_hops",
   "forward_rule_tunnel_exits",
   "forward_rules",
-  "rule_groups",
-  "rule_group_members",
   "forward_groups",
   "forward_group_members",
   "forward_group_events",
@@ -238,21 +236,6 @@ const tables: TableDef[] = [
       ["isOnline", "lastHeartbeat"],
       ["trafficFailoverExcluded"],
     ],
-  },
-  {
-    name: "rule_groups",
-    columns: [
-      c("id", "id"), c("userId", "int", { notNull: true }), c("name", "varchar", { length: 64, notNull: true }),
-      c("sortOrder", "int", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" }),
-    ],
-    unique: [["userId", "name"]],
-    indexes: [["userId", "sortOrder"]],
-  },
-  {
-    name: "rule_group_members",
-    columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("ruleId", "int", { notNull: true }), c("groupId", "int", { notNull: true })],
-    unique: [["userId", "ruleId", "groupId"]],
-    indexes: [["userId", "groupId", "ruleId"], ["ruleId"]],
   },
   {
     name: "forward_rules",
@@ -636,13 +619,14 @@ function ensureSqliteSchema(sqlite: SqliteDatabase) {
     const columns = table.columns.map((column) => columnSql("sqlite", column)).filter(Boolean);
     const unique = (table.unique || []).map((cols) => `UNIQUE (${cols.map((col) => quote("sqlite", col)).join(", ")})`);
     sqlite.exec(`CREATE TABLE IF NOT EXISTS ${quote("sqlite", table.name)} (${[...columns, ...unique].join(", ")})`);
+    const existingColumns = new Set(
+      (sqlite.prepare(`PRAGMA table_info(${quote("sqlite", table.name)})`).all() as Array<{ name?: string }>)
+        .map((row) => String(row?.name || "")),
+    );
     for (const column of table.columns) {
-      if (column.type === "id") continue;
-      try {
-        sqlite.exec(`ALTER TABLE ${quote("sqlite", table.name)} ADD COLUMN ${columnSql("sqlite", column, true)}`);
-      } catch {
-        // Column already exists.
-      }
+      if (column.type === "id" || existingColumns.has(column.name)) continue;
+      sqlite.exec(`ALTER TABLE ${quote("sqlite", table.name)} ADD COLUMN ${columnSql("sqlite", column, true)}`);
+      existingColumns.add(column.name);
     }
     for (const cols of [...(table.indexes || []), ...(table.unique || [])]) {
       const uniquePrefix = (table.unique || []).some((u) => u.join("|") === cols.join("|")) ? "UNIQUE " : "";

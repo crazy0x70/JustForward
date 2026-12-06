@@ -14,8 +14,6 @@ import {
   forwardGroupMembers,
   forwardGroupEvents,
   forwardGroupLatencyStats,
-  ruleGroups,
-  ruleGroupMembers,
   forwardTests,
   tcpingStats,
   userHostPermissions,
@@ -43,6 +41,7 @@ import { clearTunnelRuntimeStatus } from "../tunnelRuntimeStatus";
 import { hashPassword, verifyPassword, verifyPasswordAgainstDummy } from "../password";
 import { getSessionKindField, type SessionKind } from "../session";
 import { revokeUserAuthSessions } from "./sessionRepository";
+import { setBoundedMapValue } from "../boundedCache";
 import { invalidateAgentAuthTokenCandidates } from "./tokenRepository";
 import { getSetting, setSetting } from "./settingsRepository";
 import { trafficBillingUserLockKey, withKeyedTaskLock } from "../keyedTaskLock";
@@ -184,20 +183,24 @@ export async function changeUserPassword(userId: number, oldPassword: string, ne
   const user = await getUserById(userId);
   if (!user) return false;
   if (!verifyPassword(oldPassword, user.password)) return false;
-  const db = await getDb();
-  if (!db) return false;
-  await revokeUserAuthSessions(userId, { reason: "password_changed" });
-  await db.update(users).set({ password: hashPassword(newPassword), mustChangePassword: false, updatedAt: nowDate() }).where(eq(users.id, userId));
-  return true;
+  const passwordHash = hashPassword(newPassword);
+  return withDatabaseTransaction(async () => {
+    const txDb = await getDb();
+    if (!txDb) return false;
+    await revokeUserAuthSessions(userId, { reason: "password_changed" });
+    await txDb.update(users).set({ password: passwordHash, mustChangePassword: false, updatedAt: nowDate() }).where(eq(users.id, userId));
+    return true;
+  });
 }
 
 export async function completeInitialPasswordChange(
   userId: number,
   input: { username?: string; newPassword: string },
 ) {
-  const db = await getDb();
-  if (!db) throw new Error("Database not available");
+  if (!(await getDb())) throw new Error("Database not available");
   return withDatabaseTransaction(async () => {
+    const txDb = await getDb();
+    if (!txDb) throw new Error("Database not available");
     const q = quoteDbIdentifier;
     if (getDatabaseKind() !== "sqlite") {
       await queryRaw(`SELECT ${q("id")} FROM ${q("users")} WHERE ${q("id")} = ? FOR UPDATE`, [userId]);
@@ -240,7 +243,7 @@ export async function completeInitialPasswordChange(
       : (current.email === current.username ? null : current.email);
 
     await revokeUserAuthSessions(userId, { reason: "initial_password_changed" });
-    await db.update(users).set({
+    await txDb.update(users).set({
       username: nextUsername,
       name: nextName,
       email: nextEmail,
@@ -317,39 +320,45 @@ export async function createUser(data: {
 }
 
 export async function resetUserPassword(userId: number, newPassword: string) {
-  const db = await getDb();
-  if (!db) return;
-  await revokeUserAuthSessions(userId, { reason: "password_reset" });
-  await db.update(users).set({ password: hashPassword(newPassword), mustChangePassword: false, updatedAt: nowDate() }).where(eq(users.id, userId));
+  const passwordHash = hashPassword(newPassword);
+  await withDatabaseTransaction(async () => {
+    const txDb = await getDb();
+    if (!txDb) return;
+    await revokeUserAuthSessions(userId, { reason: "password_reset" });
+    await txDb.update(users).set({ password: passwordHash, mustChangePassword: false, updatedAt: nowDate() }).where(eq(users.id, userId));
+  });
 }
 
 export async function updateUserAccount(userId: number, data: { username?: string; name?: string | null; password?: string; avatar?: string | null }) {
-  const db = await getDb();
-  if (!db) return;
-  const current = await getUserById(userId);
-  if (!current) throw new Error("用户不存在");
-  const patch: Record<string, unknown> = { updatedAt: nowDate() };
-  const username = data.username?.trim();
-  if (username && username !== current.username) {
-    patch.username = username;
-    if (!current.email || current.email === current.username) patch.email = username;
-  }
-  if (data.name !== undefined) {
-    const name = String(data.name || "").trim();
-    patch.name = name || username || current.username;
-  }
   const password = data.password?.trim();
-  if (password) {
-    await revokeUserAuthSessions(userId, { reason: "password_reset" });
-    patch.password = hashPassword(password);
-    patch.mustChangePassword = false;
-  }
-  if (data.avatar !== undefined) {
-    patch.avatar = normalizeAvatarValue(data.avatar) || builtinAvatarForSeed(`user-${userId}`);
-  }
-  if (Object.keys(patch).length > 1) {
-    await db.update(users).set(patch).where(eq(users.id, userId));
-  }
+  const passwordHash = password ? hashPassword(password) : null;
+  await withDatabaseTransaction(async () => {
+    const txDb = await getDb();
+    if (!txDb) return;
+    const current = await getUserById(userId);
+    if (!current) throw new Error("用户不存在");
+    const patch: Record<string, unknown> = { updatedAt: nowDate() };
+    const username = data.username?.trim();
+    if (username && username !== current.username) {
+      patch.username = username;
+      if (!current.email || current.email === current.username) patch.email = username;
+    }
+    if (data.name !== undefined) {
+      const name = String(data.name || "").trim();
+      patch.name = name || username || current.username;
+    }
+    if (passwordHash) {
+      await revokeUserAuthSessions(userId, { reason: "password_reset" });
+      patch.password = passwordHash;
+      patch.mustChangePassword = false;
+    }
+    if (data.avatar !== undefined) {
+      patch.avatar = normalizeAvatarValue(data.avatar) || builtinAvatarForSeed(`user-${userId}`);
+    }
+    if (Object.keys(patch).length > 1) {
+      await txDb.update(users).set(patch).where(eq(users.id, userId));
+    }
+  });
 }
 
 function avatarChangeDayKey(date = new Date()) {
@@ -398,12 +407,13 @@ export async function updateUserAvatarWithQuota(userId: number, avatar: string, 
 }
 
 const randomAvatarWindows = new Map<number, { windowStart: number; count: number }>();
+const MAX_RANDOM_AVATAR_WINDOWS = 10_000;
 
 export function checkAvatarRandomRateLimit(userId: number) {
   const now = Date.now();
   const current = randomAvatarWindows.get(userId);
   if (!current || now - current.windowStart >= AVATAR_RANDOM_WINDOW_MS) {
-    randomAvatarWindows.set(userId, { windowStart: now, count: 1 });
+    setBoundedMapValue(randomAvatarWindows, userId, { windowStart: now, count: 1 }, MAX_RANDOM_AVATAR_WINDOWS);
     return {
       limit: AVATAR_RANDOM_WINDOW_LIMIT,
       remaining: AVATAR_RANDOM_WINDOW_LIMIT - 1,
@@ -415,6 +425,7 @@ export function checkAvatarRandomRateLimit(userId: number) {
     throw new Error(`随机头像生成过于频繁，请 ${retryAfterSeconds} 秒后再试`);
   }
   current.count += 1;
+  setBoundedMapValue(randomAvatarWindows, userId, current, MAX_RANDOM_AVATAR_WINDOWS);
   return {
     limit: AVATAR_RANDOM_WINDOW_LIMIT,
     remaining: Math.max(0, AVATAR_RANDOM_WINDOW_LIMIT - current.count),
@@ -535,9 +546,11 @@ export async function getUserOptionsPage(input: { search?: string; cursor?: numb
   const search = (input.search || "").trim().slice(0, 128).toLowerCase();
   if (search) {
     const pattern = `%${search.replace(/!/g, "!!").replace(/%/g, "!%").replace(/_/g, "!_")}%`;
+    const numericId = /^#?\d+$/.test(search) ? Number(search.replace(/^#/, "")) : 0;
+    const validInt32Id = Number.isSafeInteger(numericId) && numericId > 0 && numericId <= 2_147_483_647;
     conditions.push(or(
       ...[users.username, users.name, users.email, users.displayRemark].map(column => sql`LOWER(COALESCE(${column}, '')) LIKE ${pattern} ESCAPE '!'`),
-      /^#?\d+$/.test(search) ? eq(users.id, Number(search.replace(/^#/, ""))) : undefined,
+      validInt32Id ? eq(users.id, numericId) : undefined,
     )!);
   }
   const rows = await db.select(userOptionFields).from(users)
@@ -788,7 +801,6 @@ export async function deleteUser(userId: number) {
 
       for (let index = 0; index < ruleIds.length; index += 400) {
         const chunk = ruleIds.slice(index, index + 400);
-        await db.delete(ruleGroupMembers).where(inArray(ruleGroupMembers.ruleId, chunk));
         await db.delete(forwardRuleTunnelExits).where(inArray(forwardRuleTunnelExits.ruleId, chunk));
         await executeRaw(
           `DELETE FROM ${quoteDbIdentifier("resource_traffic_baselines")} WHERE ${quoteDbIdentifier("ruleId")} IN (${chunk.map(() => "?").join(", ")})`,
@@ -804,8 +816,6 @@ export async function deleteUser(userId: number) {
         await db.delete(forwardRules).where(inArray(forwardRules.id, chunk));
       }
 
-      await db.delete(ruleGroupMembers).where(eq(ruleGroupMembers.userId, userId));
-      await db.delete(ruleGroups).where(eq(ruleGroups.userId, userId));
       await db.delete(forwardTests).where(eq(forwardTests.userId, userId));
       await db.delete(forwardRuleTrafficCounters).where(eq(forwardRuleTrafficCounters.userId, userId));
       await db.delete(userTrafficCounters).where(eq(userTrafficCounters.userId, userId));

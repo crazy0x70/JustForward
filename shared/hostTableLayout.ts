@@ -25,7 +25,7 @@ export const hostTableLayoutSchema = z.object({
 export type HostTableLayout = z.infer<typeof hostTableLayoutSchema>;
 
 export function defaultHostTableLayout(): HostTableLayout {
-  return { order: HOST_TABLE_COLUMNS.map(column => column.id), hidden: ["version", "uptime"], widths: {} };
+  return { order: HOST_TABLE_COLUMNS.map(column => column.id), hidden: ["uptime"], widths: {} };
 }
 
 export function normalizeHostTableLayout(input: unknown): HostTableLayout {

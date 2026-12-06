@@ -388,21 +388,6 @@ export const hosts = table("hosts", {
 export type Host = typeof hosts.$inferSelect;
 export type InsertHost = typeof hosts.$inferInsert;
 
-export const ruleGroups = table("rule_groups", {
-  id: serial("id"),
-  userId: int("userId").notNull(),
-  name: varchar("name", { length: 64 }).notNull(),
-  sortOrder: int("sortOrder").notNull().default(0),
-  createdAt: epoch("createdAt").notNull().default(nowDefault()),
-});
-
-export const ruleGroupMembers = table("rule_group_members", {
-  id: serial("id"),
-  userId: int("userId").notNull(),
-  ruleId: int("ruleId").notNull(),
-  groupId: int("groupId").notNull(),
-});
-
 export const forwardRules = table("forward_rules", {
   id: serial("id"),
   hostId: int("hostId").notNull(),

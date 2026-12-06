@@ -182,8 +182,10 @@ export async function getDashboardTrafficBreakdown(opts: {
   if (summaries.length === 0) return emptyTrafficBreakdown();
 
   const ruleIds = Array.from(new Set(summaries.map((item) => Number(item.ruleId)).filter(Boolean)));
-  const ruleRows = ruleIds.length
-    ? await db
+  const ruleRows: any[] = [];
+  for (let offset = 0; offset < ruleIds.length; offset += 400) {
+    const chunk = ruleIds.slice(offset, offset + 400);
+    ruleRows.push(...await db
       .select({
         id: forwardRules.id,
         name: forwardRules.name,
@@ -197,21 +199,23 @@ export async function getDashboardTrafficBreakdown(opts: {
       })
       .from(forwardRules)
       .leftJoin(forwardGroups, eq(forwardGroups.id, forwardRules.forwardGroupId))
-      .where(sql`${forwardRules.id} IN (${sql.join(ruleIds.map((id) => sql`${id}`), sql`, `)})`)
-    : [];
+      .where(sql`${forwardRules.id} IN (${sql.join(chunk.map((id) => sql`${id}`), sql`, `)})`));
+  }
 
-  const templateRuleIds = Array.from(new Set((ruleRows as any[])
+  const templateRuleIds = Array.from(new Set(ruleRows
     .map((row: any) => Number(row.forwardGroupRuleId || 0))
     .filter((id: number) => Number.isInteger(id) && id > 0)));
-  const templateRows = templateRuleIds.length
-    ? await db
+  const templateRows: any[] = [];
+  for (let offset = 0; offset < templateRuleIds.length; offset += 400) {
+    const chunk = templateRuleIds.slice(offset, offset + 400);
+    templateRows.push(...await db
       .select({
         id: forwardRules.id,
         name: forwardRules.name,
       })
       .from(forwardRules)
-      .where(sql`${forwardRules.id} IN (${sql.join(templateRuleIds.map((id) => sql`${id}`), sql`, `)})`)
-    : [];
+      .where(sql`${forwardRules.id} IN (${sql.join(chunk.map((id) => sql`${id}`), sql`, `)})`));
+  }
   const templateNames = new Map<number, string>((templateRows as any[]).map((row: any) => [
     Number(row.id),
     String(row.name || "").trim(),

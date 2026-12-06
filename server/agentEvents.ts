@@ -49,6 +49,7 @@ const agentEventLogAt = new Map<string, number>();
 const AGENT_REFRESH_COALESCE_MS = 1500;
 const AGENT_EVENT_LOG_INTERVAL_MS = 5 * 60 * 1000;
 const AGENT_EVENT_LOG_CACHE_MAX = 4096;
+const AGENT_EVENT_HOST_CACHE_MAX = 20_000;
 const AGENT_EVENT_CACHE_RETENTION_MS = 60 * 60 * 1000;
 
 // ServerResponse starts applying backpressure at a small socket high-water mark.
@@ -499,7 +500,7 @@ export function pushAgentRefresh(hostId: number, reason: string, options: AgentR
     }
     return true;
   }
-  hostRefreshPushedAt.set(id, now);
+  setBoundedMapValue(hostRefreshPushedAt, id, now, AGENT_EVENT_HOST_CACHE_MAX);
   return sendAgentEvent(hostId, "agent-refresh", {
     reason,
     ts: Date.now(),
@@ -565,7 +566,7 @@ export function markHostMetricsWatching(hostIds: number[], ttlMs = 15_000, now =
   for (const id of hostIds) {
     if (Number.isFinite(id) && id > 0) {
       if ((hostMetricsWatchUntil.get(id) || 0) <= now) newlyWatched.push(id);
-      hostMetricsWatchUntil.set(id, until);
+      setBoundedMapValue(hostMetricsWatchUntil, id, until, AGENT_EVENT_HOST_CACHE_MAX);
     }
   }
   return newlyWatched;
@@ -583,7 +584,7 @@ export function isHostMetricsWatching(hostId: number, now = Date.now()) {
 export function requestHostTcping(hostId: number, ttlMs = 60_000) {
   const id = Number(hostId);
   if (!Number.isFinite(id) || id <= 0) return false;
-  hostTcpingRequestUntil.set(id, Date.now() + ttlMs);
+  setBoundedMapValue(hostTcpingRequestUntil, id, Date.now() + ttlMs, AGENT_EVENT_HOST_CACHE_MAX);
   return true;
 }
 

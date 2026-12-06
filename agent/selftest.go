@@ -52,6 +52,9 @@ func triggerImmediateSelfTestPull(cfg Config) {
 func selfTestPoller(cfg Config) {
 	activeUntil := time.Time{}
 	for {
+		if agentShuttingDown.Load() || agentSuperseded.Load() {
+			return
+		}
 		if !shouldPollSelfTests(agentEventStreamConnected.Load()) {
 			time.Sleep(selfTestIdlePollInterval)
 			continue
@@ -155,12 +158,7 @@ func handleSelfTest(cfg Config, t selfTest) {
 	if method == "ping" {
 		latency, reachable, detail := pingLatency(t.TargetIP, selfTestPingTimeout)
 		logf("selftest result test=%d rule=%d method=icmp target=%s reachable=%v latency=%dms detail=%q", t.TestID, t.RuleID, t.TargetIP, reachable, latency, detail)
-		msg := ""
-		if reachable {
-			msg = fmt.Sprintf("目标 %s ICMP Ping可达，延迟 %dms", t.TargetIP, latency)
-		} else {
-			msg = fmt.Sprintf("目标 %s ICMP Ping未收到响应或无法执行：%s；不代表 UDP 端口不通", t.TargetIP, detail)
-		}
+		msg := formatSelfTestPingMessage(t, reachable, latency, detail)
 		payload := map[string]any{
 			"testId": t.TestID, "targetReachable": reachable, "latencyMs": latency, "message": msg,
 		}
@@ -234,6 +232,16 @@ func handleSelfTest(cfg Config, t selfTest) {
 	}
 }
 
+func formatSelfTestPingMessage(t selfTest, reachable bool, latency int, detail string) string {
+	if reachable {
+		return fmt.Sprintf("目标 %s ICMP Ping可达，延迟 %dms", t.TargetIP, latency)
+	}
+	if normalizeRuntimeProtocol(t.Protocol) == "udp" {
+		return fmt.Sprintf("目标 %s ICMP Ping未收到响应或无法执行：%s；不代表 UDP 端口不通", t.TargetIP, detail)
+	}
+	return fmt.Sprintf("目标 %s ICMP Ping未收到响应或无法执行：%s", t.TargetIP, detail)
+}
+
 func selfTestProbeMethod(t selfTest) string {
 	// An explicit UDP rule must never inherit an old TCP probe selection.
 	if normalizeRuntimeProtocol(t.Protocol) == "udp" {
@@ -243,10 +251,17 @@ func selfTestProbeMethod(t selfTest) string {
 	if method == "" {
 		method = strings.ToLower(strings.TrimSpace(t.Protocol))
 	}
-	if method == "ping" || normalizeRuntimeProtocol(method) == "udp" {
+	switch method {
+	case "ping", "udp":
 		return "ping"
+	case "tcp", "tcping":
+		return "tcp"
+	default:
+		if normalizeRuntimeProtocol(method) == "udp" {
+			return "ping"
+		}
+		return "tcp"
 	}
-	return "tcp"
 }
 
 func selfTestTCPAttempts(t selfTest) int {

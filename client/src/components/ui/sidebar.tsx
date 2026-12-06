@@ -184,11 +184,6 @@ const Sidebar = React.forwardRef<HTMLDivElement, React.ComponentProps<"div"> & {
     }
   }
 
-  let sideOffset: string | undefined
-  if (collapsibleIsOffcanvas) {
-    sideOffset = `-${SIDEBAR_WIDTH}`
-  }
-
   return (
     <div
       ref={ref}

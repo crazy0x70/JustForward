@@ -229,7 +229,7 @@ func scanIPLimitFlows(reader io.Reader, specs []ipAccessLimitSpec, local map[str
 			continue
 		}
 		ip := net.ParseIP(src)
-		if ip.IsUnspecified() || ip.IsMulticast() {
+		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
 			continue
 		}
 		counter := sourceAccounting(line)

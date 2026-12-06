@@ -77,6 +77,9 @@ func agentDNSWatchScheduler() {
 	nextScanAt := time.Now().Add(dnsWatchIdlePollInterval)
 	lastWatchSignature := ""
 	for {
+		if agentShuttingDown.Load() || agentSuperseded.Load() {
+			return
+		}
 		delay := time.Until(nextScanAt)
 		if delay < 0 {
 			delay = 0

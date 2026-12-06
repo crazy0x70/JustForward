@@ -295,9 +295,11 @@ test("heartbeat delivers Port-Entry secondary-host, Forward-Chain hop, and Failo
       assert.equal(hbChain2.selfTests.length, 1, "chain intermediate hop host-2 receives hop selfTest via heartbeat");
       assert.equal(hbChain3.selfTests.length, 1, "chain exit hop host-3 receives final target selfTest via heartbeat");
       assert.equal(hbChain2.selfTests[0].targetIp, "198.51.100.3");
-      assert.equal(hbChain2.selfTests[0].targetPort, 18300);
+      assert.equal(hbChain2.selfTests[0].method, "ping");
+      assert.equal(hbChain2.selfTests[0].targetPort, 0);
       assert.equal(hbChain3.selfTests[0].targetIp, "203.0.113.30");
-      assert.equal(hbChain3.selfTests[0].targetPort, 9443);
+      assert.equal(hbChain3.selfTests[0].method, "ping");
+      assert.equal(hbChain3.selfTests[0].targetPort, 0);
       for (const [hostId, hb] of [[1, hbChain1], [2, hbChain2], [3, hbChain3]]) {
         assert.equal((await db.getForwardTestById(hb.selfTests[0].testId)).status, "running");
         await report(hostId, { testId: hb.selfTests[0].testId, targetReachable: true, latencyMs: 7 });

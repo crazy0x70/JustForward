@@ -11,7 +11,7 @@ function blockedHostError(purpose: string, host: string) {
 }
 
 function normalizeHost(host: string) {
-  return String(host || "").trim().replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+  return String(host || "").trim().replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
 }
 
 function isRestrictedIPv4(value: string, allowPrivate: boolean) {

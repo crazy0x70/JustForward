@@ -1,9 +1,9 @@
-import { t as translateText } from "@/i18n";
+import { t } from "@/i18n";
 import { translateErrorNotificationText } from "@/i18n/messages";
 import { useEffect, useState } from "react";
 import { Link } from "wouter";
 import { SpinnerGapIcon } from "@phosphor-icons/react";
-import { t } from "@/i18n";
+import { adaptivePollingInterval } from "@/lib/queryPolicy";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
@@ -97,7 +97,7 @@ export default function HostDeleteDialog({ hostId, onClose, onDelete, pending }:
   const impact = trpc.hosts.deleteImpact.useQuery({ id: hostId }, {
     enabled: prepare.isSuccess,
     retry: false, staleTime: 0,
-    refetchInterval: (query) => query.state.data?.pendingCleanupCount ? 3000 : false,
+    refetchInterval: (query) => query.state.data?.pendingCleanupCount ? adaptivePollingInterval(3000)(query) : false,
     refetchIntervalInBackground: false,
   });
   const data = impact.data;
@@ -117,9 +117,9 @@ export default function HostDeleteDialog({ hostId, onClose, onDelete, pending }:
           {data.blocked ? <>
             <p className="text-amber-600 dark:text-amber-400">{t("该主机仍被以下配置使用，请先移除引用。停用的配置也会保留依赖保护。")}</p>
             {[
-              { label: translateText("转发规则"), refs: data.rules, href: "/rules" },
-              { label: translateText("端口转发"), refs: data.groups, href: "/tunnels?tab=ports" },
-              { label: translateText("隧道转发"), refs: data.tunnels, href: "/tunnels?tab=tunnels" },
+              { label: "转发规则", refs: data.rules, href: "/rules" },
+              { label: "端口转发", refs: data.groups, href: "/tunnels?tab=ports" },
+              { label: "隧道转发", refs: data.tunnels, href: "/tunnels?tab=tunnels" },
             ].filter((section) => section.refs.count > 0).map((section) => (
               <section key={section.href} className="rounded-md border p-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 font-medium">

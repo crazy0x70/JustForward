@@ -2,6 +2,7 @@ import * as db from "../db";
 import { appendPanelLog } from "../_core/panelLogger";
 import { pushAgentRefresh } from "../agentEvents";
 import { invalidateAgentDesiredStateCache } from "../agentHeartbeatRoute";
+import { clearForwardGroupAutoHopLatencyState } from "../forwardGroupAutoLatencyState";
 import { randomUUID } from "node:crypto";
 import { normalizeTrafficMultiplier } from "../../shared/trafficMultiplier";
 import { FORWARD_TYPES, normalizeForwardRuleProtocol, type ForwardRuleProtocol, type ForwardType } from "../../shared/forwardTypes";
@@ -104,18 +105,6 @@ export function normalizeForwardGroupMembers(
     throw new Error("请至少选择 1 台入口主机");
   }
   return normalized;
-}
-
-function memberPrioritySignature(members: ForwardGroupMemberRequest[]) {
-  return members
-    .map((member, index) => ({
-      key: `${member.memberType}:${member.memberType === "host" ? Number(member.hostId || 0) : Number(member.tunnelId || 0)}`,
-      enabled: member.isEnabled !== false,
-      priority: Number(member.priority ?? index),
-    }))
-    .sort((a, b) => a.priority - b.priority)
-    .map((member) => `${member.key}:${member.enabled ? 1 : 0}`)
-    .join("|");
 }
 
 function memberRuntimeSignature(members: ForwardGroupMemberRequest[]) {
@@ -240,8 +229,6 @@ export async function updateForwardGroupFromInput(id: number, input: ForwardGrou
   const normalized = await normalizeForwardGroupInput(input, Number(existing.userId));
   const desiredEnabled = !!normalized.data.isEnabled;
   const enabledChanged = !!existing.isEnabled !== desiredEnabled;
-  const memberPriorityChanged = memberPrioritySignature((existing?.members || []) as ForwardGroupMemberRequest[])
-    !== memberPrioritySignature(normalized.members as ForwardGroupMemberRequest[]);
   const membersChanged = memberRuntimeSignature((existing?.members || []) as ForwardGroupMemberRequest[])
     !== memberRuntimeSignature(normalized.members as ForwardGroupMemberRequest[]);
   const portRangeChanged = (existing?.portRangeStart ?? null) !== (normalized.data.portRangeStart ?? null)
@@ -299,22 +286,14 @@ export async function updateForwardGroupFromInput(id: number, input: ForwardGrou
     return db.getForwardGroupById(id);
   }
   await persistConfiguration();
-  if (enabledChanged) {
-    await db.setForwardGroupEnabled(id, desiredEnabled);
-    if (membersChanged) {
-      await db.refreshForwardGroupReferences(id, {
-        reason: "port-group-members-and-state-updated",
-        previousHostIds,
-      });
-    }
-    notifyAffectedHosts("port-forward-state-updated");
-    return db.getForwardGroupById(id);
+  await db.setForwardGroupEnabled(id, desiredEnabled);
+  if (membersChanged) {
+    await db.refreshForwardGroupReferences(id, {
+      reason: "port-group-members-and-state-updated",
+      previousHostIds,
+    });
   }
-  if (!membersChanged) await db.syncForwardGroupRules(id, { preserveRuntime: true });
-  if (rateLimitChanged) {
-    await db.refreshForwardGroupRuntime(id, "forward-group-rate-limit-updated");
-  }
-  notifyAffectedHosts("port-forward-updated");
+  notifyAffectedHosts("port-forward-state-updated");
   return db.getForwardGroupById(id);
 }
 
@@ -346,6 +325,7 @@ export async function deleteForwardGroupWithImpact(id: number, confirmRules?: bo
     throw new Error(`此转发组仍有关联转发规则 ${impact.forwardRuleCount} 条，请确认后再删除`);
   }
   await db.deleteForwardGroup(id);
+  clearForwardGroupAutoHopLatencyState(id);
   return { success: true };
 }
 

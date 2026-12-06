@@ -1,8 +1,14 @@
+import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
+
+const HEARTBEAT_COMPLETED_CACHE_MAX = 10_000;
+const HEARTBEAT_STABLE_PLAN_CACHE_MAX = 4_096;
+
 export class AgentHeartbeatGate {
   private readonly active = new Set<number>();
   private readonly completedAt = new Map<number, number>();
   private readonly waiting: number[] = [];
   private readonly waitingSince = new Map<number, number>();
+  private lastPrunedAt = 0;
 
   constructor(
     private readonly coalesceMs = 5000,
@@ -10,6 +16,13 @@ export class AgentHeartbeatGate {
     private readonly maxConcurrent = 8,
     private readonly waitingTimeoutMs = 30_000,
   ) {}
+
+  private pruneCompleted(currentTime: number) {
+    const pruneWindow = Math.max(this.coalesceMs * 10, 60_000);
+    if (currentTime - this.lastPrunedAt < pruneWindow || this.completedAt.size === 0) return;
+    this.lastPrunedAt = currentTime;
+    pruneMapEntries(this.completedAt, (ts) => currentTime - ts >= pruneWindow);
+  }
 
   private pruneWaiting(currentTime: number) {
     while (this.waiting.length > 0) {
@@ -41,6 +54,7 @@ export class AgentHeartbeatGate {
     if (!Number.isInteger(hostId) || hostId <= 0) return null;
     const currentTime = this.now();
     this.pruneWaiting(currentTime);
+    this.pruneCompleted(currentTime);
     const recentlyCompleted = currentTime - (this.completedAt.get(hostId) || 0) < this.coalesceMs;
     if (this.active.has(hostId) || (!options.force && recentlyCompleted)) return null;
 
@@ -68,7 +82,7 @@ export class AgentHeartbeatGate {
       if (released) return;
       released = true;
       this.active.delete(hostId);
-      this.completedAt.set(hostId, this.now());
+      setBoundedMapValue(this.completedAt, hostId, this.now(), HEARTBEAT_COMPLETED_CACHE_MAX);
     };
   }
 
@@ -212,12 +226,12 @@ export class AgentStableHeartbeatPlanCache {
     const hostId = Number(hostIdValue);
     if (!Number.isInteger(hostId) || hostId <= 0) return false;
     if (!plan.localStateSignature || !plan.desiredStateHash || Object.keys(plan.stateSignatures).length === 0) return false;
-    this.plans.set(hostId, {
+    setBoundedMapValue(this.plans, hostId, {
       ...plan,
       desiredStateHash: normalizedHash(plan.desiredStateHash),
       localStateSignature: normalizedHash(plan.localStateSignature),
       stateSignatures: { ...plan.stateSignatures },
-    });
+    }, HEARTBEAT_STABLE_PLAN_CACHE_MAX);
     return true;
   }
 
@@ -227,7 +241,10 @@ export class AgentStableHeartbeatPlanCache {
     const plan = this.plans.get(hostId);
     if (!plan) return null;
     const currentTime = input.now ?? this.now();
-    if (currentTime - plan.plannedAt >= this.auditIntervalMs) return null;
+    if (currentTime - plan.plannedAt >= this.auditIntervalMs) {
+      this.plans.delete(hostId);
+      return null;
+    }
     if (
       input.forceReconcile
       || input.hasBlockingWork

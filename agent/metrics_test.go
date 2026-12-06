@@ -2071,14 +2071,14 @@ func TestTCPLatencyUsesOneDeadlineAcrossResolvedAddresses(t *testing.T) {
 	}
 }
 
-func TestRuleLatencyProbeUsesPingOnlyForUDP(t *testing.T) {
+func TestRuleLatencyProbeUsesPingForAllProtocols(t *testing.T) {
 	tests := []struct {
 		protocol string
 		method   string
 	}{
 		{protocol: "udp", method: "ping"},
-		{protocol: "tcp", method: "tcping"},
-		{protocol: "both", method: "tcping"},
+		{protocol: "tcp", method: "ping"},
+		{protocol: "both", method: "ping"},
 	}
 	for _, tc := range tests {
 		task, ok := buildRuleLatencyProbeTask(localRuleState{
@@ -2126,6 +2126,97 @@ func TestTunnelRuleLatencySkipsLocalEntryAndUsesExplicitExitProbe(t *testing.T) 
 	}
 	if task.SourcePort != 0 || task.Method != "tcping" || task.ProbeKey != "rule-latency" || task.TopologyKey != "topology-v1" {
 		t.Fatalf("unexpected explicit tunnel rule probe: %+v", task)
+	}
+}
+
+func TestProbeMethodParsingHandlesPingTCPAndTCPingAcrossProtocols(t *testing.T) {
+	// Direct rule override must honor both "tcp" and "tcping" for non-UDP rules,
+	// while keeping explicit UDP rules pinned to "ping".
+	for _, tc := range []struct {
+		name     string
+		protocol string
+		override string
+		want     string
+	}{
+		{name: "tcp rule with tcp override", protocol: "tcp", override: "tcp", want: "tcping"},
+		{name: "tcp rule with tcping override", protocol: "tcp", override: "tcping", want: "tcping"},
+		{name: "both rule with tcp override", protocol: "both", override: "tcp", want: "tcping"},
+		{name: "tcp rule with ping override", protocol: "tcp", override: "ping", want: "ping"},
+		{name: "udp rule ignores tcp override", protocol: "udp", override: "tcp", want: "ping"},
+		{name: "udp rule ignores tcping override", protocol: "udp", override: "tcping", want: "ping"},
+	} {
+		task, ok := buildRuleLatencyProbeTaskWithOverride(
+			localRuleState{Port: "18080", RuleID: 42, TargetIP: "198.51.100.10", TargetPort: 443, Protocol: tc.protocol},
+			map[int]ruleLatencyProbe{
+				42: {RuleID: 42, TargetIP: "198.51.100.10", TargetPort: 443, Method: tc.override},
+			},
+		)
+		if !ok {
+			t.Fatalf("%s: expected probe task", tc.name)
+		}
+		if task.Method != tc.want {
+			t.Fatalf("%s: got method=%q, want %q", tc.name, task.Method, tc.want)
+		}
+	}
+
+	// Tunnel probes honor method ("ping"|"tcp"|"tcping") regardless of protocol,
+	// and fall back to protocol only when method is empty.
+	tunnelCases := []struct {
+		probe tunnelProbe
+		want  string
+	}{
+		{probe: tunnelProbe{TunnelID: 1, TargetIP: "198.51.100.1", TargetPort: 443, Protocol: "ping", Method: "tcp"}, want: "tcp"},
+		{probe: tunnelProbe{TunnelID: 2, TargetIP: "198.51.100.1", TargetPort: 443, Protocol: "ping", Method: "tcping"}, want: "tcp"},
+		{probe: tunnelProbe{TunnelID: 3, TargetIP: "198.51.100.1", TargetPort: 0, Protocol: "tcp", Method: "ping"}, want: "ping"},
+		{probe: tunnelProbe{TunnelID: 4, TargetIP: "198.51.100.1", TargetPort: 0, Protocol: "both", Method: "ping"}, want: "ping"},
+		{probe: tunnelProbe{TunnelID: 5, TargetIP: "198.51.100.1", TargetPort: 443, Protocol: "tcp"}, want: "tcp"},
+		{probe: tunnelProbe{TunnelID: 6, TargetIP: "198.51.100.1", TargetPort: 0, Protocol: "udp"}, want: "ping"},
+		{probe: tunnelProbe{TunnelID: 7, TargetIP: "198.51.100.1", TargetPort: 0, Protocol: "ping"}, want: "ping"},
+	}
+	for _, tc := range tunnelCases {
+		tasks := buildTunnelProbeTasks([]tunnelProbe{tc.probe})
+		if len(tasks) != 1 || tasks[0].Method != tc.want {
+			t.Fatalf("tunnel probe %+v -> %+v, want method=%q", tc.probe, tasks, tc.want)
+		}
+	}
+}
+
+func TestTrafficStateDirectoryDurabilityDoesNotLoseConcurrentDirtyFlag(t *testing.T) {
+	prevSync := trafficStateDirectorySync
+	prevDirty := trafficStateDirectoryDirty.Load()
+	t.Cleanup(func() {
+		trafficStateDirectorySync = prevSync
+		trafficStateDirectoryDirty.Store(prevDirty)
+	})
+
+	startedFirst := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	firstDone := make(chan error, 1)
+	var calls atomic.Int32
+	trafficStateDirectorySync = func(string) error {
+		if calls.Add(1) == 1 {
+			close(startedFirst)
+			<-releaseFirst
+			return nil
+		}
+		return fmt.Errorf("second fsync failed")
+	}
+
+	go func() {
+		firstDone <- syncTrafficStateDirectoryAfterMutation("/tmp/state")
+	}()
+	<-startedFirst
+
+	// A second mutation happens while the first fsync is in flight and fails.
+	if err := syncTrafficStateDirectoryAfterMutation("/tmp/state"); err == nil {
+		t.Fatal("expected second fsync failure")
+	}
+	close(releaseFirst)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first fsync unexpected error: %v", err)
+	}
+	if !trafficStateDirectoryDirty.Load() {
+		t.Fatal("first fsync completion must not clear dirty flag set by newer concurrent mutation")
 	}
 }
 

@@ -523,3 +523,83 @@ test("overwrite and incremental migrations remap deferred tunnel/group entryGrou
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("legacy v0.0.2 backups with retired rule_groups tables import cleanly and startup drops retired rule_groups tables once", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "justforward-retired-rule-groups-"));
+  const dbPath = path.join(directory, "legacy-upgrade.db");
+  const script = String.raw`
+    import assert from "node:assert/strict";
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+
+    const url = (file) => pathToFileURL(path.join(process.cwd(), file)).href;
+    const runtime = await import(url("server/dbRuntime.ts"));
+    const db = await import(url("server/db.ts"));
+    const migration = await import(url("server/migration.ts"));
+
+    try {
+      await runtime.connectDatabase({ type: "sqlite", sqlite: { path: process.env.JUSTFORWARD_TEST_DB } });
+      await runtime.executeRaw('CREATE TABLE "rule_groups" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "userId" INTEGER NOT NULL, "name" TEXT NOT NULL)');
+      await runtime.executeRaw('CREATE TABLE "rule_group_members" ("id" INTEGER PRIMARY KEY AUTOINCREMENT, "userId" INTEGER NOT NULL, "ruleId" INTEGER NOT NULL, "groupId" INTEGER NOT NULL)');
+      await runtime.executeRaw('INSERT INTO "rule_groups" ("id", "userId", "name") VALUES (1, 1, \'Legacy Group\')');
+      await runtime.executeRaw('INSERT INTO "rule_group_members" ("userId", "ruleId", "groupId") VALUES (1, 10, 1)');
+      await runtime.closeDatabase();
+
+      // Startup initDatabase() runs dropRetiredRuleGroupTablesOnce() and records marker.
+      const initResult = await db.initDatabase();
+      assert.equal(initResult.ready, true);
+      const remainingTables = await runtime.queryRaw(
+        'SELECT "name" FROM sqlite_master WHERE "type" = ? AND "name" IN (?, ?)',
+        ["table", "rule_groups", "rule_group_members"],
+      );
+      assert.deepEqual(remainingTables, [], "retired rule_groups tables must be dropped on startup");
+      assert.ok(await db.getSetting("drop-retired-rule-groups-v1"), "drop-retired-rule-groups-v1 marker must be recorded");
+
+      // Importing a v0.0.2 snapshot containing rule_groups & rule_group_members succeeds cleanly and ignores them.
+      const now = Math.floor(Date.now() / 1000);
+      const legacySnapshot = {
+        version: 1,
+        exportedAt: now * 1000,
+        tables: {
+          users: [{ id: 10, username: "legacyadmin", password: "hash-value", role: "admin", accountEnabled: 1 }],
+          hosts: [{ id: 10, name: "legacy-host", ip: "198.51.100.50", userId: 10, agentToken: "legacy-tok-50" }],
+          forward_rules: [{ id: 10, hostId: 10, name: "legacy-rule", forwardType: "iptables", protocol: "tcp", sourcePort: 15555, targetIp: "203.0.113.50", targetPort: 80, userId: 10, isEnabled: 1 }],
+          rule_groups: [{ id: 99, userId: 10, name: "v0.0.2 group", sortOrder: 0, createdAt: now }],
+          rule_group_members: [{ id: 199, userId: 10, ruleId: 10, groupId: 99 }],
+        },
+      };
+      const importResult = await migration.importMigrationSnapshot(legacySnapshot);
+      assert.equal(importResult.partial, false, "legacy snapshot import must not report partial failure");
+      assert.equal(importResult.inserted.forward_rules, 1);
+      assert.equal(importResult.skipped.rule_groups || 0, 0);
+      assert.equal(importResult.skipped.rule_group_members || 0, 0);
+      const postImportTables = await runtime.queryRaw(
+        'SELECT "name" FROM sqlite_master WHERE "type" = ? AND "name" IN (?, ?)',
+        ["table", "rule_groups", "rule_group_members"],
+      );
+      assert.deepEqual(postImportTables, [], "importing legacy snapshot must not recreate retired rule_groups tables");
+    } finally {
+      await runtime.closeDatabase();
+    }
+  `;
+  try {
+    const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", script], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        DATABASE_TYPE: "sqlite",
+        SQLITE_PATH: dbPath,
+        DATABASE_CONFIG_PATH: path.join(directory, "database.json"),
+        JUSTFORWARD_TEST_DB: dbPath,
+        JUSTFORWARD_LOG_DIR: path.join(directory, "logs"),
+        JUSTFORWARD_JWT_SECRET_PATH: path.join(directory, "jwt.secret"),
+        JUSTFORWARD_DEV_PANEL: "0",
+      },
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

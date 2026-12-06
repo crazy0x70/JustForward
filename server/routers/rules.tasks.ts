@@ -20,7 +20,7 @@ async function executionContext(actor: RuleTaskActor): Promise<TrpcContext> {
       if (databaseHealth.snapshot().state === "unavailable") throw new TRPCError({ code: "SERVICE_UNAVAILABLE", message: "数据库暂不可用" });
       const identity = actor.sid ? await getAuthSessionIdentity(actor.userId, actor.sid, actor.kind) : null;
       const user = identity?.session ? identity.user : actor.dev && isDevPanelMode() ? await getUserById(actor.userId) : null;
-      if (!user || (user as any).accountEnabled === false || actor.dev && user.username !== DEV_ADMIN_USERNAME) throw new RuleTaskAuthorizationError("登录或账号已失效，任务未继续执行");
+      if (!user || (user as any).accountEnabled === false || (user as any).mustChangePassword || actor.dev && user.username !== DEV_ADMIN_USERNAME) throw new RuleTaskAuthorizationError("登录或账号已失效，任务未继续执行");
       if (actor.sid && await getSetting("allowMultiDeviceLogin") !== "true" && isSessionLeaseOwnedByAnother(parseSessionLease(String((user as any)[getSessionKindField(actor.kind)] || "")), actor.sid)) {
         throw new RuleTaskAuthorizationError("登录已被替换，任务未继续执行");
       }

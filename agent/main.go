@@ -1104,18 +1104,24 @@ func localTunnelStateReady(tunnelID int, port int, forwardType string, readiness
 }
 
 type kernelForwardSnapshot struct {
-	nftLoaded               bool
-	nftTable                string
-	iptablesLoaded          map[string]bool
-	iptablesNatRule         map[string]string
-	iptablesMangleLoaded    bool
+	nftLoaded                  bool
+	nftTable                   string
+	nftRulesetLoaded           bool
+	nftRuleset                 string
+	iptablesLoaded             map[string]bool
+	iptablesNatRule            map[string]string
+	iptablesFilterLoaded       map[string]bool
+	iptablesFilterForward      map[string]string
+	iptablesMangleLoaded       bool
 	iptablesJustForwardMarkers map[int]bool
 }
 
 func newKernelForwardSnapshot() *kernelForwardSnapshot {
 	return &kernelForwardSnapshot{
-		iptablesLoaded:          map[string]bool{},
-		iptablesNatRule:         map[string]string{},
+		iptablesLoaded:             map[string]bool{},
+		iptablesNatRule:            map[string]string{},
+		iptablesFilterLoaded:       map[string]bool{},
+		iptablesFilterForward:      map[string]string{},
 		iptablesJustForwardMarkers: map[int]bool{},
 	}
 }
@@ -1306,7 +1312,7 @@ func (s *kernelForwardSnapshot) kernelRuleApplyPresent(forwardType string, ruleI
 	case "nftables":
 		return s.nftForwardRulePresent(ruleID, sourcePort, targetIP, targetPort, protocol)
 	case "iptables":
-		return s.iptablesForwardRulePresent(sourcePort, targetIP, targetPort, protocol)
+		return s.iptablesForwardRulePresent(ruleID, sourcePort, targetIP, targetPort, protocol)
 	default:
 		return true
 	}
@@ -1372,14 +1378,91 @@ func (s *kernelForwardSnapshot) iptablesNatPreroutingText(binary string) string 
 	return s.iptablesNatRule[binary]
 }
 
+func (s *kernelForwardSnapshot) nftRulesetText() string {
+	if s == nil {
+		return ""
+	}
+	if s.nftRulesetLoaded {
+		return s.nftRuleset
+	}
+	s.nftRulesetLoaded = true
+	nftBin, ok := resolveNftExecutable()
+	if !ok {
+		return ""
+	}
+	raw, err := commandOutputWithTimeout(5*time.Second, nftBin, "-a", "list", "ruleset")
+	if err != nil {
+		return ""
+	}
+	s.nftRuleset = string(raw)
+	return s.nftRuleset
+}
+
+func (s *kernelForwardSnapshot) iptablesFilterForwardText(binary string) string {
+	if s == nil || strings.TrimSpace(binary) == "" {
+		return ""
+	}
+	if s.iptablesFilterLoaded == nil {
+		s.iptablesFilterLoaded = map[string]bool{}
+	}
+	if s.iptablesFilterForward == nil {
+		s.iptablesFilterForward = map[string]string{}
+	}
+	if s.iptablesFilterLoaded[binary] {
+		return s.iptablesFilterForward[binary]
+	}
+	s.iptablesFilterLoaded[binary] = true
+	resolved, ok := resolveIptablesExecutable(binary == "ip6tables")
+	if !ok {
+		return ""
+	}
+	raw, err := commandOutputWithTimeout(5*time.Second, resolved, "-w", "5", "-t", "filter", "-S", "FORWARD")
+	if err != nil {
+		return ""
+	}
+	s.iptablesFilterForward[binary] = string(raw)
+	return s.iptablesFilterForward[binary]
+}
+
 func (s *kernelForwardSnapshot) nftForwardRulePresent(ruleID int, sourcePort int, targetIP string, targetPort int, protocol string) bool {
 	text := s.nftTableText()
 	if text == "" {
 		return false
 	}
+	if !strings.Contains(text, "jf-dnat-masquerade") {
+		return false
+	}
 	for _, proto := range runtimeProtocols(protocol) {
 		if !nftDnatLinePresent(text, ruleID, proto, sourcePort, targetIP, targetPort) {
 			return false
+		}
+	}
+	if ruleID > 0 {
+		inComment := jfRuleComment(ruleID) + "-in"
+		outComment := jfRuleComment(ruleID) + "-out"
+		if !strings.Contains(text, inComment) || !strings.Contains(text, outComment) {
+			return false
+		}
+		target := kernelCleanAddress(targetIP)
+		iptBinary := iptablesAgentBinaryForTarget(target)
+		fwdText := s.iptablesFilterForwardText(iptBinary)
+		iptHandled := false
+		if iptablesFilterForwardIsRestrictive(fwdText) {
+			if !lineHasJustForwardRuleMarker(fwdText, ruleID) {
+				return false
+			}
+			iptHandled = true
+		}
+		targetFamily := "ip"
+		if isIPv6Host(target) {
+			targetFamily = "ip6"
+		}
+		if ruleset := s.nftRulesetText(); ruleset != "" {
+			for _, ext := range findRestrictiveExternalNftForwardChains(ruleset, targetFamily, iptHandled) {
+				if !strings.Contains(ext.Body, inComment) || !strings.Contains(ext.Body, outComment) {
+					return false
+				}
+			}
 		}
 	}
 	return true
@@ -1415,9 +1498,6 @@ func nftDnatLinePresent(text string, ruleID int, proto string, sourcePort int, t
 		if line == "" || !strings.Contains(line, "dnat") || !kernelLineHasProtoDport(line, proto, sourcePort) {
 			continue
 		}
-		if ruleID > 0 && !lineHasJustForwardRuleMarker(line, ruleID) && !kernelLineDnatTargetMatches(line, targetIP, targetPort) {
-			continue
-		}
 		if !kernelLineDnatTargetMatches(line, targetIP, targetPort) {
 			continue
 		}
@@ -1426,11 +1506,31 @@ func nftDnatLinePresent(text string, ruleID int, proto string, sourcePort int, t
 	return false
 }
 
-func (s *kernelForwardSnapshot) iptablesForwardRulePresent(sourcePort int, targetIP string, targetPort int, protocol string) bool {
+func (s *kernelForwardSnapshot) iptablesForwardRulePresent(ruleID int, sourcePort int, targetIP string, targetPort int, protocol string) bool {
 	target := kernelCleanAddress(targetIP)
+	iptBinary := iptablesAgentBinaryForTarget(target)
 	for _, proto := range runtimeProtocols(protocol) {
-		if !iptablesDnatLinePresent(s.iptablesNatPreroutingText(iptablesAgentBinaryForTarget(target)), proto, sourcePort, target, targetPort) {
+		if !iptablesDnatLinePresent(s.iptablesNatPreroutingText(iptBinary), proto, sourcePort, target, targetPort) {
 			return false
+		}
+	}
+	if ruleID > 0 {
+		fwdText := s.iptablesFilterForwardText(iptBinary)
+		if iptablesFilterForwardIsRestrictive(fwdText) && !lineHasJustForwardRuleMarker(fwdText, ruleID) {
+			return false
+		}
+		targetFamily := "ip"
+		if isIPv6Host(target) {
+			targetFamily = "ip6"
+		}
+		if ruleset := s.nftRulesetText(); ruleset != "" {
+			inComment := jfRuleComment(ruleID) + "-in"
+			outComment := jfRuleComment(ruleID) + "-out"
+			for _, ext := range findRestrictiveExternalNftForwardChains(ruleset, targetFamily, true) {
+				if !strings.Contains(ext.Body, inComment) || !strings.Contains(ext.Body, outComment) {
+					return false
+				}
+			}
 		}
 	}
 	return true
@@ -3279,6 +3379,7 @@ func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
 		ensureCountingChainsIfNeeded(r)
 	}
 	syncProtocolGuardsAfterActions(cfg, state.GuardRules, actionDone)
+	maybeReconcileHostFirewallPeriodic(30 * time.Second)
 	if resp.ForceTCPing {
 		agentMetricsForceTCPing.Store(true)
 	}
@@ -4346,6 +4447,9 @@ func handleActionJobWithRuntimeSnapshot(cfg Config, a action, releaseRuntimeGate
 			} else if ok && managedConfigTx != nil {
 				managedConfigTx.commit()
 			}
+			if ok {
+				reconcileHostFirewallPortsIfChanged()
+			}
 			rememberRuntimeActionResult(a, ok)
 			if a.ReportStatus != nil && *a.ReportStatus {
 				reportActionStatus(cfg, a, ok, actionMessage.get())
@@ -4403,6 +4507,9 @@ func handleActionJobWithRuntimeSnapshot(cfg Config, a action, releaseRuntimeGate
 		}
 		logGostRuntimeProxySummary(runtimeConfigPath, runtimeServiceName)
 		logGostRuntimeProxySummary(tunnelRuntimeConfigPath, tunnelRuntimeServiceName)
+		if ok {
+			reconcileHostFirewallPortsIfChanged()
+		}
 		if a.ForceRuntimeSync || !ok || agentVerboseLogs {
 			logf("runtime action complete forwardType=%s ok=%v", a.ForwardType, ok)
 		}
@@ -4507,6 +4614,9 @@ func handleActionJobWithRuntimeSnapshot(cfg Config, a action, releaseRuntimeGate
 
 	if ok && !skippedStaleRemove && a.Op == "remove" && shouldReportActionStatus(a) && actionRequiresKernelForwardConsistency(a) {
 		removeState(a.SourcePort)
+	}
+	if !skippedStaleRemove {
+		reconcileHostFirewallPortsIfChanged()
 	}
 	if skippedStaleRemove {
 		requestLocalRuntimeStateUpload()
@@ -6471,6 +6581,7 @@ func syncRunningRuleState(rules []runningRule, protectedPorts map[string]bool) {
 	for _, proxy := range staleFailovers {
 		stopFailoverProxy(proxy.ruleID, proxy.sourcePort)
 	}
+	removedAnyStale := len(staleFailovers) > 0
 	files, _ := os.ReadDir(agentStateDir)
 	for _, f := range files {
 		name := f.Name()
@@ -6491,8 +6602,11 @@ func syncRunningRuleState(rules []runningRule, protectedPorts map[string]bool) {
 				continue
 			}
 			reconcileRemovePort(port)
-			removeStateByPort(port)
+			removedAnyStale = true
 		}
+	}
+	if removedAnyStale {
+		reconcileHostFirewallPortsIfChanged()
 	}
 }
 
@@ -6951,16 +7065,7 @@ func countingChainRuleSignature(rule runningRule) string {
 }
 
 func removeState(port int) {
-	p := strconv.Itoa(port)
-	_ = os.Remove(agentStateDir + "/port_" + p + ".rule")
-	_ = os.Remove(agentStateDir + "/port_" + p + ".fwtype")
-	_ = os.Remove(agentStateDir + "/port_" + p + ".tunnel")
-	_ = os.Remove(agentStateDir + "/target_" + p + ".info")
-	_ = os.Remove(agentStateDir + "/traffic_" + p + ".prev")
-	invalidateTrafficPrev(p)
-	clearFreshProcessConnectionCounter(p, 0)
-	removeTunnelStateByPort(p)
-	forgetCountingChainState(p)
+	removeStateByPort(strconv.Itoa(port))
 }
 
 type actionMessage struct {
@@ -8615,6 +8720,7 @@ func syncProtocolGuardsLocked(cfg Config, rules []guardRule) {
 			cleanupStoppedGuardBackend(stopped)
 		}
 	}
+	reconcileHostFirewallPortsIfChanged()
 }
 
 func startProtocolGuard(cfg Config, rule guardRule) {

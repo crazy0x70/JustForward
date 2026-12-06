@@ -12,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { getHostPortPolicyView, isPortInHostPolicy } from "@/lib/portRange";
+import { adaptivePollingInterval } from "@/lib/queryPolicy";
 import { trpc } from "@/lib/trpc";
 import NetworkDiagnostics from "@/components/NetworkDiagnostics";
 import { getNetworkTestHeadlineLatencyMs, networkTestSummary } from "@shared/networkTestSummary";
@@ -325,6 +326,7 @@ export default function LookingGlass() {
   const [iperf3Port, setIperf3Port] = useState("");
   const [hostId, setHostId] = useState("");
   const [activeTaskId, setActiveTaskId] = useState("");
+  const [activeTaskHostId, setActiveTaskHostId] = useState(0);
   const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
   const [runTick, setRunTick] = useState(0);
   const [latestResult, setLatestResult] = useState<LookingGlassResult | null>(null);
@@ -353,19 +355,22 @@ export default function LookingGlass() {
       enabled: Number(hostId) > 0,
       refetchInterval: (query) => {
         const state = (query.state.data as Iperf3Status | undefined)?.state;
-        return state === "queued" || state === "starting" || state === "stopping" ? 1000 : state === "running" ? 5000 : false;
+        const interval = state === "queued" || state === "starting" || state === "stopping" ? 1000 : state === "running" ? 5000 : false;
+        return adaptivePollingInterval(interval)(query);
       },
       refetchOnWindowFocus: false,
       retry: false,
     },
   );
+  const taskStatusHostId = activeTaskHostId || Number(hostId);
   const taskStatus = trpc.lookingGlass.status.useQuery(
-    { hostId: Number(hostId), taskId: activeTaskId },
+    { hostId: taskStatusHostId, taskId: activeTaskId },
     {
-      enabled: Number(hostId) > 0 && !!activeTaskId,
+      enabled: taskStatusHostId > 0 && !!activeTaskId,
       refetchInterval: (query) => {
         const status = (query.state.data as any)?.status;
-        return status === "queued" || status === "running" ? 1000 : false;
+        const interval = status === "queued" || status === "running" ? 1000 : false;
+        return adaptivePollingInterval(interval)(query);
       },
       refetchOnWindowFocus: false,
       retry: false,
@@ -409,9 +414,9 @@ export default function LookingGlass() {
   });
 
   const iperf3Start = trpc.lookingGlass.iperf3Start.useMutation({
-    onSuccess: (result) => {
-      utils.lookingGlass.iperf3Status.setData({ hostId: Number(hostId) }, result as Iperf3Status);
-      utils.lookingGlass.iperf3Status.invalidate({ hostId: Number(hostId) });
+    onSuccess: (result, variables) => {
+      utils.lookingGlass.iperf3Status.setData({ hostId: variables.hostId }, result as Iperf3Status);
+      utils.lookingGlass.iperf3Status.invalidate({ hostId: variables.hostId });
       toast.success(translateText("iperf3 服务端启动任务已下发"));
     },
     onError: (error) => {
@@ -420,9 +425,9 @@ export default function LookingGlass() {
   });
 
   const iperf3Stop = trpc.lookingGlass.iperf3Stop.useMutation({
-    onSuccess: (result) => {
-      utils.lookingGlass.iperf3Status.setData({ hostId: Number(hostId) }, result as Iperf3Status);
-      utils.lookingGlass.iperf3Status.invalidate({ hostId: Number(hostId) });
+    onSuccess: (result, variables) => {
+      utils.lookingGlass.iperf3Status.setData({ hostId: variables.hostId }, result as Iperf3Status);
+      utils.lookingGlass.iperf3Status.invalidate({ hostId: variables.hostId });
       toast.success(translateText("iperf3 服务端停止任务已下发"));
     },
     onError: (error) => {
@@ -453,6 +458,7 @@ export default function LookingGlass() {
       else toast.warning(status.error || translateText("测试返回异常状态"));
     }
     setActiveTaskId("");
+    setActiveTaskHostId(0);
   }, [clientInfo.data?.ip, taskStatus.data]);
 
   useEffect(() => {
@@ -462,6 +468,7 @@ export default function LookingGlass() {
     setLiveOutput((value) => `${value}\n${translateText("状态查询失败: {0}", [taskStatus.error.message])}`);
     toast.error(taskStatus.error.message || translateText("状态查询失败"));
     setActiveTaskId("");
+    setActiveTaskHostId(0);
   }, [activeTaskId, taskStatus.error]);
 
   useEffect(() => {
@@ -508,6 +515,7 @@ export default function LookingGlass() {
     setRunStartedAt(Date.now());
     setLatestResult(null);
     setActiveTaskId("");
+    setActiveTaskHostId(Number(hostId));
     setLiveOutput(buildPendingOutput(networkMethod, selectedHost?.name || "", target.trim(), port));
     mutation.mutate({
       method: networkMethod,

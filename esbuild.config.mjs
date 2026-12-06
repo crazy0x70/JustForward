@@ -27,6 +27,9 @@ if (fs.existsSync(distDir)) {
 }
 
 const optionalExternals = ["pg-native", "pg-cloudflare", "cloudflare:sockets"];
+const canonicalInstallAgentScript = fs
+  .readFileSync(path.resolve(import.meta.dirname, "scripts/install-agent.sh"), "utf8")
+  .replace(/\r\n/g, "\n");
 
 // ESM code-split bundle (zero node_modules required at runtime)
 await build({
@@ -38,6 +41,7 @@ await build({
   define: {
     __JUSTFORWARD_APP_VERSION__: JSON.stringify(appVersion),
     __JUSTFORWARD_AGENT_VERSION__: JSON.stringify(agentVersion),
+    __JUSTFORWARD_INSTALL_AGENT_SH__: JSON.stringify(canonicalInstallAgentScript),
   },
   bundle: true,
   splitting: true,

@@ -12,6 +12,8 @@ import { requireTunnelProtocolEnabled } from "../forwardProtocolSettings";
 import * as hopRepo from "../repositories/tunnelRepository";
 import { planManualTunnelProbes, queueManualTunnelProbeBatch } from "../tunnelManualProbe";
 import { clearTunnelRuntimeStatus } from "../tunnelRuntimeStatus";
+import { clearTunnelAutoHopLatencyState } from "../tunnelAutoLatencyState";
+import { clearTunnelMultiEntryLatencyState } from "../tunnelMultiEntryLatencyState";
 import { createQueryCache } from "../queryCache";
 import { displayQueries } from "../displayQueryCache";
 import { hostGeoForDisplay } from "../hostGeoDisplay";
@@ -1105,6 +1107,11 @@ export const tunnelsRouter = router({
 
         await afterDatabaseCommit(async () => {
           clearTunnelRuntimeStatus(input.id);
+          if (keyChanged) {
+            clearTunnelAutoHopLatencyState(input.id);
+            clearTunnelMultiEntryLatencyState(input.id);
+          }
+          tunnelQueryCache.clear();
           for (const hostId of affectedHostIds) {
             invalidateAgentDesiredStateCache(hostId);
             pushAgentRefresh(hostId, "tunnel-updated", { urgent: true });
@@ -1275,6 +1282,8 @@ export const tunnelsRouter = router({
         });
 
         clearTunnelRuntimeStatus(input.id);
+        clearTunnelAutoHopLatencyState(input.id);
+        clearTunnelMultiEntryLatencyState(input.id);
         clearReverseTunnelConnection(input.id);
         clearTunnelRuntimeStatus(targetTunnel.id);
         displayQueries.invalidate();
@@ -1333,6 +1342,8 @@ export const tunnelsRouter = router({
       ].filter((hostId) => Number.isInteger(hostId) && hostId > 0)));
 
       clearTunnelRuntimeStatus(input.id);
+      clearTunnelAutoHopLatencyState(input.id);
+      clearTunnelMultiEntryLatencyState(input.id);
       clearReverseTunnelConnection(input.id);
       displayQueries.invalidate();
       tunnelQueryCache.clear();

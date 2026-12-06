@@ -256,31 +256,45 @@ type supervisedProcess struct {
 	lastErr   string
 }
 
+type supervisedOpLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type managedProcessSupervisor struct {
 	mu           sync.Mutex
 	shuttingDown bool
 	processes    map[string]*supervisedProcess
-	opMu         map[string]*sync.Mutex
+	opMu         map[string]*supervisedOpLock
 }
 
 var processSupervisor = &managedProcessSupervisor{
 	processes: map[string]*supervisedProcess{},
-	opMu:      map[string]*sync.Mutex{},
+	opMu:      map[string]*supervisedOpLock{},
 }
 
 func (s *managedProcessSupervisor) lockName(name string) func() {
 	s.mu.Lock()
 	if s.opMu == nil {
-		s.opMu = map[string]*sync.Mutex{}
+		s.opMu = map[string]*supervisedOpLock{}
 	}
-	m := s.opMu[name]
-	if m == nil {
-		m = &sync.Mutex{}
-		s.opMu[name] = m
+	entry := s.opMu[name]
+	if entry == nil {
+		entry = &supervisedOpLock{}
+		s.opMu[name] = entry
 	}
+	entry.refs++
 	s.mu.Unlock()
-	m.Lock()
-	return m.Unlock
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		s.mu.Lock()
+		entry.refs--
+		if entry.refs <= 0 && s.opMu[name] == entry {
+			delete(s.opMu, name)
+		}
+		s.mu.Unlock()
+	}
 }
 
 func envWithoutProxyVars(env []string) []string {
@@ -829,6 +843,10 @@ func cleanupNonGostBackendsForPort(ruleID, port int, proto string) {
 	removeRealmForwardForPortSupervisedOnly(port, proto)
 	removeSocatForwardForPortSupervisedOnly(port, proto)
 	reclaimOrphanedPortProcesses(port, proto, "cleanup-non-gost:"+strconv.Itoa(port))
+	if !processSupervisor.isActive(socatProcessName(port, "tcp")) &&
+		!processSupervisor.isActive(socatProcessName(port, "udp")) {
+		unmarkSocatPortOwned(port)
+	}
 }
 
 func cleanupAllPortForwardBackends(ruleID, port int, proto string) {
@@ -919,6 +937,58 @@ func iptablesEnsureRule(binary, table, chain string, ruleArgs []string) error {
 	return nil
 }
 
+func iptablesEnsureRuleFirst(binary, table, chain string, ruleArgs []string) error {
+	checkArgs := []string{}
+	if table != "" {
+		checkArgs = append(checkArgs, "-t", table)
+	}
+	checkArgs = append(checkArgs, "-C", chain)
+	checkArgs = append(checkArgs, ruleArgs...)
+	if _, err := iptablesExec(binary, checkArgs...); err == nil {
+		return nil
+	}
+	insertArgs := []string{}
+	if table != "" {
+		insertArgs = append(insertArgs, "-t", table)
+	}
+	insertArgs = append(insertArgs, "-I", chain, "1")
+	insertArgs = append(insertArgs, ruleArgs...)
+	out, err := iptablesExec(binary, insertArgs...)
+	if err != nil {
+		return fmt.Errorf("%s %v failed: %w (%s)", binary, insertArgs, err, compactLogOutput(string(out)))
+	}
+	return nil
+}
+
+func iptablesFilterForwardIsRestrictive(listOutput string) bool {
+	for _, rawLine := range strings.Split(listOutput, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "-P FORWARD DROP" || line == "-P FORWARD REJECT" {
+			return true
+		}
+		if strings.HasPrefix(line, "-A FORWARD ") {
+			comment := extractIptablesRuleComment(line)
+			if strings.HasPrefix(comment, jfRuleCommentPrefix) || otherNamedInstanceIptablesCommentPattern.MatchString(comment) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func ensureIptablesForwardAcceptRules(binary string, spec PortForwardSpec, proto, targetPortStr, comment string) error {
+	fwdIn := []string{"-p", proto, "-d", spec.TargetHost, "--dport", targetPortStr, "-j", "ACCEPT", "-m", "comment", "--comment", comment}
+	if err := iptablesEnsureRuleFirst(binary, "filter", "FORWARD", fwdIn); err != nil {
+		return err
+	}
+	fwdOut := []string{"-p", proto, "-s", spec.TargetHost, "--sport", targetPortStr, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT", "-m", "comment", "--comment", comment}
+	if err := iptablesEnsureRuleFirst(binary, "filter", "FORWARD", fwdOut); err != nil {
+		return err
+	}
+	return nil
+}
+
 func applyIptablesForward(spec PortForwardSpec) error {
 	ipv6 := isIPv6Host(spec.TargetHost)
 	if err := enableIPForwarding(ipv6); err != nil {
@@ -957,12 +1027,7 @@ func applyIptablesForward(spec PortForwardSpec) error {
 			return err
 		}
 
-		fwdIn := []string{"-p", proto, "-d", spec.TargetHost, "--dport", targetPortStr, "-j", "ACCEPT", "-m", "comment", "--comment", comment}
-		if err := iptablesEnsureRule(binary, "filter", "FORWARD", fwdIn); err != nil {
-			return err
-		}
-		fwdOut := []string{"-p", proto, "-s", spec.TargetHost, "--sport", targetPortStr, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT", "-m", "comment", "--comment", comment}
-		if err := iptablesEnsureRule(binary, "filter", "FORWARD", fwdOut); err != nil {
+		if err := ensureIptablesForwardAcceptRules(binary, spec, proto, targetPortStr, comment); err != nil {
 			return err
 		}
 
@@ -971,6 +1036,9 @@ func applyIptablesForward(spec PortForwardSpec) error {
 		outMarker := jfStatComment(portStr, "out")
 		_ = iptablesEnsureRule(binary, "mangle", "FORWARD", []string{"-p", proto, "-m", "conntrack", "--ctorigdstport", portStr, "-d", spec.TargetHost, "--dport", targetPortStr, "-m", "comment", "--comment", inMarker})
 		_ = iptablesEnsureRule(binary, "mangle", "FORWARD", []string{"-p", proto, "-m", "conntrack", "--ctorigdstport", portStr, "-s", spec.TargetHost, "--sport", targetPortStr, "-m", "comment", "--comment", outMarker})
+	}
+	if err := ensureCompanionExternalNftForwardRules(spec, true); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1032,6 +1100,10 @@ func removeIptablesForwardForPort(ruleID, port int, proto string) {
 		return
 	}
 	protos := expandForwardProtocols(proto)
+	allDiscoveredRuleIDs := map[int]struct{}{}
+	if ruleID > 0 {
+		allDiscoveredRuleIDs[ruleID] = struct{}{}
+	}
 	for _, ipv6 := range []bool{false, true} {
 		binary := resolveIptablesBinary(ipv6)
 		discoveredRuleIDs := map[int]struct{}{}
@@ -1052,6 +1124,7 @@ func removeIptablesForwardForPort(ruleID, port int, proto string) {
 					if matched {
 						if rid := extractJustForwardRuleIDFromLine(line); rid > 0 {
 							discoveredRuleIDs[rid] = struct{}{}
+							allDiscoveredRuleIDs[rid] = struct{}{}
 						}
 					}
 					return matched
@@ -1075,6 +1148,16 @@ func removeIptablesForwardForPort(ruleID, port int, proto string) {
 				return lineHasJustForwardRuleMarker(line, rid)
 			})
 		}
+	}
+	if len(allDiscoveredRuleIDs) > 0 {
+		deleteExternalNftRulesMatching(resolveNftBinary(), func(line string) bool {
+			for rid := range allDiscoveredRuleIDs {
+				if lineHasJustForwardRuleMarker(line, rid) {
+					return true
+				}
+			}
+			return false
+		})
 	}
 }
 
@@ -1213,7 +1296,9 @@ func applyNftablesForward(spec PortForwardSpec) error {
 
 	// Ensure shared masquerade rule for DNAT traffic exists once.
 	if !nftChainContainsComment(nftForwardTableName, "postrouting", "jf-dnat-masquerade") {
-		_, _ = nftExec("add", "rule", "inet", nftForwardTableName, "postrouting", "ct", "status", "dnat", "masquerade", "comment", `"jf-dnat-masquerade"`)
+		if out, err := nftExec("add", "rule", "inet", nftForwardTableName, "postrouting", "ct", "status", "dnat", "masquerade", "comment", `"jf-dnat-masquerade"`); err != nil {
+			return fmt.Errorf("nft postrouting masquerade rule failed: %w (%s)", err, compactLogOutput(string(out)))
+		}
 	}
 
 	for _, proto := range expandForwardProtocols(spec.Protocol) {
@@ -1248,7 +1333,212 @@ func applyNftablesForward(spec PortForwardSpec) error {
 			return fmt.Errorf("nft forward-out rule failed: %w (%s)", err, compactLogOutput(string(out)))
 		}
 	}
+
+	// Netfilter evaluates every base chain on NF_INET_FORWARD independently: an
+	// accept in inet justforward does not bypass a DROP policy or REJECT rule in
+	// iptables/ip6tables filter FORWARD (e.g. Docker/UFW/cloud defaults) or in an
+	// external nftables filter forward chain (e.g. Debian /etc/nftables.conf).
+	iptBinary := resolveIptablesBinary(ipv6)
+	iptForwardHandled := false
+	if fwdListOut, fwdListErr := iptablesExec(iptBinary, "-t", "filter", "-S", "FORWARD"); fwdListErr == nil && iptablesFilterForwardIsRestrictive(string(fwdListOut)) {
+		for _, proto := range expandForwardProtocols(spec.Protocol) {
+			if err := ensureIptablesForwardAcceptRules(iptBinary, spec, proto, targetPortStr, comment); err != nil {
+				return fmt.Errorf("nft companion iptables forward rule failed: %w", err)
+			}
+		}
+		iptForwardHandled = true
+	}
+
+	if err := ensureCompanionExternalNftForwardRules(spec, iptForwardHandled); err != nil {
+		return err
+	}
 	return nil
+}
+
+type nftChainRef struct {
+	Family string
+	Table  string
+	Chain  string
+	Body   string
+}
+
+func isJustForwardOwnedNftTable(table string) bool {
+	t := strings.TrimSpace(table)
+	if t == "" {
+		return false
+	}
+	return t == "justforward" ||
+		t == nftForwardTableName ||
+		t == nftProcessTrafficTableName ||
+		t == connectionLimitTable ||
+		strings.HasPrefix(t, "justforward_") ||
+		strings.HasPrefix(t, "jf_")
+}
+
+func nftChainHasDropOrReject(body string) bool {
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "type ") {
+			continue
+		}
+		if idx := strings.Index(line, " comment "); idx >= 0 {
+			line = line[:idx]
+		}
+		if idx := strings.Index(line, "#"); idx >= 0 {
+			line = line[:idx]
+		}
+		for _, field := range strings.Fields(line) {
+			token := strings.Trim(field, ";,")
+			if token == "drop" || token == "reject" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseNftRulesetChains(ruleset string) []nftChainRef {
+	var chains []nftChainRef
+	var currentFamily, currentTable, currentChain string
+	var body strings.Builder
+	depth := 0
+	inChain := false
+	for _, rawLine := range strings.Split(ruleset, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		openCount := strings.Count(trimmed, "{")
+		closeCount := strings.Count(trimmed, "}")
+		if depth == 0 && strings.HasPrefix(trimmed, "table ") && openCount > 0 {
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 3 {
+				currentFamily = fields[1]
+				currentTable = strings.TrimSuffix(fields[2], "{")
+			}
+			depth += openCount - closeCount
+			if depth < 0 {
+				depth = 0
+			}
+			continue
+		}
+		if depth == 1 && !inChain && strings.HasPrefix(trimmed, "chain ") && openCount > 0 {
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 2 {
+				currentChain = strings.TrimSuffix(fields[1], "{")
+				body.Reset()
+				inChain = true
+			}
+			depth += openCount - closeCount
+			if depth <= 1 {
+				if inChain && currentFamily != "" && currentTable != "" && currentChain != "" {
+					chains = append(chains, nftChainRef{
+						Family: currentFamily,
+						Table:  currentTable,
+						Chain:  currentChain,
+						Body:   body.String(),
+					})
+				}
+				inChain = false
+				currentChain = ""
+				body.Reset()
+			}
+			if depth <= 0 {
+				depth = 0
+				currentFamily = ""
+				currentTable = ""
+			}
+			continue
+		}
+		if inChain {
+			nextDepth := depth + openCount - closeCount
+			if nextDepth <= 1 {
+				beforeClose := strings.TrimSpace(strings.TrimSuffix(trimmed, "}"))
+				if beforeClose != "" {
+					body.WriteString(beforeClose)
+					body.WriteByte('\n')
+				}
+				if currentFamily != "" && currentTable != "" && currentChain != "" {
+					chains = append(chains, nftChainRef{
+						Family: currentFamily,
+						Table:  currentTable,
+						Chain:  currentChain,
+						Body:   body.String(),
+					})
+				}
+				inChain = false
+				currentChain = ""
+				body.Reset()
+			} else {
+				body.WriteString(trimmed)
+				body.WriteByte('\n')
+			}
+			depth = nextDepth
+			if depth <= 0 {
+				depth = 0
+				currentFamily = ""
+				currentTable = ""
+			}
+			continue
+		}
+		depth += openCount - closeCount
+		if depth <= 0 {
+			depth = 0
+			currentFamily = ""
+			currentTable = ""
+		}
+	}
+	return chains
+}
+
+func findRestrictiveExternalNftForwardChains(ruleset, targetFamily string, skipIptablesFilterForward bool) []nftChainRef {
+	var out []nftChainRef
+	for _, ch := range parseNftRulesetChains(ruleset) {
+		if ch.Family != "inet" && ch.Family != targetFamily {
+			continue
+		}
+		if isJustForwardOwnedNftTable(ch.Table) {
+			continue
+		}
+		if skipIptablesFilterForward && ch.Family == targetFamily && ch.Table == "filter" && ch.Chain == "FORWARD" {
+			continue
+		}
+		if !strings.Contains(ch.Body, "type filter hook forward") {
+			continue
+		}
+		if strings.Contains(ch.Body, "policy drop") || nftChainHasDropOrReject(ch.Body) {
+			out = append(out, ch)
+		}
+	}
+	return out
+}
+
+func deleteExternalNftRulesMatching(nftBinary string, match func(string) bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	out, err := forwardExecCommand(ctx, nftBinary, "-a", "list", "ruleset")
+	cancel()
+	if err != nil || len(out) == 0 {
+		return
+	}
+	for _, ch := range parseNftRulesetChains(string(out)) {
+		if isJustForwardOwnedNftTable(ch.Table) {
+			continue
+		}
+		for _, line := range strings.Split(ch.Body, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || !match(trimmed) {
+				continue
+			}
+			idx := strings.LastIndex(trimmed, "# handle ")
+			if idx < 0 {
+				continue
+			}
+			handle := strings.TrimSpace(trimmed[idx+len("# handle "):])
+			if _, parseErr := strconv.Atoi(handle); parseErr != nil {
+				continue
+			}
+			delCtx, delCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = forwardExecCommand(delCtx, nftBinary, "delete", "rule", ch.Family, ch.Table, ch.Chain, "handle", handle)
+			delCancel()
+		}
+	}
 }
 
 func nftChainContainsComment(table, chain, comment string) bool {
@@ -1283,15 +1573,20 @@ func removeNftablesForwardForPort(ruleID, port int, proto string) {
 		}
 	}
 	if len(discoveredRuleIDs) > 0 {
-		for _, chain := range []string{"prerouting", "postrouting", "forward"} {
-			deleteNftRulesMatching(nft, nftForwardTableName, chain, func(line string) bool {
-				for id := range discoveredRuleIDs {
-					if lineHasJustForwardRuleMarker(line, id) {
-						return true
-					}
+		matchDiscovered := func(line string) bool {
+			for id := range discoveredRuleIDs {
+				if lineHasJustForwardRuleMarker(line, id) {
+					return true
 				}
-				return false
-			})
+			}
+			return false
+		}
+		for _, chain := range []string{"prerouting", "postrouting", "forward"} {
+			deleteNftRulesMatching(nft, nftForwardTableName, chain, matchDiscovered)
+		}
+		deleteExternalNftRulesMatching(nft, matchDiscovered)
+		for _, ipv6 := range []bool{false, true} {
+			deleteIptablesRulesMatching(resolveIptablesBinary(ipv6), "filter", "FORWARD", matchDiscovered)
 		}
 	}
 }
@@ -1458,13 +1753,9 @@ func applyRealmForward(spec PortForwardSpec) error {
 	if err := writeManagedConfigAtomic(cfgPath, tomlContent, 0600); err != nil {
 		return err
 	}
-	binary := "/usr/local/bin/realm"
-	if _, err := os.Stat(binary); err != nil {
-		if p, lookErr := exec.LookPath("realm"); lookErr == nil && p != "" {
-			binary = p
-		} else {
-			return errors.New("realm binary not found at /usr/local/bin/realm")
-		}
+	binary, err := resolveRealmBinary()
+	if err != nil {
+		return err
 	}
 	args := []string{"-c", cfgPath}
 	if spec.InterfaceName != "" {
@@ -1679,10 +1970,15 @@ func teardownAllManagedForwarding() {
 	shutdownIperf3Server("Agent 卸载中，已停止 iperf3 服务端")
 	stopAllLinkSpeedSessions()
 
-	// Remove managed nftables tables (forwarding, process traffic, connection limits).
+	// Remove managed nftables tables (forwarding, process traffic, connection limits)
+	// and any companion rules injected into external host nftables forward chains.
 	_, _ = nftExec("delete", "table", "inet", nftForwardTableName)
 	_, _ = nftExec("delete", "table", "inet", nftProcessTrafficTableName)
 	_, _ = nftExec("delete", "table", "inet", connectionLimitTable)
+	deleteExternalNftRulesMatching(resolveNftBinary(), func(line string) bool {
+		return nftLineHasCommentPrefix(line, jfRuleCommentPrefix) || nftLineHasCommentPrefix(line, jfHostFwCommentPrefix)
+	})
+	cleanupHostFirewallInputRules()
 
 	// Remove managed IP access limit & port access limit chains/ipsets.
 	_ = configureIPAccessLimits(nil, false)

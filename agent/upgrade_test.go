@@ -955,6 +955,9 @@ func TestPerformAgentUninstallSystemdOrderTeardownFilesUnitsAndExit(t *testing.T
 		base := filepath.Base(binary)
 		joined := base + " " + strings.Join(args, " ")
 		if base == "nft" {
+			if len(args) >= 2 && args[0] == "-a" && args[1] == "list" {
+				return nil, nil
+			}
 			recordEvent("fw:" + joined)
 			return nil, nil
 		}

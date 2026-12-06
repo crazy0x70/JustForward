@@ -2,6 +2,7 @@
 import { systemSettings } from "../../drizzle/schema";
 import { inArray } from "drizzle-orm";
 import {
+  afterDatabaseCommit,
   executeRaw,
   getDatabaseKind,
   getDb,
@@ -98,6 +99,7 @@ export async function cleanOldReminderMarkers(retentionDays = 7): Promise<void> 
       `DELETE FROM system_settings WHERE (${quote("key")} LIKE ? OR ${quote("key")} LIKE ?) AND ${quote("updatedAt")} < ?`,
       ["emailReminder:%", "telegramReminder:%", cutoff],
     );
+    await afterDatabaseCommit(() => invalidateAllSettingsCache());
   } finally {
     invalidateAllSettingsCache();
   }
@@ -127,6 +129,7 @@ export async function setSettings(map: Record<string, string | null>): Promise<v
       await executeRaw(`INSERT INTO system_settings (${keyColumn}, value, ${updatedColumn}) VALUES ${batch.map(() => "(?, ?, ?)").join(",")} ${conflict}`,
         batch.flatMap(([key, value]) => [key, value, nowSec]));
     }
+    await afterDatabaseCommit(() => invalidateAllSettingsCache());
   } finally {
     invalidateAllSettingsCache();
   }

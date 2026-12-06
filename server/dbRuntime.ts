@@ -899,7 +899,7 @@ async function runDatabaseTransaction<T>(work: () => Promise<T>, attempt: Transa
           transactionResult = await transactionContext.run({ db, sqlite, afterCommit, afterSettled }, work);
           sqlite.exec("COMMIT");
         } catch (error) {
-          try { sqlite.exec("ROLLBACK"); } catch { /* transaction may already be closed */ }
+          try { sqlite.exec("ROLLBACK"); attempt.rolledBack = true; } catch { /* transaction may already be closed */ }
           throw error;
         }
         return transactionResult;
@@ -1048,30 +1048,19 @@ export function rawAffectedRows(result: any) {
 }
 
 export async function insertAndGetId(tableName: string, values: Record<string, any>): Promise<number> {
-  if (_kind === "mysql" || _kind === "postgresql") {
-    const columns = Object.keys(values).filter((key) => values[key] !== undefined);
-    const placeholders = columns.map(() => "?").join(", ");
-    const quoted = columns.map((key) => quoteIdentifier(_kind as DatabaseKind, key)).join(", ");
-    const table = quoteIdentifier(_kind as DatabaseKind, tableName);
-    const returning = _kind === "postgresql" ? " RETURNING id" : "";
-    const result: any = await executeRaw(
-      `INSERT INTO ${table} (${quoted}) VALUES (${placeholders})${returning}`,
-      columns.map((key) => normalizeRawValue(values[key], _kind)),
-    );
-    if (_kind === "postgresql") return Number(result?.rows?.[0]?.id || 0);
-    return Number(result?.insertId || 0);
-  }
-  if (_kind === "sqlite") {
-    const columns = Object.keys(values).filter((key) => values[key] !== undefined);
-    const placeholders = columns.map(() => "?").join(", ");
-    const quoted = columns.map((key) => `"${key}"`).join(", ");
-    const result: any = await executeRaw(
-      `INSERT INTO "${tableName}" (${quoted}) VALUES (${placeholders})`,
-      columns.map((key) => normalizeRawValue(values[key], _kind)),
-    );
-    return Number(result?.lastInsertRowid || 0);
-  }
-  throw new DatabaseNotConfiguredError();
+  if (!_kind) throw new DatabaseNotConfiguredError();
+  const columns = Object.keys(values).filter((key) => values[key] !== undefined);
+  const placeholders = columns.map(() => "?").join(", ");
+  const quoted = columns.map((key) => quoteIdentifier(_kind as DatabaseKind, key)).join(", ");
+  const table = quoteIdentifier(_kind as DatabaseKind, tableName);
+  const returning = _kind === "postgresql" ? " RETURNING id" : "";
+  const result: any = await executeRaw(
+    `INSERT INTO ${table} (${quoted}) VALUES (${placeholders})${returning}`,
+    columns.map((key) => normalizeRawValue(values[key], _kind)),
+  );
+  if (_kind === "postgresql") return Number(result?.rows?.[0]?.id || 0);
+  if (_kind === "sqlite") return Number(result?.lastInsertRowid || 0);
+  return Number(result?.insertId || 0);
 }
 
 export function nowDate() {

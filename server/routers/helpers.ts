@@ -70,14 +70,6 @@ export async function requireTunnelUseAccess(ctx: { user: { id: number; role: st
   return tunnel;
 }
 
-export async function requireTrafficBillingAccessIfConfigured(
-  _ctx: { user: { id: number; role: string } },
-  _resourceType: "host" | "tunnel" | "forward_group",
-  _resourceId: number,
-) {
-  return false;
-}
-
 export async function requireHostUseAccess(ctx: { user: { id: number; role: string } }, hostId: number) {
   const host = await db.getHostById(hostId);
   if (!host) throw new TRPCError({ code: "NOT_FOUND", message: "主机不存在" });

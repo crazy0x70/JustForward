@@ -19,6 +19,7 @@ import { refreshHostAddressRuntime } from "../hostAddressRuntime";
 import { clearTunnelRuntimeStatusForHost } from "../tunnelRuntimeStatus";
 import { createQueryCache } from "../queryCache";
 import { displayQueries } from "../displayQueryCache";
+import { registerDatabaseCloseHook } from "../dbRuntime";
 import { describePortPolicy, normalizePortAllowlist, portPolicyFrom, portPolicyHasRestriction } from "../portPolicy";
 import { isValidHostOrIp as isValidNetworkHostOrIp } from "../networkAddress";
 import { planAgentUpgradeWaves } from "../agentUpgradeRollout";
@@ -38,6 +39,7 @@ import {
 const HOST_UPGRADE_CLEANUP_INTERVAL_MS = 60 * 1000;
 const GITHUB_API_LIMIT_STATUSES = new Set([403, 429]);
 const hostQueryCache = createQueryCache(500);
+registerDatabaseCloseHook(() => hostQueryCache.clear());
 
 let lastHostUpgradeCleanupAt = 0;
 let hostUpgradeCleanupRunning = false;

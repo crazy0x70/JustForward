@@ -1,8 +1,10 @@
 import { isReverseTunnel } from "../shared/tunnelDirection";
 import { tunnelProbeTopologyKey } from "./probeTopology";
+import { setBoundedMapValue } from "./boundedCache";
 
 const observations = new Map<number, { topologyKey: string; everConnected: boolean; connected: boolean; at: number }>();
 const maxAgeMs = 150_000;
+const MAX_OBSERVATIONS = 10_000;
 
 export function reverseTunnelProbeKey(tunnel: any) {
   return `reverse:${tunnelProbeTopologyKey(tunnel)}`;
@@ -12,12 +14,12 @@ export function observeReverseTunnelConnection(tunnel: any, connected: boolean, 
   const tunnelId = Number(tunnel.id);
   const topologyKey = tunnelProbeTopologyKey(tunnel);
   const previous = observations.get(tunnelId);
-  observations.set(tunnelId, {
+  setBoundedMapValue(observations, tunnelId, {
     topologyKey,
     everConnected: connected || (previous?.topologyKey === topologyKey && previous.everConnected),
     connected,
     at: now,
-  });
+  }, MAX_OBSERVATIONS);
 }
 
 export function clearReverseTunnelConnection(tunnelId: number) {

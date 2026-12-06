@@ -19,8 +19,9 @@ import {
   YAxis,
 } from "recharts";
 import { toast } from "@/lib/localizedToast";
+import { adaptivePollingInterval } from "@/lib/queryPolicy";
 import { trpc } from "@/lib/trpc";
-import { t } from "@/i18n";
+import { getFormatLocale, t } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { formatVersionLabel } from "@shared/versions";
 import { useAuth } from "@/_core/hooks/useAuth";
@@ -213,17 +214,24 @@ export function LinkSpeedTestButton({
     { enabled: open, staleTime: 0 },
   );
   useEffect(() => {
+    setInitial(null);
+  }, [resourceType, resourceId]);
+  useEffect(() => {
+    if (!open) {
+      setInitial(null);
+      return;
+    }
     if (!initial && last.data) setInitial(last.data);
-  }, [initial, last.data]);
+  }, [open, initial, last.data]);
   const query = trpc.linkSpeed.status.useQuery(
     { id: initial?.id || "00000000-0000-0000-0000-000000000000" },
     {
       enabled: open && !!initial,
-      refetchInterval: (q) =>
-        q.state.error?.data?.code !== "NOT_FOUND" &&
-        linkSpeedActive(q.state.data?.state || initial?.state)
-          ? 500
-          : false,
+      refetchInterval: (q) => {
+        if (q.state.error?.data?.code === "NOT_FOUND") return false;
+        if (!linkSpeedActive(q.state.data?.state || initial?.state)) return false;
+        return adaptivePollingInterval(500)(q);
+      },
     },
   );
   const status = query.data?.id === initial?.id ? query.data : initial;
@@ -661,11 +669,11 @@ export function LinkSpeedTestButton({
                       {t("发送上限")} {rate(status.rateMbps)}
                     </span>
                   )}
-                  <span>{new Date(status.createdAt).toLocaleString()}</span>
+                  <span>{new Date(status.createdAt).toLocaleString(getFormatLocale())}</span>
                   {status.finishedAt && (
                     <span>
                       {t("结束时间")}{" "}
-                      {new Date(status.finishedAt).toLocaleTimeString()}
+                      {new Date(status.finishedAt).toLocaleTimeString(getFormatLocale())}
                     </span>
                   )}
                 </div>

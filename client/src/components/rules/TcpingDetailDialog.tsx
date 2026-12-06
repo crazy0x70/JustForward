@@ -24,6 +24,7 @@ import {
   normalizeLatencyProbeCounts,
 } from "@/lib/latencyChart";
 import { pollingInterval } from "@/lib/polling";
+import { adaptivePollingInterval } from "@/lib/queryPolicy";
 import { trpc } from "@/lib/trpc";
 
 type TcpingChartPoint = {
@@ -87,7 +88,12 @@ function TcpingTooltipContent({ active, payload, label }: any) {
         <p className="text-sm text-muted-foreground">{translateText("无数据")}</p>
       )}
       {counts.probeCount > 1 && counts.probeSuccesses < counts.probeCount ? (
-        <p className="mt-1 text-xs text-muted-foreground">{translateText("本轮探测失败 ")}{counts.probeCount - counts.probeSuccesses}/{counts.probeCount}（{((counts.probeCount - counts.probeSuccesses) / counts.probeCount * 100).toFixed(0)}%）
+        <p className="mt-1 text-xs text-muted-foreground">
+          {translateText("本轮探测失败 {0}/{1}（{2}%）", [
+            counts.probeCount - counts.probeSuccesses,
+            counts.probeCount,
+            ((counts.probeCount - counts.probeSuccesses) / counts.probeCount * 100).toFixed(0),
+          ])}
         </p>
       ) : null}
     </div>
@@ -98,31 +104,29 @@ function TcpingDetailDialog({
   ruleId,
   ruleName,
   isForwardChain = false,
-  probeMethod = "tcping",
   open,
   onOpenChange,
 }: {
   ruleId: number;
   ruleName: string;
   isForwardChain?: boolean;
-  probeMethod?: "tcping" | "ping";
   open: boolean;
   onOpenChange: (v: boolean) => void;
 }) {
   const [peakCutEnabled, setPeakCutEnabled] = useState(false);
   const [timeRangeHours, setTimeRangeHours] = useState<LatencyTimeRangeHours>(DEFAULT_LATENCY_TIME_RANGE_HOURS);
-  const methodLabel = probeMethod === "ping" ? "Ping" : "TCPing";
   const history = useLatencyHistoryDays(timeRangeHours, open, pollingInterval("slow", open));
+  const seriesRefetchInterval = adaptivePollingInterval(history.refetchInterval);
   const { data: counterStatistics } = trpc.rules.probeStatistics.useQuery(
     { ruleId, ...history.input },
-    { enabled: open, refetchInterval: history.refetchInterval, refetchOnMount: "always", refetchOnWindowFocus: false },
+    { enabled: open, refetchInterval: seriesRefetchInterval, refetchOnMount: "always", refetchOnWindowFocus: false },
   );
   const { data, isLoading, isFetching } = trpc.rules.tcpingSeries.useQuery(
     { ruleId, ...history.input },
-    { enabled: open, refetchInterval: history.refetchInterval, refetchOnMount: "always", refetchOnWindowFocus: false },
+    { enabled: open, refetchInterval: seriesRefetchInterval, refetchOnMount: "always", refetchOnWindowFocus: false },
   );
   const daily = trpc.rules.tcpingSeries.useQuery({ ruleId, ...history.summaryInput },
-    { enabled: open, staleTime: 60_000, refetchInterval: open ? 300_000 : false, refetchOnWindowFocus: false });
+    { enabled: open, staleTime: 60_000, refetchInterval: adaptivePollingInterval(open ? 300_000 : false), refetchOnWindowFocus: false });
   // React Query already caches each rule/range separately. An entity-only
   // fallback cache could show a previous 24h response as a monthly result.
   const rawSeriesData = data as TcpingSeriesDatum[] | undefined;
@@ -179,8 +183,12 @@ function TcpingDetailDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="flex max-h-[96svh] w-[calc(100vw-0.75rem)] max-w-[95vw] flex-col gap-3 overflow-hidden p-3 sm:max-w-3xl sm:p-6">
         <LatencyChartDialogHeader
-          title={<>{isForwardChain ? translateText("转发链路延迟") : translateText("转发链路延迟 ({0})", [methodLabel])} - {ruleName}</>}
-          description={history.selectedDay ? translateText("{0} 延迟与探测统计。", [history.label]) : isForwardChain ? translateText("最近 {0} 链路延迟与逐跳探测统计。", [latencyTimeRangeLabel(timeRangeHours)]) : translateText("最近 {0} 延迟与{1}统计。", [latencyTimeRangeLabel(timeRangeHours), probeMethod === "ping" ? translateText("Ping 丢包") : translateText("TCP 连接失败")])}
+          title={<>{translateText("链路延迟")} - {ruleName}</>}
+          description={history.selectedDay
+            ? translateText("{0} 链路延迟与探测统计。", [history.label])
+            : isForwardChain
+              ? translateText("最近 {0} 链路延迟与逐跳探测统计。", [latencyTimeRangeLabel(timeRangeHours)])
+              : translateText("最近 {0} 链路延迟与探测统计。", [latencyTimeRangeLabel(timeRangeHours)])}
         >
           <LatencyTimeRangeSelect value={timeRangeHours} daySelected={!!history.selectedDay} onChange={(hours) => { setTimeRangeHours(hours); history.setSelectedDay(null); }} />
           <LatencyHistoryTodayButton onClick={history.today} />
@@ -191,7 +199,7 @@ function TcpingDetailDialog({
             {showInitialLoading ? (
               <Skeleton className="h-full w-full" />
             ) : chartData.length === 0 ? (
-              <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{translateText("暂无 ")}{methodLabel}{translateText(" 数据")}</div>
+              <div className="flex h-full items-center justify-center text-sm text-muted-foreground">{translateText("暂无链路延迟数据")}</div>
             ) : (
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={chartData} margin={{ top: 8, right: 10, left: -8, bottom: 0 }}>
@@ -229,7 +237,7 @@ function TcpingDetailDialog({
                   <Area
                     type="monotone"
                     dataKey="chartLatency"
-                    name={translateText("延迟")}
+                    name={translateText("链路延迟")}
                     stroke="var(--color-chart-2)"
                     strokeWidth={1.6}
                     strokeLinecap="round"
@@ -246,7 +254,7 @@ function TcpingDetailDialog({
           </div>
           <LatencyHistoryDayStrip days={history.days} selectedDay={history.selectedDay} onSelect={history.setSelectedDay} samples={daily.data} loading={daily.isLoading} error={daily.isError} />
           <LatencyStabilityStats stats={tcpingStats} sampleLabel={isForwardChain ? translateText("逐跳探测次数") : translateText("实际探测次数")}
-            failureLabel={isForwardChain ? translateText("逐跳探测失败率") : probeMethod === "ping" ? translateText("Ping 丢包率") : translateText("TCP 连接失败率")}
+            failureLabel={isForwardChain ? translateText("逐跳探测失败率") : translateText("链路探测丢包率")}
             counterStatistics={counterStatistics ?? null}
             description={isForwardChain
               ? translateText("按每一跳的实际探测统计，不等于端到端的业务丢包。旧版 Agent 的探测不计入。")

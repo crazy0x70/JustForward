@@ -1,3 +1,10 @@
+import {
+  combineAgentProbeCounts,
+  normalizeAgentProbeCounts,
+  optionalAgentProbeCounts,
+} from "../shared/agentDtos";
+import { setBoundedMapValue } from "./boundedCache";
+
 export type TunnelEntryLatencyDetail = {
   hostId: number;
   label: string;
@@ -53,6 +60,7 @@ export type TunnelMultiEntryLatencyAggregate = {
 const states = new Map<string, MultiEntryPathState>();
 const MULTI_ENTRY_PROBE_TTL_MS = 6 * 60 * 1000;
 const MULTI_ENTRY_WARMUP_MS = 2 * 60 * 1000;
+const MULTI_ENTRY_MAX_STATES = 10_000;
 
 function normalizeHostIds(values: number[]) {
   return Array.from(new Set((values || [])
@@ -97,34 +105,6 @@ function resultSucceeded(result: ProbeResult | undefined) {
   return !!result && result.probeSuccesses > 0 && Number(result.latencyMs || 0) > 0;
 }
 
-function normalizeProbeCounts(input: {
-  probeCount?: number | null;
-  probeSuccesses?: number | null;
-  isTimeout?: boolean;
-}) {
-  const rawCount = Number(input.probeCount);
-  const probeCount = Number.isInteger(rawCount) && rawCount >= 1 && rawCount <= 1024 ? rawCount : 1;
-  const rawSuccesses = Number(input.probeSuccesses);
-  const hasSuccesses = input.probeSuccesses !== undefined && input.probeSuccesses !== null
-    && Number.isInteger(rawSuccesses);
-  let probeSuccesses = hasSuccesses ? rawSuccesses : (input.isTimeout ? 0 : probeCount);
-  probeSuccesses = Math.max(0, Math.min(probeCount, probeSuccesses));
-  return { probeCount, probeSuccesses };
-}
-
-function combineProbeCounts(results: ProbeResult[]) {
-  if (results.length === 0) return { probeCount: 1, probeSuccesses: 0 };
-  const probeCount = Math.max(...results.map((result) => Math.max(1, result.probeCount || 1)), 1);
-  const ratio = Math.min(...results.map((result) => {
-    const count = Math.max(1, result.probeCount || 1);
-    return Math.max(0, Math.min(count, result.probeSuccesses || 0)) / count;
-  }));
-  return {
-    probeCount,
-    probeSuccesses: Math.max(0, Math.min(probeCount, Math.floor(ratio * probeCount + 1e-9))),
-  };
-}
-
 /**
  * Pick a representative counter set for an alternative-path aggregate.
  *
@@ -139,28 +119,19 @@ function representativeProbeCounts(
   details: Array<{ probeCount?: number; probeSuccesses?: number; isTimeout: boolean }>,
   fallback: ProbeResult[] = [],
 ) {
-  const candidates = details
-    .map((detail) => {
-      const count = Number.isInteger(Number(detail.probeCount)) && Number(detail.probeCount) >= 1
-        ? Math.min(1024, Number(detail.probeCount))
-        : 1;
-      const successes = Number.isInteger(Number(detail.probeSuccesses))
-        ? Math.max(0, Math.min(count, Number(detail.probeSuccesses)))
-        : (detail.isTimeout ? 0 : count);
-      return { probeCount: count, probeSuccesses: successes };
-    });
+  const candidates = details.map((detail) => normalizeAgentProbeCounts(detail, { legacyZeroAsSuccess: false }));
   const successful = candidates
     .filter((candidate) => candidate.probeSuccesses > 0)
     .sort((left, right) => (
       right.probeSuccesses / right.probeCount - left.probeSuccesses / left.probeCount
     ));
   if (successful.length > 0) return successful[0];
-  return combineProbeCounts(fallback);
+  return combineAgentProbeCounts(fallback);
 }
 
 function maybeAttachCounts<T extends { isTimeout: boolean }>(detail: T, counts: { probeCount: number; probeSuccesses: number }) {
-  if (counts.probeCount === 1 && counts.probeSuccesses === (detail.isTimeout ? 0 : 1)) return detail;
-  return { ...detail, ...counts };
+  const extra = optionalAgentProbeCounts(counts, !detail.isTimeout);
+  return Object.keys(extra).length > 0 ? { ...detail, ...extra } : detail;
 }
 
 function aggregateMultiEntryState(state: MultiEntryPathState, now: number): TunnelMultiEntryLatencyAggregate | null {
@@ -173,12 +144,12 @@ function aggregateMultiEntryState(state: MultiEntryPathState, now: number): Tunn
   }
   const sharedFailed = sharedResults.some((shared) => !resultSucceeded(shared));
   const sharedLatency = sharedResults.reduce((sum, shared) => sum + Number(shared.latencyMs || 0), 0);
-  const sharedCounts = combineProbeCounts(sharedResults);
+  const sharedCounts = combineAgentProbeCounts(sharedResults);
   const details: TunnelEntryLatencyDetail[] = state.expectedEntryHostIds.flatMap((hostId) => {
     const entry = state.entryHops.get(hostId);
     if (!entry && !sharedFailed) return [];
     const success = !sharedFailed && resultSucceeded(entry);
-    const entryCounts = entry ? combineProbeCounts([entry, ...sharedResults]) : { probeCount: sharedCounts.probeCount, probeSuccesses: 0 };
+    const entryCounts = entry ? combineAgentProbeCounts([entry, ...sharedResults]) : { probeCount: sharedCounts.probeCount, probeSuccesses: 0 };
     return [maybeAttachCounts({
       hostId,
       label: entry?.label || `入口 ${hostId}`,
@@ -194,7 +165,7 @@ function aggregateMultiEntryState(state: MultiEntryPathState, now: number): Tunn
       partial: successful.length < state.expectedEntryHostIds.length,
       latencyMs: Math.max(...successful.map((detail) => Number(detail.latencyMs))),
       details,
-      ...(representative.probeCount !== 1 || representative.probeSuccesses !== 1 ? representative : {}),
+      ...optionalAgentProbeCounts(representative, true),
     };
   }
   if (sharedFailed || details.length === state.expectedEntryHostIds.length) {
@@ -208,7 +179,7 @@ function aggregateMultiEntryState(state: MultiEntryPathState, now: number): Tunn
       partial: false,
       latencyMs: null,
       details,
-      ...(failureCounts.probeCount !== 1 || failureCounts.probeSuccesses !== 0 ? failureCounts : {}),
+      ...optionalAgentProbeCounts(failureCounts, false),
     };
   }
   return null;
@@ -261,17 +232,19 @@ export function recordTunnelMultiEntryLatency(input: {
       createdAt: now,
       updatedAt: now,
     };
-    states.set(key, state);
+    setBoundedMapValue(states, key, state, MULTI_ENTRY_MAX_STATES);
   }
   cleanExpiredResults(state, now);
+  const latencyMs = typeof input.latencyMs === "number" && input.latencyMs > 0 ? input.latencyMs : null;
+  const isTimeout = !!input.isTimeout || latencyMs === null;
   const result: ProbeResult = {
-    latencyMs: typeof input.latencyMs === "number" && input.latencyMs > 0 ? input.latencyMs : null,
-    isTimeout: !!input.isTimeout || !(typeof input.latencyMs === "number" && input.latencyMs > 0),
+    latencyMs,
+    isTimeout,
     label: String(input.sourceLabel || "").trim().slice(0, 96),
     fromHostId: sourceHostId,
     toHostId: Number.isInteger(Number(input.toHostId)) && Number(input.toHostId) > 0 ? Number(input.toHostId) : null,
     hopIndex,
-    ...normalizeProbeCounts(input),
+    ...normalizeAgentProbeCounts({ ...input, isTimeout }, { legacyZeroAsSuccess: false }),
     recordedAt: now,
   };
   if (hopIndex === 0) state.entryHops.set(sourceHostId, result);

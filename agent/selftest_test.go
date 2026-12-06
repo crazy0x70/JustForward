@@ -1,23 +1,69 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestSelfTestUDPAlwaysUsesICMP(t *testing.T) {
 	for _, test := range []selfTest{
-		{Protocol: "udp"}, {Protocol: "UDP", Method: "tcp"},
-		{Protocol: "ping"}, {Method: "ping"}, {Method: "udp"},
+		{Protocol: "udp"},
+		{Protocol: "UDP", Method: "tcp"},
+		{Protocol: "UDP", Method: "tcping"},
+		{Protocol: "ping"},
+		{Protocol: "ping", Method: "ping"},
+		{Protocol: "tcp", Method: "ping"},
+		{Protocol: "both", Method: "ping"},
+		{Method: "ping"},
+		{Method: "udp"},
 	} {
 		if got := selfTestProbeMethod(test); got != "ping" {
 			t.Fatalf("%+v selected %s", test, got)
 		}
 	}
-	for _, test := range []selfTest{{Protocol: "tcp"}, {Protocol: "both"}, {Method: "tcp"}, {}} {
+	for _, test := range []selfTest{
+		{Protocol: "tcp"},
+		{Protocol: "tcp", Method: "tcp"},
+		{Protocol: "tcp", Method: "tcping"},
+		{Protocol: "both"},
+		{Protocol: "both", Method: "tcp"},
+		{Protocol: "both", Method: "tcping"},
+		{Protocol: "ping", Method: "tcp"},
+		{Protocol: "ping", Method: "tcping"},
+		{Method: "tcp"},
+		{Method: "tcping"},
+		{},
+	} {
 		if got := selfTestProbeMethod(test); got != "tcp" {
 			t.Fatalf("%+v selected %s", test, got)
 		}
+	}
+}
+
+func TestFormatSelfTestPingMessageMentionsUDPOnlyForUDPRules(t *testing.T) {
+	udpFail := formatSelfTestPingMessage(selfTest{TargetIP: "198.51.100.1", Protocol: "udp"}, false, 0, "timeout")
+	if !strings.Contains(udpFail, "不代表 UDP 端口不通") {
+		t.Fatalf("expected UDP disclaimer for udp protocol, got %q", udpFail)
+	}
+	for _, tc := range []selfTest{
+		{TargetIP: "198.51.100.1", Protocol: "tcp", Method: "ping"},
+		{TargetIP: "198.51.100.1", Protocol: "both", Method: "ping"},
+		{TargetIP: "198.51.100.1", Protocol: "ping", Method: "ping"},
+		{TargetIP: "198.51.100.1", Kind: "tunnel", Protocol: "ping", Method: "ping"},
+		{TargetIP: "198.51.100.1", Kind: "tunnel-hop", Protocol: "tcp", Method: "ping"},
+	} {
+		msg := formatSelfTestPingMessage(tc, false, 0, "timeout")
+		if strings.Contains(msg, "UDP") {
+			t.Fatalf("unexpected UDP disclaimer for %+v: %q", tc, msg)
+		}
+		if !strings.Contains(msg, "ICMP Ping未收到响应或无法执行：timeout") {
+			t.Fatalf("unexpected failure message for %+v: %q", tc, msg)
+		}
+	}
+	okMsg := formatSelfTestPingMessage(selfTest{TargetIP: "198.51.100.1", Protocol: "udp"}, true, 18, "")
+	if okMsg != "目标 198.51.100.1 ICMP Ping可达，延迟 18ms" {
+		t.Fatalf("unexpected success message: %q", okMsg)
 	}
 }
 

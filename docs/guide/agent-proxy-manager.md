@@ -11,15 +11,15 @@ curl --proxy 'socks5h://127.0.0.1:1080' -fsSL \
   https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh \
   -o /tmp/justforward-install-agent.sh
 
-bash /tmp/justforward-install-agent.sh \
+sh /tmp/justforward-install-agent.sh \
   --panel 'https://panel.example.com' --token 'YOUR_TOKEN' --proxy 'socks5h://127.0.0.1:1080'
 ```
 
-两处代理都要指定：第一处用于下载入口脚本，`--proxy` 安装参数用于后续下载、注册、Agent 运行及升级。不要只给 `bash` 传代理，却让前面的 `curl` 直连。
+两处代理都要指定：第一处用于下载入口脚本，`--proxy` 安装参数用于后续下载、注册、Agent 运行及升级。不要只给 `sh` 传代理，却让前面的 `curl` 直连。
 
 带认证示例：`socks5h://username:password@proxy.example.com:1080`。用户名和密码中的特殊字符需要 URL 编码，如 `@` → `%40`。必须写端口。配置文件包含凭据，应保持 root 可读（`chmod 600`），不要发送给他人。
 
-代理覆盖 Agent 心跳、注册、流量上报、事件流和安装/升级下载；**不代理业务转发、隧道数据、主机公网 IP 发现、ping/tcping/iperf 测试**。代理必须允许长连接访问面板。代理失效会导致 Agent 离线/升级失败，不会自动改成直连。
+代理覆盖 Agent 心跳、注册、流量上报、事件流和安装/升级下载；**不代理业务转发、隧道数据、主机公网 IP 发现、ping/tcping/链路测速**。代理必须允许长连接访问面板。代理失效会导致 Agent 离线/升级失败，不会自动改成直连。
 
 系统包安装仍取决于发行版的包管理器。推荐现代 Debian/Ubuntu APT 或使用 libcurl 的包管理器。Alpine `apk` 不保证支持 SOCKS：请先备齐系统依赖，或使用 HTTP 代理。
 

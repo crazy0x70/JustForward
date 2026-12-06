@@ -5,9 +5,7 @@ import { useAuth } from "@/_core/hooks/useAuth";
 import AnimatedStatValue from "@/components/AnimatedStatValue";
 import { RuleLimitsForm, newRuleLimitsForm, ruleLimitsPayload, type RuleLimitsFormValue } from "@/components/rules/RuleLimitsForm";
 import { RuleUsageSummary } from "@/components/rules/RuleUsageSummary";
-import { RuleGroupBar, RuleGroupMultiSelect, RuleGroupBulkEditor, RuleGroupBulkPagination, RuleGroupBulkApplyButton, QuickRuleGroupDialog, MAX_RULE_GROUP_BATCH_SELECTION, selectPageRuleIds, deselectPageRuleIds, useRuleGroupBulkEditor } from "@/components/rules/PersonalRuleGroups";
 import { RuleCardControls } from "@/components/rules/RuleCardControls";
-import { RulePersonalGroupBadges } from "@/components/rules/RulePersonalGroupBadges";
 import { RuleBatchHostSummary } from "@/components/rules/RuleBatchHostSummary";
 import { RuleCardMetadata } from "@/components/rules/RuleCardMetadata";
 import ListSettings from "@/components/ListSettings";
@@ -16,8 +14,6 @@ import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
 import { useRuleTableLayout } from "@/hooks/useRuleTableLayout";
 import type { RuleTableColumnId } from "@shared/ruleTableLayout";
 import { isAdminManagedRule } from "../../../shared/ruleLimits";
-import { matchesPersonalRuleGroup } from "../../../shared/ruleGroups";
-import { forwardGroupRouteMembers, forwardGroupSelfTestSource } from "../../../shared/forwardGroup";
 import AutoAnimateContainer from "@/components/AutoAnimateContainer";
 import DashboardLayout from "@/components/DashboardLayout";
 import { HostStatusDot } from "@/components/HostStatusLabel";
@@ -26,9 +22,7 @@ import UserSelect from "@/components/UserSelect";
 import { MobileFilterToggle, mobileFilterPanelClass } from "@/components/MobileFilterToggle";
 import { ruleOwnerOptionIds } from "@/lib/userSelection";
 import { isCompleteRuleSortScope } from "@/lib/ruleSortScope";
-import { portEntryProbeHosts } from "@/lib/portEntryProbePlan";
 import { LatencyRating } from "@/components/LatencyRating";
-import { LinkTestProbeView, parseLinkTestMessage, type LinkTestPlannedSegment } from "@/components/LinkTestLatencySummary";
 import { PersistentPagination, usePersistentPageRequest, useServerPagination } from "@/components/PersistentPagination";
 import { SortableDragHandle, SortableItem, SortableReorderContext, useOptimisticSortableOrder, useSortableReorder } from "@/components/SortableDragHandle";
 import { Badge } from "@/components/ui/badge";
@@ -77,7 +71,6 @@ import { copyTextToClipboard } from "@/lib/clipboard";
 import { downloadTextFile } from "@/lib/fileDownload";
 import { pollingInterval } from "@/lib/polling";
 import { adaptivePollingInterval } from "@/lib/queryPolicy";
-import { handoffManualTestResult } from "@/lib/manualTestCache";
 import {
   buildStableRuleProbeMap,
   clearRuleProbeCache,
@@ -107,7 +100,16 @@ import {
   type EntryAddressFamily,
 } from "@/lib/ruleEntryDisplay";
 import { cn } from "@/lib/utils";
-import { ruleBatchStages, ruleBatchCanAdvance, ruleBatchModes, ruleBatchModeAvailable, type RuleBatchManageMode } from "@/lib/ruleBatchFlow";
+import {
+  MAX_RULE_BATCH_SELECTION,
+  deselectPageRuleIds,
+  ruleBatchCanAdvance,
+  ruleBatchModeAvailable,
+  ruleBatchModes,
+  ruleBatchStages,
+  selectPageRuleIds,
+  type RuleBatchManageMode,
+} from "@/lib/ruleBatchFlow";
 import { getRuleBatchEntryHosts, matchesRuleBatchHost, ruleBatchHostLabel, ruleBatchHostOptions } from "@/lib/ruleBatchHosts";
 import {
   PlusIcon,
@@ -121,7 +123,6 @@ import {
   PulseIcon,
   ArrowLineDownIcon,
   ArrowLineUpIcon,
-  StethoscopeIcon,
   CheckCircleIcon,
   CaretRightIcon,
   XCircleIcon,
@@ -140,7 +141,6 @@ import {
   ArrowCounterClockwiseIcon,
   PlayIcon,
   PauseIcon,
-  FoldersIcon,
 } from "@phosphor-icons/react";
 import {
   FORWARD_TYPES,
@@ -153,7 +153,6 @@ import {
   type ForwardType,
   type ForwardProtocolKey,
 } from "@shared/forwardTypes";
-import { ruleLatencyProbeMethodForRule } from "@shared/latencyProbe";
 import { formatTrafficMultiplier } from "@shared/trafficMultiplier";
 import { Fragment, useState, useMemo, useEffect, useCallback, useRef, type ReactNode, type CSSProperties } from "react";
 import { ContentTransition } from "@/components/ui/content-transition";
@@ -161,15 +160,6 @@ import { useMotionEnabled } from "@/components/MotionPolicy";
 import { toast } from "@/lib/localizedToast";
 import { useLocation, useSearch } from "wouter";
 import { TcpingDetailDialog } from "@/components/rules/TcpingDetailDialog";
-import {
-  addHostNodeMeta,
-  addTunnelHostNodeMeta,
-  addNodeMetaAliases,
-  findHostByAddress,
-  hostDisplayName,
-  hostNodeMeta,
-  targetGeoNodeMeta,
-} from "@/lib/linkTestNodeMeta";
 import { getTunnelExitNames, getTunnelHopIds, getTunnelRouteText, tunnelHopHostName } from "@/lib/tunnelDisplay";
 import {
   preferLastKnownForwardRuleVisualStatus,
@@ -231,7 +221,6 @@ type RuleFormData = {
   targetIp: string;
   targetPort: number;
   remoteAddressesText: string;
-  telegramErrorNotifyEnabled: boolean;
   blockHttp: boolean;
   blockSocks: boolean;
   blockTls: boolean;
@@ -292,7 +281,6 @@ const defaultForm: RuleFormData = {
   targetIp: "",
   targetPort: 0,
   remoteAddressesText: "",
-  telegramErrorNotifyEnabled: false,
   blockHttp: false,
   blockSocks: false,
   blockTls: false,
@@ -1139,7 +1127,7 @@ function buildKernelForwardWarning({ rule, host, group, hosts = [], hostById, fo
   if (!entryHost) return null;
   return kernelFamilyWarning(
     toolLabel,
-    translateText("{0} 入口", [warningHostName(entryHost, "入口主机")]),
+    translateText("{0} 入口", [warningHostName(entryHost, translateText("入口主机"))]),
     hostEntryFamilies(entryHost),
     translateText("目标 {0}", [String(rule?.targetIp || "").trim() || "-"]),
     addressFamily(rule?.targetIp),
@@ -1157,38 +1145,6 @@ function getForwardGroupKindLabel(group: any | null | undefined) {
   if (mode === "entry") return translateText("入口组");
   if (mode === "exit") return translateText("出口组");
   return group?.groupType === "tunnel" ? translateText("隧道组") : translateText("主机组");
-}
-
-type RuleTargetGeo = {
-  address: string;
-  resolvedAddress: string;
-  geoCountryCode: string;
-  geoCountryName: string | null;
-  geoRegion: string | null;
-  geoEmoji: string | null;
-  geoLatitudeMicro: number | null;
-  geoLongitudeMicro: number | null;
-};
-
-function normalizeAddressKey(value: unknown) {
-  return String(value || "")
-    .trim()
-    .replace(/^\[/, "")
-    .replace(/\]$/, "")
-    .toLowerCase();
-}
-
-function ruleRouteHostIds(rule: any, tunnelById: Map<number, any>, forwardGroupById: Map<number, any>) {
-  const group = rule.forwardGroupId ? forwardGroupById.get(Number(rule.forwardGroupId)) : null;
-  if (isTunnelForwardRule(rule)) {
-    return getTunnelHopIds(tunnelById.get(Number(rule.tunnelId)));
-  }
-  if (group && group.groupType !== "tunnel") {
-    const member = forwardGroupRouteMembers(group)
-      .find((item: any) => item.memberType !== "tunnel" && Number(item.hostId || 0) > 0);
-    if (member) return [Number(member.hostId)];
-  }
-  return [Number(rule.hostId || 0)].filter((id) => id > 0);
 }
 
 function isValidPort(port: number, allowZero = false) {
@@ -1342,9 +1298,6 @@ function RulesContent() {
 
   const [showDialog, setShowDialog] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
-  const [formGroupIds, setFormGroupIds] = useState<number[]>([]);
-  const [editingRuleOwnerId, setEditingRuleOwnerId] = useState<number | null>(null);
-  const [personalGroupFilter, setPersonalGroupFilter] = useState<number | null>(null);
   const [editingOriginalProtocol, setEditingOriginalProtocol] = useState<RuleProtocol | null>(null);
   const [legacyLocalRuleEditId, setLegacyLocalRuleEditId] = useState<number | null>(null);
   const [deleteRule, setDeleteRule] = useState<any | null>(null);
@@ -1403,15 +1356,7 @@ function RulesContent() {
     return Object.keys(input).length ? input : undefined;
   }, [filterUser, user?.id, user?.role]);
   const effectiveRulesQuery = selectedRulesQuery || undefined;
-  const isOwnRuleScope = user?.role !== "admin" || filterUser === "self" || Number(filterUser) === Number(user?.id);
-  const batchGroupEditor = useRuleGroupBulkEditor({ enabled: showCopyDialog && isOwnRuleScope });
-  const personalGroupsQuery = trpc.rules.personalGroups.useQuery(undefined, {
-    enabled: !!user?.id,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
-  const activePersonalGroupId = isOwnRuleScope ? personalGroupFilter : null;
-  useEffect(() => { setPersonalGroupFilter(null); }, [user?.id]);
+  const [copyManageMode, setCopyManageMode] = useState<RuleBatchManageMode>("copy");
   const createOwnerUserId = user?.role === "admin" && filterUser !== "self" && filterUser !== "all"
     ? Number(filterUser)
     : undefined;
@@ -1423,7 +1368,6 @@ function RulesContent() {
   const [copyRuleIds, setCopyRuleIds] = useState<number[]>([]);
   const [selectedRuleIds, setSelectedRuleIds] = useState<number[]>([]);
   const [fetchedAdminManagedRuleIds, setFetchedAdminManagedRuleIds] = useState<Set<number>>(() => new Set());
-  const [showQuickGroupDialog, setShowQuickGroupDialog] = useState(false);
   const [inlineBatchWorking, setInlineBatchWorking] = useState(false);
   const [selectingAllFiltered, setSelectingAllFiltered] = useState(false);
   const selectAllFilteredRequestRef = useRef(0);
@@ -1440,19 +1384,7 @@ function RulesContent() {
     setSelectingAllFiltered(false);
     setSelectedRuleIds([]);
     setFetchedAdminManagedRuleIds(new Set());
-    setShowQuickGroupDialog(false);
   }, [filterUser, user?.id]);
-  useEffect(() => {
-    if (!isOwnRuleScope || selectedRuleIds.length === 0) setShowQuickGroupDialog(false);
-  }, [isOwnRuleScope, selectedRuleIds.length]);
-  const [copyRulePersonalGroupId, setCopyRulePersonalGroupId] = useState<number | null>(null);
-  useEffect(() => {
-    if (!copyRulePersonalGroupId || !personalGroupsQuery.data) return;
-    if (personalGroupsQuery.data.groups.some((group) => group.id === copyRulePersonalGroupId)) return;
-    setCopyRulePersonalGroupId(null);
-    setCopyRuleIds([]);
-  }, [copyRulePersonalGroupId, personalGroupsQuery.data]);
-  const [copyManageMode, setCopyManageMode] = useState<RuleBatchManageMode>("copy");
   const [batchStep, setBatchStep] = useState(1);
   const copyBodyRef = useRef<HTMLDivElement>(null);
   useEffect(() => { copyBodyRef.current?.scrollTo({ top: 0 }); }, [batchStep, copyManageMode]);
@@ -1502,7 +1434,7 @@ function RulesContent() {
   const importingRulesRef = useRef(false);
   const rulePageRequest = usePersistentPageRequest("justforward.rules.page");
   const rulePageResource = parseRuleResourceFilter(filterResource);
-  const rulePageFilterKey = [filterUser, filterResource, ruleCategory, ruleSearchQuery.trim(), rulePageSize, activePersonalGroupId].join(":");
+  const rulePageFilterKey = [filterUser, filterResource, ruleCategory, ruleSearchQuery.trim(), rulePageSize].join(":");
   const previousRulePageFilterKey = useRef(rulePageFilterKey);
   useEffect(() => {
     if (previousRulePageFilterKey.current === rulePageFilterKey) return;
@@ -1517,7 +1449,6 @@ function RulesContent() {
     };
   }, [rulePageFilterKey]);
   const rulePageQuery = trpc.rules.listPage.useQuery({
-    personalGroupId: activePersonalGroupId,
     ...(effectiveRulesQuery || {}),
     page: rulePageRequest.page,
     pageSize: rulePageSize,
@@ -1531,8 +1462,7 @@ function RulesContent() {
     refetchOnWindowFocus: false,
     placeholderData: (previousData) => previousData,
   });
-  const needsFullRuleList = (showCopyDialog && copyManageMode !== "groups")
-    || showExportDialog;
+  const needsFullRuleList = showCopyDialog || showExportDialog;
   const fullRulesQuery = trpc.rules.list.useQuery(effectiveRulesQuery as any, {
     enabled: needsFullRuleList,
     refetchInterval: adaptivePollingInterval(pollingInterval("normal")),
@@ -1541,7 +1471,7 @@ function RulesContent() {
     placeholderData: (previousData: any) => previousData,
   });
   useEffect(() => {
-    if (!(showCopyDialog && copyManageMode !== "groups") && !showExportDialog) return;
+    if (!showCopyDialog && !showExportDialog) return;
     void fullRulesQuery.refetch();
   }, [showCopyDialog, showExportDialog]);
   const {
@@ -1549,7 +1479,6 @@ function RulesContent() {
     isLoading: ruleListSummaryInitialLoading,
     isPlaceholderData: ruleListSummaryPlaceholder,
   } = trpc.rules.listSummary.useQuery({
-    personalGroupId: activePersonalGroupId,
     ...(effectiveRulesQuery || {}),
     resourceType: rulePageResource.type,
     resourceId: rulePageResource.id,
@@ -1590,7 +1519,6 @@ function RulesContent() {
 
   const createMutation = trpc.rules.create.useMutation({
     onSuccess: (data) => {
-      utils.rules.personalGroups.invalidate();
       utils.rules.list.invalidate();
       utils.rules.listPage.invalidate();
       utils.rules.listSummary.invalidate();
@@ -1604,7 +1532,6 @@ function RulesContent() {
 
   const updateMutation = trpc.rules.update.useMutation({
     onSuccess: (_data, variables) => {
-      utils.rules.personalGroups.invalidate();
       invalidateRuleProbeStatuses([Number(variables.id)]);
       utils.rules.list.invalidate();
       utils.rules.listPage.invalidate();
@@ -1620,7 +1547,6 @@ function RulesContent() {
     onSuccess: (_data, variables) => {
       const deletedId = Number(variables.id);
       setSelectedRuleIds((prev) => prev.filter((id) => id !== deletedId));
-      utils.rules.personalGroups.invalidate();
       invalidateRuleProbeStatuses([deletedId]);
       utils.rules.list.invalidate();
       utils.rules.listPage.invalidate();
@@ -1653,8 +1579,7 @@ function RulesContent() {
     } finally { ruleTaskSubmitting.current = false; setRuleTaskEnqueued(false); }
   };
 
-  const [trafficDetailRule, setTrafficDetailRule] = useState<{ id: number; name: string; isForwardChain?: boolean; probeMethod?: "tcping" | "ping" } | null>(null);
-  const [selfTestRule, setSelfTestRule] = useState<{ id: number; name: string } | null>(null);
+  const [trafficDetailRule, setTrafficDetailRule] = useState<{ id: number; name: string; isForwardChain?: boolean } | null>(null);
 
   const setRouteMode = (mode: RuleRouteMode) => {
     if (mode === form.routeMode) return;
@@ -1754,8 +1679,6 @@ function RulesContent() {
   };
 
   const resetForm = () => {
-    setFormGroupIds([]);
-    setEditingRuleOwnerId(null);
     setForm({ ...defaultForm, failoverTargetsText: "" });
     setEditingId(null);
     setEditingOriginalProtocol(null);
@@ -1765,7 +1688,6 @@ function RulesContent() {
 
   const openCreate = (preferredRouteMode?: RuleRouteMode) => {
     resetForm();
-    setFormGroupIds(activePersonalGroupId && isOwnRuleScope ? [activePersonalGroupId] : []);
     const firstPortGroup = canUseSavedLocalForward ? availablePortForwardGroups[0] : null;
     const firstLocalForwardType = firstPortGroup ? getForwardGroupRuleForwardType(firstPortGroup, defaultForm.forwardType) : null;
     const firstBillingHost = canUseBillingHostLocalForward ? availableTrafficBillingHosts[0] : null;
@@ -1839,7 +1761,7 @@ function RulesContent() {
   };
   const openCopyDialog = (preferredMode?: RuleBatchManageMode | unknown) => {
     const requestedMode = typeof preferredMode === "string" ? preferredMode as RuleBatchManageMode : undefined;
-    const availableModes = ruleBatchModes(isOwnRuleScope).filter((mode) => ruleBatchModeAvailable(mode, batchAccess));
+    const availableModes = ruleBatchModes().filter((mode) => ruleBatchModeAvailable(mode, batchAccess));
     const nextMode = requestedMode && availableModes.includes(requestedMode)
       ? requestedMode
       : availableModes[0];
@@ -1849,7 +1771,6 @@ function RulesContent() {
     setBatchEditForm(buildEmptyBatchEditForm());
     setCopyRuleCategory(ruleCategory);
     setCopyRuleHostId("all");
-    setCopyRulePersonalGroupId(isOwnRuleScope ? activePersonalGroupId : null);
     setCopyRuleSearch(ruleSearchQuery);
     const preferredCopyTargetScope: RuleTransferScopeType = canUseSavedLocalForward
       ? "local"
@@ -1863,14 +1784,6 @@ function RulesContent() {
     setCopyRuleIds([]);
     setCopyConflictStrategy("auto");
     setShowCopyDialog(true);
-  };
-  const openBulkGroupAssign = () => {
-    if (!isOwnRuleScope) return;
-    if (selectedRuleIds.length > 0) {
-      setShowQuickGroupDialog(true);
-      return;
-    }
-    openCopyDialog("groups");
   };
 
   const openExportDialog = () => {
@@ -1925,8 +1838,6 @@ function RulesContent() {
   };
 
   const openEdit = (rule: any) => {
-    setFormGroupIds(rule.personalGroupIds || []);
-    setEditingRuleOwnerId(Number(rule.userId));
     const editForwardGroup = rule.forwardGroupId
       ? (forwardGroups || []).find((group: any) => Number(group.id) === Number(rule.forwardGroupId))
       : null;
@@ -1948,7 +1859,6 @@ function RulesContent() {
       targetIp: rule.targetIp,
       targetPort: rule.targetPort,
       remoteAddressesText: formatRuleRemoteAddressesText(rule.targetIp, rule.targetPort, rule.failoverTargets),
-      telegramErrorNotifyEnabled: !!rule.telegramErrorNotifyEnabled,
       blockHttp: false,
       blockSocks: false,
       blockTls: false,
@@ -2278,7 +2188,6 @@ function RulesContent() {
     openCreate("local");
   }, [search, setLocation, rulePermissionLoading, hostsFetched, systemSettingsFetched, canAdd, canUseLocalForward, canUseSavedLocalForward, canUseBillingHostLocalForward, availablePortForwardGroups, availableTrafficBillingHosts, usableForwardTypes]);
 
-  const telegramBotReady = false;
   const selectedForwardGroupIsChain = form.routeMode === "chain" || isForwardChainGroup(selectedForwardGroup);
   const selectedForwardGroupIsPort = normalizeForwardGroupModeForRule(selectedForwardGroup) === "port";
   const mainBackupForwardType = effectiveRouteForwardType;
@@ -2419,12 +2328,6 @@ function RulesContent() {
     setForm((prev) => ({ ...prev, failoverEnabled: false }));
   }, [canUseMainBackup, form.failoverEnabled]);
 
-  useEffect(() => {
-    if (!systemSettingsFetched) return;
-    if (telegramBotReady || !form.telegramErrorNotifyEnabled) return;
-    setForm((prev) => prev.telegramErrorNotifyEnabled ? { ...prev, telegramErrorNotifyEnabled: false } : prev);
-  }, [form.telegramErrorNotifyEnabled, systemSettingsFetched, telegramBotReady]);
-
   // 随机分配端口
   const handleRandomPort = async () => {
     if (isForwardGroupRouteMode) {
@@ -2532,7 +2435,7 @@ function RulesContent() {
       sourcePort,
       targetIp: String(rule.targetIp || ""),
       targetPort: Number(rule.targetPort || 0),
-      telegramErrorNotifyEnabled: telegramBotReady && !!rule.telegramErrorNotifyEnabled,
+      telegramErrorNotifyEnabled: false,
       proxyProtocolReceive: !!rule.proxyProtocolReceive,
       proxyProtocolSend: !!rule.proxyProtocolSend,
       proxyProtocolExitReceive: false,
@@ -2618,7 +2521,6 @@ function RulesContent() {
         utils.rules.listPage.invalidate(),
         utils.rules.listSummary.invalidate(),
         utils.rules.trafficSummary.invalidate(),
-        utils.rules.personalGroups.invalidate(),
       ]);
       if (showCopyDialog) await fullRulesQuery.refetch();
       const failures = results.filter((result) => result.status === "rejected");
@@ -2673,7 +2575,6 @@ function RulesContent() {
         utils.rules.listPage.invalidate(),
         utils.rules.listSummary.invalidate(),
         utils.rules.trafficSummary.invalidate(),
-        utils.rules.personalGroups.invalidate(),
       ]);
       if (showCopyDialog) await fullRulesQuery.refetch();
       const failures = results.filter((result) => result.status === "rejected");
@@ -2690,7 +2591,7 @@ function RulesContent() {
     await Promise.all([
       utils.rules.list.invalidate(), utils.rules.listPage.invalidate(),
       utils.rules.listSummary.invalidate(),
-      utils.rules.trafficSummary.invalidate(), utils.rules.personalGroups.invalidate(),
+      utils.rules.trafficSummary.invalidate(),
       utils.auth.me.invalidate(),
     ]);
     await fullRulesQuery.refetch();
@@ -2754,7 +2655,6 @@ function RulesContent() {
         utils.rules.listPage.invalidate(),
         utils.rules.listSummary.invalidate(),
         utils.rules.trafficSummary.invalidate(),
-        utils.rules.personalGroups.invalidate(),
       ]);
       if (showCopyDialog) await fullRulesQuery.refetch();
     } catch (error: any) {
@@ -2848,10 +2748,6 @@ function RulesContent() {
       toast.error(translateText("目标端口必须在 1-65535 之间"));
       return;
     }
-    if (form.telegramErrorNotifyEnabled && !telegramBotReady) {
-      toast.error(translateText("请先在系统设置中配置并启用所选通知渠道，再开启异常通知"));
-      return;
-    }
     if (hasMultipleTargets && !canUseMainBackup) {
       toast.error(mainBackupDisabledText || translateText("当前转发方式仅支持单个远程地址"));
       return;
@@ -2886,7 +2782,6 @@ function RulesContent() {
     if (editingId) {
       updateMutation.mutate({
         id: editingId,
-        ...(editingRuleOwnerId === Number(user?.id) ? { personalGroupIds: formGroupIds } : {}),
         hostId: isForwardGroupRouteMode ? undefined : form.hostId!,
         name: form.name,
         forwardType: submitForwardType,
@@ -2899,14 +2794,13 @@ function RulesContent() {
         sourcePort: form.sourcePort,
         targetIp: primaryTarget.targetIp,
         targetPort: primaryTarget.targetPort,
-        telegramErrorNotifyEnabled: form.telegramErrorNotifyEnabled,
+        telegramErrorNotifyEnabled: false,
         ...failoverPayload,
         ...limitPayload,
       });
     } else {
       createMutation.mutate({
         userId: createOwnerUserId,
-        ...(!createOwnerUserId || createOwnerUserId === Number(user?.id) ? { personalGroupIds: formGroupIds } : {}),
         hostId: isForwardGroupRouteMode ? undefined : form.hostId!,
         name: form.name,
         forwardType: submitForwardType,
@@ -2919,7 +2813,7 @@ function RulesContent() {
         sourcePort: form.sourcePort,
         targetIp: primaryTarget.targetIp,
         targetPort: primaryTarget.targetPort,
-        telegramErrorNotifyEnabled: form.telegramErrorNotifyEnabled,
+        telegramErrorNotifyEnabled: false,
         ...failoverPayload,
         ...limitPayload,
       });
@@ -2975,17 +2869,15 @@ function RulesContent() {
     };
     return transferSourceRules
       .filter((rule: any) => !rule.forwardGroupRuleId && !rule.forwardGroupMemberId && isRuleSupported(rule))
-      .filter((rule: any) => matchesPersonalRuleGroup(rule.personalGroupIds, isOwnRuleScope ? copyRulePersonalGroupId : null))
       .filter((rule: any) => matchesRuleBatchHost(copyRuleEntryHosts.get(Number(rule.id)) || [], copyRuleHostId))
       .filter((rule: any) => isForwardRuleVisibleByFilters(rule, batchFilters));
-  }, [copyRuleCategory, copyRulePersonalGroupId, isOwnRuleScope, copyRuleSearch, isRuleSupported, ruleFilters, transferSourceRules, copyRuleEntryHosts, copyRuleHostId]);
+  }, [copyRuleCategory, copyRuleSearch, isRuleSupported, ruleFilters, transferSourceRules, copyRuleEntryHosts, copyRuleHostId]);
   const copySelectedRules = useMemo(() => {
     const selected = new Set(copyRuleIds.map(Number));
     return transferSourceRules.filter((rule: any) => selected.has(Number(rule.id)) && !rule.forwardGroupRuleId && !rule.forwardGroupMemberId
       && (copyRuleCategory === "all" || getRuleCategory(rule, forwardGroupById) === copyRuleCategory)
-      && matchesRuleBatchHost(copyRuleEntryHosts.get(Number(rule.id)) || [], copyRuleHostId)
-      && matchesPersonalRuleGroup(rule.personalGroupIds, isOwnRuleScope ? copyRulePersonalGroupId : null));
-  }, [copyRuleCategory, copyRuleIds, copyRulePersonalGroupId, isOwnRuleScope, transferSourceRules, copyRuleEntryHosts, copyRuleHostId, forwardGroupById]);
+      && matchesRuleBatchHost(copyRuleEntryHosts.get(Number(rule.id)) || [], copyRuleHostId));
+  }, [copyRuleCategory, copyRuleIds, transferSourceRules, copyRuleEntryHosts, copyRuleHostId, forwardGroupById]);
   const copyTargetResources = useMemo(() => {
     if (copyTargetScopeType === "local") return availablePortForwardGroups;
     if (copyTargetScopeType === "tunnel") return supportedTunnels;
@@ -3022,17 +2914,16 @@ function RulesContent() {
     return copyTargetResources.filter((resource: any) => selected.has(Number(resource.id)));
   }, [copyTargetResourceIds, copyTargetResources]);
   const copyTargetScopeLabel = ruleTransferScopeLabels[copyTargetScopeType];
-  const copyActionPending = copyWorking || batchGroupEditor.isPending;
-  const batchAccess = { hasRules: transferSourceRules.length > 0, isOwnRuleScope };
-  const canOpenBatchManage = ruleBatchModes(isOwnRuleScope).some((mode) => ruleBatchModeAvailable(mode, batchAccess));
+  const copyActionPending = copyWorking;
+  const batchAccess = { hasRules: transferSourceRules.length > 0 };
+  const canOpenBatchManage = ruleBatchModes().some((mode) => ruleBatchModeAvailable(mode, batchAccess));
   const batchModeLabels: Record<RuleBatchManageMode, string> = {
     operate: translateText("批量操作"), copy: translateText("批量复制"),
-    edit: translateText("批量编辑"), groups: translateText("调整分组"),
+    edit: translateText("批量编辑"),
   };
   const isBatchOperateMode = copyManageMode === "operate";
   const isBatchEditMode = copyManageMode === "edit";
   const isBatchCopyMode = copyManageMode === "copy";
-  const isBatchGroupMode = copyManageMode === "groups" && isOwnRuleScope;
   const selectedBatchRuleCount = copySelectedRules.length;
   const selectedBatchTargetCount = selectedCopyTargetResources.length;
   const allVisibleCopyRulesSelected = copyableSourceRules.length > 0
@@ -3047,7 +2938,6 @@ function RulesContent() {
     editRules: translateText("编辑内容"),
     confirm: translateText("确认执行"),
     operate: translateText("批量操作"),
-    groups: translateText("调整分组"),
   };
   const batchSelectionSummary = (
     <div className="flex min-w-0 items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-2 text-sm">
@@ -3080,33 +2970,20 @@ function RulesContent() {
             </SelectItem>)}
           </SelectContent>
         </Select>
-        <div className={cn("grid min-w-0 gap-2", isOwnRuleScope && "grid-cols-2")}>
-          <Select value={copyRuleCategory} onValueChange={(value) => {
-            setCopyRuleCategory(value as RuleCategory);
-            // A type switch changes the meaning of the selection list. Do not
-            // carry checked rules from the previous category into an export
-            // or batch operation.
-            setCopyRuleIds([]);
-          }} disabled={copyActionPending}>
-            <SelectTrigger className="h-9 text-xs"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">{translateText("全部规则")}</SelectItem>
-              <SelectItem value="tunnel">{translateText("隧道转发")}</SelectItem>
-              <SelectItem value="local">{translateText("端口转发")}</SelectItem>
-            </SelectContent>
-          </Select>
-          {isOwnRuleScope && <Select value={copyRulePersonalGroupId === null ? "all" : String(copyRulePersonalGroupId)} disabled={copyActionPending} onValueChange={(value) => {
-            setCopyRulePersonalGroupId(value === "all" ? null : Number(value));
-            setCopyRuleIds([]);
-          }}>
-            <SelectTrigger className="h-9 text-xs" aria-label={translateText("规则分组")}><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">{translateText("全部分组")}</SelectItem>
-              {(personalGroupsQuery.data?.groups || []).map((group) => <SelectItem key={group.id} value={String(group.id)}>{group.name}</SelectItem>)}
-              <SelectItem value="0">{translateText("未分组")}</SelectItem>
-            </SelectContent>
-          </Select>}
-        </div>
+        <Select value={copyRuleCategory} onValueChange={(value) => {
+          setCopyRuleCategory(value as RuleCategory);
+          // A type switch changes the meaning of the selection list. Do not
+          // carry checked rules from the previous category into an export
+          // or batch operation.
+          setCopyRuleIds([]);
+        }} disabled={copyActionPending}>
+          <SelectTrigger className="h-9 text-xs"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">{translateText("全部规则")}</SelectItem>
+            <SelectItem value="tunnel">{translateText("隧道转发")}</SelectItem>
+            <SelectItem value="local">{translateText("端口转发")}</SelectItem>
+          </SelectContent>
+        </Select>
         <div className="relative">
           <MagnifyingGlassIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
           <Input
@@ -3278,34 +3155,6 @@ function RulesContent() {
     Array.from(new Set(filteredRules.map((rule: any) => Number(rule.id)).filter((id: number) => Number.isInteger(id) && id > 0)))
       .sort((a, b) => a - b)
   ), [filteredRules]);
-  const selfTestRuleDetail = useMemo(() => {
-    if (!selfTestRule) return null;
-    return (rules || [])
-      .find((rule: any) => Number(rule.id) === Number(selfTestRule.id)) || null;
-  }, [rules, selfTestRule?.id]);
-  const selfTestTargetAddress = useMemo(() => {
-    const target = String(selfTestRuleDetail?.targetIp || "").trim();
-    return target ? normalizeAddressKey(target) : "";
-  }, [selfTestRuleDetail?.targetIp]);
-  const ruleTargetGeoAddresses = useMemo(() => (
-    selfTestTargetAddress ? [selfTestTargetAddress] : []
-  ), [selfTestTargetAddress]);
-  const { data: ruleTargetGeoRows } = trpc.rules.targetGeoBatch.useQuery(
-    { targets: ruleTargetGeoAddresses },
-    {
-      enabled: ruleTargetGeoAddresses.length > 0,
-      staleTime: 24 * 60 * 60 * 1000,
-      refetchOnWindowFocus: false,
-    }
-  );
-  const targetGeoByAddress = useMemo(() => {
-    const map = new Map<string, RuleTargetGeo>();
-    (ruleTargetGeoRows || []).forEach((row: any) => {
-      if (!row?.target || !row.geo) return;
-      map.set(normalizeAddressKey(row.target), row.geo as RuleTargetGeo);
-    });
-    return map;
-  }, [ruleTargetGeoRows]);
 
   const { data: totalTrafficSummary } = trpc.rules.trafficSummary.useQuery(
     { hours: 24, range: "total", ruleIds: visibleRuleIdsForMetrics },
@@ -3524,10 +3373,9 @@ function RulesContent() {
       ruleFilterCacheScope,
       filterResource,
       ruleCategory,
-      `personal-${activePersonalGroupId ?? "all"}`,
       ruleSearchQuery.trim() || "search-all",
     ].join("."),
-    [filterResource, ruleCategory, ruleFilterCacheScope, ruleSearchQuery, activePersonalGroupId],
+    [filterResource, ruleCategory, ruleFilterCacheScope, ruleSearchQuery],
   );
   const trafficTotalsLastCacheScope = user?.role === "admin"
     ? `admin-${user?.id || "self"}`
@@ -3556,7 +3404,6 @@ function RulesContent() {
   });
   const pagedRules = rulePagination.items;
   const ruleSortingEnabled = isCompleteRuleSortScope(ruleCategory, filterResource)
-    && activePersonalGroupId === null
     && (user?.role === "admin" || !pagedRules.some(isAdminManagedRule))
     && ruleSearchQuery.trim().length === 0
     && (user?.role !== "admin" || filterUser !== "all");
@@ -3683,7 +3530,7 @@ function RulesContent() {
       setSelectedRuleIds((prev) => (prev.length === 0 ? prev : []));
       return;
     }
-    if (!hasActiveRuleFilter && activePersonalGroupId === null && Number(pageData.totalPages || 1) <= 1) {
+    if (!hasActiveRuleFilter && Number(pageData.totalPages || 1) <= 1) {
       setSelectedRuleIds((prev) => {
         const next = prev.filter((id) => currentPageIds.has(id));
         return next.length === prev.length ? prev : next;
@@ -3706,7 +3553,7 @@ function RulesContent() {
         });
       }
     }
-  }, [activePersonalGroupId, canSelectRule, hasActiveRuleFilter, rulePageFilterKey, rulePageQuery.data, rulePageQuery.isPlaceholderData, rulePageRequest.page]);
+  }, [canSelectRule, hasActiveRuleFilter, rulePageFilterKey, rulePageQuery.data, rulePageQuery.isPlaceholderData, rulePageRequest.page]);
 
   const toggleSelectedRule = useCallback((ruleId: number, checked: boolean) => {
     if (!Number.isInteger(ruleId) || ruleId <= 0) return;
@@ -3736,8 +3583,8 @@ function RulesContent() {
   const handleSelectAllFilteredRules = async () => {
     if (selectingAllFiltered || inlineBatchWorking || copyActionPending) return;
     if (filteredRuleTotal <= selectablePagedRuleIds.length) {
-      const capped = selectablePagedRuleIds.length > MAX_RULE_GROUP_BATCH_SELECTION;
-      setSelectedRuleIds(selectablePagedRuleIds.slice(0, MAX_RULE_GROUP_BATCH_SELECTION));
+      const capped = selectablePagedRuleIds.length > MAX_RULE_BATCH_SELECTION;
+      setSelectedRuleIds(selectablePagedRuleIds.slice(0, MAX_RULE_BATCH_SELECTION));
       if (capped) toast.info(translateText("单次最多选择 500 条规则，已选前 500 条"));
       return;
     }
@@ -3750,9 +3597,8 @@ function RulesContent() {
       let page = 1;
       let totalPages = 1;
       let totalItems = filteredRuleTotal;
-      while (page <= totalPages && page <= 5 && collected.length < MAX_RULE_GROUP_BATCH_SELECTION) {
+      while (page <= totalPages && page <= 5 && collected.length < MAX_RULE_BATCH_SELECTION) {
         const result = await utils.rules.listPage.fetch({
-          personalGroupId: activePersonalGroupId,
           ...(effectiveRulesQuery || {}),
           page,
           pageSize: 100,
@@ -3771,14 +3617,14 @@ function RulesContent() {
           seen.add(id);
           collected.push(id);
           fetchedItems.push(item);
-          if (collected.length >= MAX_RULE_GROUP_BATCH_SELECTION) break;
+          if (collected.length >= MAX_RULE_BATCH_SELECTION) break;
         }
         page += 1;
       }
       if (selectAllFilteredRequestRef.current !== requestId) return;
       syncAdminManagedRuleIds(fetchedItems);
       setSelectedRuleIds(collected);
-      if (totalItems > MAX_RULE_GROUP_BATCH_SELECTION) {
+      if (totalItems > MAX_RULE_BATCH_SELECTION) {
         toast.info(translateText("单次最多选择 500 条规则，已选前 500 条"));
       }
     } catch {
@@ -3815,7 +3661,6 @@ function RulesContent() {
         utils.rules.listPage.invalidate(),
         utils.rules.listSummary.invalidate(),
         utils.rules.trafficSummary.invalidate(),
-        utils.rules.personalGroups.invalidate(),
         utils.auth.me.invalidate(),
       ]);
     } catch (error) {
@@ -3857,7 +3702,6 @@ function RulesContent() {
         utils.rules.listPage.invalidate(),
         utils.rules.listSummary.invalidate(),
         utils.rules.trafficSummary.invalidate(),
-        utils.rules.personalGroups.invalidate(),
       ]);
     } catch (error: any) {
       toast.error(translateText("批量删除失败：") + (error?.message || translateText("请稍后重试")));
@@ -4044,7 +3888,6 @@ function RulesContent() {
       tunnels,
       forwardGroups,
       users,
-      personalGroupsQuery.data?.groups,
       totalTrafficByRule.size,
       dailyTrafficByRule.size,
       stableProbeByRule.size,
@@ -4157,301 +4000,6 @@ function RulesContent() {
     const entryHost = getRuleEntryHost(rule);
     return entryHost?.name || getHostName(Number(rule.hostId));
   };
-
-  const selfTestLinkTestNodeData = useMemo(() => {
-    const meta: Record<string, any> = {};
-    const rule = selfTestRuleDetail;
-    if (!rule) {
-      return { nodeMeta: meta, sourceLabel: selfTestRule?.name || translateText("源节点"), targetLabel: selfTestRule?.name || translateText("目标"), plannedSegments: [] as LinkTestPlannedSegment[] };
-    }
-
-    const routeGroup = rule.forwardGroupId ? forwardGroupById.get(Number(rule.forwardGroupId)) : null;
-    const routeMember = routeGroup && !isForwardChainGroup(routeGroup) ? forwardGroupRouteMembers(routeGroup)[0] : null;
-    const tunnelId = Number(rule.tunnelId || routeMember?.tunnelId || 0);
-    const tunnel = tunnelId ? tunnelById.get(tunnelId) : null;
-    const hostById = addTunnelHostNodeMeta(meta, tunnel, hosts);
-    const hostForRouteId = (hostId: number) => hostById.get(Number(hostId));
-    const chainGroup = rule.forwardGroupId ? forwardGroupById.get(Number(rule.forwardGroupId)) : null;
-    const chainEntryGroup = chainGroup && isForwardChainGroup(chainGroup) && Number(chainGroup.entryGroupId || 0) > 0
-      ? forwardGroupById.get(Number(chainGroup.entryGroupId))
-      : null;
-    const chainEntryMembers = chainEntryGroup && normalizeForwardGroupModeForRule(chainEntryGroup) === "entry" ? enabledHostMembers(chainEntryGroup) : [];
-    const tunnelEntryGroup = tunnel && Number((tunnel as any).entryGroupId || 0) > 0
-      ? forwardGroupById.get(Number((tunnel as any).entryGroupId)) || (tunnel as any).entryGroup
-      : null;
-    const tunnelEntryMembers = tunnelEntryGroup && normalizeForwardGroupModeForRule(tunnelEntryGroup) === "entry" ? enabledHostMembers(tunnelEntryGroup) : [];
-    const tunnelEntryMemberByHostId = new Map<number, any>();
-    tunnelEntryMembers.forEach((member: any) => {
-      const hostId = Number(member?.hostId || 0);
-      if (hostId > 0) tunnelEntryMemberByHostId.set(hostId, member);
-    });
-    const labelForRouteHostId = (hostId: number) => {
-      const host = hostForRouteId(hostId);
-      const member = tunnelEntryMemberByHostId.get(Number(hostId));
-      return hostDisplayName(host)
-        || String(member?.name || member?.remark || "").trim()
-        || (tunnel ? tunnelHopHostName(tunnel, hostId, hosts) : "")
-        || translateText("主机 #{0}", [hostId]);
-    };
-    const routeHostIds = ruleRouteHostIds(rule, tunnelById, forwardGroupById);
-    routeHostIds.forEach((hostId: number, index: number) => {
-      const host = hostForRouteId(Number(hostId));
-      addHostNodeMeta(meta, host, [
-        index === 0 ? "入口" : "",
-        index === routeHostIds.length - 1 ? "出口" : "",
-        tunnel ? labelForRouteHostId(hostId) : "",
-        tunnel ? tunnelHopHostName(tunnel, hostId, hosts) : "",
-        `主机${hostId}`,
-        `主机 #${hostId}`,
-      ]);
-    });
-
-    const sourceHost = hostForRouteId(Number(routeHostIds[0] || rule.hostId || 0)) || getRuleEntryHost(rule);
-    const exitHost = hostForRouteId(Number(routeHostIds[routeHostIds.length - 1] || 0));
-    if (sourceHost) addHostNodeMeta(meta, sourceHost, ["入口", "源节点"]);
-    chainEntryMembers.forEach((entryMember: any) => {
-      const entryHost = hostForRouteId(Number(entryMember.hostId || 0));
-      addHostNodeMeta(meta, entryHost, [
-        "入口",
-        "源节点",
-        `主机${entryMember.hostId || ""}`,
-        `主机 #${entryMember.hostId || ""}`,
-      ]);
-    });
-    tunnelEntryMembers.forEach((entryMember: any) => {
-      const entryHostId = Number(entryMember.hostId || 0);
-      const entryHost = hostForRouteId(entryHostId);
-      addHostNodeMeta(meta, entryHost, [
-        "入口",
-        "源节点",
-        labelForRouteHostId(entryHostId),
-        entryMember.entryAddress,
-        `主机${entryHostId || ""}`,
-        `主机 #${entryHostId || ""}`,
-      ]);
-    });
-    if (exitHost) addHostNodeMeta(meta, exitHost, ["出口"]);
-
-    const targetIp = String(rule.targetIp || "").trim();
-    const targetText = formatAddressWithPort(targetIp || "-", Number(rule.targetPort || 0) || "-") || translateText("目标");
-    const ruleLabel = String(rule.name || selfTestRule?.name || translateText("规则 #{0}", [rule.id || "-"])).trim();
-    const targetHost = findHostByAddress(hosts, targetIp);
-    if (targetHost) {
-      addHostNodeMeta(meta, targetHost);
-      const hostMeta = {
-        ...hostNodeMeta(targetHost),
-        label: ruleLabel,
-      };
-      addNodeMetaAliases(meta, [
-        ruleLabel,
-        targetIp,
-        targetText,
-        `目标 ${targetText}`,
-        `目标 ${targetIp}:${rule.targetPort || "-"}`,
-        "目标",
-        translateText("目标"),
-        "目的节点",
-        translateText("目的节点"),
-      ], hostMeta);
-    } else {
-      const targetGeo = targetGeoByAddress.get(normalizeAddressKey(targetIp));
-      const targetMeta = targetGeoNodeMeta(ruleLabel, targetIp || targetText, targetGeo);
-      addNodeMetaAliases(meta, [
-        ruleLabel,
-        targetIp,
-        targetText,
-        `目标 ${targetText}`,
-        `目标 ${targetIp}:${rule.targetPort || "-"}`,
-        "目标",
-        translateText("目标"),
-        "目的节点",
-        translateText("目的节点"),
-      ], targetMeta);
-    }
-
-    const portEntries = portEntryProbeHosts(routeGroup, hosts || []);
-    if (portEntries.length) {
-      const plannedSegments: LinkTestPlannedSegment[] = portEntries.map(entry => {
-        addHostNodeMeta(meta, entry.host, [entry.label, `主机 #${entry.hostId}`, `主机${entry.hostId}`]);
-        return {from:entry.label, to:ruleLabel, fromHostId:entry.hostId,
-          toHostId:Number(targetHost?.id || 0) || null, hopIndex:0, hopCount:1,
-          fromMeta:meta[entry.label], toMeta:meta[ruleLabel]};
-      });
-      return {nodeMeta:meta,sourceLabel:portEntries.map(entry => entry.label).join(" / "),targetLabel:ruleLabel,plannedSegments};
-    }
-    const routeHosts = routeHostIds
-      .map((hostId: number) => hostForRouteId(Number(hostId)))
-      .filter(Boolean);
-    const plannedSegments: LinkTestPlannedSegment[] = [];
-    const isChainRule = !!chainGroup && isForwardChainGroup(chainGroup);
-    const routeHopCount = Math.max(0, routeHostIds.length - 1);
-    const pathHopCount = isChainRule
-      ? (chainEntryMembers.length > 0 ? 1 : 0) + routeHopCount + 1
-      : routeHopCount;
-    if (chainEntryMembers.length > 0 && routeHosts[0]) {
-      const firstChainHost = routeHosts[0];
-      const firstChainHostId = Number(routeHostIds[0] || 0);
-      chainEntryMembers.forEach((entryMember: any) => {
-        const entryHostId = Number(entryMember.hostId || 0);
-        const entryHost = hostForRouteId(entryHostId);
-        plannedSegments.push({
-          from: hostDisplayName(entryHost) || translateText("入口主机 #{0}", [entryMember.hostId || "-"]),
-          to: hostDisplayName(firstChainHost),
-          fromHostId: entryHostId || null,
-          toHostId: firstChainHostId || null,
-          hopIndex: 0,
-          hopCount: pathHopCount,
-          fromMeta: meta[hostDisplayName(entryHost)] || meta[String(entryMember.hostId || "")],
-          toMeta: meta[hostDisplayName(firstChainHost)],
-        });
-      });
-    }
-    const tunnelLatencyMs = typeof (tunnel as any)?.latestLatencyMs === "number" && Number.isFinite((tunnel as any).latestLatencyMs)
-      ? Number((tunnel as any).latestLatencyMs)
-      : typeof (tunnel as any)?.lastLatencyMs === "number" && Number.isFinite((tunnel as any).lastLatencyMs)
-        ? Number((tunnel as any).lastLatencyMs)
-        : null;
-    const tunnelLatencyIsTimeout = !!(tunnel as any)?.latestLatencyIsTimeout || ((tunnel as any)?.lastTestStatus === "failed" && tunnelLatencyMs === null);
-    const nodeMetaForHostId = (hostId: number) => {
-      const host = hostForRouteId(hostId);
-      return meta[hostDisplayName(host)] || meta[labelForRouteHostId(hostId)] || meta[String(hostId)] || undefined;
-    };
-    const createTunnelPlannedSegment = (
-      fromHostId: number,
-      toHostId: number,
-      useTunnelLatencyFallback: boolean,
-      hopIndex: number,
-    ): LinkTestPlannedSegment => ({
-      from: labelForRouteHostId(fromHostId),
-      to: labelForRouteHostId(toHostId),
-      fromHostId: fromHostId || null,
-      toHostId: toHostId || null,
-      hopIndex,
-      hopCount: pathHopCount,
-      fromMeta: nodeMetaForHostId(fromHostId),
-      toMeta: nodeMetaForHostId(toHostId),
-      success: tunnelLatencyMs !== null && useTunnelLatencyFallback
-        ? true
-        : tunnelLatencyIsTimeout && useTunnelLatencyFallback
-          ? false
-          : undefined,
-      latencyMs: tunnelLatencyMs !== null && useTunnelLatencyFallback ? tunnelLatencyMs : null,
-      message: tunnelLatencyIsTimeout && useTunnelLatencyFallback ? translateText("隧道段失败") : null,
-      method: null,
-      pending: false,
-    });
-    const tunnelEntryHostIds = tunnel
-      ? Array.from(new Set([
-        Number(routeHostIds[0] || (tunnel as any).entryHostId || 0),
-        ...(tunnelEntryMembers.length > 0
-          ? tunnelEntryMembers.map((member: any) => Number(member?.hostId || 0))
-          : Array.isArray((tunnel as any).entryHostIds)
-            ? (tunnel as any).entryHostIds.map((hostId: any) => Number(hostId || 0))
-            : []),
-      ].filter((hostId: number) => Number.isFinite(hostId) && hostId > 0)))
-      : [];
-    const tunnelExitStrategy = String((tunnel as any)?.loadBalanceStrategy || "").trim().toLowerCase();
-    const tunnelMultiExitEnabled = !!tunnel
-      && ((tunnel as any).loadBalanceEnabled === true || Number((tunnel as any).loadBalanceEnabled) === 1)
-      && tunnelExitStrategy !== "none"
-      && routeHostIds.length === 2;
-    const tunnelExitHostIds = tunnelMultiExitEnabled
-      ? Array.from(new Set([
-        Number(routeHostIds[routeHostIds.length - 1] || (tunnel as any).exitHostId || 0),
-        ...(Array.isArray((tunnel as any).loadBalanceExits)
-          ? (tunnel as any).loadBalanceExits
-            .filter((item: any) => item?.isEnabled == null || item?.isEnabled === true || Number(item?.isEnabled) === 1)
-            .map((item: any) => Number(item?.hostId || item?.host?.id || 0))
-          : []),
-      ].filter((hostId: number) => Number.isFinite(hostId) && hostId > 0)))
-      : [];
-    const hasTunnelMultiEntry = !!tunnel && tunnelEntryHostIds.length > 1;
-    const hasTunnelMultiExit = tunnelExitHostIds.length > 1;
-    if (hasTunnelMultiExit) {
-      const entryIdsForExits = hasTunnelMultiEntry
-        ? tunnelEntryHostIds
-        : [Number(routeHostIds[0] || (tunnel as any).entryHostId || 0)].filter((hostId) => Number.isFinite(hostId) && hostId > 0);
-      entryIdsForExits.forEach((entryHostId) => {
-        tunnelExitHostIds.forEach((exitHostId) => {
-          if (entryHostId !== exitHostId) {
-            plannedSegments.push(createTunnelPlannedSegment(entryHostId, exitHostId, false, 0));
-          }
-        });
-      });
-    } else if (hasTunnelMultiEntry) {
-      const lastHostId = Number(routeHostIds[routeHostIds.length - 1] || (tunnel as any).exitHostId || 0);
-      const restRouteHostIds = routeHostIds.filter((hostId: number) => !tunnelEntryHostIds.includes(Number(hostId)));
-      const nextHostId = Number(restRouteHostIds[0] || lastHostId || (tunnel as any).exitHostId || 0);
-      if (nextHostId > 0) {
-        tunnelEntryHostIds.forEach((entryHostId) => {
-          if (entryHostId !== nextHostId) {
-            plannedSegments.push(createTunnelPlannedSegment(entryHostId, nextHostId, false, 0));
-          }
-        });
-      }
-      for (let index = 0; index < restRouteHostIds.length - 1; index += 1) {
-        plannedSegments.push(createTunnelPlannedSegment(
-          Number(restRouteHostIds[index]),
-          Number(restRouteHostIds[index + 1]),
-          false,
-          index + 1,
-        ));
-      }
-    } else {
-      for (let index = 0; index < routeHostIds.length - 1; index += 1) {
-        const singleTunnelSegment = routeHostIds.length - 1 === 1;
-        plannedSegments.push(createTunnelPlannedSegment(
-          Number(routeHostIds[index]),
-          Number(routeHostIds[index + 1]),
-          singleTunnelSegment,
-          index + (chainEntryMembers.length > 0 ? 1 : 0),
-        ));
-      }
-    }
-    if (hasTunnelMultiExit) {
-      tunnelExitHostIds.forEach((exitHostId) => {
-        plannedSegments.push({
-          from: labelForRouteHostId(exitHostId),
-          to: ruleLabel,
-          fromHostId: exitHostId || null,
-          toHostId: Number(targetHost?.id || 0) || null,
-          hopIndex: isChainRule ? Math.max(0, pathHopCount - 1) : null,
-          hopCount: isChainRule ? pathHopCount : null,
-          fromMeta: nodeMetaForHostId(exitHostId),
-          toMeta: meta[ruleLabel] || meta[targetText] || meta[targetIp],
-        });
-      });
-    } else {
-      const exitHostForTarget = routeHosts[routeHosts.length - 1] || sourceHost;
-      if (exitHostForTarget) {
-        const exitHostId = Number(exitHostForTarget.id || routeHostIds[routeHostIds.length - 1] || 0);
-        plannedSegments.push({
-          from: hostDisplayName(exitHostForTarget),
-          to: ruleLabel,
-          fromHostId: exitHostId || null,
-          toHostId: Number(targetHost?.id || 0) || null,
-          hopIndex: isChainRule ? Math.max(0, pathHopCount - 1) : null,
-          hopCount: isChainRule ? pathHopCount : null,
-          fromMeta: meta[hostDisplayName(exitHostForTarget)],
-          toMeta: meta[ruleLabel] || meta[targetText] || meta[targetIp],
-        });
-      }
-    }
-
-    return {
-      nodeMeta: meta,
-      sourceLabel: chainEntryMembers.length > 0
-        ? chainEntryMembers
-          .map((member: any) => hostDisplayName(hostForRouteId(Number(member.hostId || 0))) || translateText("入口主机 #{0}", [member.hostId || "-"]))
-          .filter(Boolean)
-          .join(" / ")
-        : tunnelEntryHostIds.length > 1
-          ? tunnelEntryHostIds.map((hostId) => labelForRouteHostId(hostId)).filter(Boolean).join(" / ")
-          : hostDisplayName(sourceHost) || getRuleEntryHostName(rule),
-      targetLabel: ruleLabel,
-      plannedSegments,
-    };
-  }, [forwardGroupById, getRuleEntryHost, hosts, selfTestRule?.name, selfTestRuleDetail, targetGeoByAddress, tunnelById]);
 
   const getTransferResourceLabel = (type: RuleTransferScopeType, resource: any) => {
     if (!resource) return "";
@@ -4779,7 +4327,6 @@ function RulesContent() {
         utils.rules.listPage.invalidate(),
         utils.rules.listSummary.invalidate(),
         utils.rules.trafficSummary.invalidate(),
-        utils.rules.personalGroups.invalidate(),
       ]);
       if (needsFullRuleList) await fullRulesQuery.refetch();
     } catch (error: any) {
@@ -5103,6 +4650,53 @@ function RulesContent() {
     return renderResolvedStatusDot(visual);
   };
 
+  const renderRuleTableStatus = (rule: any) => {
+    const supported = isRuleSupported(rule);
+    const visual = supported
+      ? (ruleVisualStatuses.get(Number(rule.id))?.display || resolveRuleVisualStatus(rule))
+      : { state: "error" as const, title: unsupportedProtocolTitle };
+    const dotClass = visual.state === "running"
+      ? "bg-emerald-500"
+      : visual.state === "error"
+        ? "bg-destructive"
+        : visual.state === "pending"
+          ? "bg-amber-400"
+          : "bg-muted-foreground/45";
+    const pillClass = visual.state === "running"
+      ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
+      : visual.state === "error"
+        ? "border-destructive/25 bg-destructive/10 text-destructive"
+        : visual.state === "pending"
+          ? "border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-400"
+          : "border-kumo-hairline bg-kumo-recessed text-muted-foreground";
+    const label = visual.state === "running"
+      ? translateText("在线")
+      : visual.state === "pending"
+        ? translateText("检测中")
+        : translateText("离线");
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span
+            tabIndex={0}
+            aria-label={`${label} · ${visual.title}`}
+            title={visual.title}
+            className={cn(
+              "mx-auto inline-flex h-6 items-center justify-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-xs font-medium leading-none focus:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              pillClass,
+            )}
+          >
+            <span aria-hidden="true" className={cn("h-2 w-2 shrink-0 rounded-full", dotClass)} />
+            <span>{label}</span>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent side="top" className="max-w-72 text-xs">
+          {visual.title}
+        </TooltipContent>
+      </Tooltip>
+    );
+  };
+
   const getRuleTransferDisplay = (rule: any, includeIpv6 = false) => {
     const group = rule.forwardGroupId ? forwardGroupById.get(Number(rule.forwardGroupId)) : null;
     const groupRouteLabel = getForwardGroupRouteLabel(group);
@@ -5221,7 +4815,7 @@ function RulesContent() {
   const renderTableTransferEntry = (rule: any) => {
     const { entryAddresses, entryTitle } = getRuleTransferDisplay(rule);
     return (
-      <div className="flex min-w-0 flex-wrap items-center gap-1 font-mono text-[11px] leading-5">
+      <div className="flex min-w-0 flex-wrap items-center justify-center gap-1 font-mono text-[11px] leading-5">
         {entryAddresses.map((entry) => (
           <button
             key={`${entry.label}:${entry.value}`}
@@ -5229,9 +4823,9 @@ function RulesContent() {
             onClick={() => entry.copyable && copyEntryAddress(rule, entry.value)}
             disabled={!entry.copyable}
             className="group inline-flex max-w-full min-w-0 items-center gap-1 rounded border border-border/40 bg-muted/30 px-1.5 py-0.5 text-left transition-colors enabled:hover:bg-muted/70 disabled:cursor-default disabled:text-muted-foreground"
-            title={entry.copyable ? `${entryTitle}${entryAddresses.length > 1 ? ` (${entry.label})` : ""}` : entry.text}
+            title={entry.copyable ? `${entryTitle}${entryAddresses.length > 1 ? ` (${translateText(entry.label)})` : ""}` : entry.text}
           >
-            {entryAddresses.length > 1 && <span className="shrink-0 text-[11px] text-muted-foreground">{entry.label}</span>}
+            {entryAddresses.length > 1 && <span className="shrink-0 text-[11px] text-muted-foreground">{translateText(entry.label)}</span>}
             <code className="min-w-0 truncate">{entry.text}</code>
             {entry.copyable && <CopyIcon className="h-3 w-3 shrink-0 text-muted-foreground opacity-60 group-hover:opacity-100" />}
           </button>
@@ -5243,7 +4837,7 @@ function RulesContent() {
   const renderTableTransferExit = (rule: any) => {
     const { targetAddress, failoverCount, failoverEnabled, failoverStrategy } = getRuleTransferDisplay(rule);
     return (
-      <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] leading-5">
+      <div className="flex min-w-0 items-center justify-center gap-1.5 font-mono text-[11px] leading-5">
         <code className="min-w-0 truncate rounded border border-border/40 bg-muted/30 px-1.5 py-0.5" title={targetAddress}>
           {targetAddress}
         </code>
@@ -5346,7 +4940,7 @@ function RulesContent() {
     if (badgesOnly) return <>{badge}{!!rule.forwardGroupId && renderForwardToolBadge(rule, group)}</>;
     if (rule.forwardGroupId) {
       return (
-        <div className={`flex min-w-0 items-center gap-1 ${compactRow ? "overflow-hidden" : "flex-wrap"}`}>
+        <div className={`flex min-w-0 items-center gap-1 ${compactRow ? "justify-center overflow-hidden" : "flex-wrap"}`}>
           {badge}
           {renderForwardToolBadge(rule, group)}
           {warningBadge}
@@ -5355,7 +4949,7 @@ function RulesContent() {
     }
     if (!tunnel) {
       return warningBadge ? (
-        <div className={`flex min-w-0 items-center gap-1 ${compactRow ? "overflow-hidden" : "flex-wrap"}`}>
+        <div className={`flex min-w-0 items-center gap-1 ${compactRow ? "justify-center overflow-hidden" : "flex-wrap"}`}>
           {badge}
           {warningBadge}
         </div>
@@ -5363,9 +4957,9 @@ function RulesContent() {
     }
     if (compactRow) {
       return (
-        <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+        <div className="flex min-w-0 items-center justify-center gap-1.5 overflow-hidden">
           {badge}
-          <div className="min-w-0 flex-1 text-muted-foreground">
+          <div className="min-w-0 text-muted-foreground">
             {renderTunnelRoute(tunnel, false)}
           </div>
           {warningBadge}
@@ -5387,8 +4981,6 @@ function RulesContent() {
     return <RuleCardMetadata
       routeBadges={renderRouteBadge(rule, false, true)}
       protocol={formatForwardRuleProtocol(rule.protocol)}
-      groupIds={rule.personalGroupIds}
-      groups={personalGroupsQuery.data?.groups || []}
       path={tunnel ? renderTunnelRoute(tunnel, false) : null}
       warning={<>{renderKernelForwardWarningBadge(getRuleKernelForwardWarning(rule))}{!isRuleSupported(rule) && <Badge variant="outline" className="h-5 border-destructive/30 px-1.5 text-[11px] text-destructive">{protocolUnsupportedLabel(getRuleProtocolKey(rule))}{translateText(" 不支持")}</Badge>}</>}
     />;
@@ -5411,7 +5003,7 @@ function RulesContent() {
     const Icon = direction === "in" ? ArrowLineDownIcon : ArrowLineUpIcon;
     const color = direction === "in" ? "text-chart-2" : "text-chart-4";
     return (
-      <span className={`flex items-center gap-1 whitespace-nowrap text-xs tabular-nums ${color}`}>
+      <span className={`inline-flex items-center justify-center gap-1 whitespace-nowrap text-xs tabular-nums ${color}`}>
         <Icon className="h-3 w-3 shrink-0" /> {formatBytes(value)}
       </span>
     );
@@ -5446,7 +5038,7 @@ function RulesContent() {
     const total = Number(t.bytesIn || 0) + Number(t.bytesOut || 0);
     return (
       <span
-        className="flex items-center gap-1 whitespace-nowrap text-xs font-medium tabular-nums text-foreground"
+        className="inline-flex items-center justify-center gap-1 whitespace-nowrap text-xs font-medium tabular-nums text-foreground"
         title={translateText("累计入向 {0} / 出向 {1}", [formatBytes(t.bytesIn), formatBytes(t.bytesOut)])}
       >
         <ArrowsLeftRightIcon className="h-3 w-3 shrink-0 text-muted-foreground" />{translateText("累计 ")}{formatBytes(total)}
@@ -5455,20 +5047,20 @@ function RulesContent() {
   };
 
   const renderTableRuleTotalTraffic = (rule: any) => (
-    <div className="min-w-0 whitespace-nowrap text-xs">
+    <div className="flex min-w-0 items-center justify-center whitespace-nowrap text-xs">
       {renderRuleTotalTraffic(rule)}
     </div>
   );
 
   const renderTableRuleDailyTraffic = (rule: any) => (
-    <div className="flex min-w-0 flex-col items-start gap-0.5 whitespace-nowrap text-xs leading-4">
+    <div className="mx-auto inline-flex min-w-0 flex-col items-center gap-0.5 whitespace-nowrap text-xs leading-4">
       {renderRuleDailyTrafficValue(rule, "in")}
       {renderRuleDailyTrafficValue(rule, "out")}
     </div>
   );
 
   const renderTableRuleLatency = (rule: any) => (
-    <div className="min-w-0 whitespace-nowrap text-xs">
+    <div className="flex min-w-0 items-center justify-center whitespace-nowrap text-xs">
       {renderLatestLatency(rule)}
     </div>
   );
@@ -5485,17 +5077,18 @@ function RulesContent() {
     return <span className="whitespace-nowrap text-xs text-muted-foreground">{translateText("未测试")}</span>;
   };
 
-  const renderRuleActions = (rule: any) => {
+  const renderRuleActions = (rule: any, centered = false) => {
+    const justifyClass = centered ? "justify-center" : "justify-end";
     if (user?.role !== "admin" && isAdminManagedRule(rule)) {
-      return <div className="flex items-center justify-end gap-1">
+      return <div className={cn("flex items-center gap-1", justifyClass)}>
         <span className="text-[11px] text-muted-foreground">{translateText("仅可查看")}</span>
-        <Button variant="ghost" size="icon" className="h-8 w-8" title={translateText("查看流量和延迟")} onClick={() => setTrafficDetailRule({ id: rule.id, name: rule.name, isForwardChain: getRuleCategory(rule, forwardGroupById) === "chain", probeMethod: ruleLatencyProbeMethodForRule(rule) })}><PulseIcon className="h-3.5 w-3.5" /></Button>
+        <Button variant="ghost" size="icon" className="h-8 w-8" title={translateText("查看链路延迟")} aria-label={translateText("查看链路延迟")} onClick={() => setTrafficDetailRule({ id: rule.id, name: rule.name, isForwardChain: getRuleCategory(rule, forwardGroupById) === "chain" })}><PulseIcon className="h-3.5 w-3.5" /></Button>
       </div>;
     }
     const supported = isRuleSupported(rule);
     if (!supported) {
       return (
-        <div className="flex items-center justify-end gap-1 whitespace-nowrap">
+        <div className={cn("flex items-center gap-1 whitespace-nowrap", justifyClass)}>
           <Button
             variant="ghost"
             size="icon"
@@ -5519,26 +5112,17 @@ function RulesContent() {
     }
     const ruleCategory = getRuleCategory(rule, forwardGroupById);
     const isForwardChainRule = ruleCategory === "chain";
-    const probeMethod = ruleLatencyProbeMethodForRule(rule);
     return (
-      <div className="flex items-center justify-end gap-1 whitespace-nowrap">
+      <div className={cn("flex items-center gap-1 whitespace-nowrap", justifyClass)}>
         <Button
           variant="ghost"
           size="icon"
           className="h-8 w-8"
-          onClick={() => setTrafficDetailRule({ id: rule.id, name: rule.name, isForwardChain: isForwardChainRule, probeMethod })}
-          title={isForwardChainRule ? translateText("查看链路延迟") : probeMethod === "ping" ? translateText("查看 Ping 延迟") : translateText("查看 TCPing 延迟")}
+          onClick={() => setTrafficDetailRule({ id: rule.id, name: rule.name, isForwardChain: isForwardChainRule })}
+          title={translateText("查看链路延迟")}
+          aria-label={translateText("查看链路延迟")}
         >
           <PulseIcon className="h-3.5 w-3.5" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-8 w-8"
-          onClick={() => setSelfTestRule({ id: rule.id, name: rule.name })}
-          title={translateText("转发链路自测")}
-        >
-          <StethoscopeIcon className="h-3.5 w-3.5" />
         </Button>
         <Button
           variant="ghost"
@@ -5611,7 +5195,6 @@ function RulesContent() {
   const handleFilterUserChange = (value: string) => {
     setCopyRuleIds([]);
     setSelectedRuleIds([]);
-    setShowQuickGroupDialog(false);
     setShowCopyDialog(false);
     setShowDialog(false);
     resetForm();
@@ -5699,14 +5282,13 @@ function RulesContent() {
 
   const renderRuleTableCell = (rule: any, column: RuleTableColumnId) => {
     switch (column) {
-      case "status": return <div className="flex justify-center">{isRuleSupported(rule) ? renderStatusDot(rule) : <span className="h-2.5 w-2.5 rounded-full bg-destructive/60" />}</div>;
+      case "status": return <div className="flex justify-center">{renderRuleTableStatus(rule)}</div>;
       case "name": {
         const warning = [!isRuleSupported(rule) && `${protocolUnsupportedLabel(getRuleProtocolKey(rule))}${translateText(" 当前不支持")}`, rule.protocolBlockReason || (rule.resourceAccessAllowed === false && revokedResourceTitle)].filter(Boolean).join(" · ");
         return <><span className="block truncate font-medium" title={rule.name}>{rule.name}</span>{warning && <span className="mt-1 block truncate text-[11px] leading-4 text-destructive" title={warning}>{warning}</span>}</>;
       }
       case "owner": return <span className="block truncate text-sm text-muted-foreground" title={getRuleOwnerName(rule)}>{getRuleOwnerName(rule)}</span>;
       case "resource": return <span className="block truncate text-sm text-muted-foreground" title={getRuleResourceName(rule)}>{getRuleResourceName(rule)}</span>;
-      case "groups": return <RulePersonalGroupBadges groupIds={rule.personalGroupIds} groups={personalGroupsQuery.data?.groups || []} emptyPlaceholder fullLabel />;
       case "entry": return renderTableTransferEntry(rule);
       case "exit": return renderTableTransferExit(rule);
       case "route": return renderRouteBadge(rule, true);
@@ -5716,7 +5298,7 @@ function RulesContent() {
       case "daily": return renderTableRuleDailyTraffic(rule);
       case "latency": return renderTableRuleLatency(rule);
       case "enabled": return <div className="flex justify-center">{renderRuleEnabledSwitch(rule)}</div>;
-      case "actions": return renderRuleActions(rule);
+      case "actions": return renderRuleActions(rule, true);
     }
   };
 
@@ -5754,12 +5336,12 @@ function RulesContent() {
               aria-label={rule.name}
               className="after:-inset-1.5"
               checked={isSelected}
-              disabled={!selectable || inlineBatchWorking || selectingAllFiltered || copyActionPending || (!isSelected && selectedRuleIds.length >= MAX_RULE_GROUP_BATCH_SELECTION)}
+              disabled={!selectable || inlineBatchWorking || selectingAllFiltered || copyActionPending || (!isSelected && selectedRuleIds.length >= MAX_RULE_BATCH_SELECTION)}
               onCheckedChange={(checked) => toggleSelectedRule(ruleId, Boolean(checked))}
             />
           </div>
         </TableCell>
-        {effectiveRuleColumns.map(column => <TableCell key={column.id} className={cn("overflow-hidden px-3 py-2", ["status", "protocol", "enabled"].includes(column.id) && "text-center", column.id === "actions" && "text-right")}>
+        {effectiveRuleColumns.map(column => <TableCell key={column.id} className="overflow-hidden px-3 py-2 text-center">
           {renderRuleTableCell(rule, column.id)}
         </TableCell>)}
       </TableRow>
@@ -5796,7 +5378,7 @@ function RulesContent() {
                     aria-label={rule.name}
                     className="after:-inset-1.5"
                     checked={isSelected}
-                    disabled={!selectable || inlineBatchWorking || selectingAllFiltered || copyActionPending || (!isSelected && selectedRuleIds.length >= MAX_RULE_GROUP_BATCH_SELECTION)}
+                    disabled={!selectable || inlineBatchWorking || selectingAllFiltered || copyActionPending || (!isSelected && selectedRuleIds.length >= MAX_RULE_BATCH_SELECTION)}
                     onCheckedChange={(checked) => toggleSelectedRule(ruleId, Boolean(checked))}
                   />
                 </div>
@@ -5878,7 +5460,7 @@ function RulesContent() {
                   aria-label={rule.name}
                   className="after:-inset-1.5"
                   checked={isSelected}
-                  disabled={!selectable || inlineBatchWorking || selectingAllFiltered || copyActionPending || (!isSelected && selectedRuleIds.length >= MAX_RULE_GROUP_BATCH_SELECTION)}
+                  disabled={!selectable || inlineBatchWorking || selectingAllFiltered || copyActionPending || (!isSelected && selectedRuleIds.length >= MAX_RULE_BATCH_SELECTION)}
                   onCheckedChange={(checked) => toggleSelectedRule(ruleId, Boolean(checked))}
                 />
               </div>
@@ -5934,7 +5516,7 @@ function RulesContent() {
               {renderMobileRuleTotalTraffic(rule)}
             </div>
             <div className="min-w-0">
-              <div className="mb-1 text-muted-foreground">{translateText("延迟")}</div>
+              <div className="mb-1 text-muted-foreground">{translateText("链路延迟")}</div>
               {renderLatestLatency(rule)}
             </div>
           </div>
@@ -6283,14 +5865,6 @@ function RulesContent() {
         </div>
       )}
 
-      {isOwnRuleScope && (
-        <RuleGroupBar
-          value={activePersonalGroupId}
-          onChange={setPersonalGroupFilter}
-          category={ruleCategory}
-          onOpenBulkAssign={openBulkGroupAssign}
-        />
-      )}
       {selectedRuleIds.length > 0 && (
         <div
           role="region"
@@ -6339,18 +5913,6 @@ function RulesContent() {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            {isOwnRuleScope && (
-              <Button
-                type="button"
-                size="sm"
-                className="h-8 gap-1.5 px-3 text-xs"
-                disabled={inlineBatchWorking || selectingAllFiltered || copyActionPending}
-                onClick={() => setShowQuickGroupDialog(true)}
-              >
-                <FoldersIcon className="h-3.5 w-3.5" />
-                {translateText("设置分组")}
-              </Button>
-            )}
             <Button
               type="button"
               variant="outline"
@@ -6578,25 +6140,10 @@ function RulesContent() {
           ruleId={trafficDetailRule.id}
           ruleName={trafficDetailRule.name}
           isForwardChain={!!trafficDetailRule.isForwardChain}
-          probeMethod={trafficDetailRule.probeMethod}
           open={!!trafficDetailRule}
           onOpenChange={(v) => {
             if (!v) setTrafficDetailRule(null);
           }}
-        />
-      )}
-
-      {selfTestRule && (
-        <SelfTestDialog
-          ruleId={selfTestRule.id}
-          ruleName={selfTestRule.name}
-          probeMethod={ruleLatencyProbeMethodForRule(selfTestRuleDetail || selfTestRule)}
-          sourceLabel={selfTestLinkTestNodeData.sourceLabel}
-          targetLabel={selfTestLinkTestNodeData.targetLabel}
-          nodeMeta={selfTestLinkTestNodeData.nodeMeta}
-          plannedSegments={selfTestLinkTestNodeData.plannedSegments}
-          open={!!selfTestRule}
-          onOpenChange={(v) => { if (!v) setSelfTestRule(null); }}
         />
       )}
 
@@ -6948,48 +6495,32 @@ function RulesContent() {
                 </div>
               </div>
             )}
-            {(() => {
-              const showRuleGroupSelect = editingId
-                ? editingRuleOwnerId === Number(user?.id)
-                : !createOwnerUserId || createOwnerUserId === Number(user?.id);
-              if (!canUseMainBackup && !showRuleGroupSelect) return null;
-              return (
-                <div className={cn(
-                  "grid min-w-0 grid-cols-1 items-start gap-3 [&>*]:min-w-0",
-                  canUseMainBackup && showRuleGroupSelect && "sm:grid-cols-2",
-                )}>
-                  {canUseMainBackup && (
-                    <div className="space-y-2">
-                      <div className="flex min-h-5 items-center">
-                        <Label>{translateText("负载策略")}</Label>
-                      </div>
-                      <Select
-                        value={form.failoverStrategy || "fallback"}
-                        onValueChange={(rawValue) => {
-                          setForm((prev) => ({
-                            ...prev,
-                            failoverEnabled: parseRemoteAddressesInput(prev.remoteAddressesText).targets.length > 1,
-                            failoverStrategy: normalizeFailoverStrategy(rawValue),
-                          }));
-                        }}
-                      >
-                        <SelectTrigger className="h-9 w-full">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {failoverModeOptions
-                            .filter((option) => option.value !== "disabled")
-                            .map((option) => (
-                              <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>
-                            ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  )}
-                  {showRuleGroupSelect && <RuleGroupMultiSelect value={formGroupIds} onChange={setFormGroupIds} />}
-                </div>
-              );
-            })()}
+            {canUseMainBackup && (
+              <div className="space-y-2">
+                <Label>{translateText("负载策略")}</Label>
+                <Select
+                  value={form.failoverStrategy || "fallback"}
+                  onValueChange={(rawValue) => {
+                    setForm((prev) => ({
+                      ...prev,
+                      failoverEnabled: parseRemoteAddressesInput(prev.remoteAddressesText).targets.length > 1,
+                      failoverStrategy: normalizeFailoverStrategy(rawValue),
+                    }));
+                  }}
+                >
+                  <SelectTrigger className="h-9 w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {failoverModeOptions
+                      .filter((option) => option.value !== "disabled")
+                      .map((option) => (
+                        <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
             {user?.role === "admin" && <RuleLimitsForm key={`${showDialog}-${editingId}`} value={form.limits} onChange={limits => setForm(prev => ({ ...prev, limits }))} />}
           </div>
           <DialogFooter className="shrink-0 gap-2 border-t border-border/60 bg-background/95 pt-3">
@@ -7275,7 +6806,7 @@ function RulesContent() {
         </DialogContent>
       </Dialog>
       <Dialog open={showCopyDialog} onOpenChange={(open) => (!copyActionPending || ruleTaskEnqueued) && setShowCopyDialog(open)}>
-        <DialogContent className={cn("grid-rows-[auto_minmax(0,1fr)_auto] gap-3 overflow-hidden sm:max-w-[640px]", isBatchGroupMode && "h-[min(720px,85svh)]")}>
+        <DialogContent className="grid-rows-[auto_minmax(0,1fr)_auto] gap-3 overflow-hidden sm:max-w-[640px]">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <ClipboardTextIcon className="h-5 w-5" />{translateText("批量管理转发规则")}</DialogTitle>
@@ -7285,7 +6816,7 @@ function RulesContent() {
               <Select value={copyManageMode} onValueChange={(mode) => switchCopyManageMode(mode as RuleBatchManageMode)} disabled={copyActionPending}>
                 <SelectTrigger id="batch-manage-operation" className="min-w-0 flex-1"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  {ruleBatchModes(isOwnRuleScope).map((mode) => <SelectItem key={mode} value={mode} disabled={!ruleBatchModeAvailable(mode, batchAccess)}>{batchModeLabels[mode]}</SelectItem>)}
+                  {ruleBatchModes().map((mode) => <SelectItem key={mode} value={mode} disabled={!ruleBatchModeAvailable(mode, batchAccess)}>{batchModeLabels[mode]}</SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
@@ -7318,7 +6849,7 @@ function RulesContent() {
                   <p className="text-xs leading-5 text-muted-foreground">{translateText("重启会重新下发已启用规则，已暂停规则保持暂停，不清空统计。")}</p>
                   {copyWorking && <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><SpinnerGapIcon className="h-4 w-4 animate-spin" />{translateText("处理中...")}</div>}
               </div>
-            ) : isBatchGroupMode ? <RuleGroupBulkEditor editor={batchGroupEditor} /> : (
+            ) : (
             <>
             <div className="space-y-3">
               {batchStep === 1 && batchRuleSelectionPanel}
@@ -7640,13 +7171,7 @@ function RulesContent() {
             </div> : !batchIsFinalStep ? <>
               <Button variant="outline" disabled={copyActionPending} onClick={() => batchStep > 1 ? setBatchStep(batchStep - 1) : setShowCopyDialog(false)}>{batchStep > 1 ? translateText("上一步") : translateText("取消")}</Button>
               <Button type="button" disabled={!batchCanAdvance} onClick={() => setBatchStep(batchStep + 1)}>{translateText("下一步")}</Button>
-            </> : isBatchGroupMode ? <div className="flex w-full flex-wrap items-center justify-between gap-2">
-              <RuleGroupBulkPagination editor={batchGroupEditor} />
-              <div className="flex flex-wrap items-center gap-2">
-                <Button type="button" variant="outline" disabled={copyActionPending} onClick={() => setShowCopyDialog(false)}>{translateText("关闭")}</Button>
-                <RuleGroupBulkApplyButton editor={batchGroupEditor} />
-              </div>
-            </div> : (
+            </> : (
               <>
                 <Button variant="outline" onClick={() => setBatchStep(batchStep - 1)} disabled={copyActionPending}>{translateText("上一步")}</Button>
                 <div className="flex flex-wrap gap-2">
@@ -7701,8 +7226,7 @@ function RulesContent() {
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>{translateText("删除转发规则")}</DialogTitle>
-            <DialogDescription>{translateText("确认删除 \"")}{deleteRule?.name}"？
-            </DialogDescription>
+            <DialogDescription>{translateText("确认删除 \"{0}\"？", [deleteRule?.name || ""])}</DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeleteRule(null)}>{translateText("取消")}</Button>
@@ -7718,231 +7242,10 @@ function RulesContent() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      <QuickRuleGroupDialog
-        open={showQuickGroupDialog && isOwnRuleScope}
-        onOpenChange={setShowQuickGroupDialog}
-        ruleIds={selectedRuleIds}
-        onSuccess={() => setSelectedRuleIds([])}
-      />
     </div>
   );
 }
 
-function SelfTestDialog({
-  ruleId,
-  ruleName,
-  probeMethod,
-  sourceLabel,
-  targetLabel,
-  nodeMeta,
-  plannedSegments,
-  open,
-  onOpenChange,
-}: {
-  ruleId: number;
-  ruleName: string;
-  probeMethod?: "tcping" | "ping";
-  sourceLabel?: string;
-  targetLabel?: string;
-  nodeMeta?: Record<string, any>;
-  plannedSegments?: LinkTestPlannedSegment[];
-  open: boolean;
-  onOpenChange: (v: boolean) => void;
-}) {
-  const utils = trpc.useUtils();
-  const [optimisticTesting, setOptimisticTesting] = useState(false);
-  const [activeTestId, setActiveTestId] = useState<number | null>(null);
-  const manualTestRef = useRef(false);
-  const { data: latest } = trpc.rules.latestTest.useQuery(
-    { ruleId, includeActive: optimisticTesting },
-    {
-      enabled: open,
-      refetchInterval: adaptivePollingInterval(pollingInterval("interactive", open)),
-      refetchOnWindowFocus: false,
-    }
-  );
-  const startMutation = trpc.rules.startSelfTest.useMutation({
-    onSuccess: (data) => {
-      const nextTestId = Number(data?.id) || 0;
-      if (nextTestId > 0) {
-        setActiveTestId(nextTestId);
-      } else {
-        setOptimisticTesting(false);
-        setActiveTestId(null);
-        manualTestRef.current = false;
-      }
-      utils.rules.latestTest.invalidate({ ruleId });
-    },
-    onError: (e) => {
-      setOptimisticTesting(false);
-      setActiveTestId(null);
-      manualTestRef.current = false;
-      toast.error(e?.message || translateText("下发失败"));
-    },
-  });
-
-  const status = latest?.status as string | undefined;
-  const isServerTesting = status === "pending" || status === "running";
-  const isTerminalStatus = !!status && !isServerTesting;
-  const latestTestId = Number((latest as any)?.id) || 0;
-  useEffect(() => {
-    if (!open) {
-      setOptimisticTesting(false);
-      setActiveTestId(null);
-      manualTestRef.current = false;
-    }
-  }, [open]);
-  useEffect(() => {
-    if (!optimisticTesting || !activeTestId || !isTerminalStatus) return;
-    if (latestTestId >= activeTestId) {
-      handoffManualTestResult(
-        latest,
-        (result) => utils.rules.latestTest.setData(
-          { ruleId, includeActive: false },
-          result,
-        ),
-        () => setOptimisticTesting(false),
-      );
-      void Promise.all([
-        utils.rules.trafficSummary.invalidate(),
-        utils.rules.tcpingSeries.invalidate({ ruleId, hours: 24 }),
-      ]);
-      setActiveTestId(null);
-      if (status === "success") manualTestRef.current = false;
-    }
-  }, [activeTestId, isTerminalStatus, latest, latestTestId, optimisticTesting, ruleId, status, utils]);
-  useEffect(() => {
-    if (!startMutation.isError) return;
-    setOptimisticTesting(false);
-    setActiveTestId(null);
-  }, [startMutation.isError]);
-  const isTesting = startMutation.isPending || optimisticTesting || isServerTesting;
-  const isSuccess = status === "success";
-  const isTimeout = status === "timeout";
-  const awaitingNewTest = optimisticTesting && (!activeTestId || latestTestId < activeTestId);
-  const displayedMessage = awaitingNewTest ? null : latest?.message;
-  const parsedMessage = useMemo(() => parseLinkTestMessage(displayedMessage), [displayedMessage]);
-  const testSource = forwardGroupSelfTestSource(latest);
-  const testSegments: LinkTestPlannedSegment[] | undefined = parsedMessage.kind === "port-entry-summary" ? undefined : testSource ? [{
-    from: testSource.label,
-    to: testSource.targetLabel || targetLabel || ruleName,
-    fromHostId: testSource.hostId,
-    toHostId: null,
-    fromMeta: nodeMeta?.[String(testSource.hostId)],
-    toMeta: nodeMeta?.[testSource.targetLabel || targetLabel || ruleName],
-  }] : plannedSegments;
-  const plannedSegmentCount = testSegments?.length || parsedMessage.details.length || 0;
-  const hasMultiHopChain = useMemo(() => {
-    const hasConnectedMultiHop = (
-      edges: Array<{ from: string; to: string; fromHostId?: number | null; toHostId?: number | null; hopIndex?: number | null; hopCount?: number | null }>,
-    ) => {
-      if (edges.length < 2) return false;
-      if (edges.some((edge) => Number(edge.hopCount || 0) >= 2 || (edge.hopIndex != null && Number(edge.hopIndex) >= 1))) return true;
-      const normalize = (value: string) => value.replace(/^第\s*\d+\s*跳\s*/i, "").replace(/^\d+\s*\/\s*\d+\s*/, "").replace(/\s+/g, " ").trim().toLowerCase();
-      const keyOf = (hostId: number | null | undefined, label: string) => (
-        hostId && Number(hostId) > 0 ? `host:${Number(hostId)}` : normalize(label)
-      );
-      const fromKeys = new Set<string>();
-      const fromLabels = new Set<string>();
-      const normalized = edges.map((edge) => {
-        const fromKey = keyOf(edge.fromHostId, edge.from);
-        const toKey = keyOf(edge.toHostId, edge.to);
-        const fromLabel = normalize(edge.from);
-        const toLabel = normalize(edge.to);
-        if (fromKey && toKey && fromKey !== toKey) {
-          fromKeys.add(fromKey);
-          if (fromLabel) fromLabels.add(fromLabel);
-        }
-        return { fromKey, toKey, toLabel };
-      });
-      return normalized.some((edge) => (
-        !!edge.fromKey
-        && !!edge.toKey
-        && edge.fromKey !== edge.toKey
-        && (fromKeys.has(edge.toKey) || (!!edge.toLabel && fromLabels.has(edge.toLabel)))
-      ));
-    };
-    if (testSegments && hasConnectedMultiHop(testSegments)) return true;
-    const detailEdges = parsedMessage.details.map((detail) => {
-      const route = String(detail.routeLabel || detail.hopLabel || "").replace(/^第\s*\d+\s*跳\s*/, "").replace(/\s+/g, " ").trim();
-      const parts = route.split(/\s*(?:->|→|=>|至|到)\s*/).map((part) => part.trim()).filter(Boolean);
-      return {
-        from: parts[0] || "",
-        to: parts.slice(1).join(" -> "),
-        fromHostId: detail.fromHostId,
-        toHostId: detail.toHostId,
-        hopIndex: detail.hopIndex,
-        hopCount: detail.hopCount,
-      };
-    });
-    return hasConnectedMultiHop(detailEdges);
-  }, [parsedMessage.details, testSegments]);
-  const probeDialogSizeClass = hasMultiHopChain || plannedSegmentCount >= 3 ? "sm:max-w-4xl" : plannedSegmentCount >= 2 ? "sm:max-w-3xl" : "sm:max-w-xl";
-  const lastFailureToastKey = useRef("");
-  useEffect(() => {
-    if (!open) {
-      lastFailureToastKey.current = "";
-      return;
-    }
-    const message = parsedMessage.message.trim();
-    if (!isTesting && manualTestRef.current && latest && !isSuccess && isTerminalStatus) {
-      const key = `${ruleId}:${status}:${latest?.updatedAt || ""}:${message}`;
-      if (lastFailureToastKey.current !== key) {
-        lastFailureToastKey.current = key;
-        manualTestRef.current = false;
-        toast.error(isTimeout ? translateText("转发链路自测超时") : translateText("转发链路自测失败"), { duration: 5000 });
-      }
-    }
-  }, [open, isTesting, isSuccess, isTerminalStatus, isTimeout, latest, latest?.updatedAt, parsedMessage.message, ruleId, status]);
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className={`${probeDialogSizeClass} min-w-0`}>
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <PulseIcon className="h-5 w-5" />{translateText("延迟探测")}</DialogTitle>
-          <DialogDescription>{ruleName}</DialogDescription>
-        </DialogHeader>
-
-        {probeMethod === "ping" && <p className="text-xs leading-5 text-muted-foreground">{translateText("UDP 延迟仅供参考，不代表实际延迟。")}</p>}
-
-        <LinkTestProbeView
-          parsed={parsedMessage}
-          fallbackLatencyMs={!awaitingNewTest && typeof latest?.latencyMs === "number" && latest.latencyMs > 0 ? latest.latencyMs : null}
-          isSuccess={isSuccess}
-          isTesting={isTesting}
-          sourceLabel={testSource?.label || sourceLabel}
-          targetLabel={targetLabel}
-          nodeMeta={nodeMeta}
-          plannedSegments={testSegments}
-          ignorePlannedResultsWhenDetailsPresent
-          compactFrom={3}
-          roomyNodes
-          mobileStacked
-          wrapDesktopRows
-        />
-
-        <DialogFooter className="gap-2">
-          <Button
-            className="w-full min-w-0 gap-2 sm:w-auto sm:min-w-[112px]"
-            disabled={isTesting}
-            onClick={() => {
-              manualTestRef.current = true;
-              setOptimisticTesting(true);
-              setActiveTestId(null);
-              startMutation.mutate({ ruleId });
-            }}
-          >
-            <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
-              {isTesting ? <SpinnerGapIcon className="h-4 w-4 animate-spin" /> : <PulseIcon className="h-4 w-4" />}
-            </span>
-            {isTesting ? translateText("探测中...") : translateText("链路测试")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
 export default function RulesPage() {
   return (
     <DashboardLayout>

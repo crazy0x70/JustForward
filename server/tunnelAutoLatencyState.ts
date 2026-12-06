@@ -1,3 +1,10 @@
+import {
+  combineAgentProbeCounts,
+  normalizeAgentProbeCounts,
+  optionalAgentProbeCounts,
+} from "../shared/agentDtos";
+import { setBoundedMapValue } from "./boundedCache";
+
 export type TunnelAutoHopDetail = {
   hopIndex: number;
   hopCount: number;
@@ -19,52 +26,28 @@ type AutoHopResult = TunnelAutoHopDetail & {
 const byTunnel = new Map<string, Map<number, AutoHopResult>>();
 
 const AUTO_HOP_TTL_MS = 6 * 60 * 1000;
+const AUTO_HOP_MAX_PATHS = 10_000;
+const AUTO_HOP_PRUNE_INTERVAL_MS = 60 * 1000;
+let lastPrunedAt = 0;
 
-type ProbeCounts = { probeCount: number; probeSuccesses: number };
-
-function normalizeProbeCounts(input: {
-  probeCount?: number | null;
-  probeSuccesses?: number | null;
-  isTimeout?: boolean;
-}): ProbeCounts {
-  const rawCount = Number(input.probeCount);
-  const probeCount = Number.isInteger(rawCount) && rawCount >= 1 && rawCount <= 1024 ? rawCount : 1;
-  const rawSuccesses = Number(input.probeSuccesses);
-  const hasSuccesses = input.probeSuccesses !== undefined && input.probeSuccesses !== null
-    && Number.isInteger(rawSuccesses);
-  let probeSuccesses = hasSuccesses ? rawSuccesses : (input.isTimeout ? 0 : probeCount);
-  probeSuccesses = Math.max(0, Math.min(probeCount, probeSuccesses));
-  return { probeCount, probeSuccesses };
-}
-
-/**
- * Combine hop-level probe counters conservatively. A packet is considered to
- * have traversed the complete path only when every hop succeeded. We use the
- * lowest per-hop success ratio and retain the largest attempt count so a
- * partial loss on any hop is not collapsed into the legacy 1/1 sample.
- */
-function aggregateProbeCounts(results: AutoHopResult[]): ProbeCounts {
-  if (results.length === 0) return { probeCount: 1, probeSuccesses: 0 };
-  const probeCount = Math.max(...results.map((result) => Math.max(1, result.probeCount || 1)), 1);
-  const successRatio = Math.min(...results.map((result) => {
-    const count = Math.max(1, result.probeCount || 1);
-    const successes = Math.max(0, Math.min(count, result.probeSuccesses || 0));
-    return successes / count;
-  }));
-  const probeSuccesses = Math.max(0, Math.min(probeCount, Math.floor(successRatio * probeCount + 1e-9)));
-  return { probeCount, probeSuccesses };
+function pruneExpiredTunnels(now: number) {
+  if (now - lastPrunedAt < AUTO_HOP_PRUNE_INTERVAL_MS) return;
+  lastPrunedAt = now;
+  for (const [key, hops] of byTunnel.entries()) {
+    for (const [idx, result] of hops.entries()) {
+      if (now - result.recordedAt > AUTO_HOP_TTL_MS) hops.delete(idx);
+    }
+    if (hops.size === 0) byTunnel.delete(key);
+  }
 }
 
 function attachAggregateProbeCounts<T extends { success: boolean; latencyMs: number | null }>(
   aggregate: T,
   results: AutoHopResult[],
 ) {
-  const counts = aggregateProbeCounts(results);
-  // Preserve the old return shape for the ordinary 1/1 and 1/0 cases. This
-  // keeps existing callers compatible while exposing counters when they carry
-  // meaningful packet-level information.
-  if (counts.probeCount === 1 && counts.probeSuccesses === (aggregate.success ? 1 : 0)) return aggregate;
-  return { ...aggregate, ...counts };
+  const counts = combineAgentProbeCounts(results);
+  const extra = optionalAgentProbeCounts(counts, aggregate.success);
+  return Object.keys(extra).length > 0 ? { ...aggregate, ...extra } : aggregate;
 }
 
 function tunnelPathStateKey(tunnelId: number, pathKey?: string | null) {
@@ -110,7 +93,7 @@ function aggregateTunnelHopResults(stateKey: string, hopCount: number, generatio
     results.push(result);
   }
 
-  const counts = aggregateProbeCounts(results);
+  const counts = combineAgentProbeCounts(results);
   const successful = counts.probeSuccesses > 0 && results.every((result) => (
     (result.probeSuccesses ?? (result.isTimeout ? 0 : 1)) > 0 && Number(result.latencyMs || 0) > 0
   ));
@@ -149,11 +132,12 @@ export function recordTunnelAutoHopLatency(input: {
   const stateKey = tunnelPathStateKey(tunnelId, input.pathKey);
 
   const now = Date.now();
+  pruneExpiredTunnels(now);
   let hops = byTunnel.get(stateKey);
   if (!hops) {
     hops = new Map<number, AutoHopResult>();
-    byTunnel.set(stateKey, hops);
   }
+  setBoundedMapValue(byTunnel, stateKey, hops, AUTO_HOP_MAX_PATHS);
   for (const [idx, result] of hops.entries()) {
     if (result.hopCount !== hopCount || result.generation !== generation || now - result.recordedAt > AUTO_HOP_TTL_MS) {
       hops.delete(idx);
@@ -167,7 +151,7 @@ export function recordTunnelAutoHopLatency(input: {
     toHostId: Number.isInteger(Number(input.toHostId)) && Number(input.toHostId) > 0 ? Number(input.toHostId) : null,
     latencyMs: input.latencyMs,
     isTimeout: !!input.isTimeout,
-    ...normalizeProbeCounts(input),
+    ...normalizeAgentProbeCounts(input, { legacyZeroAsSuccess: false }),
     recordedAt: now,
   });
   return aggregateTunnelHopResults(stateKey, hopCount, generation, now, !!input.allowEarlyFailure);

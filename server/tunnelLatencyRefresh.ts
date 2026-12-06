@@ -1,4 +1,7 @@
+import { setBoundedMapValue } from "./boundedCache";
+
 type TunnelLatencyWaiter = (version: number) => void;
+const MAX_VERSION_ENTRIES = 20_000;
 
 export class TunnelLatencyRefreshSignals {
   private readonly versions = new Map<number, number>();
@@ -13,7 +16,7 @@ export class TunnelLatencyRefreshSignals {
     const tunnelId = Number(tunnelIdValue);
     if (!Number.isInteger(tunnelId) || tunnelId <= 0) return 0;
     const version = (this.versions.get(tunnelId) || 0) + 1;
-    this.versions.set(tunnelId, version);
+    setBoundedMapValue(this.versions, tunnelId, version, MAX_VERSION_ENTRIES);
     const pending = this.waiters.get(tunnelId);
     if (!pending) return version;
     this.waiters.delete(tunnelId);
@@ -46,6 +49,7 @@ export class TunnelLatencyRefreshSignals {
       pending.add(onChange);
       this.waiters.set(tunnelId, pending);
       timer = setTimeout(() => complete(null), timeoutMs);
+      timer.unref?.();
     });
   }
 

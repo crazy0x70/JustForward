@@ -56,9 +56,7 @@ import {
   validatePortRangeInputs,
 } from "@/lib/portRange";
 import {
-  formatTunnelTestToastMessage,
   getTunnelCardRouteSummary,
-  isTunnelTestPendingResult,
   tunnelEndpointName,
 } from "@/lib/tunnelDisplay";
 import {
@@ -96,7 +94,6 @@ import {
   MagnifyingGlassIcon,
   PencilSimpleIcon,
   PlusIcon,
-  PulseIcon,
   SpinnerGapIcon,
   TrashIcon,
 } from "@phosphor-icons/react";
@@ -113,24 +110,24 @@ const TUNNEL_TABLE_COLUMNS: readonly TableColumn<TunnelTableColumnId>[] = [
   { id: "route", label: "转发路径", width: 260, min: 120, max: 1200 },
   { id: "protocol", label: "转发协议", width: 200, min: 100, max: 1200 },
   { id: "portRange", label: "端口范围", width: 130, min: 88, max: 1200 },
-  { id: "latency", label: "连通延迟", width: 112, min: 84, max: 1200 },
+  { id: "latency", label: "链路延迟", width: 112, min: 84, max: 1200 },
   { id: "limits", label: "限速 / 倍率", width: 136, min: 88, max: 1200 },
   { id: "status", label: "状态", width: 140, min: 84, max: 1200 },
   { id: "actions", label: "操作", width: 180, min: 100, max: 1200 },
 ];
 
 const TUNNEL_LB_OPTIONS: Array<{ value: TunnelLoadBalanceStrategy; label: string }> = [
-  { value: "round_robin", label: translateText("轮询模式 - 依次轮换") },
-  { value: "fallback", label: translateText("主备模式 - 自上而下") },
-  { value: "random", label: translateText("随机模式 - 随机选择") },
-  { value: "ip_hash", label: translateText("哈希模式 - IP哈希") },
+  { value: "round_robin", label: "轮询模式 - 依次轮换" },
+  { value: "fallback", label: "主备模式 - 自上而下" },
+  { value: "random", label: "随机模式 - 随机选择" },
+  { value: "ip_hash", label: "哈希模式 - IP哈希" },
 ];
 
 const TUNNEL_LB_SHORT_LABELS: Record<TunnelLoadBalanceStrategy, string> = {
-  round_robin: translateText("轮询"),
-  fallback: translateText("主备"),
-  random: translateText("随机"),
-  ip_hash: translateText("IP哈希"),
+  round_robin: "轮询",
+  fallback: "主备",
+  random: "随机",
+  ip_hash: "IP哈希",
 };
 
 type TunnelForm = {
@@ -403,75 +400,13 @@ function TunnelsContent() {
   });
 
   const deleteMutation = trpc.tunnels.delete.useMutation({
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       invalidateAll();
-      const migrated = deleteRuleAction === "migrate" && Number(deleteImpactQuery.data?.forwardRuleCount || 0) > 0;
+      const migrated = Boolean(variables.migrateToTunnelId);
       setDeletingTunnel(null);
       toast.success(migrated ? translateText("关联规则已迁移，隧道已删除") : translateText("隧道已删除"));
     },
     onError: (err) => toast.error(err.message || translateText("删除隧道失败")),
-  });
-
-  const [testingId, setTestingId] = useState<number | null>(null);
-  const testPollRunRef = useRef(0);
-  useEffect(() => () => {
-    testPollRunRef.current += 1;
-  }, []);
-
-  const pollTunnelTestResult = async (tunnelId: number, runId: number) => {
-    const maxAttempts = 25;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      await new Promise((resolve) => window.setTimeout(resolve, 400));
-      if (testPollRunRef.current !== runId) return;
-      try {
-        const row: any = await utils.tunnels.getById.fetch({ id: tunnelId });
-        if (testPollRunRef.current !== runId) return;
-        if (row && !isTunnelTestPendingResult({ status: row.lastTestStatus, message: row.lastTestMessage })) {
-          invalidateAll();
-          setTestingId(null);
-          if (row.lastTestStatus === "success" || (row.latestLatencyMs != null && !row.latestLatencyIsTimeout)) {
-            toast.success(
-              formatTunnelTestToastMessage(
-                row.lastTestMessage,
-                row.latestLatencyMs != null
-                  ? translateText("隧道连通性正常（{0}ms）", [Math.round(Number(row.latestLatencyMs))])
-                  : translateText("隧道连通性测试成功"),
-              ),
-            );
-          } else {
-            toast.error(formatTunnelTestToastMessage(row.lastTestMessage, translateText("隧道连通性测试失败")));
-          }
-          return;
-        }
-      } catch {
-        // Retry until polling budget is exhausted.
-      }
-    }
-    if (testPollRunRef.current !== runId) return;
-    invalidateAll();
-    setTestingId(null);
-    toast.info(translateText("隧道测试已下发，请稍候查看延迟结果"));
-  };
-
-  const testMutation = trpc.tunnels.test.useMutation({
-    onSuccess: (result: any, variables) => {
-      void utils.tunnels.listPage.invalidate();
-      if (isTunnelTestPendingResult(result)) {
-        const runId = ++testPollRunRef.current;
-        void pollTunnelTestResult(Number(variables.id), runId);
-        return;
-      }
-      setTestingId(null);
-      if (result?.success === false || result?.status === "failed") {
-        toast.error(formatTunnelTestToastMessage(result?.message, translateText("隧道连通性测试失败")));
-      } else {
-        toast.success(formatTunnelTestToastMessage(result?.message, translateText("隧道连通性测试成功")));
-      }
-    },
-    onError: (err) => {
-      setTestingId(null);
-      toast.error(formatTunnelTestToastMessage(err?.message, translateText("隧道测试失败")));
-    },
   });
 
   const [optimisticOrder, setOptimisticOrder] = useState<number[] | null>(null);
@@ -655,27 +590,11 @@ function TunnelsContent() {
   const isSaving = createMutation.isPending || updateMutation.isPending;
   const forwardRuleCount = Number(deleteImpactQuery.data?.forwardRuleCount || 0);
 
-  const renderTunnelActions = (tunnel: any, options: { includeSwitch?: boolean } = {}) => {
+  const renderTunnelActions = (tunnel: any, options: { includeSwitch?: boolean; centered?: boolean } = {}) => {
     if (!isAdmin) return null;
     const includeSwitch = options.includeSwitch !== false;
     return (
-      <div className="flex shrink-0 items-center justify-end gap-1">
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="h-7 w-7"
-          title={translateText("测试连通性")}
-          aria-label={translateText("测试连通性")}
-          disabled={testingId === Number(tunnel.id)}
-          onClick={() => {
-            testPollRunRef.current += 1;
-            setTestingId(Number(tunnel.id));
-            testMutation.mutate({ id: Number(tunnel.id) });
-          }}
-        >
-          {testingId === Number(tunnel.id) ? <SpinnerGapIcon className="h-3.5 w-3.5 animate-spin" /> : <PulseIcon className="h-3.5 w-3.5" />}
-        </Button>
+      <div className={cn("flex shrink-0 items-center gap-1", options.centered ? "justify-center" : "justify-end")}>
         <LinkSpeedTestButton resourceType="tunnel" resourceId={tunnel.id} name={tunnel.name} />
         {includeSwitch && (
           <Switch
@@ -731,7 +650,7 @@ function TunnelsContent() {
   );
 
   const tunnelLatencyTooltip = translateText(
-    "入口主机至出口隧道端口的 TCP 握手延迟；规则延迟 = 隧道延迟 + 出口至目标延迟；内网互通节点可在编辑隧道中选择「内网优先」",
+    "入口主机至出口主机的链路延迟；规则链路延迟 = 隧道链路延迟 + 出口至目标链路延迟；内网互通节点可在编辑隧道中选择「内网优先」",
   );
 
   const renderLatencyLabel = (label: string) => (
@@ -944,7 +863,7 @@ function TunnelsContent() {
                             <div className="min-w-0 truncate whitespace-nowrap" title={tunnel.name}>{tunnel.name}</div>
                           </TableCell>
                           <TableCell className="overflow-hidden">
-                            <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap text-xs" title={routeTitle}>
+                            <div className="flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap text-xs" title={routeTitle}>
                               <span className="inline-flex min-w-0 items-center gap-1">
                                 <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", entryHostsList.some((h) => h?.isOnline) ? "bg-emerald-500" : "bg-destructive")} />
                                 <span className="min-w-0 truncate">{entryLabel}</span>
@@ -963,11 +882,11 @@ function TunnelsContent() {
                             </div>
                           </TableCell>
                           <TableCell className="overflow-hidden">
-                            <div className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">
+                            <div className="flex min-w-0 items-center justify-center gap-1.5 overflow-hidden whitespace-nowrap">
                               <Badge variant="secondary" className="shrink-0 text-[11px] font-medium">{engineLabel}</Badge>
                               <Badge variant="outline" className="shrink-0 font-mono text-xs">{shortProtoLabel}</Badge>
                               <Badge variant="outline" className="shrink-0 text-[11px] font-normal">
-                                {TUNNEL_LB_SHORT_LABELS[normalizeLoadBalanceStrategy(tunnel.loadBalanceStrategy)]}
+                                {translateText(TUNNEL_LB_SHORT_LABELS[normalizeLoadBalanceStrategy(tunnel.loadBalanceStrategy)])}
                               </Badge>
                               {hasEffectivePrivateDialAddress && (
                                 <Badge variant="outline" className="shrink-0 border-emerald-500/35 bg-emerald-500/10 text-[11px] font-normal text-emerald-700 dark:text-emerald-400">
@@ -994,7 +913,7 @@ function TunnelsContent() {
                             <span className="block min-w-0 truncate whitespace-nowrap" title={limitsText}>{limitsText}</span>
                           </TableCell>
                           <TableCell className="overflow-hidden">
-                            <div className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap" title={opStatus.title}>
+                            <div className="flex min-w-0 items-center justify-center gap-1.5 overflow-hidden whitespace-nowrap" title={opStatus.title}>
                               {tunnel.isEnabled !== false && (
                                 <Badge variant="outline" className="shrink-0 border-emerald-500/35 text-emerald-600 dark:text-emerald-400">
                                   {translateText("已启用")}
@@ -1005,7 +924,7 @@ function TunnelsContent() {
                               </Badge>
                             </div>
                           </TableCell>
-                          {isAdmin && <TableCell className="overflow-hidden text-right whitespace-nowrap">{renderTunnelActions(tunnel)}</TableCell>}
+                          {isAdmin && <TableCell className="overflow-hidden whitespace-nowrap">{renderTunnelActions(tunnel, { centered: true })}</TableCell>}
                         </TableRow>
                       )}
                     </SortableItem>
@@ -1139,7 +1058,7 @@ function TunnelsContent() {
                           </div>
 
                           <div className="flex items-center justify-between text-xs">
-                            {renderLatencyLabel(translateText("连通延迟"))}
+                            {renderLatencyLabel(translateText("链路延迟"))}
                             <LatencyRating
                               latencyMs={tunnel.latestLatencyMs}
                               isTimeout={!!tunnel.latestLatencyIsTimeout}
@@ -1158,7 +1077,7 @@ function TunnelsContent() {
                               {translateText("倍率 ")}{formatTrafficMultiplier(tunnel.trafficMultiplier)}
                             </Badge>
                             <Badge variant="outline" className="h-5 rounded px-1.5 text-[11px] font-normal">
-                              {TUNNEL_LB_SHORT_LABELS[normalizeLoadBalanceStrategy(tunnel.loadBalanceStrategy)]}
+                              {translateText(TUNNEL_LB_SHORT_LABELS[normalizeLoadBalanceStrategy(tunnel.loadBalanceStrategy)])}
                             </Badge>
                             {Array.isArray(tunnel.effectiveDialAddresses) && tunnel.effectiveDialAddresses.some((d: any) => d?.isPrivate) && (
                               <Badge variant="outline" className="h-5 rounded border-emerald-500/35 bg-emerald-500/10 px-1.5 text-[11px] font-normal text-emerald-700 dark:text-emerald-400">
@@ -1269,8 +1188,8 @@ function TunnelsContent() {
                   </SelectTrigger>
                   <SelectContent>
                     {TUNNEL_LB_OPTIONS.map((opt) => (
-                      <SelectItem key={opt.value} value={opt.value} textValue={TUNNEL_LB_SHORT_LABELS[opt.value]}>
-                        {opt.label}
+                      <SelectItem key={opt.value} value={opt.value} textValue={translateText(TUNNEL_LB_SHORT_LABELS[opt.value])}>
+                        {translateText(opt.label)}
                       </SelectItem>
                     ))}
                   </SelectContent>

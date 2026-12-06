@@ -1,25 +1,29 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { ruleBatchStages, ruleBatchCanAdvance, ruleBatchModes, ruleBatchModeAvailable } from "./ruleBatchFlow";
-import { matchesPersonalRuleGroup } from "../../../shared/ruleGroups";
+import {
+  MAX_RULE_BATCH_SELECTION,
+  deselectPageRuleIds,
+  ruleBatchCanAdvance,
+  ruleBatchModeAvailable,
+  ruleBatchModes,
+  ruleBatchStages,
+  selectPageRuleIds,
+} from "./ruleBatchFlow";
 
 const ready = { busy: false, selectedRules: 3, selectedTargets: 2 };
 
-test("batch modes cover rule management operations and hide personal grouping outside own scope", () => {
-  assert.deepEqual(ruleBatchModes(true), ["operate", "copy", "edit", "groups"]);
-  assert.deepEqual(ruleBatchModes(false), ["operate", "copy", "edit"]);
+test("batch modes cover rule management operations", () => {
+  assert.deepEqual(ruleBatchModes(), ["operate", "copy", "edit"]);
 });
 
-test("batch mode defaults and dropdown options respect rules and own-scope access", () => {
-  const empty = { hasRules: false, isOwnRuleScope: true };
-  const existing = { hasRules: true, isOwnRuleScope: false };
+test("batch mode defaults and dropdown options respect rule availability", () => {
+  const empty = { hasRules: false };
+  const existing = { hasRules: true };
   const firstMode = (access: typeof empty) =>
-    ruleBatchModes(access.isOwnRuleScope).find((mode) => ruleBatchModeAvailable(mode, access));
-  assert.equal(firstMode(empty), "groups");
+    ruleBatchModes().find((mode) => ruleBatchModeAvailable(mode, access));
+  assert.equal(firstMode(empty), undefined);
   assert.equal(firstMode(existing), "operate");
-  assert.equal(firstMode({ hasRules: false, isOwnRuleScope: false }), undefined);
-  assert.equal(ruleBatchModeAvailable("groups", existing), false);
   for (const mode of ["operate", "copy", "edit"] as const) {
     assert.equal(ruleBatchModeAvailable(mode, empty), false);
     assert.equal(ruleBatchModeAvailable(mode, existing), true);
@@ -29,10 +33,8 @@ test("batch mode defaults and dropdown options respect rules and own-scope acces
 test("batch modes have compact single-column workflows", () => {
   assert.deepEqual(ruleBatchStages("copy"), ["selectRules", "configureTarget", "confirm"]);
   assert.deepEqual(ruleBatchStages("edit"), ["selectRules", "editRules"]);
-  for (const mode of ["operate", "groups"] as const) {
-    assert.deepEqual(ruleBatchStages(mode), [mode]);
-    assert.equal(ruleBatchCanAdvance(mode, 1, ready), false);
-  }
+  assert.deepEqual(ruleBatchStages("operate"), ["operate"]);
+  assert.equal(ruleBatchCanAdvance("operate", 1, ready), false);
 });
 
 test("copy and edit require rules, copy requires targets before confirmation, and busy workflows never advance", () => {
@@ -48,6 +50,13 @@ test("copy and edit require rules, copy requires targets before confirmation, an
     assert.equal(ruleBatchCanAdvance(mode, 1, { ...ready, busy: true }), false);
     assert.equal(ruleBatchCanAdvance(mode, 0, ready), false);
   }
+});
+
+test("page rule selection helpers deduplicate, enforce selection cap, and deselect current page only", () => {
+  assert.equal(MAX_RULE_BATCH_SELECTION, 500);
+  assert.deepEqual(selectPageRuleIds([1, 2, 1, -3, 0], [2, 3, 4, 3]), { ids: [1, 2, 3, 4], capped: false });
+  assert.deepEqual(selectPageRuleIds([1, 2], [2, 3, 4], 3), { ids: [1, 2, 3], capped: true });
+  assert.deepEqual(deselectPageRuleIds([1, 2, 3, 4], [2, 4, 9]), [1, 3]);
 });
 
 test("batch dialog keeps a compact fixed shell, removes split layouts and duplicate transfer tabs", () => {
@@ -75,7 +84,7 @@ test("batch header uses a guarded operation dropdown without duplicate transfer 
   assert.doesNotMatch(header, /sm:grid-cols-3|batchCategories/);
   assert.match(header, /<Select value=\{copyManageMode\}.*switchCopyManageMode.*disabled=\{copyActionPending\}/);
   assert.match(header, /htmlFor="batch-manage-operation"/);
-  assert.match(header, /ruleBatchModes\(isOwnRuleScope\)\.map/);
+  assert.match(header, /ruleBatchModes\(\)\.map/);
   assert.match(header, /disabled=\{!ruleBatchModeAvailable\(mode, batchAccess\)\}/);
 });
 
@@ -88,58 +97,6 @@ test("toolbar exposes direct flux-panel import and export dialogs without tunnel
   assert.match(source, /serializeFluxRuleTransferText/);
   assert.match(source, /parseFluxRuleTransferText/);
   assert.doesNotMatch(source, /selectedTunnel\.listenPort|selectedBatchEditTunnel\.listenPort/);
-});
-
-test("grouping has stable height and shares the fixed batch footer and pending guard", () => {
-  const source = readFileSync(new URL("../pages/Rules.tsx", import.meta.url), "utf8");
-  const start = source.indexOf('<Dialog open={showCopyDialog}');
-  const batch = source.slice(start, source.indexOf('<Dialog open={!!resetTrafficTarget}', start));
-  assert.match(batch, /isBatchGroupMode && "h-\[min\(720px,85svh\)\]"/);
-  assert.match(batch, /<RuleGroupBulkEditor editor=\{batchGroupEditor\}/);
-  const footerStart = batch.indexOf("<DialogFooter");
-  for (const action of ["RuleGroupBulkPagination", "RuleGroupBulkApplyButton"]) {
-    assert.ok(batch.indexOf(`<${action} editor={batchGroupEditor}`) > footerStart);
-  }
-  assert.match(source, /useRuleGroupBulkEditor\(\{ enabled: showCopyDialog && isOwnRuleScope \}\)/);
-  assert.match(source, /const copyActionPending = [^;]*batchGroupEditor\.isPending/);
-  const groups = readFileSync(new URL("../components/rules/PersonalRuleGroups.tsx", import.meta.url), "utf8");
-  const editorStart = groups.indexOf("export function RuleGroupBulkEditor(");
-  const editor = groups.slice(editorStart, groups.indexOf("export function RuleGroupBulkPagination", editorStart));
-  assert.match(editor, /min-h-48/);
-  assert.doesNotMatch(editor, /overflow-y-auto|max-h-\[|应用到|上一页|下一页/);
-  const hook = groups.slice(groups.indexOf("export function useRuleGroupBulkEditor"), editorStart);
-  assert.match(hook, /scope: "self", page, pageSize: 20/);
-  assert.match(hook, /enabled, staleTime: 10_000, refetchOnWindowFocus: false/);
-  assert.match(hook, /if \(enabled\) return;[\s\S]*setIds\(\[\]\);[\s\S]*updateGroupIds\(\[\]\)/);
-  assert.match(hook, /if \(!canApply\) return/);
-});
-
-test("bulk personal-group filters include all, ungrouped and one membership", () => {
-  assert.equal(matchesPersonalRuleGroup(undefined, null), true);
-  assert.equal(matchesPersonalRuleGroup([1, 2], null), true);
-  assert.equal(matchesPersonalRuleGroup(undefined, 0), true);
-  assert.equal(matchesPersonalRuleGroup([], 0), true);
-  assert.equal(matchesPersonalRuleGroup([1, 2], 0), false);
-  assert.equal(matchesPersonalRuleGroup([1, 2], 2), true);
-  assert.equal(matchesPersonalRuleGroup([1, 2], 3), false);
-  assert.equal(matchesPersonalRuleGroup(undefined, 2), false);
-  const source = readFileSync(new URL("../pages/Rules.tsx", import.meta.url), "utf8");
-  assert.match(source, /setCopyRulePersonalGroupId\(isOwnRuleScope \? activePersonalGroupId : null\)/);
-  assert.match(source, /matchesPersonalRuleGroup\(rule.personalGroupIds, isOwnRuleScope \? copyRulePersonalGroupId : null\)/);
-  assert.match(source, /setCopyRulePersonalGroupId\(value === "all" \? null : Number\(value\)\);\s*setCopyRuleIds\(\[\]\)/);
-});
-
-test("group changes reset selected rules and page; header controls align without extra scrollbars", () => {
-  const source = readFileSync(new URL("../components/rules/PersonalRuleGroups.tsx", import.meta.url), "utf8");
-  for (const setter of ["setGroupIds", "setMode"]) {
-    const start = source.indexOf(`const ${setter} =`);
-    const handler = source.slice(start, source.indexOf("};", start));
-    assert.match(handler, /setPage\(1\)/);
-    assert.match(handler, /setIds\(\[\]\)/);
-  }
-  assert.match(source, /personalGroupChange: mode === "replace" \? undefined : \{ mode, groupIds \}/);
-  assert.match(source, /flex min-h-5 items-center/);
-  assert.match(source, /className="flex h-9 w-full min-w-0 items-center justify-between/);
 });
 
 test("rules table centers headers, exposes autofit hooks, avoids crushing entry chips and supports direct selection batch bar", () => {
@@ -159,12 +116,8 @@ test("rules table centers headers, exposes autofit hooks, avoids crushing entry 
   assert.match(entry, /flex-wrap/);
   assert.doesNotMatch(entry, /overflow-hidden/);
 
-  assert.match(source, /onOpenBulkAssign=\{openBulkGroupAssign\}/);
-  assert.match(source, /openCopyDialog\("groups"\)/);
-  assert.match(source, /<QuickRuleGroupDialog/);
   assert.match(source, /已选 \{0\} 条规则/);
   assert.match(source, /全选筛选结果 \(\{0\}\)/);
-  assert.match(source, /translateText\("设置分组"\)/);
   assert.match(source, /translateText\("清空选择"\)/);
   assert.match(source, /handleSelectedRuleOperation\("enable"\)/);
   assert.match(source, /handleSelectedRuleOperation\("pause"\)/);

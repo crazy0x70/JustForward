@@ -24,7 +24,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { SlidingTabsList } from "@/components/ui/sliding-tabs";
 import DataSectionLoading from "@/components/DataSectionLoading";
 import { pollingInterval } from "@/lib/polling";
-import { adaptivePollingInterval } from "@/lib/queryPolicy";
+import { adaptivePollingInterval, isAuthenticationFailure } from "@/lib/queryPolicy";
 import { assessPanelBackendUrl } from "@/lib/panelBackendUrlWarning";
 import { trpc } from "@/lib/trpc";
 import { PANEL_UPGRADE_REFRESH_DELAY_SECONDS } from "@/lib/panelUpgrade";
@@ -522,6 +522,8 @@ function BackupRestoreSection({ panelUrl }: { panelUrl: string }) {
   const [pendingBackupDownload, setPendingBackupDownload] = useState<TextDownloadFile | null>(null);
   const [backupSaveCooldown, setBackupSaveCooldown] = useState(false);
   const backupSaveCooldownTimerRef = useRef<number | null>(null);
+  const exportStageTimerRef = useRef<number | null>(null);
+  const importStageTimerRef = useRef<number | null>(null);
   const [importProgress, setImportProgress] = useState<BackupTaskProgress | null>(null);
 
   const [databaseSwitchType, setDatabaseSwitchType] = useState<DatabaseType>("sqlite");
@@ -563,7 +565,8 @@ function BackupRestoreSection({ panelUrl }: { panelUrl: string }) {
       enabled: !!databaseSwitchJobId,
       refetchInterval: (query) => {
         const status = query.state.data?.status;
-        return status === "success" || status === "failed" ? false : 1200;
+        if (status === "success" || status === "failed") return false;
+        return adaptivePollingInterval(1200)(query);
       },
     },
   );
@@ -652,6 +655,12 @@ function BackupRestoreSection({ panelUrl }: { panelUrl: string }) {
   useEffect(() => () => {
     if (backupSaveCooldownTimerRef.current !== null) {
       window.clearTimeout(backupSaveCooldownTimerRef.current);
+    }
+    if (exportStageTimerRef.current !== null) {
+      window.clearTimeout(exportStageTimerRef.current);
+    }
+    if (importStageTimerRef.current !== null) {
+      window.clearTimeout(importStageTimerRef.current);
     }
   }, []);
 
@@ -842,7 +851,11 @@ function BackupRestoreSection({ panelUrl }: { panelUrl: string }) {
       detail: translateText("正在整理用户、主机、规则、隧道和系统配置。"),
       status: "running",
     });
-    window.setTimeout(() => {
+    if (exportStageTimerRef.current !== null) {
+      window.clearTimeout(exportStageTimerRef.current);
+    }
+    exportStageTimerRef.current = window.setTimeout(() => {
+      exportStageTimerRef.current = null;
       setExportProgress((current) => current?.status === "running"
         ? {
             percent: 62,
@@ -928,7 +941,11 @@ function BackupRestoreSection({ panelUrl }: { panelUrl: string }) {
       detail: importFilename ? translateText("正在处理 {0}。", [importFilename]) : translateText("正在处理已选择的备份文件。"),
       status: "running",
     });
-    window.setTimeout(() => {
+    if (importStageTimerRef.current !== null) {
+      window.clearTimeout(importStageTimerRef.current);
+    }
+    importStageTimerRef.current = window.setTimeout(() => {
+      importStageTimerRef.current = null;
       setImportProgress((current) => current?.status === "running"
         ? {
             percent: 48,
@@ -1561,6 +1578,7 @@ function SystemInfoSection() {
     undefined,
     {
       refetchInterval: (query) => {
+        if (isAuthenticationFailure(query.state.error)) return false;
         const status = (query.state.data as any)?.job?.status;
         return status === "running" || status === "waiting_assets" ? pollingInterval("fast") : false;
       },
@@ -2440,7 +2458,7 @@ function SystemInfoSection() {
               <RocketLaunchIcon className="h-5 w-5 text-primary" />
               {translateText("确认升级并重启")}
             </DialogTitle>
-            <DialogDescription>{translateText("即将升级到 ")}{formatVersionLabel(updateInfo?.latestVersion) || "-"}。</DialogDescription>
+            <DialogDescription>{translateText("即将升级到 {0}。", [formatVersionLabel(updateInfo?.latestVersion) || "-"])}</DialogDescription>
           </DialogHeader>
           <div className="rounded-lg border border-kumo-hairline bg-kumo-recessed p-3 text-sm">
             <div className="flex items-center justify-between">

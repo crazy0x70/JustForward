@@ -45,7 +45,8 @@ docker compose up -d --force-recreate justforward
 | `JUSTFORWARD_PANEL_TIME_SYNC` | `true` | 启动并定期校准旧版 Agent 加密协议使用的面板时钟；不会修改宿主机系统时间（宿主机请自行配置 NTP / chrony）。 |
 | `JUSTFORWARD_PANEL_TIME_SOURCES` | 内置多个 HTTPS 来源 | 可选，使用逗号分隔的可信 HTTPS 地址覆盖默认校时来源。 |
 | `JUSTFORWARD_PANEL_TIME_ALLOW_SINGLE_SOURCE` | `false` | 是否允许仅一个 HTTPS 来源可用时校准；单源无法交叉验证，仅建议在可信内网场景开启。 |
-| `JUSTFORWARD_UPGRADE_COMMAND` | 空 | 可选，自定义后台触发升级命令；为空时后台仅检查更新并提供 Docker Compose 升级命令。 |
+| `JUSTFORWARD_UPGRADE_COMMAND` | 空 | 可选，自定义后台触发升级命令；为空时在 Docker 部署下默认启用内置 OCI 应用层热升级（免挂载 `docker.sock`）。 |
+| `JUSTFORWARD_PANEL_RUNTIME_DIR` | `/data/.panel-runtime` | 可选，指定 Docker 在线热升级覆盖层的持久化目录。 |
 
 ## 可选外部数据库环境变量（推荐优先使用后台在线切换）
 
@@ -96,7 +97,6 @@ MySQL 和 PostgreSQL 连接池由面板按主机数量自动管理（`16/24/32` 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `JUSTFORWARD_VERBOSE_AGENT_EVENTS` | 空 | 开启更详细的 Agent 事件日志。 |
-| `JUSTFORWARD_VERBOSE_AGENT_ACTIONS` | 空 | 开启更详细的 Agent 动作下发日志。 |
 | `JUSTFORWARD_VERBOSE_AGENT_REPORTS` | 空 | 开启更详细的 Agent 上报日志。 |
 | `JUSTFORWARD_LOG_DIR` | `/data/logs` | 指定面板日志文件目录。 |
 

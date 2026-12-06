@@ -28,7 +28,7 @@ test("tunnel rule latency probes are created only for the canonical exit host", 
     tunnelId: 8,
     targetIp: "game.example.com",
     targetPort: 443,
-    method: "tcping",
+    method: "ping",
     probeKey: tunnelRuleLatencyTopologyKey(rule, tunnel),
     topologyKey: tunnelRuleLatencyTopologyKey(rule, tunnel),
   });
@@ -48,6 +48,12 @@ test("tunnel rule latency reports reject entry hosts and stale topology", () => 
     tunnel,
     report: { targetPort: 443, method: "tcping", topologyKey: `${topologyKey}:old` },
   }), false);
+  assert.equal(validateTunnelRuleLatencyReport({
+    hostId: 22,
+    rule,
+    tunnel,
+    report: { targetPort: 443, method: "ping", topologyKey },
+  }), true);
   assert.equal(validateTunnelRuleLatencyReport({
     hostId: 22,
     rule,

@@ -58,6 +58,7 @@ import {
 } from "@/components/ui/table";
 import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
 import { useHostTableLayout } from "@/hooks/useHostTableLayout";
+import { usePageVisible } from "@/hooks/usePageVisible";
 import { toast } from "@/lib/localizedToast";
 import { visiblePollingInterval } from "@/lib/polling";
 import { adaptivePollingInterval } from "@/lib/queryPolicy";
@@ -93,16 +94,6 @@ type HostStatusFilter = "all" | "online" | "offline";
 const HOST_VIEW_MODE_STORAGE_KEY = "justforward.hosts.viewMode";
 const HOST_PAGE_SIZE_STORAGE_KEY = "justforward.hosts.pageSize";
 const HOST_PAGE_SIZE_OPTIONS: HostPageSize[] = [12, 24, 36, 48];
-
-function usePageVisible() {
-  const [visible, setVisible] = useState(() => typeof document === "undefined" || document.visibilityState === "visible");
-  useEffect(() => {
-    const onVisibilityChange = () => setVisible(document.visibilityState === "visible");
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, []);
-  return visible;
-}
 
 function getStoredHostViewMode(): HostViewMode {
   if (typeof window === "undefined") return "card";
@@ -238,16 +229,6 @@ const defaultFormData: HostFormData = {
   blockSocks: false,
   blockTls: false,
 };
-
-const CENTERED_HOST_COLUMNS = new Set<HostTableColumnId>([
-  "status",
-  "version",
-  "uptime",
-  "cpu",
-  "memory",
-  "total",
-  "network",
-]);
 
 function HostListStatusBadge({ host }: { host: any }) {
   const isOnline = !!host.isOnline;
@@ -397,6 +378,22 @@ function HostsContent() {
   const { user } = useAuth();
   const isAdmin = user?.role === "admin";
   const tableLayout = useHostTableLayout(user);
+  useEffect(() => {
+    if (typeof window === "undefined" || !user?.id || !user?.hostTableLayout) return;
+    const migrationKey = `justforward.hosts.versionColumnDefaultMigrated.v1:${user.id}`;
+    try {
+      if (window.localStorage.getItem(migrationKey) === "1") return;
+      window.localStorage.setItem(migrationKey, "1");
+    } catch {
+      return;
+    }
+    if (tableLayout.layout.hidden.includes("version") && tableLayout.layout.hidden.includes("uptime")) {
+      tableLayout.setLayout({
+        ...tableLayout.layout,
+        hidden: tableLayout.layout.hidden.filter((id) => id !== "version"),
+      });
+    }
+  }, [tableLayout.layout, tableLayout.setLayout, user?.hostTableLayout, user?.id]);
   const hostTableRef = useRef<HTMLTableElement | null>(null);
   const utils = trpc.useUtils();
   const pageVisible = usePageVisible();
@@ -407,7 +404,6 @@ function HostsContent() {
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [hostPageSize, setHostPageSize] = useState<HostPageSize>(() => getStoredHostPageSize());
   const hostPageRequest = usePersistentPageRequest("justforward.hosts.page");
-  const [hostCardModeTransitionKey, setHostCardModeTransitionKey] = useState(0);
 
   // Dialogs state
   const [showDialog, setShowDialog] = useState(false);
@@ -948,8 +944,8 @@ function HostsContent() {
   const isPending = createMutation.isPending || updateMutation.isPending;
 
   const hostCardListMotionKey = useMemo(
-    () => [viewMode, hostCardModeTransitionKey, normalizedSearchQuery || "all", statusFilter, hostPagination.currentPage, hostPageSize].join(":"),
-    [hostCardModeTransitionKey, hostPageSize, hostPagination.currentPage, normalizedSearchQuery, statusFilter, viewMode],
+    () => [viewMode, normalizedSearchQuery || "all", statusFilter, hostPagination.currentPage, hostPageSize].join(":"),
+    [hostPageSize, hostPagination.currentPage, normalizedSearchQuery, statusFilter, viewMode],
   );
 
   const effectiveColumns = useAutoFitTableColumns({
@@ -974,7 +970,7 @@ function HostsContent() {
     switch (column) {
       case "name":
         return (
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 items-center justify-center gap-2">
             <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-kumo-hairline bg-kumo-recessed text-kumo-subtle">
               <HardDrivesIcon className="h-3.5 w-3.5" />
             </span>
@@ -1030,7 +1026,7 @@ function HostsContent() {
             onUpgrade={requestAgentUpgrade}
             canUpgrade={isAdmin}
             isAdmin={isAdmin}
-            className="flex items-center justify-end gap-0.5"
+            className="flex items-center justify-center gap-0.5"
             buttonClassName="h-8 w-8"
           />
         );
@@ -1320,11 +1316,7 @@ function HostsContent() {
                       {effectiveColumns.map((col) => (
                         <TableCell
                           key={col.id}
-                          className={cn(
-                            "overflow-hidden py-2.5",
-                            CENTERED_HOST_COLUMNS.has(col.id) && "text-center",
-                            col.id === "actions" && "text-right",
-                          )}
+                          className="overflow-hidden py-2.5 text-center"
                           onClick={col.id === "actions" ? (e) => e.stopPropagation() : undefined}
                         >
                           {renderHostTableCell(host, col.id)}

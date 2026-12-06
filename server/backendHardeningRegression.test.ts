@@ -429,3 +429,92 @@ test("Realm tunnel multi-entry port conflicts, traffic accounting, heartbeat gua
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("core repository hardening: permission dedup/atomicity, resetHostTraffic upsert, pendingDelete edit guard, INT32 search safety, and summary cache bounds", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "justforward-core-hardening-"));
+  const script = String.raw`
+    import assert from "node:assert/strict";
+    const rt = await import("./server/dbRuntime.ts");
+    const schema = await import("./server/dbSchema.ts");
+    const db = await import("./server/db.ts");
+    const { crudRulesRouter } = await import("./server/routers/rules.crud.ts");
+    const { createBackgroundSummaryCache } = await import("./server/backgroundSummaryCache.ts");
+    const { assertSafeOutboundHost } = await import("./server/ssrf.ts");
+    await rt.connectDatabase({ type: "sqlite", sqlite: { path: process.env.JUSTFORWARD_TEST_DB } });
+    await schema.ensureDatabaseSchema();
+    try {
+      await rt.executeRaw('INSERT INTO "users" ("id", "username", "password", "role", "accountEnabled") VALUES (1, \'admin\', \'x\', \'admin\', 1), (2, \'u2\', \'x\', \'user\', 1)');
+      await rt.executeRaw('INSERT INTO "hosts" ("id", "name", "ip", "userId", "isOnline") VALUES (10, \'h10\', \'198.51.100.10\', 1, 1)');
+      await rt.executeRaw('INSERT INTO "tunnels" ("id", "name", "entryHostId", "exitHostId", "mode", "listenPort", "userId", "isEnabled") VALUES (20, \'t20\', 10, 10, \'tls\', 20020, 1, 1)');
+      await rt.executeRaw('INSERT INTO "forward_groups" ("id", "name", "groupType", "groupMode", "targetIp", "userId", "isEnabled") VALUES (30, \'g30\', \'host\', \'port\', \'203.0.113.1\', 1, 1)');
+      await rt.executeRaw('INSERT INTO "forward_rules" ("id", "hostId", "name", "forwardType", "protocol", "sourcePort", "targetIp", "targetPort", "userId", "isEnabled", "pendingDelete") VALUES (40, 10, \'pending-rule\', \'iptables\', \'tcp\', 15040, \'203.0.113.40\', 80, 1, 0, 1)');
+
+      // Duplicate permission IDs must be deduplicated atomically instead of throwing UNIQUE violation after DELETE.
+      await db.setUserHostPermissions(2, [10, 10, 10]);
+      assert.deepEqual(await db.getUserAllowedHostIds(2), [10]);
+      await db.setUserTunnelPermissions(2, [20, 20]);
+      assert.deepEqual(await db.getUserAllowedTunnelIds(2), [20]);
+
+      // resetHostTraffic works idempotently via atomic upsert (both fresh insert and reset of existing counter).
+      const firstReset = await db.resetHostTraffic(10);
+      assert.equal(firstReset.bytesIn, 0);
+      await rt.executeRaw('UPDATE "host_traffic_counters" SET "bytesIn" = 12345, "bytesOut" = 67890 WHERE "hostId" = 10');
+      const secondReset = await db.resetHostTraffic(10);
+      assert.equal(secondReset.bytesIn, 0);
+      assert.equal(secondReset.bytesOut, 0);
+
+      // Large (>INT32) numeric search tokens must not crash paged search queries.
+      const hugeNumber = "999999999999";
+      assert.equal((await db.getHostsPage({ page: 1, pageSize: 10, search: hugeNumber })).items.length, 0);
+      assert.equal((await db.getForwardRulesPage({ page: 1, pageSize: 10, category: "all", search: hugeNumber })).items.length, 0);
+      assert.equal((await db.getTunnelsPage({ page: 1, pageSize: 10, search: hugeNumber })).items.length, 0);
+      assert.equal((await db.getForwardGroupsPage({ page: 1, pageSize: 10, search: hugeNumber })).items.length, 0);
+      assert.equal((await db.getUserOptionsPage({ search: hugeNumber })).items.length, 0);
+
+      // rules.update must reject pendingDelete rules instead of resurrecting them.
+      const adminUser = await db.getUserById(1);
+      const rulesCaller = crudRulesRouter.createCaller({
+        user: adminUser,
+        authSession: { kind: "browser", sid: "s", token: "t", legacy: false, source: "cookie" },
+        authFailureReason: null,
+        req: { headers: {}, protocol: "http" },
+        res: { clearCookie() {}, cookie() {}, setHeader() {} },
+      });
+      await assert.rejects(
+        () => rulesCaller.update({ id: 40, name: "resurrected", isEnabled: true }),
+        (err) => err?.code === "NOT_FOUND",
+      );
+
+      // SSRF strips multiple trailing dots on localhost.
+      await assert.rejects(() => assertSafeOutboundHost("localhost..", { allowPrivate: false }));
+
+      // BackgroundSummaryCache must not evict existing hot entries when one oversized value exceeds maxBytes.
+      const cache = createBackgroundSummaryCache({ maxEntries: 10, maxBytes: 128 });
+      await cache.get("1:small", async () => ({ ok: true }));
+      const huge = await cache.get("2:huge", async () => ({ blob: "x".repeat(512) }));
+      assert.equal(huge.blob.length, 512);
+      assert.equal(cache.size().entries, 1, "hot entry must remain cached when oversized entry is skipped");
+      let smallLoads = 0;
+      await cache.get("1:small", async () => { smallLoads++; return { ok: true }; });
+      assert.equal(smallLoads, 0, "existing hot entry must still hit cache");
+    } finally {
+      await rt.closeDatabase();
+    }
+  `;
+  try {
+    const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      timeout: 60_000,
+      env: {
+        ...process.env,
+        DATABASE_TYPE: "sqlite",
+        JUSTFORWARD_TEST_DB: path.join(directory, "panel.db"),
+        JUSTFORWARD_LOG_DIR: path.join(directory, "logs"),
+      },
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

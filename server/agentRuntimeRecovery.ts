@@ -41,6 +41,8 @@ function recoveryStrength(options: AgentRuntimeRecoveryOptions | undefined) {
   return options?.preserveReportedRuntime ? 0 : 1;
 }
 
+const MAX_RECOVERY_STATES = 4096;
+
 export class AgentRuntimeRecoveryCoordinator {
   private readonly cooldownMs: number;
   private readonly now: () => number;
@@ -49,6 +51,25 @@ export class AgentRuntimeRecoveryCoordinator {
   constructor(options: AgentRuntimeRecoveryCoordinatorOptions = {}) {
     this.cooldownMs = Math.max(0, Number(options.cooldownMs ?? AGENT_RUNTIME_RECOVERY_COOLDOWN_MS));
     this.now = options.now || (() => Date.now());
+  }
+
+  private pruneIdleStates(now: number) {
+    if (this.states.size < MAX_RECOVERY_STATES) return;
+    const expiry = Math.max(this.cooldownMs * 2, 60_000);
+    for (const [id, entry] of this.states) {
+      if (!entry.inFlight && now - entry.lastSuccessAt >= expiry) this.states.delete(id);
+    }
+    while (this.states.size >= MAX_RECOVERY_STATES) {
+      let evicted = false;
+      for (const [id, entry] of this.states) {
+        if (!entry.inFlight) {
+          this.states.delete(id);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) break;
+    }
   }
 
   /**
@@ -69,6 +90,7 @@ export class AgentRuntimeRecoveryCoordinator {
     const strength = recoveryStrength(options);
     let state = this.states.get(hostId);
     if (!state) {
+      this.pruneIdleStates(this.now());
       state = { lastSuccessAt: 0, lastSuccessStrength: -1 };
       this.states.set(hostId, state);
     }

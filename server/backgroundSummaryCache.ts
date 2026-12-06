@@ -43,9 +43,9 @@ export function createBackgroundSummaryCache(options: {
     entries.delete(key);
   };
   const trim = () => {
-    for (const [key] of entries) {
+    for (const [key, entry] of entries) {
       if (entries.size <= maxEntries && bytes <= maxBytes) break;
-      remove(key);
+      if (!entry.pending) remove(key);
     }
   };
   async function refresh(key: string, entry: Entry) {
@@ -53,6 +53,10 @@ export function createBackgroundSummaryCache(options: {
     const task = Promise.resolve().then(() => options.run ? options.run(entry.load) : entry.load()).then((value) => {
       if (entries.get(key) === entry) {
         const size = Buffer.byteLength(superjson.stringify(value));
+        if (size > maxBytes) {
+          remove(key);
+          return value;
+        }
         bytes += size - entry.bytes;
         entry.bytes = size; entry.value = value; entry.updatedAt = now(); entry.retryAt = 0;
         trim();
@@ -111,6 +115,7 @@ export function createBackgroundSummaryCache(options: {
           try {
             await Promise.race([task, new Promise<void>(resolve => {
               timer = setTimeout(resolve, Math.max(1, budget - (performance.now() - started)));
+              timer.unref?.();
             })]);
           } finally { clearTimeout(timer); }
           await yieldToRequests();

@@ -1,6 +1,6 @@
 import crypto from "crypto";
 import { isSelfTestMeta, type SelfTestMeta } from "../shared/agentDtos";
-import { linkProbeMethodForRule, normalizeLinkProbeMethod } from "../shared/latencyProbe";
+import { isUdpOnlyProtocol, linkProbeMethodForRule, normalizeLinkProbeMethod } from "../shared/latencyProbe";
 
 export const AGENT_PLUGIN_TASK_VERSION = "0.0.0";
 export const AGENT_PANEL_MIGRATION_VERSION = "0.0.0";
@@ -112,13 +112,15 @@ function agentInteger(value: unknown, fallback = 0) {
 
 export function buildTunnelAgentSelfTestPayload(test: { id?: unknown }, meta: SelfTestMeta | null) {
   if (meta?.kind !== "tunnel" && meta?.kind !== "tunnel-hop") return null;
+  const method = normalizeLinkProbeMethod(meta.method || "ping");
   return {
     testId: agentInteger(test?.id),
     kind: meta.kind,
     tunnelId: agentInteger(meta.tunnelId),
     ruleId: 0,
     forwardType: "gost-tunnel",
-    protocol: "tcp",
+    protocol: method,
+    method,
     sourcePort: 0,
     targetIp: meta.targetIp,
     targetPort: agentInteger(meta.targetPort),
@@ -154,12 +156,13 @@ export function buildMetaAgentSelfTestPayload(
   if (tunnelPayload) return tunnelPayload;
 
   if (meta?.kind === "forward-group") {
+    const method = normalizeLinkProbeMethod(meta.method);
     return {
       testId: agentInteger(test.id),
       ruleId: agentInteger(meta.runtimeRuleId),
       forwardType: meta.forwardType,
-      protocol: normalizeLinkProbeMethod(meta.method),
-      method: normalizeLinkProbeMethod(meta.method),
+      protocol: method,
+      method,
       sourcePort: agentInteger(meta.sourcePort),
       targetIp: meta.targetIp,
       targetPort: agentInteger(meta.targetPort),
@@ -196,10 +199,44 @@ export function buildRuleAgentSelfTestPayload(
     testId: agentInteger(test?.id),
     ruleId: agentInteger(rule?.id ?? test?.ruleId),
     forwardType: String(rule?.forwardType || ""),
-    protocol: method,
+    // Preserve explicit "udp" protocol so Agent ping failures only attach the
+    // UDP-port disclaimer for UDP-only rules, while still letting pre-method
+    // Agents run ICMP ping for both UDP and non-UDP rules.
+    protocol: isUdpOnlyProtocol(rule?.protocol) ? "udp" : method,
     method,
     sourcePort: agentInteger(rule?.sourcePort),
     targetIp: String(targetIp || ""),
     targetPort: agentInteger(rule?.targetPort),
   };
+}
+
+/**
+ * Resolve payloads before marking tests running so orphaned rows whose rule
+ * was already deleted are never claimed into a permanent running state.
+ */
+export async function claimPendingSelfTestsForAgent(input: {
+  pendingTests: any[];
+  markRunning: (testId: number) => Promise<boolean>;
+  resolveRule: (ruleId: number) => Promise<any>;
+  resolveTargetIp?: (rule: any) => Promise<unknown>;
+}) {
+  const selfTests: any[] = [];
+  for (const test of input.pendingTests || []) {
+    const testId = Number(test?.id);
+    if (!Number.isInteger(testId) || testId <= 0) continue;
+    const meta = parseSelfTestMeta(test?.requestMessage ?? test?.message);
+    let payload: any = buildMetaAgentSelfTestPayload(test, meta);
+    if (!payload) {
+      const ruleId = Number(test?.ruleId);
+      if (!Number.isInteger(ruleId) || ruleId <= 0) continue;
+      const rule = await input.resolveRule(ruleId);
+      if (!rule) continue;
+      const targetIp = input.resolveTargetIp ? await input.resolveTargetIp(rule) : rule.targetIp;
+      payload = buildRuleAgentSelfTestPayload(test, rule, targetIp);
+    }
+    if (payload && await input.markRunning(testId)) {
+      selfTests.push(payload);
+    }
+  }
+  return selfTests;
 }

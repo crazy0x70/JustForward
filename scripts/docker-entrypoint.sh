@@ -104,6 +104,9 @@ if [ "$#" -eq 2 ] && [ "$1" = "node" ] && [ "$2" = "dist/index.js" ] && [ -f "$P
         const entryFile = path.join(releaseDir, "dist", "index.js");
         const clientIndex = path.join(releaseDir, "client", "dist", "index.html");
         if (!fs.existsSync(entryFile) || !fs.existsSync(clientIndex)) process.exit(0);
+        const realRuntime = fs.realpathSync(resolvedRuntime);
+        const realRelease = fs.realpathSync(releaseDir);
+        if (!realRelease.startsWith(realRuntime + path.sep)) process.exit(0);
         process.stdout.write(`ACTIVATE\t${overlayVersion}\t${overlayAgentVersion}\t${entryFile}`);
       } catch {}
     ' 2>/dev/null || true

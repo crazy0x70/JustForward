@@ -57,6 +57,8 @@ import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { trpc } from "@/lib/trpc";
 import { toast } from "@/lib/localizedToast";
+import { isAuthenticationFailure } from "@/lib/queryPolicy";
+import { usePageVisible } from "@/hooks/usePageVisible";
 import { cn } from "@/lib/utils";
 import { PANEL_UPGRADE_REFRESH_DELAY_MS, PANEL_UPGRADE_REFRESH_KEY, readPanelUpgradeRefresh, startPanelUpgradeRefresh, type PanelUpgradeRefresh } from "@/lib/panelUpgrade";
 import { migrateLegacyAvatarValue } from "@/lib/avatar";
@@ -302,12 +304,7 @@ function DashboardLayoutContent({
   const updateAutoCheckReady = !isAdmin || !!systemSettings;
   const updateAutoCheckEnabled = (systemSettings as any)?.updateAutoCheckEnabled !== false
     && (systemSettings as any)?.updateAutoCheckEnabled !== "false";
-  const [pageVisible, setPageVisible] = useState(() => typeof document === "undefined" || document.visibilityState !== "hidden");
-  useEffect(() => {
-    const onVisibility = () => setPageVisible(document.visibilityState !== "hidden");
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, []);
+  const pageVisible = usePageVisible();
   const { data: updateInfo } = trpc.system.checkUpdate.useQuery(undefined, {
     enabled: isAdmin && pageVisible && !deferBackgroundQueries && updateAutoCheckReady && updateAutoCheckEnabled,
     refetchInterval: false,
@@ -358,6 +355,7 @@ function DashboardLayoutContent({
   const { data: upgradeStatus, refetch: refetchUpgradeStatus } = trpc.system.upgradeStatus.useQuery(undefined, {
     enabled: isAdmin,
     refetchInterval: (query) => {
+      if (isAuthenticationFailure(query.state.error)) return false;
       const status = (query.state.data as any)?.job?.status;
       return status === "running" || backgroundUpgrade ? 2000 : false;
     },

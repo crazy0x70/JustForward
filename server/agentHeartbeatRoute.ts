@@ -29,11 +29,9 @@ import {
   resolveAgentUninstallTombstoneByToken,
 } from "./agentEvents";
 import {
-  buildMetaAgentSelfTestPayload,
-  buildRuleAgentSelfTestPayload,
+  claimPendingSelfTestsForAgent,
   hasAgentVersionChanged,
   isAgentUpgradeTargetSatisfied,
-  parseSelfTestMeta,
   tunnelSecretSeed,
 } from "./agentRouteUtils";
 import {
@@ -96,7 +94,7 @@ import { forwardGroupProbeTopologyKey, tunnelProbeTopologyKey } from "./probeTop
 import { hasQueuedLookingGlassAgentTasks, takeLookingGlassAgentTasks } from "./lookingGlassAgentTasks";
 import { hasQueuedIperf3AgentTasks, takeIperf3AgentTasks } from "./iperf3AgentTasks";
 import { hasQueuedLinkSpeedTasks, recordLinkSpeedCapability, takeLinkSpeedTasks } from "./linkSpeedTasks";
-import { normalizeLinkProbeMethod } from "@shared/latencyProbe";
+import { normalizeLinkProbeMethod, normalizeRuleLatencyProbeMethod } from "@shared/latencyProbe";
 import { exitGroupUsesMultipleExits } from "@shared/exitStrategy";
 import { hostTrafficExcluded } from "../shared/hostTrafficPolicy";
 import { normalizeGithubAcceleratorUrl } from "../shared/githubAccelerator";
@@ -161,8 +159,12 @@ function runtimeBool(value: unknown, fallback = false): boolean {
 function canonicalizeStateSection(value: any): any {
   if (Array.isArray(value)) {
     return value
-      .map(canonicalizeStateSection)
-      .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+      .map((item) => {
+        const canonical = canonicalizeStateSection(item);
+        return { canonical, key: JSON.stringify(canonical) ?? "" };
+      })
+      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      .map((entry) => entry.canonical);
   }
   if (value && typeof value === "object") {
     const out: Record<string, any> = {};
@@ -205,7 +207,7 @@ export function invalidateAgentDesiredStateCache(
   if (!Number.isInteger(id) || id <= 0) return;
   agentDesiredStateSendCache.delete(id);
   agentStableHeartbeatPlanCache.invalidate(id);
-  agentConfigRevisionByHost.set(id, (agentConfigRevisionByHost.get(id) || 0) + 1);
+  setBoundedMapValue(agentConfigRevisionByHost, id, (agentConfigRevisionByHost.get(id) || 0) + 1, AGENT_HOST_CACHE_MAX);
 }
 
 export function pruneAgentHeartbeatCaches(now = Date.now()) {
@@ -376,7 +378,7 @@ function respondAgentDatabaseBusy(error: unknown, res: Response): boolean {
   return true;
 }
 
-async function resetAgentRuntimeStateForRecovery(hostId: number, reason: string, force = false) {
+export async function resetAgentRuntimeStateForRecovery(hostId: number, reason: string, force = false) {
   await runAgentRuntimeRecovery(hostId, { preserveReportedRuntime: false, force }, async () => {
     await db.resetAgentRuntimeStateForHost(hostId);
     clearTunnelRuntimeStatusForHost(hostId);
@@ -1554,7 +1556,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
           ruleId,
           targetIp: resolvedTargetIp || rawTargetIp,
           targetPort,
-          method: normalizeLinkProbeMethod(rule.latencyProbeMethod || (protocol === "udp" ? "ping" : "tcping")),
+          method: normalizeRuleLatencyProbeMethod(rule.latencyProbeMethod || "ping"),
           ...(directGroupHealth ? { forwardGroupHealth: directGroupHealth } : {}),
         });
         if (useDirectGuard) {
@@ -1597,12 +1599,13 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
             exitHost,
           );
           if (!exitAddr || ep.listenPort <= 0) continue;
+          const probeMethod = normalizeLinkProbeMethod(tunnel.probeMethod || "ping");
           tunnelProbes.push({
             tunnelId,
             targetIp: exitAddr,
             targetPort: ep.listenPort,
-            protocol: "tcp",
-            method: normalizeLinkProbeMethod(tunnel.probeMethod || "tcping"),
+            protocol: probeMethod,
+            method: probeMethod,
             ...(multiExit
               ? {
                   seriesKey: ep.primary ? "primary" : `exit-${idx + 1}`,
@@ -1901,27 +1904,14 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
       }));
 
       // 9. Self-tests & interactive tasks
-      const selfTests: any[] = [];
-      for (const test of pendingTests as any[]) {
-        const meta = parseSelfTestMeta(test?.requestMessage ?? test?.message);
-        const metaPayload = buildMetaAgentSelfTestPayload(test, meta);
-        if (metaPayload) {
-          if (await db.markForwardTestRunning(Number(test.id))) {
-            selfTests.push(metaPayload);
-          }
-          continue;
-        }
-        if (Number(test?.ruleId) > 0) {
-          const rule = gatedRules.find((r: any) => Number(r.id) === Number(test.ruleId))
-            || await db.getForwardRuleById(Number(test.ruleId));
-          if (rule) {
-            const payload = buildRuleAgentSelfTestPayload(test, rule);
-            if (payload && await db.markForwardTestRunning(Number(test.id))) {
-              selfTests.push(payload);
-            }
-          }
-        }
-      }
+      const selfTests = await claimPendingSelfTestsForAgent({
+        pendingTests: pendingTests as any[],
+        markRunning: (testId) => db.markForwardTestRunning(testId),
+        resolveRule: async (ruleId) => (
+          gatedRules.find((r: any) => Number(r.id) === ruleId)
+          || await db.getForwardRuleById(ruleId)
+        ),
+      });
 
       const lookingGlassTests = takeLookingGlassAgentTasks(logHostId);
       const iperf3Tasks = takeIperf3AgentTasks(logHostId);
@@ -1971,7 +1961,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
             probeType: "chain",
             targetIp: String(probe.targetIp || ""),
             targetPort: Number(probe.targetPort || 0),
-            method: normalizeLinkProbeMethod(probe.method || "tcping"),
+            method: normalizeLinkProbeMethod(probe.method || "ping"),
             hopIndex: Number(probe.hopIndex || 0),
             hopCount: Math.max(1, Number(probe.hopCount || 1)),
             probeKey: `group-chain:${Number(chain.groupId)}:${Number(probe.hopIndex || 0)}:${String(probe.targetIp || "")}:${Number(probe.targetPort || 0)}`,

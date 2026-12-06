@@ -66,7 +66,7 @@ Agent 当天主日志保持为 `agent-go.log`，跨天归档为 `agent-go.YYYY-M
 
 临时运行态和监听配置由 Agent 管理，不要把编辑 `/run` 中的生成文件当成持久化设置。
 
-代理配置保存在 Agent 的 `config.json` 中，代理 URL 可能包含密码。管理目录包含缓存脚本和元数据，权限由安装器限制；不要将其当作可以随意清空的临时目录。
+代理配置保存在 Agent 的 `config.json` 中，代理 URL 可能包含密码，应保持 `chmod 600` 权限且不要对外公开。
 
 ## 排障时提供什么
 
@@ -80,4 +80,4 @@ df -h
 
 开发环境路径见 [本地开发](./development.md)。备份和恢复见 [升级与备份](./upgrade-backup.md)。
 
-分享前隐藏密码、Token、私钥、数据库连接串、Cookie 和迁移凭据；不要公开完整 `.env`、`database.json` 或容器环境输出。详细日志仅在排障期间按需开启。
+分享前隐藏密码、Token、私钥、数据库连接串、Cookie 和迁移凭据；不要公开完整 `database.json`、`config.json` 或容器环境输出。详细日志仅在排障期间按需开启。

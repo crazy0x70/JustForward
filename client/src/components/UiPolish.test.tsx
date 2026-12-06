@@ -59,7 +59,7 @@ test("shared metrics and toolbars preserve readability without animating layout"
   assert.doesNotMatch(feedback, /(?:min-)?height|width|margin/);
   const rules = readFileSync("client/src/pages/Rules.tsx", "utf8");
   const start = rules.indexOf("{/* 转发流量汇总 */}");
-  const summary = rules.slice(start, rules.indexOf("{isOwnRuleScope &&", start));
+  const summary = rules.slice(start, rules.indexOf("{selectedRuleIds.length > 0 &&", start));
   assert.doesNotMatch(summary, /text-\[(?:8|9|10)px\]|gradient|stagger-card/);
   assert.equal((summary.match(/fallbackCacheKeys=/g) || []).length, 6);
   assert.equal((summary.match(/mirrorCacheKeys=/g) || []).length, 6);

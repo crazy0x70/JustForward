@@ -17,7 +17,6 @@ let shuttingDown = false;
 let vite = null;
 let backendPort = null;
 let shutdownPromise = null;
-let backendExited = false;
 
 // An in-flight browser poll can be reset while the child server is shutting
 // down. Vite otherwise prints a full stack for that expected close; real
@@ -138,7 +137,6 @@ server.on("error", (error) => {
   backendReadyReject(error);
 });
 server.on("exit", (code, signal) => {
-  backendExited = true;
   if (shuttingDown) return;
   const reason = signal || code || 1;
   const error = new Error(`[JustForward] dev panel server exited: ${reason}`);

@@ -247,13 +247,20 @@ export const authRouter = router({
   changePassword: protectedProcedure
     .input(z.object({
       oldPassword: z.string().min(1, "请输入当前密码"),
-      newPassword: z.string().min(8, "新密码至少 8 个字符"),
+      newPassword: z.string().min(8, "新密码至少 8 个字符").max(128, "新密码最多 128 个字符"),
     }))
     .mutation(async ({ input, ctx }) => {
       const success = await db.changeUserPassword(ctx.user.id, input.oldPassword, input.newPassword);
       if (!success) {
         console.warn(`[Auth] Change password failed userId=${ctx.user.id}`);
         throw new TRPCError({ code: "BAD_REQUEST", message: "当前密码错误" });
+      }
+      if (typeof ctx.res?.cookie === "function") {
+        const refreshed = await db.getUserById(ctx.user.id);
+        if (refreshed && (refreshed as any).accountEnabled !== false) {
+          const kind = ctx.authSession?.kind || resolveRequestedSessionKind(ctx.req);
+          await issueLoginSession(ctx, refreshed, kind);
+        }
       }
       console.info(`[Auth] Password changed userId=${ctx.user.id}`);
       return { success: true };

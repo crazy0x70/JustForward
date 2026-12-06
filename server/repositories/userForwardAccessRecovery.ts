@@ -193,12 +193,15 @@ export async function restoreUserForwardRulesAfterAccessRecovery(userId: number)
   // If access was paused again while this recovery pass was preparing rules,
   // restore the blocker before any Agent is notified.
   if (!userAllowsRuleRecovery(await getUserById(userId))) {
-    await db.update(forwardRules).set({
-      isEnabled: false,
-      isRunning: false,
-      disabledByUser: true,
-      updatedAt: nowDate(),
-    } as any).where(inArray(forwardRules.id, clearedRuleIds));
+    const rollbackNow = nowDate();
+    for (let offset = 0; offset < clearedRuleIds.length; offset += 400) {
+      await db.update(forwardRules).set({
+        isEnabled: false,
+        isRunning: false,
+        disabledByUser: true,
+        updatedAt: rollbackNow,
+      } as any).where(inArray(forwardRules.id, clearedRuleIds.slice(offset, offset + 400)));
+    }
     return empty;
   }
 
@@ -212,12 +215,15 @@ export async function restoreUserForwardRulesAfterAccessRecovery(userId: number)
   }
 
   if (!userAllowsRuleRecovery(await getUserById(userId))) {
-    await db.update(forwardRules).set({
-      isEnabled: false,
-      isRunning: false,
-      disabledByUser: true,
-      updatedAt: nowDate(),
-    } as any).where(inArray(forwardRules.id, clearedRuleIds));
+    const rollbackNow = nowDate();
+    for (let offset = 0; offset < clearedRuleIds.length; offset += 400) {
+      await db.update(forwardRules).set({
+        isEnabled: false,
+        isRunning: false,
+        disabledByUser: true,
+        updatedAt: rollbackNow,
+      } as any).where(inArray(forwardRules.id, clearedRuleIds.slice(offset, offset + 400)));
+    }
     return empty;
   }
 

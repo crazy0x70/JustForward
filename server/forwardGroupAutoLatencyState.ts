@@ -1,3 +1,10 @@
+import {
+  combineAgentProbeCounts,
+  normalizeAgentProbeCounts,
+  optionalAgentProbeCounts,
+} from "../shared/agentDtos";
+import { setBoundedMapValue } from "./boundedCache";
+
 type AutoHopResult = {
   hopCount: number;
   generation: string;
@@ -11,6 +18,26 @@ type AutoHopResult = {
 const byGroup = new Map<number, Map<number, AutoHopResult>>();
 
 const AUTO_HOP_TTL_MS = 6 * 60 * 1000;
+const AUTO_HOP_MAX_GROUPS = 10_000;
+const AUTO_HOP_PRUNE_INTERVAL_MS = 60 * 1000;
+let lastPrunedAt = 0;
+
+function pruneExpiredGroups(now: number) {
+  if (now - lastPrunedAt < AUTO_HOP_PRUNE_INTERVAL_MS) return;
+  lastPrunedAt = now;
+  for (const [id, hops] of byGroup.entries()) {
+    for (const [idx, result] of hops.entries()) {
+      if (now - result.recordedAt > AUTO_HOP_TTL_MS) hops.delete(idx);
+    }
+    if (hops.size === 0) byGroup.delete(id);
+  }
+}
+
+export function clearForwardGroupAutoHopLatencyState(groupId: number) {
+  const id = Number(groupId);
+  if (!Number.isInteger(id) || id <= 0) return;
+  byGroup.delete(id);
+}
 
 export function recordForwardGroupAutoHopLatency(input: {
   groupId: number;
@@ -35,23 +62,15 @@ export function recordForwardGroupAutoHopLatency(input: {
   if (!Number.isFinite(hopCount) || hopCount <= 0 || hopIndex >= hopCount) return null;
   const generation = String(input.generation || `legacy:${hopCount}`).slice(0, 1024);
 
-  const rawCount = Number(input.probeCount);
-  const sampleProbeCount = Number.isInteger(rawCount) && rawCount >= 1 && rawCount <= 1024 ? rawCount : 1;
-  const rawSuccesses = Number(input.probeSuccesses);
-  let sampleProbeSuccesses = Number.isInteger(rawSuccesses)
-    ? Math.max(0, Math.min(sampleProbeCount, rawSuccesses))
-    : (input.isTimeout ? 0 : sampleProbeCount);
-  // Rows from older Agents did not carry counters. A successful boolean
-  // therefore represents one successful probe, while an explicit partial
-  // result keeps its zero/non-zero packet count intact.
-  if (!input.isTimeout && sampleProbeSuccesses === 0 && input.probeSuccesses === undefined) sampleProbeSuccesses = sampleProbeCount;
+  const sampleCounts = normalizeAgentProbeCounts(input, { legacyZeroAsSuccess: false });
 
   const now = Date.now();
+  pruneExpiredGroups(now);
   let hops = byGroup.get(groupId);
   if (!hops) {
     hops = new Map<number, AutoHopResult>();
-    byGroup.set(groupId, hops);
   }
+  setBoundedMapValue(byGroup, groupId, hops, AUTO_HOP_MAX_GROUPS);
   for (const [idx, result] of hops.entries()) {
     if (result.hopCount !== hopCount || result.generation !== generation || now - result.recordedAt > AUTO_HOP_TTL_MS) {
       hops.delete(idx);
@@ -62,8 +81,7 @@ export function recordForwardGroupAutoHopLatency(input: {
     generation,
     latencyMs: input.latencyMs,
     isTimeout: !!input.isTimeout,
-    probeCount: sampleProbeCount,
-    probeSuccesses: sampleProbeSuccesses,
+    ...sampleCounts,
     recordedAt: now,
   });
   if (hops.size < hopCount) return null;
@@ -75,31 +93,16 @@ export function recordForwardGroupAutoHopLatency(input: {
     results.push(result);
   }
 
-  const probeCount = Math.max(...results.map((result) => result.probeCount || 1), 1);
-  // Every hop must succeed for the same packet to complete the path. Using
-  // the minimum success ratio is conservative and preserves partial loss
-  // without claiming more successful packets than any individual hop.
-  const probeSuccesses = Math.max(0, Math.min(
-    probeCount,
-    Math.floor(Math.min(...results.map((result) => {
-      const count = Math.max(1, result.probeCount || 1);
-      const successes = Math.max(0, Math.min(count, result.probeSuccesses || 0));
-      return successes / count;
-    })) * probeCount),
-  ));
+  const counts = combineAgentProbeCounts(results);
   // A path remains reachable when each hop has at least one successful
   // packet. `isTimeout` is a legacy binary field and may be true on a
   // partially-lost sample; the packet counters are authoritative here.
-  const successful = probeSuccesses > 0 && results.every((result) => (
+  const successful = counts.probeSuccesses > 0 && results.every((result) => (
     result.probeSuccesses > 0 && Number(result.latencyMs || 0) > 0
   ));
-  const aggregate = {
+  return {
     success: successful,
     latencyMs: successful ? results.reduce((sum, result) => sum + Number(result.latencyMs || 0), 0) : null,
-  } as { success: boolean; latencyMs: number | null; probeCount?: number; probeSuccesses?: number };
-  if (probeCount !== 1 || probeSuccesses !== (successful ? 1 : 0)) {
-    aggregate.probeCount = probeCount;
-    aggregate.probeSuccesses = probeSuccesses;
-  }
-  return aggregate;
+    ...optionalAgentProbeCounts(counts, successful),
+  };
 }

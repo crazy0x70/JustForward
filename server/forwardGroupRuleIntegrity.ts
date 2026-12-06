@@ -1,5 +1,5 @@
 import { eq } from "drizzle-orm";
-import { forwardRules, forwardRuleTunnelExits, tunnels } from "../drizzle/schema";
+import { forwardRuleTunnelExits, tunnels } from "../drizzle/schema";
 import { boolValue, quoteIdentifier } from "./dbCompat";
 import {
   executeRaw,
@@ -236,36 +236,6 @@ async function refreshRetiredRuleEndpoints(rule: any, reason: string) {
   const tunnel = tunnelRows[0];
   for (const endpointHostId of new Set([positiveId(tunnel?.entryHostId), positiveId(tunnel?.exitHostId)])) {
     if (endpointHostId > 0) pushAgentRefresh(endpointHostId, `${reason}-tunnel`, { urgent: true });
-  }
-}
-
-async function refreshUserRuleEndpoints(userId: number, reason: string) {
-  const db = await getDb();
-  if (!db || userId <= 0) return;
-  const { pushAgentRefresh } = await import("./agentEvents");
-  const rules = await db
-    .select({ hostId: forwardRules.hostId, tunnelId: forwardRules.tunnelId })
-    .from(forwardRules)
-    .where(eq(forwardRules.userId, userId));
-  const hostIds = new Set<number>();
-  const tunnelIds = new Set<number>();
-  for (const rule of rules) {
-    const hostId = positiveId(rule.hostId);
-    const tunnelId = positiveId(rule.tunnelId);
-    if (hostId > 0) hostIds.add(hostId);
-    if (tunnelId > 0) tunnelIds.add(tunnelId);
-  }
-  for (const hostId of hostIds) pushAgentRefresh(hostId, reason, { urgent: true });
-  for (const tunnelId of tunnelIds) {
-    const tunnelRows = await db
-      .select({ entryHostId: tunnels.entryHostId, exitHostId: tunnels.exitHostId })
-      .from(tunnels)
-      .where(eq(tunnels.id, tunnelId))
-      .limit(1);
-    const tunnel = tunnelRows[0];
-    for (const endpointHostId of new Set([positiveId(tunnel?.entryHostId), positiveId(tunnel?.exitHostId)])) {
-      if (endpointHostId > 0) pushAgentRefresh(endpointHostId, `${reason}-tunnel`, { urgent: true });
-    }
   }
 }
 

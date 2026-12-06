@@ -20,8 +20,6 @@ import {
   type PanelMigrationScope,
 } from "../shared/panelMigration";
 
-export type MigrationJobStatus = "pending" | "running" | "success" | "failed";
-
 export interface MigrationSnapshot {
   version: 1;
   exportedAt: number;
@@ -117,29 +115,10 @@ export interface PlaintextPanelBackup {
 
 export type PanelBackupEnvelope = EncryptedPanelBackup | PlaintextPanelBackup;
 
-export interface MigrationJob {
-  id: string;
-  status: MigrationJobStatus;
-  progress: number;
-  step: string;
-  message?: string;
-  error?: string;
-  startedAt: number;
-  finishedAt?: number;
-}
-
 function normalizePanelUrl(url: string) {
   const value = url.trim().replace(/\/+$/, "");
   if (!/^https?:\/\//i.test(value)) return `http://${value}`;
   return value;
-}
-
-export function getMigrationJob(_id: string): MigrationJob | null {
-  return null;
-}
-
-export function hasActivePanelMigration() {
-  return false;
 }
 
 export const ESSENTIAL_MIGRATION_OMITTED_TABLES = new Set<(typeof MIGRATION_TABLES)[number]>([
@@ -541,8 +520,6 @@ const IMPORT_TABLE_ORDER = [
   "forward_groups",
   "forward_group_members",
   "forward_rules",
-  "rule_groups",
-  "rule_group_members",
   "forward_rule_tunnel_exits",
   "tunnel_hops",
   "user_host_permissions",
@@ -879,7 +856,7 @@ async function insertGeneratedRows(
 }
 
 async function sanitizeUserUniqueFields(row: Record<string, any>) {
-  for (const key of ["telegramId", "telegramBindCode", "telegramLoginCode", "discordId", "discordBindCode", "discordLoginCode"]) {
+  for (const key of ["googleSubject", "telegramId", "telegramBindCode", "telegramLoginCode", "discordId", "discordBindCode", "discordLoginCode"]) {
     if (!row[key]) continue;
     const existing = await findExistingId("users", { [key]: row[key] });
     if (existing) {
@@ -890,37 +867,6 @@ async function sanitizeUserUniqueFields(row: Record<string, any>) {
       if (key === "discordLoginCode") row.discordLoginCodeExpiresAt = null;
     }
   }
-}
-
-function mappedResourceId(maps: ImportMaps, resourceType: unknown, resourceId: unknown) {
-  const type = String(resourceType || "");
-  if (type === "host") return mapRequiredId(maps, "hosts", resourceId);
-  if (type === "tunnel") return mapRequiredId(maps, "tunnels", resourceId);
-  if (type === "forward_group") return mapRequiredId(maps, "forward_groups", resourceId);
-  return toNumberId(resourceId);
-}
-
-function mapStoredHostIds(maps: ImportMaps, value: unknown) {
-  if (value === null || value === undefined || value === "") return value;
-  let parsed: unknown[];
-  if (Array.isArray(value)) {
-    parsed = value;
-  } else {
-    const raw = String(value).trim();
-    if (raw.startsWith("[")) {
-      try {
-        const json = JSON.parse(raw);
-        if (!Array.isArray(json)) throw new Error("invalid host list");
-        parsed = json;
-      } catch {
-        throw new Error("主机范围格式无效");
-      }
-    } else {
-      parsed = raw.split(",").map((item) => item.trim()).filter(Boolean);
-    }
-  }
-  const mapped = Array.from(new Set(parsed.map((hostId) => mapRequiredId(maps, "hosts", hostId))));
-  return mapped.length > 0 ? mapped.sort((a, b) => a - b).join(",") : null;
 }
 
 async function prepareImportRow(table: string, source: Record<string, any>, maps: ImportMaps): Promise<PreparedImportRow | null> {
@@ -942,16 +888,6 @@ async function prepareImportRow(table: string, source: Record<string, any>, maps
       row.agentUpgradeReleaseVersion = null;
       row.agentUpgradeRequestedAt = null;
       return { row, existingWhere: row.agentToken ? { agentToken: row.agentToken } : undefined };
-
-    case "rule_groups":
-      row.userId = mapRequiredId(maps, "users", source.userId);
-      return { row, existingWhere: { userId: row.userId, name: row.name } };
-
-    case "rule_group_members":
-      row.userId = mapRequiredId(maps, "users", source.userId);
-      row.ruleId = mapRequiredId(maps, "forward_rules", source.ruleId);
-      row.groupId = mapRequiredId(maps, "rule_groups", source.groupId);
-      return { row, existingWhere: { userId: row.userId, ruleId: row.ruleId, groupId: row.groupId } };
 
     case "tunnels":
       row.entryHostId = mapRequiredId(maps, "hosts", source.entryHostId);
@@ -1375,9 +1311,9 @@ async function syncPostgresqlSequences() {
     if (table === "system_settings") continue;
     const maxId = `COALESCE((SELECT MAX(${quote("id")}) FROM ${quote(table)}), 0)`;
     await executeRaw(
-      `SELECT setval(pg_get_serial_sequence(?, 'id')::regclass, GREATEST(${maxId}, 1), ${maxId} > 0)`,
-      [table],
-    ).catch(() => undefined);
+      `SELECT CASE WHEN pg_get_serial_sequence(?, 'id') IS NOT NULL THEN setval(pg_get_serial_sequence(?, 'id')::regclass, GREATEST(${maxId}, 1), ${maxId} > 0) END`,
+      [table, table],
+    );
   }
 }
 
@@ -1624,10 +1560,28 @@ export async function importMigrationSnapshot(
     if (targetPanelUrl) await setSetting("panelPublicUrl", normalizePanelUrl(targetPanelUrl));
   });
   invalidatePanelDataSummaryCache();
-  const { invalidateAgentAuthTokenCandidates } = await import("./repositories/tokenRepository");
+  const [
+    { invalidateAgentAuthTokenCandidates },
+    { clearAllHostOccupiedPorts },
+    { clearLinkAccessScopeCache },
+    { displayQueries },
+    { dashboardSummaries, operationsSummaries },
+    { resetMultiDeviceLoginSettingCache },
+  ] = await Promise.all([
+    import("./repositories/tokenRepository"),
+    import("./hostOccupiedPorts"),
+    import("./linkAccessView"),
+    import("./displayQueryCache"),
+    import("./backgroundSummaryCache"),
+    import("./_core/context"),
+  ]);
   invalidateAgentAuthTokenCandidates();
-  const { clearAllHostOccupiedPorts } = await import("./hostOccupiedPorts");
   clearAllHostOccupiedPorts();
+  clearLinkAccessScopeCache();
+  displayQueries.invalidate();
+  dashboardSummaries.clear();
+  operationsSummaries.clear();
+  resetMultiDeviceLoginSettingCache();
 
   onProgress?.(96, "正在重建流量汇总缓存");
   const importedTrafficBuckets = (snapshot.tables.traffic_stat_buckets?.length || 0) > 0;

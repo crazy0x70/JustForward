@@ -30,13 +30,25 @@ const batches = new Map<string, HopTestBatch>();
 const testToBatch = new Map<number, string>();
 
 const BATCH_TTL_MS = 10 * 60 * 1000;
+const MAX_HOP_TEST_BATCHES = 4096;
+
+function deleteBatch(batchId: string) {
+  const batch = batches.get(batchId);
+  if (!batch) return;
+  for (const testId of batch.byTestId.keys()) testToBatch.delete(testId);
+  batches.delete(batchId);
+}
 
 function cleanupExpiredBatches() {
   const now = Date.now();
   for (const [batchId, batch] of batches.entries()) {
     if (now - batch.createdAt <= BATCH_TTL_MS) continue;
-    for (const testId of batch.byTestId.keys()) testToBatch.delete(testId);
-    batches.delete(batchId);
+    deleteBatch(batchId);
+  }
+  while (batches.size >= MAX_HOP_TEST_BATCHES) {
+    const oldest = batches.keys().next().value;
+    if (oldest === undefined) break;
+    deleteBatch(oldest);
   }
 }
 
@@ -177,6 +189,7 @@ export function recordHopTestResult(
 
   const rawDetails = values.filter((value): value is HopTestResult => value !== null);
   batches.delete(batchId);
+  if (batches.size > MAX_HOP_TEST_BATCHES / 2) cleanupExpiredBatches();
   return aggregateHopTestResults(batch.ownerId, rawDetails, options);
 }
 

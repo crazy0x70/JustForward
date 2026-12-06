@@ -10,6 +10,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Progress } from "@/components/ui/progress";
+import { adaptivePollingInterval } from "@/lib/queryPolicy";
 import { trpc } from "@/lib/trpc";
 import {
   PulseIcon,
@@ -205,7 +206,7 @@ export default function HostCard({
   const hasExternalMetrics = externalMetrics !== undefined;
   const { data: queriedMetricResponse, dataUpdatedAt: metricReceivedAt } = trpc.hosts.metrics.useQuery(
     { hostId: host.id, limit: 2, live: !!refreshInterval },
-    { enabled: !hasExternalMetrics, refetchInterval: hasExternalMetrics ? false : refreshInterval }
+    { enabled: !hasExternalMetrics, refetchInterval: hasExternalMetrics ? false : adaptivePollingInterval(refreshInterval ?? false) }
   );
   const queriedMetrics = useMemo(
     () => queriedMetricResponse ? stampHostNetworkMetrics(queriedMetricResponse, metricReceivedAt) : undefined,

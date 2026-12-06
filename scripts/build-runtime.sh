@@ -26,8 +26,9 @@ OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 CACHE_DIR="${JUSTFORWARD_RUNTIME_CACHE_DIR:-$ROOT_DIR/.cache/runtime}"
 CACHED_TARBALL="$CACHE_DIR/gost-$SOURCE_COMMIT.tar.gz"
 CACHE_CANDIDATE=""
+CURRENT_CANDIDATE=""
 SOURCE_TMP="$(mktemp -d)"
-trap 'rm -rf -- "$SOURCE_TMP" "${CACHE_CANDIDATE:-}"' EXIT
+trap 'rm -rf -- "$SOURCE_TMP" "${CACHE_CANDIDATE:-}" "${CURRENT_CANDIDATE:-}"' EXIT
 SOURCE_URL="https://codeload.github.com/go-gost/gost/tar.gz/$SOURCE_COMMIT"
 
 verify_source_tarball() {
@@ -76,6 +77,7 @@ fi
 for arch in "${ARCHS[@]}"; do
   artifact="$OUT_DIR/gost-$arch"
   candidate="$artifact.building"
+  CURRENT_CANDIDATE="$candidate"
   echo "[runtime] building justforward-runtime $RUNTIME_VERSION from go-gost $SOURCE_COMMIT for linux/$arch"
   (
     cd "$SOURCE_DIR"
@@ -99,4 +101,5 @@ for arch in "${ARCHS[@]}"; do
       exit 1 ;;
   esac
   mv -f -- "$candidate" "$artifact"
+  CURRENT_CANDIDATE=""
 done

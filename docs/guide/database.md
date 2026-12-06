@@ -1,6 +1,6 @@
 # 数据库配置
 
-JustForward 支持 SQLite、MySQL 和 PostgreSQL。安装脚本可能已询问并保存数据库选择，网页初始化时请检查预填内容，不必重复创建一套数据库。
+JustForward 支持 SQLite、MySQL 和 PostgreSQL。Docker 容器首次启动默认使用本地 SQLite（`./data/justforward.db`），登录后可在「系统设置 → 数据库配置」在线测试并切换至外部 MySQL 或 PostgreSQL。
 
 ## 如何选择
 
@@ -14,7 +14,7 @@ JustForward 支持 SQLite、MySQL 和 PostgreSQL。安装脚本可能已询问�
 
 ## 配置入口和优先级
 
-首次初始化向导中确认类型，外部数据库填写地址、端口、数据库名、账号、密码及 SSL 后测试连接。
+默认使用本地 SQLite（`./data/justforward.db`）；如需切换到外部 MySQL / PostgreSQL，请在后台「系统设置 → 数据库配置」选择类型并填写地址、端口、数据库名、账号、密码及 SSL 后测试连接并应用。
 
 数据库连接配置写入 `database.json`（默认 `/data/database.json`，由 `DATABASE_CONFIG_PATH` 决定）；SQLite 文件位置默认 `/data/justforward.db`（由 `SQLITE_PATH` 决定），详见 [目录与日志](./paths-logs.md)。
 
@@ -30,7 +30,7 @@ JustForward 支持 SQLite、MySQL 和 PostgreSQL。安装脚本可能已询问�
 | Docker 宿主机 | 宿主机可访问的内网地址，或已配置的 host.docker.internal |
 | 其他服务器 | 从面板容器可达的域名或 IP |
 
-容器中的 127.0.0.1 指向面板容器自身，而不是宿主机。安装脚本生成的 Compose 与仓库根目录的 `docker-compose.yml` 均已默认包含 `host.docker.internal` 的 `host-gateway` 映射；若自行编写自定义 Compose 文件，可按需在 `justforward` 服务下添加：
+容器中的 127.0.0.1 指向面板容器自身，而不是宿主机。仓库根目录的 `docker-compose.yml` 已默认包含 `host.docker.internal` 的 `host-gateway` 映射；若自行编写自定义 Compose 文件，可按需在 `justforward` 服务下添加：
 
 ~~~yaml
 extra_hosts:
@@ -69,7 +69,7 @@ ps -ef | grep -E '[p]ostgres|[m]ysqld|[m]ariadbd'
 
 ## 查询与并发优化
 
-列表筛选和分页在数据库执行，主机指标只读取当前所需主机的最近两条样本。累计流量优先读取计数表；分组数量由 SQL 聚合，不为显示数量加载全部成员。规则流量汇总不会顺带查询延迟历史。历史图表仍按指定对象和时间范围聚合，不能用累计数代替区间统计。
+列表筛选和分页在数据库执行，主机指标只读取当前所需主机的最近两条样本。累计流量优先读取计数表，规则流量汇总不会顺带查询延迟历史。历史图表仍按指定对象和时间范围聚合，不能用累计数代替区间统计。
 
 权限判断走独立的资源 ID 查询；设置支持批量读写，权限相关读取保持实时。改动适用于 SQLite、MySQL 和 PostgreSQL，不需要 Redis，也不依赖调大连接池。
 

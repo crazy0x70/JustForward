@@ -1,5 +1,5 @@
 ﻿import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { forwardGroupMembers, forwardGroups, forwardRuleTunnelExits, forwardRules, InsertForwardRule, tunnels, ruleGroupMembers } from "../../drizzle/schema";
+import { forwardGroupMembers, forwardGroups, forwardRuleTunnelExits, forwardRules, InsertForwardRule, tunnels } from "../../drizzle/schema";
 import { afterDatabaseCommit, executeRaw, getDatabaseKind, getDb, insertAndGetId, nowDate, withDatabaseTransaction } from "../dbRuntime";
 import { queryRaw } from "../dbRuntime";
 import { boolLiteral, boolValue, inList, quoteIdentifier } from "../dbCompat";
@@ -9,8 +9,6 @@ import { pageResult, pageWindowForTotal, type PageRequest } from "../../shared/p
 import { recordConfigAuditEvent, shouldAuditConfigPatch } from "../configAudit";
 import { withKeyedTaskLock } from "../keyedTaskLock";
 import { dashboardSummaries } from "../backgroundSummaryCache";
-import { replacePersonalRuleGroups, withPersonalRuleGroupLock } from "./ruleGroupRepository";
-import type { PersonalRuleGroupChangeFilter } from "../../shared/ruleGroups";
 
 async function invalidateRuleDashboardSummaries(rule: any) {
   if (!rule) return;
@@ -105,9 +103,6 @@ export type ForwardRuleResourceType = "local" | "tunnel" | "chain" | "group";
 
 export type ForwardRuleListQuery = PageRequest & {
   ownerUserId?: number;
-  personalGroupId?: number | null;
-  personalGroupOwnerId?: number;
-  personalGroupChange?: PersonalRuleGroupChangeFilter;
   /** Root resources whose related metadata may participate in user search. */
   searchVisibleHostIds?: number[];
   searchVisibleTunnelIds?: number[];
@@ -301,42 +296,6 @@ function buildForwardRuleSqlFilter(
   if (ownerUserId > 0) {
     conditions.push(ruleColumn("r", "userId") + " = ?");
     params.push(ownerUserId);
-  }
-
-  if (input.personalGroupId != null) {
-    // A personal filter must never expose another owner's rules, even if an
-    // administrator requests all users alongside a guessed group ID.
-    const personalOwner = Number(input.personalGroupOwnerId || 0);
-    if (personalOwner <= 0) conditions.push("1 = 0");
-    else {
-      conditions.push(ruleColumn("r", "userId") + " = ?");
-      params.push(personalOwner);
-      const membership = "SELECT 1 FROM " + quoteIdentifier("rule_group_members") + " pm INNER JOIN " + quoteIdentifier("rule_groups") + " pg ON " + ruleColumn("pg", "id") + " = " + ruleColumn("pm", "groupId") + " AND " + ruleColumn("pg", "userId") + " = " + ruleColumn("pm", "userId") + " WHERE " + ruleColumn("pm", "ruleId") + " = " + ruleColumn("r", "id") + " AND " + ruleColumn("pm", "userId") + " = ?";
-      conditions.push((input.personalGroupId === 0 ? "NOT EXISTS (" : "EXISTS (") + membership + (input.personalGroupId === 0 ? ")" : " AND " + ruleColumn("pm", "groupId") + " = ?)") );
-      params.push(personalOwner);
-      if (input.personalGroupId !== 0) params.push(input.personalGroupId);
-    }
-  }
-
-  if (input.personalGroupChange) {
-    const personalOwner = Number(input.personalGroupOwnerId || 0);
-    const groupIds = normalizeForwardRuleIds(input.personalGroupChange.groupIds);
-    if (personalOwner <= 0 || !groupIds.length) conditions.push("1 = 0");
-    else {
-      // Apply eligibility before pagination so sparse memberships do not
-      // produce empty pages or inaccurate totals. Scope both sides to self.
-      conditions.push(ruleColumn("r", "userId") + " = ?");
-      params.push(personalOwner);
-      const selected = inList(groupIds);
-      const membership = " FROM " + quoteIdentifier("rule_group_members") + " pm INNER JOIN " + quoteIdentifier("rule_groups") + " pg ON " + ruleColumn("pg", "id") + " = " + ruleColumn("pm", "groupId") + " AND " + ruleColumn("pg", "userId") + " = " + ruleColumn("pm", "userId") + " WHERE " + ruleColumn("pm", "ruleId") + " = " + ruleColumn("r", "id") + " AND " + ruleColumn("pm", "userId") + " = ? AND " + ruleColumn("pm", "groupId") + " IN " + selected.sql;
-      if (input.personalGroupChange.mode === "remove") {
-        conditions.push("EXISTS (SELECT 1" + membership + ")");
-        params.push(personalOwner, ...selected.params);
-      } else {
-        conditions.push("(SELECT COUNT(DISTINCT " + ruleColumn("pm", "groupId") + ")" + membership + ") < ?");
-        params.push(personalOwner, ...selected.params, groupIds.length);
-      }
-    }
   }
 
   if (includeEntryHost && Number(input.entryHostId || 0) > 0) {
@@ -563,43 +522,52 @@ function buildForwardRuleSqlFilter(
     );
 
     const numeric = /^\d+$/.test(token) ? Number(token) : 0;
-    if (Number.isSafeInteger(numeric) && numeric > 0) {
+    if (Number.isSafeInteger(numeric) && numeric > 0 && numeric <= 2_147_483_647) {
+      const isPort = numeric <= 65535;
       for (const expression of [
         ruleColumn("r", "id"),
         ruleColumn("r", "hostId"),
         ruleColumn("r", "userId"),
-        ruleColumn("r", "sourcePort"),
-        ruleColumn("r", "targetPort"),
-        ruleColumn("r", "gostRelayPort"),
+        ...(isPort ? [
+          ruleColumn("r", "sourcePort"),
+          ruleColumn("r", "targetPort"),
+          ruleColumn("r", "gostRelayPort"),
+        ] : []),
         ruleColumn("r", "tunnelId"),
         ruleColumn("r", "forwardGroupId"),
       ]) {
         tokenClauses.push(expression + " = ?");
         tokenParams.push(numeric);
       }
+      const groupNumericClauses = [
+        ruleColumn("g", "id") + " = ?",
+        ...(isPort ? [
+          ruleColumn("g", "sourcePort") + " = ?",
+          ruleColumn("g", "targetPort") + " = ?",
+        ] : []),
+      ];
       pushScopedForwardRuleSearch(
         tokenClauses,
         tokenParams,
         ruleColumn("g", "id"),
         input.searchVisibleForwardGroupIds,
-        [
-          ruleColumn("g", "id") + " = ?",
-          ruleColumn("g", "sourcePort") + " = ?",
-          ruleColumn("g", "targetPort") + " = ?",
-        ],
-        [numeric, numeric, numeric],
+        groupNumericClauses,
+        groupNumericClauses.map(() => numeric),
       );
+      const tunnelNumericClauses = [
+        ruleColumn("t", "id") + " = ?",
+        ...(isPort ? [
+          ruleColumn("t", "listenPort") + " = ?",
+          ruleColumn("t", "mimicPort") + " = ?",
+        ] : []),
+      ];
       pushScopedForwardRuleSearch(
         tokenClauses,
         tokenParams,
         ruleColumn("t", "id"),
         input.searchVisibleTunnelIds,
-        [
-          ruleColumn("t", "id") + " = ?",
-          ruleColumn("t", "listenPort") + " = ?",
-          ruleColumn("t", "mimicPort") + " = ?",
-        ],
-        [numeric, numeric, numeric],
+        tunnelNumericClauses,
+        tunnelNumericClauses.map(() => numeric),
       );
     }
 
@@ -1113,24 +1081,15 @@ export function assertIntegerForwardRulePorts(data: Record<string, unknown>) {
   }
 }
 
-export async function createForwardRule(rule: InsertForwardRule & { personalGroupIds?: number[] }) {
+export async function createForwardRule(rule: InsertForwardRule) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
   const payload = { ...(rule as any) };
   assertIntegerForwardRulePorts(payload);
-  const personalGroupIds = payload.personalGroupIds;
-  delete payload.personalGroupIds;
   if (payload.sortOrder === undefined && !payload.forwardGroupRuleId && !payload.forwardGroupMemberId) {
     payload.sortOrder = await nextForwardRuleSortOrder(Number(payload.userId || 0), await forwardRuleCategoryForPayload(payload));
   }
-  const insert = async () => insertAndGetId("forward_rules", payload);
-  const id = personalGroupIds !== undefined && !payload.forwardGroupRuleId && !payload.forwardGroupMemberId
-    ? await withPersonalRuleGroupLock(Number(payload.userId), () => withDatabaseTransaction(async () => {
-      const id = await insert();
-      await replacePersonalRuleGroups(Number(payload.userId), id, personalGroupIds);
-      return id;
-    }))
-    : await withDatabaseTransaction(insert);
+  const id = await withDatabaseTransaction(() => insertAndGetId("forward_rules", payload));
   const created = await getForwardRuleById(id).catch(() => undefined);
   await invalidateRuleDashboardSummaries(created);
   await recordConfigAuditEvent({ resourceType: "forward_rule", resourceId: id, hostId: Number((created as any)?.hostId || 0), action: "create", after: created });
@@ -1171,39 +1130,36 @@ export async function reorderForwardRules(category: ForwardRuleSortCategory, ids
   if (rows.length !== orderedIds.length) throw new Error("排序中包含不存在或无权访问的规则");
   if (rows.some((row: any) => forwardRuleCategoryFromRow(row) !== category)) throw new Error("排序规则类型不一致");
   const normalizedStartIndex = Math.max(0, Math.floor(Number(startIndex) || 0));
-  for (const [index, id] of orderedIds.entries()) {
-    await executeRaw(`UPDATE ${q("forward_rules")} SET ${q("sortOrder")} = ? WHERE ${q("id")} = ?`, [normalizedStartIndex + index, id]);
-  }
+  await withDatabaseTransaction(async () => {
+    for (const [index, id] of orderedIds.entries()) {
+      await executeRaw(`UPDATE ${q("forward_rules")} SET ${q("sortOrder")} = ? WHERE ${q("id")} = ?`, [normalizedStartIndex + index, id]);
+    }
+  });
 }
 
-export async function updateForwardRule(id: number, input: Partial<InsertForwardRule> & { personalGroupIds?: number[] }) {
+export async function updateForwardRule(id: number, data: Partial<InsertForwardRule>) {
   const db = await getDb();
   if (!db) return;
-  const { personalGroupIds, ...data } = input;
   assertIntegerForwardRulePorts(data as Record<string, unknown>);
   const audit = shouldAuditConfigPatch(data as any);
   const before = audit ? await getForwardRuleById(id).catch(() => undefined) : undefined;
   const save = async () => (await getDb())!.update(forwardRules).set({ ...data, updatedAt: nowDate() }).where(eq(forwardRules.id, id));
   const stockKeys = ["userId", "hostId", "tunnelId", "forwardGroupId", "forwardGroupRuleId", "forwardGroupMemberId", "pendingDelete"] as const;
   const changesStock = stockKeys.some((key) => Object.hasOwn(data, key));
-  const write = async () => changesStock ? withDatabaseTransaction(async () => {
-    const expected = await getForwardRuleById(id);
-    if (!expected) return;
-    const q = quoteIdentifier;
-    const [current] = await queryRaw<any>(`SELECT * FROM ${q("forward_rules")} WHERE ${q("id")} = ?${getDatabaseKind() === "sqlite" ? "" : " FOR UPDATE"}`, [id]);
-    // A stale MySQL snapshot must not turn a concurrent resource move into
-    // an unchecked overwrite. No writes have happened yet; safely retry.
-    if (!current || stockKeys.some(key => Number(current[key] || 0) !== Number((expected as any)[key] || 0))) throw new Error("规则已变更，请刷新后重试");
-    return save();
-  }) : save();
-  if (personalGroupIds !== undefined) {
-    const owner = before || await getForwardRuleById(id);
-    if (!owner) throw new Error("规则不存在");
-    await withPersonalRuleGroupLock(Number(owner.userId), () => withDatabaseTransaction(async () => {
-      await write();
-      await replacePersonalRuleGroups(Number(owner.userId), id, personalGroupIds);
-    }));
-  } else await write();
+  if (changesStock) {
+    await withDatabaseTransaction(async () => {
+      const expected = await getForwardRuleById(id);
+      if (!expected) return;
+      const q = quoteIdentifier;
+      const [current] = await queryRaw<any>(`SELECT * FROM ${q("forward_rules")} WHERE ${q("id")} = ?${getDatabaseKind() === "sqlite" ? "" : " FOR UPDATE"}`, [id]);
+      // A stale MySQL snapshot must not turn a concurrent resource move into
+      // an unchecked overwrite. No writes have happened yet; safely retry.
+      if (!current || stockKeys.some(key => Number(current[key] || 0) !== Number((expected as any)[key] || 0))) throw new Error("规则已变更，请刷新后重试");
+      return save();
+    });
+  } else {
+    await save();
+  }
   if (audit && before) {
     const after = await getForwardRuleById(id).catch(() => undefined);
     await invalidateRuleDashboardSummaries(before);
@@ -1227,31 +1183,37 @@ export async function resetForwardRulesForUserSync(userId: number) {
 }
 
 export async function deleteForwardRule(id: number) {
-  const db = await getDb();
-  if (!db) return;
-  const before = await getForwardRuleById(id).catch(() => undefined);
-  await db.delete(forwardRuleTunnelExits).where(eq(forwardRuleTunnelExits.ruleId, id));
-  await db.update(forwardRules).set({
-    isEnabled: false,
-    isRunning: false,
-    pendingDelete: true,
-    updatedAt: nowDate(),
-  }).where(eq(forwardRules.id, id));
-  await invalidateRuleDashboardSummaries(before);
-  if (before) await recordConfigAuditEvent({ resourceType: "forward_rule", resourceId: id, hostId: Number((before as any).hostId || 0), action: "delete", before });
+  await withDatabaseTransaction(async () => {
+    const db = await getDb();
+    if (!db) return;
+    const before = await getForwardRuleById(id).catch(() => undefined);
+    await db.delete(forwardRuleTunnelExits).where(eq(forwardRuleTunnelExits.ruleId, id));
+    await db.update(forwardRules).set({
+      isEnabled: false,
+      isRunning: false,
+      pendingDelete: true,
+      updatedAt: nowDate(),
+    }).where(eq(forwardRules.id, id));
+    await invalidateRuleDashboardSummaries(before);
+    if (before) await recordConfigAuditEvent({ resourceType: "forward_rule", resourceId: id, hostId: Number((before as any).hostId || 0), action: "delete", before });
+  });
 }
 
 export async function markForwardRulePendingDelete(id: number) {
-  const db = await getDb();
-  if (!db) return;
-  await db.delete(forwardRuleTunnelExits).where(eq(forwardRuleTunnelExits.ruleId, id));
-  await db.update(forwardRules).set({
-    isEnabled: false,
-    // Templates never own an Agent listener and cannot acknowledge removal.
-    isRunning: sql`CASE WHEN COALESCE(${forwardRules.isForwardGroupTemplate}, ${sqlBool(false)}) = ${sqlBool(true)} THEN ${sqlBool(false)} ELSE ${sqlBool(true)} END`,
-    pendingDelete: true,
-    updatedAt: nowDate(),
-  }).where(and(eq(forwardRules.id, id), eq(forwardRules.pendingDelete, false)));
+  await withDatabaseTransaction(async () => {
+    const db = await getDb();
+    if (!db) return;
+    const before = await getForwardRuleById(id).catch(() => undefined);
+    await db.delete(forwardRuleTunnelExits).where(eq(forwardRuleTunnelExits.ruleId, id));
+    await db.update(forwardRules).set({
+      isEnabled: false,
+      // Templates never own an Agent listener and cannot acknowledge removal.
+      isRunning: sql`CASE WHEN COALESCE(${forwardRules.isForwardGroupTemplate}, ${sqlBool(false)}) = ${sqlBool(true)} THEN ${sqlBool(false)} ELSE ${sqlBool(true)} END`,
+      pendingDelete: true,
+      updatedAt: nowDate(),
+    }).where(and(eq(forwardRules.id, id), eq(forwardRules.pendingDelete, false)));
+    await invalidateRuleDashboardSummaries(before);
+  });
 }
 
 /** Repair historical template tombstones without releasing real Agent cleanup. */
@@ -1275,9 +1237,6 @@ async function finalizeForwardRuleDeleteInTransaction(id: number) {
   if (!db) return;
   const before = await getForwardRuleById(id);
   if (!before?.pendingDelete) return;
-  // Serialize membership cleanup with personal-group writes, including when
-  // the owner has already been removed. SQLite's transaction is exclusive.
-  if (getDatabaseKind() !== "sqlite") await queryRaw(`SELECT ${quoteIdentifier("id")} FROM ${quoteIdentifier("users")} WHERE ${quoteIdentifier("id")} = ? FOR UPDATE`, [before.userId]);
   // A removed parallel entry still owns historical counters. Keep its disabled
   // tombstone as an accounting link until the logical rule is removed; it has
   // no live listener and must never be re-applied or reserve a port.
@@ -1293,7 +1252,6 @@ async function finalizeForwardRuleDeleteInTransaction(id: number) {
     await db.update(forwardRules).set({ isRunning: false, updatedAt: nowDate() }).where(eq(forwardRules.id, id));
     return;
   }
-  await db.delete(ruleGroupMembers).where(eq(ruleGroupMembers.ruleId, id));
   await db.delete(forwardRuleTunnelExits).where(eq(forwardRuleTunnelExits.ruleId, id));
   await executeRaw(`DELETE FROM ${quoteIdentifier("resource_traffic_baselines")} WHERE ${quoteIdentifier("ruleId")} = ?`, [id]);
   await db.update(forwardGroupMembers).set({
@@ -1393,6 +1351,8 @@ export async function toggleForwardRule(id: number, isEnabled: boolean) {
   } as any).where(eq(forwardRules.id, id));
   if (before) {
     const after = await getForwardRuleById(id).catch(() => undefined);
+    await invalidateRuleDashboardSummaries(before);
+    await invalidateRuleDashboardSummaries(after);
     await recordConfigAuditEvent({ resourceType: "forward_rule", resourceId: id, hostId: Number((after as any)?.hostId || (before as any).hostId || 0), action: "update", before, after });
   }
 }
@@ -1415,7 +1375,10 @@ export async function markForwardRulesNotRunning(ids: number[]) {
     .map((id) => Number(id))
     .filter((id) => Number.isInteger(id) && id > 0)));
   if (ruleIds.length === 0) return 0;
-  await db.update(forwardRules).set({ isRunning: false, updatedAt: nowDate() }).where(inArray(forwardRules.id, ruleIds));
+  const updatedAt = nowDate();
+  for (let offset = 0; offset < ruleIds.length; offset += 400) {
+    await db.update(forwardRules).set({ isRunning: false, updatedAt }).where(inArray(forwardRules.id, ruleIds.slice(offset, offset + 400)));
+  }
   return ruleIds.length;
 }
 
@@ -1426,10 +1389,13 @@ export async function markForwardRulesRunning(ids: number[]) {
     .map((id) => Number(id))
     .filter((id) => Number.isInteger(id) && id > 0)));
   if (ruleIds.length === 0) return 0;
-  await db.update(forwardRules).set({ isRunning: true, updatedAt: nowDate() }).where(and(
-    inArray(forwardRules.id, ruleIds),
-    eq(forwardRules.pendingDelete, false),
-  ));
+  const updatedAt = nowDate();
+  for (let offset = 0; offset < ruleIds.length; offset += 400) {
+    await db.update(forwardRules).set({ isRunning: true, updatedAt }).where(and(
+      inArray(forwardRules.id, ruleIds.slice(offset, offset + 400)),
+      eq(forwardRules.pendingDelete, false),
+    ));
+  }
   return ruleIds.length;
 }
 
@@ -1463,15 +1429,18 @@ export async function disableForwardRulesOutsideHostPortRange(
   const now = Math.floor(Date.now() / 1000);
   const ids = affected.map((rule: any) => Number(rule.id)).filter((ruleId: number) => Number.isInteger(ruleId) && ruleId > 0);
   if (ids.length === 0) return 0;
-  await executeRaw(
-    `UPDATE ${quoteIdentifier("forward_rules")}
-     SET ${quoteIdentifier("isEnabled")} = ?,
-         ${quoteIdentifier("isRunning")} = ?,
-         ${quoteIdentifier("protocolBlockReason")} = ?,
-         ${quoteIdentifier("updatedAt")} = ?
-     WHERE ${quoteIdentifier("id")} IN ${inList(ids).sql}`,
-    [boolValue(false), boolValue(false), message, now, ...ids],
-  );
+  for (let offset = 0; offset < ids.length; offset += 400) {
+    const chunk = ids.slice(offset, offset + 400);
+    await executeRaw(
+      `UPDATE ${quoteIdentifier("forward_rules")}
+       SET ${quoteIdentifier("isEnabled")} = ?,
+           ${quoteIdentifier("isRunning")} = ?,
+           ${quoteIdentifier("protocolBlockReason")} = ?,
+           ${quoteIdentifier("updatedAt")} = ?
+       WHERE ${quoteIdentifier("id")} IN ${inList(chunk).sql}`,
+      [boolValue(false), boolValue(false), message, now, ...chunk],
+    );
+  }
   return affected.length;
 }
 

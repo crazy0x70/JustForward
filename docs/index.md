@@ -21,7 +21,7 @@ hero:
 
 features:
   - title: 快速部署
-    details: 提供多架构 Debian Docker 容器（`amd64` / `arm64`，默认端口 54321）Docker Compose 极简部署，内置 SQLite / MySQL / PostgreSQL 支持。
+    details: 提供多架构 Debian Docker 容器（`amd64` / `arm64`，默认双端口分离 54321 / 54322）Docker Compose 极简部署，内置 SQLite / MySQL / PostgreSQL 支持。
   - title: 主机监控
     details: 通过轻量 Go Agent 实时采集 CPU、内存、网络速率与累计流量，零 SSH 密钥托管。
   - title: 隧道与端口转发

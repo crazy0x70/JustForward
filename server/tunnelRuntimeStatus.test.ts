@@ -128,8 +128,6 @@ test("tunnels.delete with confirmRules deletes associated rules post-commit and 
         targetIp: "203.0.113.55",
         targetPort: 443,
       });
-      await runtime.executeRaw('INSERT INTO "rule_groups" ("id", "userId", "name") VALUES (10, 1, \'personal\')');
-      await runtime.executeRaw('INSERT INTO "rule_group_members" ("userId", "ruleId", "groupId") VALUES (1, ?, 10)', [createdRule.id]);
       await runtime.executeRaw('INSERT INTO "forward_tests" ("ruleId", "hostId", "userId", "status") VALUES (?, 1, 1, \'success\')', [createdRule.id]);
       await runtime.executeRaw('INSERT INTO "tcping_stats" ("ruleId", "hostId", "latencyMs") VALUES (?, 1, 12)', [createdRule.id]);
       await runtime.executeRaw('INSERT INTO "forward_rule_traffic_counters" ("ruleId", "hostId", "userId", "bytesIn", "bytesOut") VALUES (?, 1, 1, 100, 200)', [createdRule.id]);
@@ -149,22 +147,7 @@ test("tunnels.delete with confirmRules deletes associated rules post-commit and 
         /关联转发规则/,
       );
 
-      const pushedSnapshots = [];
-      const handles = [1, 2, 3, 4].map((hid) =>
-        agentEvents.registerAgentEventClient(hid, "token-" + hid, {
-          writableEnded: false,
-          write() {
-            pushedSnapshots.push({ hostId: hid });
-            return true;
-          },
-          end() {},
-        }),
-      );
-      let ruleCountDuringPush = -1;
-      const origDeleteTunnel = db.getTunnelById;
-      void origDeleteTunnel;
       // Verify inside write callback that DB transaction has already committed the rule/tunnel deletion
-      handles.forEach((h) => h.close());
       const postCommitChecks = [];
       const verifyHandles = [1, 2, 3, 4].map((hid) =>
         agentEvents.registerAgentEventClient(hid, "token-" + hid, {
@@ -183,7 +166,6 @@ test("tunnels.delete with confirmRules deletes associated rules post-commit and 
       await tunnelCaller.delete({ id: createdTunnel.id, confirmRules: true });
       verifyHandles.forEach((h) => h.close());
 
-      assert.equal(ruleCountDuringPush, -1);
       assert.deepEqual(
         postCommitChecks.map((item) => item.hostId).sort((a, b) => a - b),
         [1, 2, 3, 4],
@@ -196,7 +178,6 @@ test("tunnels.delete with confirmRules deletes associated rules post-commit and 
 
       assert.equal((await runtime.queryRaw('SELECT COUNT(*) AS c FROM "forward_rules"'))[0].c, 0, "rules must be deleted rather than converted into local direct rules");
       assert.equal((await runtime.queryRaw('SELECT COUNT(*) AS c FROM "forward_rule_tunnel_exits"'))[0].c, 0);
-      assert.equal((await runtime.queryRaw('SELECT COUNT(*) AS c FROM "rule_group_members"'))[0].c, 0);
       assert.equal((await runtime.queryRaw('SELECT COUNT(*) AS c FROM "forward_tests"'))[0].c, 0);
       assert.equal((await runtime.queryRaw('SELECT COUNT(*) AS c FROM "tcping_stats"'))[0].c, 0);
       assert.equal((await runtime.queryRaw('SELECT COUNT(*) AS c FROM "forward_rule_traffic_counters"'))[0].c, 0);

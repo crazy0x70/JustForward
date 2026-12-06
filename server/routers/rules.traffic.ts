@@ -75,7 +75,7 @@ export const trafficRulesRouter = router({
       return result;
     }),
   traffic: protectedProcedure
-    .input(z.object({ ruleId: z.number(), limit: z.number().default(60) }))
+    .input(z.object({ ruleId: z.number(), limit: z.number().int().min(1).max(1440).default(60) }))
     .query(async ({ input, ctx }) => {
       await requireRuleAccess(ctx, input.ruleId);
       return trafficQueryCache.get(

@@ -718,7 +718,6 @@ func syncGostRuntimeNative(tx *managedConfigTransaction, forceRestart bool, mess
 		return true
 	}
 
-	seen := map[string]bool{}
 	for _, backup := range tx.backups {
 		service := strings.TrimSpace(backup.spec.ServiceName)
 		path := backup.spec.Path
@@ -734,7 +733,6 @@ func syncGostRuntimeNative(tx *managedConfigTransaction, forceRestart bool, mess
 			(service == tunnelRuntimeServiceName && path == tunnelRuntimeConfigPath)) {
 			continue
 		}
-		seen[service] = true
 		handled, err := tryGostAdditiveSync(service, path, tx)
 		if err != nil {
 			message.set("GOST incremental sync failed service=%s: %v", service, err)
@@ -753,7 +751,5 @@ func syncGostRuntimeNative(tx *managedConfigTransaction, forceRestart bool, mess
 			}
 		}
 	}
-	// If a gost-runtime-sync only supplied one config, check if the other should stay untouched.
-	_ = seen
 	return true
 }

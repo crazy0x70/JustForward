@@ -1,4 +1,7 @@
 import { t as translateText } from "@/i18n";
+import { formatBytes } from "@/lib/formatBytes";
+
+export { formatBytes };
 
 const AGENT_UPGRADE_TIMEOUT_MS = 10 * 60 * 1000;
 const HOST_METRICS_CACHE_PREFIX = "justforward.hosts.metrics.";
@@ -33,15 +36,6 @@ export function writeCachedHostMetrics(hostId: number | string, metrics: any[]) 
 
 export function metricUsageIndicatorClass(isOnline: boolean) {
   return isOnline ? "bg-kumo-brand" : "bg-kumo-interact";
-}
-
-export function formatBytes(bytes: number | null | undefined): string {
-  const num = Number(bytes);
-  if (!Number.isFinite(num) || num === 0) return "0 B";
-  const k = 1024;
-  const sizes = ["B", "KB", "MB", "GB", "TB", "PB"];
-  const i = Math.min(sizes.length - 1, Math.floor(Math.log(Math.abs(num)) / Math.log(k)));
-  return parseFloat((num / Math.pow(k, i)).toFixed(2)) + " " + sizes[i];
 }
 
 export function formatUptime(seconds: number | null | undefined): string {

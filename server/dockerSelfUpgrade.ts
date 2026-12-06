@@ -7,6 +7,8 @@ import { isDockerRuntime } from "./backendListener";
 
 export const DEFAULT_PANEL_RUNTIME_ROOT = "/data/.panel-runtime";
 const MAX_APP_LAYER_BYTES = 40 * 1024 * 1024;
+const MAX_APP_LAYER_UNCOMPRESSED_BYTES = MAX_APP_LAYER_BYTES * 4;
+const REGISTRY_FETCH_TIMEOUT_MS = 60_000;
 const REQUIRED_BUNDLE_FILES = [
   "dist/index.js",
   "dist/reset-admin-password.js",
@@ -96,16 +98,25 @@ async function fetchRegistryBuffer(
     Pragma: "no-cache",
     "User-Agent": `JustForward/${APP_VERSION}`,
   };
-  let res = await fetchImpl(url, { cache: "no-store", headers });
+  let res = await fetchImpl(url, {
+    cache: "no-store",
+    headers,
+    signal: AbortSignal.timeout(REGISTRY_FETCH_TIMEOUT_MS),
+  });
   if (res.status === 401) {
     const challenge = parseBearerChallenge(res.headers.get("www-authenticate"));
+    await res.body?.cancel?.().catch(() => {});
     if (challenge?.realm) {
       const tokenUrl = new URL(challenge.realm);
+      if (tokenUrl.protocol !== "https:" && tokenUrl.protocol !== "http:") {
+        throw new Error(`Docker 镜像认证地址协议不受支持：${tokenUrl.protocol}`);
+      }
       if (challenge.service) tokenUrl.searchParams.set("service", challenge.service);
       tokenUrl.searchParams.set("scope", challenge.scope || scope);
       const tokenRes = await fetchImpl(tokenUrl, {
         cache: "no-store",
         headers: { "User-Agent": `JustForward/${APP_VERSION}` },
+        signal: AbortSignal.timeout(REGISTRY_FETCH_TIMEOUT_MS),
       });
       if (!tokenRes.ok) throw new Error(`Docker 镜像令牌请求失败：${tokenRes.status} ${tokenRes.statusText}`);
       const tokenData = await tokenRes.json() as { token?: string; access_token?: string };
@@ -114,6 +125,7 @@ async function fetchRegistryBuffer(
       res = await fetchImpl(url, {
         cache: "no-store",
         headers: { ...headers, Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(REGISTRY_FETCH_TIMEOUT_MS),
       });
     }
   }
@@ -231,7 +243,7 @@ function normalizeAppTarEntryPath(rawPath: string): string | null {
 }
 
 export function extractOciAppLayerTarGz(compressed: Buffer, destDir: string): number {
-  const tar = zlib.gunzipSync(compressed);
+  const tar = zlib.gunzipSync(compressed, { maxOutputLength: MAX_APP_LAYER_UNCOMPRESSED_BYTES });
   const resolvedRoot = path.resolve(destDir);
   fs.mkdirSync(resolvedRoot, { recursive: true });
 
@@ -402,6 +414,9 @@ export async function installDockerPanelOverlayFromRegistry(options: {
         scope,
         fetchImpl,
       );
+      if (layerBuf.length > MAX_APP_LAYER_BYTES) {
+        throw new Error(`镜像应用层体积超限：${layerBuf.length} 字节（上限 ${MAX_APP_LAYER_BYTES} 字节）`);
+      }
       assertSha256Digest(layerBuf, layer.digest, `镜像应用层 ${layer.digest.slice(0, 19)}`);
       totalFiles += extractOciAppLayerTarGz(layerBuf, stagingDir);
     }

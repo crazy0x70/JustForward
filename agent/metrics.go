@@ -1561,15 +1561,13 @@ func collectTCPing(cfg Config, ruleProbes []ruleLatencyProbe, probes []tunnelPro
 
 	forwardGroupTasks := []tcpingTask{}
 	for _, probe := range groupProbes {
-		method := strings.ToLower(strings.TrimSpace(probe.Method))
-		if probe.GroupID <= 0 || probe.HopCount <= 0 || (method != "self" && probe.TargetIP == "") {
+		method := normalizeForwardGroupProbeMethod(probe.Method, probe.TargetPort)
+		targetIP := strings.TrimSpace(probe.TargetIP)
+		if probe.GroupID <= 0 || probe.HopCount <= 0 || (method != "self" && targetIP == "") {
 			continue
 		}
-		if method != "ping" && method != "self" && probe.TargetPort <= 0 {
+		if method == "tcp" && probe.TargetPort <= 0 {
 			continue
-		}
-		if method != "ping" && method != "self" {
-			method = "tcp"
 		}
 		forwardGroupTasks = append(forwardGroupTasks, tcpingTask{
 			Kind:            "forwardGroup",
@@ -1577,7 +1575,7 @@ func collectTCPing(cfg Config, ruleProbes []ruleLatencyProbe, probes []tunnelPro
 			MemberID:        probe.MemberID,
 			ProbeType:       probe.ProbeType,
 			Method:          method,
-			TargetIP:        probe.TargetIP,
+			TargetIP:        targetIP,
 			TargetPort:      probe.TargetPort,
 			HopIndex:        probe.HopIndex,
 			HopCount:        probe.HopCount,
@@ -1676,24 +1674,56 @@ func filterRuntimeProbeResultsAfterActions(startActionEpoch uint64, startedWithA
 	return nil, nil, nil
 }
 
+func normalizeTunnelProbeMethod(method, protocol string) string {
+	m := strings.ToLower(strings.TrimSpace(method))
+	if m == "" {
+		m = strings.ToLower(strings.TrimSpace(protocol))
+	}
+	switch m {
+	case "tcp", "tcping":
+		return "tcp"
+	default:
+		return "ping"
+	}
+}
+
+func normalizeRuleLatencyProbeMethod(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "tcp", "tcping":
+		return "tcping"
+	default:
+		return "ping"
+	}
+}
+
+func normalizeForwardGroupProbeMethod(raw string, targetPort int) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "self":
+		return "self"
+	case "ping":
+		return "ping"
+	case "tcp", "tcping":
+		return "tcp"
+	default:
+		if targetPort > 0 {
+			return "tcp"
+		}
+		return "ping"
+	}
+}
+
 func buildTunnelProbeTasks(probes []tunnelProbe) []tcpingTask {
 	tasks := make([]tcpingTask, 0, len(probes))
 	for _, probe := range probes {
-		method := strings.ToLower(strings.TrimSpace(probe.Method))
-		if method == "ping" {
-			if probe.TunnelID <= 0 || strings.TrimSpace(probe.TargetIP) == "" {
-				continue
-			}
-		} else {
-			method = "tcp"
-			if probe.TunnelID <= 0 || strings.TrimSpace(probe.TargetIP) == "" || probe.TargetPort <= 0 {
-				continue
-			}
+		method := normalizeTunnelProbeMethod(probe.Method, probe.Protocol)
+		targetIP := strings.TrimSpace(probe.TargetIP)
+		if probe.TunnelID <= 0 || targetIP == "" || (method != "ping" && probe.TargetPort <= 0) {
+			continue
 		}
 		tasks = append(tasks, tcpingTask{
 			Kind:        "tunnel",
 			TunnelID:    probe.TunnelID,
-			TargetIP:    probe.TargetIP,
+			TargetIP:    targetIP,
 			TargetPort:  probe.TargetPort,
 			Method:      method,
 			HopIndex:    probe.HopIndex,
@@ -1728,16 +1758,12 @@ func buildRuleLatencyProbeTaskWithOverride(state localRuleState, directOverrides
 	if state.TunnelID > 0 {
 		return tcpingTask{}, false
 	}
-	method := "tcping"
-	if normalizeRuntimeProtocol(state.Protocol) == "udp" {
-		method = "ping"
-	}
+	method := "ping"
 	probeKey := ""
 	topologyKey := ""
 	if override, ok := directOverrides[state.RuleID]; ok {
-		overrideMethod := strings.ToLower(strings.TrimSpace(override.Method))
-		if overrideMethod == "ping" || overrideMethod == "tcping" {
-			method = overrideMethod
+		if strings.TrimSpace(override.Method) != "" {
+			method = normalizeRuleLatencyProbeMethod(override.Method)
 		}
 		if strings.TrimSpace(override.TargetIP) != "" {
 			state.TargetIP = strings.TrimSpace(override.TargetIP)
@@ -1755,17 +1781,21 @@ func buildRuleLatencyProbeTaskWithOverride(state localRuleState, directOverrides
 			groupHealth = override.GroupHealth
 		}
 	}
-	if state.RuleID <= 0 || port <= 0 || strings.TrimSpace(state.TargetIP) == "" || (method != "ping" && state.TargetPort <= 0) {
+	if normalizeRuntimeProtocol(state.Protocol) == "udp" {
+		method = "ping"
+	}
+	targetIP := strings.TrimSpace(state.TargetIP)
+	if state.RuleID <= 0 || port <= 0 || targetIP == "" || (method != "ping" && state.TargetPort <= 0) {
 		return tcpingTask{}, false
 	}
 	if probeKey == "" {
-		probeKey = fmt.Sprintf("rule:%d:%s:%d:%s", state.RuleID, strings.ToLower(strings.TrimSpace(state.TargetIP)), state.TargetPort, method)
+		probeKey = fmt.Sprintf("rule:%d:%s:%d:%s", state.RuleID, strings.ToLower(targetIP), state.TargetPort, method)
 	}
 	return tcpingTask{
 		Kind:        "rule",
 		RuleID:      state.RuleID,
 		Method:      method,
-		TargetIP:    state.TargetIP,
+		TargetIP:    targetIP,
 		TargetPort:  state.TargetPort,
 		SourcePort:  port,
 		ProbeKey:    probeKey,
@@ -1775,22 +1805,20 @@ func buildRuleLatencyProbeTaskWithOverride(state localRuleState, directOverrides
 }
 
 func buildExplicitDirectRuleLatencyProbeTask(probe ruleLatencyProbe) (tcpingTask, bool) {
-	method := strings.ToLower(strings.TrimSpace(probe.Method))
-	if method != "ping" {
-		method = "tcping"
-	}
-	if probe.RuleID <= 0 || probe.TunnelID > 0 || strings.TrimSpace(probe.TargetIP) == "" || (method != "ping" && probe.TargetPort <= 0) {
+	method := normalizeRuleLatencyProbeMethod(probe.Method)
+	targetIP := strings.TrimSpace(probe.TargetIP)
+	if probe.RuleID <= 0 || probe.TunnelID > 0 || targetIP == "" || (method != "ping" && probe.TargetPort <= 0) {
 		return tcpingTask{}, false
 	}
 	probeKey := strings.TrimSpace(probe.ProbeKey)
 	if probeKey == "" {
-		probeKey = fmt.Sprintf("rule:%d:%s:%d:%s", probe.RuleID, strings.ToLower(strings.TrimSpace(probe.TargetIP)), probe.TargetPort, method)
+		probeKey = fmt.Sprintf("rule:%d:%s:%d:%s", probe.RuleID, strings.ToLower(targetIP), probe.TargetPort, method)
 	}
 	return tcpingTask{
 		Kind:        "rule",
 		RuleID:      probe.RuleID,
 		Method:      method,
-		TargetIP:    strings.TrimSpace(probe.TargetIP),
+		TargetIP:    targetIP,
 		TargetPort:  probe.TargetPort,
 		ProbeKey:    probeKey,
 		TopologyKey: strings.TrimSpace(probe.TopologyKey),
@@ -1799,23 +1827,21 @@ func buildExplicitDirectRuleLatencyProbeTask(probe ruleLatencyProbe) (tcpingTask
 }
 
 func buildExplicitRuleLatencyProbeTask(probe ruleLatencyProbe) (tcpingTask, bool) {
-	method := strings.ToLower(strings.TrimSpace(probe.Method))
-	if method != "ping" {
-		method = "tcping"
-	}
-	if probe.RuleID <= 0 || probe.TunnelID <= 0 || strings.TrimSpace(probe.TargetIP) == "" || probe.TargetPort <= 0 {
+	method := normalizeRuleLatencyProbeMethod(probe.Method)
+	targetIP := strings.TrimSpace(probe.TargetIP)
+	if probe.RuleID <= 0 || probe.TunnelID <= 0 || targetIP == "" || (method != "ping" && probe.TargetPort <= 0) {
 		return tcpingTask{}, false
 	}
 	probeKey := strings.TrimSpace(probe.ProbeKey)
 	if probeKey == "" {
-		probeKey = fmt.Sprintf("rule:%d:tunnel:%d:%s:%d:%s", probe.RuleID, probe.TunnelID, strings.ToLower(strings.TrimSpace(probe.TargetIP)), probe.TargetPort, method)
+		probeKey = fmt.Sprintf("rule:%d:tunnel:%d:%s:%d:%s", probe.RuleID, probe.TunnelID, strings.ToLower(targetIP), probe.TargetPort, method)
 	}
 	return tcpingTask{
 		Kind:        "rule",
 		RuleID:      probe.RuleID,
 		TunnelID:    probe.TunnelID,
 		Method:      method,
-		TargetIP:    probe.TargetIP,
+		TargetIP:    targetIP,
 		TargetPort:  probe.TargetPort,
 		ProbeKey:    probeKey,
 		TopologyKey: strings.TrimSpace(probe.TopologyKey),

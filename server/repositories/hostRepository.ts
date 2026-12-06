@@ -13,7 +13,6 @@ import {
   InsertHost,
   operationsSourceStatus,
   probeCounterSnapshots,
-  ruleGroupMembers,
   tcpingStats,
   trafficStats,
   trafficStatBuckets,
@@ -50,6 +49,7 @@ import {
 } from "../agentFastLiveness";
 import { clearHostOccupiedPorts } from "../hostOccupiedPorts";
 import { dashboardSummaries } from "../backgroundSummaryCache";
+import { clearLinkAccessScopeCache } from "../linkAccessView";
 
 // ==================== Host Queries ====================
 
@@ -214,9 +214,10 @@ function hostListCondition(input: Omit<HostListQuery, keyof PageRequest>, online
       hosts.hostType,
     ].map((column) => sql`LOWER(COALESCE(${column}, '')) LIKE ${pattern} ESCAPE '!'`);
     const numericId = /^\d+$/.test(token) ? Number(token) : 0;
+    const validInt32Id = Number.isSafeInteger(numericId) && numericId > 0 && numericId <= 2_147_483_647;
     conditions.push(or(
       ...textConditions,
-      ...(numericId > 0 ? [eq(hosts.id, numericId)] : []),
+      ...(validInt32Id ? [eq(hosts.id, numericId)] : []),
     ));
   }
   return conditions.length > 0 ? and(...conditions) : undefined;
@@ -580,63 +581,67 @@ export async function reorderVisibleHostsForUser(ids: number[], userId: number, 
 }
 
 export async function deleteHost(id: number) {
-  const db = await getDb();
-  if (!db) return;
-  const before = await getHostById(id);
-  await repairPortForwardRuleHostReferences();
-  const hostRuleCondition = and(eq(forwardRules.hostId, id), or(
-    eq(forwardRules.isForwardGroupTemplate, false),
-    eq(forwardRules.pendingDelete, true),
-  ));
-  const doomedRuleRows = await db
-    .select({ id: forwardRules.id })
-    .from(forwardRules)
-    .where(hostRuleCondition);
-  const doomedRuleIds = Array.from(new Set(
-    (doomedRuleRows as any[])
-      .map((row) => Number(row.id || 0))
-      .filter((ruleId) => Number.isInteger(ruleId) && ruleId > 0),
-  ));
-  for (let index = 0; index < doomedRuleIds.length; index += 400) {
-    const chunk = doomedRuleIds.slice(index, index + 400);
-    await db.delete(ruleGroupMembers).where(inArray(ruleGroupMembers.ruleId, chunk));
-    await db.delete(forwardRuleTunnelExits).where(inArray(forwardRuleTunnelExits.ruleId, chunk));
+  await withDatabaseTransaction(async () => {
+    const db = await getDb();
+    if (!db) return;
+    const before = await getHostById(id);
+    await repairPortForwardRuleHostReferences();
+    const hostRuleCondition = and(eq(forwardRules.hostId, id), or(
+      eq(forwardRules.isForwardGroupTemplate, false),
+      eq(forwardRules.pendingDelete, true),
+    ));
+    const doomedRuleRows = await db
+      .select({ id: forwardRules.id })
+      .from(forwardRules)
+      .where(hostRuleCondition);
+    const doomedRuleIds = Array.from(new Set(
+      (doomedRuleRows as any[])
+        .map((row) => Number(row.id || 0))
+        .filter((ruleId) => Number.isInteger(ruleId) && ruleId > 0),
+    ));
+    for (let index = 0; index < doomedRuleIds.length; index += 400) {
+      const chunk = doomedRuleIds.slice(index, index + 400);
+      await db.delete(forwardRuleTunnelExits).where(inArray(forwardRuleTunnelExits.ruleId, chunk));
+      await executeRaw(
+        `DELETE FROM ${quoteIdentifier("resource_traffic_baselines")} WHERE ${quoteIdentifier("ruleId")} IN (${chunk.map(() => "?").join(", ")})`,
+        chunk,
+      );
+      await db.update(forwardGroupMembers).set({
+        ruleId: null,
+        updatedAt: nowDate(),
+      } as any).where(inArray(forwardGroupMembers.ruleId, chunk));
+      await db.delete(forwardTests).where(inArray(forwardTests.ruleId, chunk));
+      await db.delete(tcpingStats).where(inArray(tcpingStats.ruleId, chunk));
+      await db.delete(forwardRuleTrafficCounters).where(inArray(forwardRuleTrafficCounters.ruleId, chunk));
+      await db.delete(forwardRules).where(inArray(forwardRules.id, chunk));
+    }
     await executeRaw(
-      `DELETE FROM ${quoteIdentifier("resource_traffic_baselines")} WHERE ${quoteIdentifier("ruleId")} IN (${chunk.map(() => "?").join(", ")})`,
-      chunk,
+      `DELETE FROM ${quoteIdentifier("resource_traffic_baselines")} WHERE ${quoteIdentifier("hostId")} = ?`,
+      [id],
     );
-    await db.update(forwardGroupMembers).set({
-      ruleId: null,
-      updatedAt: nowDate(),
-    } as any).where(inArray(forwardGroupMembers.ruleId, chunk));
-    await db.delete(forwardTests).where(inArray(forwardTests.ruleId, chunk));
-    await db.delete(tcpingStats).where(inArray(tcpingStats.ruleId, chunk));
-    await db.delete(forwardRuleTrafficCounters).where(inArray(forwardRuleTrafficCounters.ruleId, chunk));
-    await db.delete(forwardRules).where(inArray(forwardRules.id, chunk));
-  }
-  await executeRaw(
-    `DELETE FROM ${quoteIdentifier("resource_traffic_baselines")} WHERE ${quoteIdentifier("hostId")} = ?`,
-    [id],
-  );
-  await db.delete(forwardRuleTunnelExits).where(eq(forwardRuleTunnelExits.exitHostId, id));
-  await db.delete(forwardRuleTrafficCounters).where(eq(forwardRuleTrafficCounters.hostId, id));
-  await db.delete(agentTrafficReports).where(eq(agentTrafficReports.hostId, id));
-  await db.delete(probeCounterSnapshots).where(eq(probeCounterSnapshots.hostId, id));
-  await db.delete(operationsSourceStatus).where(eq(operationsSourceStatus.hostId, id));
-  await db.delete(userHostPermissions).where(eq(userHostPermissions.hostId, id));
-  await db.delete(hostMetrics).where(eq(hostMetrics.hostId, id));
-  await db.delete(hostTrafficCounters).where(eq(hostTrafficCounters.hostId, id));
-  await db.delete(trafficStats).where(eq(trafficStats.hostId, id));
-  await db.delete(trafficStatBuckets).where(eq(trafficStatBuckets.hostId, id));
-  await db.delete(agentInstallations).where(eq(agentInstallations.hostId, id));
-  await db.delete(hosts).where(eq(hosts.id, id));
-  if (before) await recordConfigAuditEvent({ resourceType: "host", resourceId: id, hostId: id, action: "delete", before });
-  await afterDatabaseCommit(async () => {
-    removePresenceCapableHost(id);
-    clearHostOccupiedPorts(id);
-    invalidateAgentAuthTokenCandidates();
-    dashboardSummaries.clear();
-    await refreshDatabasePoolSettings().catch(() => undefined);
+    await db.delete(forwardTests).where(eq(forwardTests.hostId, id));
+    await db.delete(tcpingStats).where(eq(tcpingStats.hostId, id));
+    await db.delete(forwardRuleTunnelExits).where(eq(forwardRuleTunnelExits.exitHostId, id));
+    await db.delete(forwardRuleTrafficCounters).where(eq(forwardRuleTrafficCounters.hostId, id));
+    await db.delete(agentTrafficReports).where(eq(agentTrafficReports.hostId, id));
+    await db.delete(probeCounterSnapshots).where(eq(probeCounterSnapshots.hostId, id));
+    await db.delete(operationsSourceStatus).where(eq(operationsSourceStatus.hostId, id));
+    await db.delete(userHostPermissions).where(eq(userHostPermissions.hostId, id));
+    await db.delete(hostMetrics).where(eq(hostMetrics.hostId, id));
+    await db.delete(hostTrafficCounters).where(eq(hostTrafficCounters.hostId, id));
+    await db.delete(trafficStats).where(eq(trafficStats.hostId, id));
+    await db.delete(trafficStatBuckets).where(eq(trafficStatBuckets.hostId, id));
+    await db.delete(agentInstallations).where(eq(agentInstallations.hostId, id));
+    await db.delete(hosts).where(eq(hosts.id, id));
+    if (before) await recordConfigAuditEvent({ resourceType: "host", resourceId: id, hostId: id, action: "delete", before });
+    await afterDatabaseCommit(async () => {
+      removePresenceCapableHost(id);
+      clearHostOccupiedPorts(id);
+      invalidateAgentAuthTokenCandidates();
+      clearLinkAccessScopeCache();
+      dashboardSummaries.clear();
+      await refreshDatabasePoolSettings().catch(() => undefined);
+    });
   });
 }
 

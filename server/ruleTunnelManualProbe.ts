@@ -4,16 +4,17 @@ import { quoteIdentifier as q, boolLiteral } from "./dbCompat";
 import { createForwardTest } from "./repositories/forwardTestRepository";
 import { insertTcpingStat } from "./repositories/metricsRepository";
 import { buildRuleTunnelProbeResult } from "./ruleTunnelProbeResult";
-import { type ManualTunnelProbe } from "./tunnelManualProbe";
+import { recoverUnsettledProbeBatches, type ManualTunnelProbe } from "./tunnelManualProbe";
+import { isProbeRowSettled, tunnelProbeMethod } from "./linkTestMessages";
 import { linkProbeMethodForRule } from "../shared/latencyProbe";
 import { clearRuleLatencyQueryCaches } from "./ruleLatencyQueryCache";
-import { selfTestSweepActivity } from "./selfTestTiming";
 import { appendPanelLog } from "./_core/panelLogger";
 
 export async function queueRuleTunnelProbeBatch(rule: any, tunnel: any, probes: ManualTunnelProbe[], hosts: Map<number, any>) {
   if (!probes.length) throw new Error("隧道没有可测试的有效链路");
   const batchId = `rt-${randomUUID()}`;
-  const requests: any[] = probes.map(probe => ({ ...probe, kind: "tunnel-hop", method: "tcp" }));
+  const hopMethod = tunnelProbeMethod(tunnel);
+  const requests: any[] = probes.map(probe => ({ ...probe, kind: "tunnel-hop", method: hopMethod }));
   // Probe the target once per actual exit, not from an arbitrary entry. Each
   // alternative path includes its own exit-to-target result.
   const targets = new Map<number, Set<string>>();
@@ -45,7 +46,7 @@ export async function settleRuleTunnelProbeBatch(batchId: string) {
   return withDatabaseTransaction(async () => {
     const lock = getDatabaseKind() === "sqlite" ? "" : " FOR UPDATE";
     const rows = await queryRaw<any>(`SELECT * FROM ${q("forward_tests")} WHERE ${q("batchId")} = ? ORDER BY ${q("id")}${lock}`, [batchId]);
-    if (!rows.length || rows.every(row => !!Number(row.batchSettled))) return false;
+    if (!rows.length || rows.every(isProbeRowSettled)) return false;
     const result = buildRuleTunnelProbeResult(rows)!;
     if (result.status === "running") return false;
     const claimed = await executeRaw(`UPDATE ${q("forward_tests")} SET ${q("batchSettled")} = ${boolLiteral(true)}
@@ -62,9 +63,5 @@ export async function settleRuleTunnelProbeBatch(batchId: string) {
 }
 
 export async function recoverRuleTunnelProbeBatches() {
-  const batches = await queryRaw<{ batchId: string }>(`SELECT ${q("batchId")} FROM ${q("forward_tests")}
-    WHERE ${q("batchSettled")} = ${boolLiteral(false)} AND ${q("batchId")} LIKE 'rt-%'
-    GROUP BY ${q("batchId")} HAVING SUM(CASE WHEN ${q("status")} IN ('pending', 'running') THEN 1 ELSE 0 END) = 0 LIMIT 100`);
-  for (const { batchId } of batches) await settleRuleTunnelProbeBatch(batchId);
-  if (batches.length === 100) selfTestSweepActivity.markActive();
+  await recoverUnsettledProbeBatches("rt-", settleRuleTunnelProbeBatch);
 }

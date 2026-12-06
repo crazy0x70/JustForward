@@ -26,14 +26,28 @@ if [ -n "${BASH_VERSION:-}" ]; then
   set -o pipefail
 fi
 
-GITHUB_REPO="${JUSTFORWARD_GITHUB_REPO:-https://github.com/crazy0x70/JustForward}"
+# --- BEGIN JUSTFORWARD PANEL DEFAULTS ---
+PANEL_URL_DEFAULT="${PANEL_URL_DEFAULT:-}"
+TOKEN_DEFAULT="${TOKEN_DEFAULT:-}"
 RELEASE_VERSION="${JUSTFORWARD_AGENT_RELEASE_VERSION:-}"
 FALLBACK_RELEASE_VERSION="${FALLBACK_RELEASE_VERSION:-}"
+GITHUB_ACCELERATOR_DEFAULT_ENABLED="${GITHUB_ACCELERATOR_DEFAULT_ENABLED:-false}"
+GITHUB_ACCELERATOR_DEFAULT_URL="${GITHUB_ACCELERATOR_DEFAULT_URL:-}"
 RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.1}"
-GITHUB_ACCELERATOR_URL="${GITHUB_ACCELERATOR_URL:-}"
-GITHUB_ACCELERATOR_ENABLED="${GITHUB_ACCELERATOR_ENABLED:-false}"
+# --- END JUSTFORWARD PANEL DEFAULTS ---
+
+PANEL_URL_ENV_EXPLICIT="false"
+[ "${PANEL_URL+x}" = "x" ] && [ -n "${PANEL_URL:-}" ] && PANEL_URL_ENV_EXPLICIT="true"
+PROXY_ENV_EXPLICIT="false"
+[ "${JUSTFORWARD_AGENT_PROXY+x}" = "x" ] && PROXY_ENV_EXPLICIT="true"
+PANEL_URL="${PANEL_URL:-$PANEL_URL_DEFAULT}"
+AGENT_TOKEN="${AGENT_TOKEN:-$TOKEN_DEFAULT}"
+GITHUB_REPO="${JUSTFORWARD_GITHUB_REPO:-https://github.com/crazy0x70/JustForward}"
+GITHUB_ACCELERATOR_ENABLED="${GITHUB_ACCELERATOR_ENABLED:-$GITHUB_ACCELERATOR_DEFAULT_ENABLED}"
+GITHUB_ACCELERATOR_URL="${GITHUB_ACCELERATOR_URL:-$GITHUB_ACCELERATOR_DEFAULT_URL}"
 JUSTFORWARD_REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-2.9.6}"
 JUSTFORWARD_REALM_SHA256="${JUSTFORWARD_REALM_SHA256:-}"
+JUSTFORWARD_AGENT_PROXY="${JUSTFORWARD_AGENT_PROXY:-}"
 JUSTFORWARD_CURL_CONNECT_TIMEOUT="${JUSTFORWARD_CURL_CONNECT_TIMEOUT:-15}"
 JUSTFORWARD_CURL_LOW_SPEED_LIMIT="${JUSTFORWARD_CURL_LOW_SPEED_LIMIT:-1024}"
 JUSTFORWARD_CURL_LOW_SPEED_TIME="${JUSTFORWARD_CURL_LOW_SPEED_TIME:-${JUSTFORWARD_CURL_ASSET_LOW_SPEED_TIME:-180}}"
@@ -75,19 +89,16 @@ INSTALLER_LOCK_DIR="${JUSTFORWARD_INSTALLER_LOCK_DIR:-}"
 INSTALLER_LOCK_HELD="false"
 
 INITIAL_ARGC="$#"
-PANEL_URL_DEFAULT="${PANEL_URL_DEFAULT:-}"
 TTY_IN="${JUSTFORWARD_TTY_IN:-/dev/tty}"
 TTY_OUT="${JUSTFORWARD_TTY_OUT:-/dev/tty}"
 TTY_FDS_OPEN="false"
 MENU_EOF="false"
 
 ACTION=""
-TOKEN=""
 TOOL_TARGET=""
-PANEL_EXPLICIT="false"
-[ "${PANEL_URL+x}" = "x" ] && [ -n "${PANEL_URL:-}" ] && PANEL_EXPLICIT="true"
+PANEL_URL_EXPLICIT="${PANEL_URL_ENV_EXPLICIT:-false}"
 TOKEN_EXPLICIT="false"
-PROXY_EXPLICIT="false"
+PROXY_EXPLICIT="${PROXY_ENV_EXPLICIT:-false}"
 NO_SERVICE="false"
 SHA256_CACHE_DIR=""
 
@@ -120,7 +131,9 @@ trim_trailing_slashes() {
 github_url() {
   _gu_raw="$1"
   if is_enabled_value "$GITHUB_ACCELERATOR_ENABLED" && [ -n "$GITHUB_ACCELERATOR_URL" ]; then
-    printf '%s/%s' "$(trim_trailing_slashes "$GITHUB_ACCELERATOR_URL")" "$_gu_raw"
+    _gu_accel="$GITHUB_ACCELERATOR_URL"
+    while [ "${_gu_accel%/}" != "$_gu_accel" ]; do _gu_accel="${_gu_accel%/}"; done
+    printf '%s/%s' "$_gu_accel" "$_gu_raw"
   else
     printf '%s' "$_gu_raw"
   fi
@@ -129,7 +142,9 @@ github_url() {
 release_asset_url() {
   _rau_tag="$1"
   _rau_asset="$2"
-  github_url "$(trim_trailing_slashes "$GITHUB_REPO")/releases/download/${_rau_tag}/${_rau_asset}"
+  _rau_repo="$GITHUB_REPO"
+  while [ "${_rau_repo%/}" != "$_rau_repo" ]; do _rau_repo="${_rau_repo%/}"; done
+  github_url "${_rau_repo}/releases/download/${_rau_tag}/${_rau_asset}"
 }
 
 github_repo_slug() {
@@ -612,24 +627,45 @@ validate_proxy_url() {
 }
 
 export_proxy_env() {
-  _epe_val="$1"
+  JUSTFORWARD_AGENT_PROXY="$1"
   unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY
-  case "$_epe_val" in
+  case "$JUSTFORWARD_AGENT_PROXY" in
     socks5://*|socks5h://*)
-      export JUSTFORWARD_AGENT_PROXY="$_epe_val" all_proxy="$_epe_val" ALL_PROXY="$_epe_val" no_proxy='' NO_PROXY=''
+      export JUSTFORWARD_AGENT_PROXY all_proxy="$JUSTFORWARD_AGENT_PROXY" ALL_PROXY="$JUSTFORWARD_AGENT_PROXY" no_proxy="" NO_PROXY=""
       ;;
     *)
-      export JUSTFORWARD_AGENT_PROXY="$_epe_val" http_proxy="$_epe_val" https_proxy="$_epe_val" all_proxy="$_epe_val" HTTP_PROXY="$_epe_val" HTTPS_PROXY="$_epe_val" ALL_PROXY="$_epe_val" no_proxy='' NO_PROXY=''
+      export JUSTFORWARD_AGENT_PROXY http_proxy="$JUSTFORWARD_AGENT_PROXY" https_proxy="$JUSTFORWARD_AGENT_PROXY" all_proxy="$JUSTFORWARD_AGENT_PROXY" HTTP_PROXY="$JUSTFORWARD_AGENT_PROXY" HTTPS_PROXY="$JUSTFORWARD_AGENT_PROXY" ALL_PROXY="$JUSTFORWARD_AGENT_PROXY" no_proxy="" NO_PROXY=""
       ;;
   esac
+}
+
+configure_proxy_env() {
+  case "${ACTION:-}" in menu|uninstall|remove|delete|help) return 0 ;; esac
+  if [ "$PROXY_EXPLICIT" = "false" ]; then
+    if [ "${1:-}" = "--startup" ]; then
+      JUSTFORWARD_AGENT_PROXY=""
+    else
+      JUSTFORWARD_AGENT_PROXY=""
+      for _cpe_file in "$CONFIG_DIR/config.json" "$LEGACY_CONFIG_DIR/config.json"; do
+        if [ -f "$_cpe_file" ]; then
+          JUSTFORWARD_AGENT_PROXY="$(read_json_string_field "$_cpe_file" "proxyUrl")" || { echo '[ERROR] Invalid Agent proxy configuration.' >&2; return 1; }
+          break
+        fi
+      done
+    fi
+  fi
+  JUSTFORWARD_AGENT_PROXY="$(validate_proxy_url "${JUSTFORWARD_AGENT_PROXY:-}")" || return 1
+  export_proxy_env "$JUSTFORWARD_AGENT_PROXY"
 }
 
 configure_options_and_proxy() {
   _cop_argc="${INITIAL_ARGC:-$#}"
   _cop_val="${JUSTFORWARD_AGENT_PROXY:-}"
-  _cop_file=""
-  [ "${JUSTFORWARD_AGENT_PROXY+x}" != x ] || PROXY_EXPLICIT="true"
-  ACTION='' TOKEN="${AGENT_TOKEN:-}" TOOL_TARGET='' ALL_INSTANCES='false'
+  [ "${PROXY_ENV_EXPLICIT:-false}" = "true" ] && PROXY_EXPLICIT="true"
+  ACTION=""
+  AGENT_TOKEN="${AGENT_TOKEN:-${TOKEN_DEFAULT:-}}"
+  TOOL_TARGET=""
+  ALL_INSTANCES="false"
   while [ "$#" -gt 0 ]; do
     case "$1" in
       install|upgrade|update|uninstall|remove|delete|install-tool)
@@ -646,25 +682,25 @@ configure_options_and_proxy() {
       --upgrade) [ -z "$ACTION" ] || return 1; ACTION="upgrade"; shift ;;
       --all) ALL_INSTANCES="true"; shift ;;
       --install-tool) [ -z "$ACTION" ] || return 1; [ "$#" -ge 2 ] && [ -n "$2" ] || return 1; ACTION="install-tool"; TOOL_TARGET="$2"; shift 2 ;;
-      --panel|-p|--panel-url) [ "$#" -ge 2 ] && [ -n "$2" ] || return 1; PANEL_URL="$2"; PANEL_EXPLICIT="true"; shift 2 ;;
-      --panel=*|--panel-url=*) PANEL_URL="${1#*=}"; [ -n "$PANEL_URL" ] || return 1; PANEL_EXPLICIT="true"; shift ;;
-      --token|-t) [ "$#" -ge 2 ] && [ -n "$2" ] || return 1; TOKEN="$2"; TOKEN_EXPLICIT="true"; shift 2 ;;
-      --token=*) TOKEN="${1#*=}"; TOKEN_EXPLICIT="true"; shift ;;
+      --panel|-p|--panel-url) [ "$#" -ge 2 ] && [ -n "$2" ] || return 1; PANEL_URL="$2"; PANEL_URL_EXPLICIT="true"; shift 2 ;;
+      --panel=*|--panel-url=*) PANEL_URL="${1#*=}"; [ -n "$PANEL_URL" ] || return 1; PANEL_URL_EXPLICIT="true"; shift ;;
+      --token|-t) [ "$#" -ge 2 ] && [ -n "$2" ] || return 1; AGENT_TOKEN="$2"; TOKEN_EXPLICIT="true"; shift 2 ;;
+      --token=*) AGENT_TOKEN="${1#*=}"; TOKEN_EXPLICIT="true"; shift ;;
       --version) [ "$#" -ge 2 ] && [ -n "$2" ] || return 1; RELEASE_VERSION="$2"; shift 2 ;;
       --version=*) RELEASE_VERSION="${1#*=}"; [ -n "$RELEASE_VERSION" ] || return 1; shift ;;
       --github-accelerator) [ "$#" -ge 2 ] && [ -n "$2" ] || return 1; GITHUB_ACCELERATOR_URL="$2"; GITHUB_ACCELERATOR_ENABLED="true"; shift 2 ;;
       --github-accelerator=*) GITHUB_ACCELERATOR_URL="${1#*=}"; GITHUB_ACCELERATOR_ENABLED="true"; shift ;;
       --proxy) [ "$#" -ge 2 ] && [ -n "$2" ] || return 1; _cop_val="$2"; PROXY_EXPLICIT="true"; shift 2 ;;
       --proxy=*) _cop_val="${1#*=}"; PROXY_EXPLICIT="true"; shift ;;
-      --no-proxy) _cop_val=''; PROXY_EXPLICIT="true"; shift ;;
+      --no-proxy) _cop_val=""; PROXY_EXPLICIT="true"; shift ;;
       --no-service) NO_SERVICE="true"; shift ;;
       -h|--help|help) ACTION="help"; shift ;;
       --*) echo "[ERROR] Unknown option: $1" >&2; return 1 ;;
       *)
         if [ "$ACTION" = "install-tool" ] && [ -z "$TOOL_TARGET" ]; then
           TOOL_TARGET="$1"
-        elif [ "$TOKEN_EXPLICIT" != "true" ] && { [ -z "$TOKEN" ] || [ "$TOKEN" = "${AGENT_TOKEN:-}" ]; } && { [ -z "$ACTION" ] || [ "$ACTION" = "install" ]; }; then
-          TOKEN="$1"
+        elif [ "$TOKEN_EXPLICIT" != "true" ] && { [ -z "$ACTION" ] || [ "$ACTION" = "install" ]; } && { [ -z "$AGENT_TOKEN" ] || [ "$AGENT_TOKEN" = "${TOKEN_DEFAULT:-}" ]; }; then
+          AGENT_TOKEN="$1"
           TOKEN_EXPLICIT="true"
         else
           return 1
@@ -673,11 +709,13 @@ configure_options_and_proxy() {
         ;;
     esac
   done
-  if [ -n "$GITHUB_ACCELERATOR_URL" ] && is_enabled_value "$GITHUB_ACCELERATOR_ENABLED"; then
+  PANEL_URL="$(trim_trailing_slashes "${PANEL_URL:-}")"
+  GITHUB_REPO="$(trim_trailing_slashes "${GITHUB_REPO:-}")"
+  if [ -n "${GITHUB_ACCELERATOR_URL:-}" ]; then
     GITHUB_ACCELERATOR_URL="$(trim_trailing_slashes "$GITHUB_ACCELERATOR_URL")"
   fi
   if [ -z "$ACTION" ]; then
-    if [ -n "$TOKEN" ]; then
+    if [ -n "$AGENT_TOKEN" ]; then
       ACTION="install"
     elif [ "$_cop_argc" -eq 0 ] && tty_available; then
       ACTION="menu"
@@ -690,7 +728,7 @@ configure_options_and_proxy() {
       upgrade|update|uninstall|remove|delete) ;;
       *) echo "[ERROR] --all is only supported with --upgrade or --uninstall." >&2; return 1 ;;
     esac
-    if [ "$PANEL_EXPLICIT" = "true" ] || [ "$TOKEN_EXPLICIT" = "true" ]; then
+    if [ "$PANEL_URL_EXPLICIT" = "true" ] || [ "$TOKEN_EXPLICIT" = "true" ]; then
       echo "[ERROR] --all cannot be combined with --panel or --token." >&2
       return 1
     fi
@@ -698,13 +736,7 @@ configure_options_and_proxy() {
   if [ "$PROXY_EXPLICIT" = "true" ]; then
     JUSTFORWARD_AGENT_PROXY="$_cop_val"
   fi
-  case "$ACTION" in menu|uninstall|remove|delete|help) return 0 ;; esac
-  if [ "$PROXY_EXPLICIT" = "true" ]; then
-    _cop_val="$(validate_proxy_url "$_cop_val")" || return 1
-    export_proxy_env "$_cop_val"
-  else
-    export_proxy_env ""
-  fi
+  configure_proxy_env --startup || return 1
 }
 
 tty_available() {
@@ -884,25 +916,25 @@ compute_sha256() {
   fi
 }
 
-verify_sha256_file() {
-  _vsf_file="$1"
-  _vsf_expected="$2"
-  _vsf_label="$3"
-  _vsf_actual=""
-  _vsf_expected="$(printf '%s' "$_vsf_expected" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-  case "$_vsf_expected" in
-    *[!0-9a-f]*|'') echo "[错误] 缺少有效的 ${_vsf_label} SHA-256 校验值（fail-closed）" >&2; return 1 ;;
+verify_binary_sha256() {
+  _vbs_file="$1"
+  _vbs_expected="$2"
+  _vbs_label="$3"
+  _vbs_actual=""
+  _vbs_expected="$(printf '%s' "$_vbs_expected" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  case "$_vbs_expected" in
+    *[!0-9a-f]*|'') echo "[错误] 缺少有效的 ${_vbs_label} SHA-256 校验值（fail-closed）" >&2; return 1 ;;
   esac
-  if [ "${#_vsf_expected}" -ne 64 ]; then
-    echo "[错误] ${_vsf_label} SHA-256 校验值长度异常" >&2
+  if [ "${#_vbs_expected}" -ne 64 ]; then
+    echo "[错误] ${_vbs_label} SHA-256 校验值长度异常" >&2
     return 1
   fi
-  _vsf_actual="$(compute_sha256 "$_vsf_file" || true)"
-  if [ -z "$_vsf_actual" ] || [ "$_vsf_actual" != "$_vsf_expected" ]; then
-    echo "[错误] ${_vsf_label} SHA-256 校验失败: expected=${_vsf_expected} actual=${_vsf_actual:-空}" >&2
+  _vbs_actual="$(compute_sha256 "$_vbs_file" | tr '[:upper:]' '[:lower:]' || true)"
+  if [ -z "$_vbs_actual" ] || [ "$_vbs_actual" != "$_vbs_expected" ]; then
+    echo "[错误] ${_vbs_label} SHA-256 校验失败: expected=${_vbs_expected} actual=${_vbs_actual:-空}" >&2
     return 1
   fi
-  echo "[信息] ${_vsf_label} SHA-256 校验通过: ${_vsf_actual}"
+  echo "[信息] ${_vbs_label} SHA-256 校验通过: ${_vbs_actual}"
   return 0
 }
 
@@ -919,9 +951,17 @@ fetch_expected_sha256() {
   fi
   _fes_safe_tag="$(printf '%s' "$_fes_tag" | tr -c 'A-Za-z0-9._-' '_')"
   _fes_sums_file="$SHA256_CACHE_DIR/SHA256SUMS-${_fes_safe_tag}"
+  _fes_repo="$GITHUB_REPO"
+  while [ "${_fes_repo%/}" != "$_fes_repo" ]; do _fes_repo="${_fes_repo%/}"; done
   if [ ! -s "$_fes_sums_file" ]; then
+    _fes_direct_sums_url="${_fes_repo}/releases/download/${_fes_tag}/SHA256SUMS"
     _fes_sums_url="$(release_asset_url "$_fes_tag" "SHA256SUMS")"
-    http_download_file "$_fes_sums_url" "$_fes_sums_file" || rm -f "$_fes_sums_file"
+    if ! http_download_file "$_fes_sums_url" "$_fes_sums_file" || [ ! -s "$_fes_sums_file" ]; then
+      rm -f "$_fes_sums_file"
+      if [ "$_fes_sums_url" != "$_fes_direct_sums_url" ]; then
+        http_download_file "$_fes_direct_sums_url" "$_fes_sums_file" || rm -f "$_fes_sums_file"
+      fi
+    fi
   fi
   if [ -s "$_fes_sums_file" ]; then
     _fes_expected="$(tr -d '\r' < "$_fes_sums_file" | awk -v target="$_fes_asset" '
@@ -937,8 +977,12 @@ fetch_expected_sha256() {
       return 0
     fi
   fi
+  _fes_direct_single_url="${_fes_repo}/releases/download/${_fes_tag}/${_fes_asset}.sha256"
   _fes_single_url="$(release_asset_url "$_fes_tag" "${_fes_asset}.sha256")"
   _fes_expected="$(http_get_stdout "$_fes_single_url" | tr -d '\r' | awk '{print tolower($1); exit}')"
+  if [ -z "$_fes_expected" ] && [ "$_fes_single_url" != "$_fes_direct_single_url" ]; then
+    _fes_expected="$(http_get_stdout "$_fes_direct_single_url" | tr -d '\r' | awk '{print tolower($1); exit}')"
+  fi
   if [ -n "$_fes_expected" ]; then
     printf '%s' "$_fes_expected"
     return 0
@@ -956,6 +1000,40 @@ restore_selinux_context() {
   fi
 }
 
+download_url_binary() {
+  _dub_url="$1"
+  _dub_dest="$2"
+  _dub_label="$3"
+  _dub_expected="$4"
+  mkdir -p "$(dirname "$_dub_dest")"
+  _dub_tmp_file="$(mktemp "${_dub_dest}.tmp.XXXXXX")" || return 1
+  echo "[信息] 正在下载 ${_dub_label}: ${_dub_url}"
+  _dub_rc=0
+  http_download_file "$_dub_url" "$_dub_tmp_file" || _dub_rc=$?
+  if [ "$_dub_rc" != "0" ] || [ ! -s "$_dub_tmp_file" ]; then
+    rm -f "$_dub_tmp_file"
+    echo "[警告] ${_dub_label} 下载失败 (rc=${_dub_rc})" >&2
+    return 1
+  fi
+  if ! verify_binary_sha256 "$_dub_tmp_file" "$_dub_expected" "$_dub_label"; then
+    rm -f "$_dub_tmp_file"
+    return 1
+  fi
+  if ! elf_binary_healthy "$_dub_tmp_file"; then
+    rm -f "$_dub_tmp_file"
+    echo "[警告] ${_dub_label} 下载内容不是当前主机可执行的 ELF 二进制" >&2
+    return 1
+  fi
+  if ! chmod 0755 "$_dub_tmp_file" || ! mv -f "$_dub_tmp_file" "$_dub_dest"; then
+    rm -f "$_dub_tmp_file"
+    echo "[警告] ${_dub_label} 原子替换失败: ${_dub_dest}" >&2
+    return 1
+  fi
+  if command -v restore_selinux_context >/dev/null 2>&1; then restore_selinux_context; fi
+  echo "[信息] ${_dub_label} 安装完成: ${_dub_dest}"
+  return 0
+}
+
 download_release_binary() {
   _drb_asset="$1"
   _drb_dest="$2"
@@ -963,7 +1041,8 @@ download_release_binary() {
   _drb_env_hash="${4:-}"
   _drb_primary_tag="${RELEASE_VERSION:+v${RELEASE_VERSION#[vV]}}"
   _drb_fallback_tag="${FALLBACK_RELEASE_VERSION:+v${FALLBACK_RELEASE_VERSION#[vV]}}"
-  mkdir -p "$(dirname "$_drb_dest")"
+  _drb_repo="$GITHUB_REPO"
+  while [ "${_drb_repo%/}" != "$_drb_repo" ]; do _drb_repo="${_drb_repo%/}"; done
   for _drb_tag in "$_drb_primary_tag" "$_drb_fallback_tag"; do
     [ -n "$_drb_tag" ] || continue
     _drb_expected="$(fetch_expected_sha256 "$_drb_tag" "$_drb_asset" "$_drb_env_hash" || true)"
@@ -971,31 +1050,17 @@ download_release_binary() {
       echo "[警告] 未获取到 ${_drb_tag}/${_drb_asset} 的 SHA-256 校验值（fail-closed），跳过下载" >&2
       continue
     fi
-    _drb_url="$(release_asset_url "$_drb_tag" "$_drb_asset")"
-    _drb_tmp_file="$(mktemp "${_drb_dest}.tmp.XXXXXX")" || return 1
-    echo "[信息] 正在下载 ${_drb_label}: ${_drb_url}"
-    _drb_rc=0
-    http_download_file "$_drb_url" "$_drb_tmp_file" || _drb_rc=$?
-    if [ "$_drb_rc" != "0" ] || [ ! -s "$_drb_tmp_file" ]; then
-      rm -f "$_drb_tmp_file"
-      echo "[警告] ${_drb_label} 下载失败 (rc=${_drb_rc})" >&2
-      continue
-    fi
-    if ! verify_sha256_file "$_drb_tmp_file" "$_drb_expected" "$_drb_label"; then
-      rm -f "$_drb_tmp_file"
-      continue
-    fi
-    if ! elf_binary_healthy "$_drb_tmp_file"; then
-      rm -f "$_drb_tmp_file"
-      echo "[警告] ${_drb_label} 下载内容不是当前主机可执行的 ELF 二进制" >&2
-      continue
-    fi
-    if chmod 0755 "$_drb_tmp_file" && mv -f "$_drb_tmp_file" "$_drb_dest"; then
-      if command -v restore_selinux_context >/dev/null 2>&1; then restore_selinux_context; fi
-      echo "[信息] ${_drb_label} 安装完成: ${_drb_dest}"
+    _drb_direct_url="${_drb_repo}/releases/download/${_drb_tag}/${_drb_asset}"
+    _drb_accel_url="$(release_asset_url "$_drb_tag" "$_drb_asset")"
+    if download_url_binary "$_drb_accel_url" "$_drb_dest" "$_drb_label" "$_drb_expected"; then
       return 0
     fi
-    rm -f "$_drb_tmp_file"
+    if [ "$_drb_accel_url" != "$_drb_direct_url" ]; then
+      echo "[警告] GitHub 加速通道下载 ${_drb_label} 失败，回退到直连 GitHub" >&2
+      if download_url_binary "$_drb_direct_url" "$_drb_dest" "$_drb_label" "$_drb_expected"; then
+        return 0
+      fi
+    fi
   done
   return 1
 }
@@ -1003,11 +1068,12 @@ download_release_binary() {
 runtime_self_check() {
   _rsc_bin="$1"
   [ -x "$_rsc_bin" ] || return 1
+  _rsc_target_version="${RUNTIME_VERSION:-3.3.3-justforward.1}"
   _rsc_out="$("$_rsc_bin" -V 2>&1 || "$_rsc_bin" --version 2>&1 || true)"
   _rsc_help="$("$_rsc_bin" -h 2>&1 || true)"
   echo "$_rsc_help" | grep -qi -- "-l" || return 1
   echo "$_rsc_help" | grep -qi -- "-f" || return 1
-  printf '%s\n' "$_rsc_out" | grep -Fq "justforward-runtime ${RUNTIME_VERSION} (" || return 1
+  printf '%s\n' "$_rsc_out" | grep -Fq "justforward-runtime ${_rsc_target_version} (" || return 1
 }
 
 install_go_agent() {
@@ -1110,8 +1176,9 @@ install_realm() {
     fi
     rm -f "$_irl_tmp_dir/realm.tar.gz" "$_irl_tmp_dir/realm"
     if http_download_file "$_irl_url" "$_irl_tmp_dir/realm.tar.gz" && [ -s "$_irl_tmp_dir/realm.tar.gz" ]; then
-      if verify_sha256_file "$_irl_tmp_dir/realm.tar.gz" "$_irl_expected_sha" "Realm (${_irl_target})"; then
+      if verify_binary_sha256 "$_irl_tmp_dir/realm.tar.gz" "$_irl_expected_sha" "Realm (${_irl_target})"; then
         if tar -xzf "$_irl_tmp_dir/realm.tar.gz" -C "$_irl_tmp_dir" realm 2>/dev/null && elf_binary_healthy "$_irl_tmp_dir/realm"; then
+          mkdir -p "$(dirname "$_irl_dest")"
           if install -m 0755 "$_irl_tmp_dir/realm" "$_irl_dest" 2>/dev/null || { chmod 0755 "$_irl_tmp_dir/realm" && mv -f "$_irl_tmp_dir/realm" "$_irl_dest"; }; then
             if command -v restore_selinux_context >/dev/null 2>&1; then restore_selinux_context; fi
             echo "[信息] Realm 安装完成: ${_irl_dest}"
@@ -1130,72 +1197,56 @@ install_realm() {
   return 0
 }
 
-detect_service_manager() {
-  if [ "$NO_SERVICE" = "true" ]; then
-    printf 'none'
-    return 0
-  fi
-  if [ -f /etc/alpine-release ] && command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1 && [ -d /run/openrc ]; then
-    printf 'openrc'
-    return 0
-  fi
-  if command -v systemctl >/dev/null 2>&1 && [ -d "${JUSTFORWARD_SYSTEMD_RUN_DIR:-/run/systemd/system}" ]; then
-    printf 'systemd'
-    return 0
-  fi
-  if command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1 && [ -d /run/openrc ]; then
-    printf 'openrc'
-    return 0
-  fi
-  if [ -d "${JUSTFORWARD_INITD_PREFIX:-/etc/init.d/}" ]; then
-    printf 'sysv'
-    return 0
-  fi
-  printf 'none'
-  return 0
+is_alpine_host() {
+  [ -f /etc/alpine-release ]
 }
 
-write_agent_service() {
-  _was_mgr="$(detect_service_manager)"
-  _was_systemd_prefix="${JUSTFORWARD_SYSTEMD_UNIT_PREFIX:-/etc/systemd/system/}"
-  _was_initd_prefix="${JUSTFORWARD_INITD_PREFIX:-/etc/init.d/}"
-  _was_desc="JustForward Agent"
-  if [ -n "${ACTIVE_SLOT_KEY:-}" ]; then
-    _was_desc="JustForward Agent (${ACTIVE_SLOT_KEY})"
+is_openrc_host() {
+  _ioh_initd_prefix="${JUSTFORWARD_INITD_PREFIX:-/etc/init.d/}"
+  if is_alpine_host && command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1 && [ -d /run/openrc ]; then
+    return 0
   fi
-  mkdir -p "$LOG_DIR" "$STATE_DIR"
-  case "$_was_mgr" in
-    systemd)
-      mkdir -p "$_was_systemd_prefix"
-      cat > "${_was_systemd_prefix}${SERVICE_NAME}.service" <<EOF
-[Unit]
-Description=${_was_desc}
-After=network-online.target
-Wants=network-online.target
+  if [ -d /run/openrc ] && [ -x "${_ioh_initd_prefix}${SERVICE_NAME}" ] && head -n 1 "${_ioh_initd_prefix}${SERVICE_NAME}" 2>/dev/null | grep -q "openrc-run"; then
+    return 0
+  fi
+  if ! (command -v systemctl >/dev/null 2>&1 && [ -d "${JUSTFORWARD_SYSTEMD_RUN_DIR:-/run/systemd/system}" ]) && command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1 && [ -d /run/openrc ]; then
+    return 0
+  fi
+  return 1
+}
 
-[Service]
-Type=simple
-ExecStart=${GO_AGENT_BIN} -config ${CONFIG_DIR}/config.json
-Environment=GODEBUG=disablethp=1
-Restart=always
-RestartSec=5
-LimitNOFILE=1048576
-LimitCORE=0
-StandardOutput=null
-LogRateLimitBurst=200
+is_systemd_host() {
+  if is_alpine_host && command -v rc-service >/dev/null 2>&1 && [ -d /run/openrc ]; then
+    return 1
+  fi
+  command -v systemctl >/dev/null 2>&1 && [ -d "${JUSTFORWARD_SYSTEMD_RUN_DIR:-/run/systemd/system}" ]
+}
 
-[Install]
-WantedBy=multi-user.target
-EOF
-      systemctl daemon-reload
-      systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
-      ;;
-    openrc)
-      mkdir -p "$_was_initd_prefix"
-      cat > "${_was_initd_prefix}${SERVICE_NAME}" <<EOF
+current_service_manager() {
+  if [ "$NO_SERVICE" = "true" ]; then
+    printf 'none'
+  elif is_openrc_host; then
+    printf 'openrc'
+  elif is_systemd_host; then
+    printf 'systemd'
+  elif [ -d "${JUSTFORWARD_INITD_PREFIX:-/etc/init.d/}" ]; then
+    printf 'sysv'
+  else
+    printf 'none'
+  fi
+}
+
+write_agent_openrc_service() {
+  _wao_initd_prefix="${JUSTFORWARD_INITD_PREFIX:-/etc/init.d/}"
+  _wao_desc="JustForward Agent"
+  if [ -n "${ACTIVE_SLOT_KEY:-}" ]; then
+    _wao_desc="JustForward Agent (${ACTIVE_SLOT_KEY})"
+  fi
+  mkdir -p "$_wao_initd_prefix"
+  cat > "${_wao_initd_prefix}${SERVICE_NAME}" <<EOF
 #!/sbin/openrc-run
 name="${SERVICE_NAME}"
-description="${_was_desc}"
+description="${_wao_desc}"
 command="${GO_AGENT_BIN}"
 command_args="-config ${CONFIG_DIR}/config.json"
 command_background=true
@@ -1213,12 +1264,17 @@ depend() {
   after justforward-runtime justforward-tunnel-runtime
 }
 EOF
-      chmod 755 "${_was_initd_prefix}${SERVICE_NAME}"
-      rc-update add "$SERVICE_NAME" default >/dev/null 2>&1 || true
-      ;;
-    sysv)
-      mkdir -p "$_was_initd_prefix"
-      cat > "${_was_initd_prefix}${SERVICE_NAME}" <<EOF
+  chmod 755 "${_wao_initd_prefix}${SERVICE_NAME}"
+}
+
+write_agent_sysv_service() {
+  _wasv_initd_prefix="${JUSTFORWARD_INITD_PREFIX:-/etc/init.d/}"
+  _wasv_desc="JustForward Agent"
+  if [ -n "${ACTIVE_SLOT_KEY:-}" ]; then
+    _wasv_desc="JustForward Agent (${ACTIVE_SLOT_KEY})"
+  fi
+  mkdir -p "$_wasv_initd_prefix"
+  cat > "${_wasv_initd_prefix}${SERVICE_NAME}" <<EOF
 #!/bin/sh
 ### BEGIN INIT INFO
 # Provides:          ${SERVICE_NAME}
@@ -1226,7 +1282,7 @@ EOF
 # Required-Stop:     \$network
 # Default-Start:     2 3 4 5
 # Default-Stop:      0 1 6
-# Short-Description: ${_was_desc}
+# Short-Description: ${_wasv_desc}
 ### END INIT INFO
 PIDFILE=${PID_FILE}
 ERRLOG=${LOG_DIR}/${SERVICE_NAME}-stderr.log
@@ -1263,9 +1319,51 @@ case "\$1" in
   *) echo "Usage: \$0 {start|stop|restart|status}"; exit 1 ;;
 esac
 EOF
-      chmod 755 "${_was_initd_prefix}${SERVICE_NAME}"
-      command -v update-rc.d >/dev/null 2>&1 && update-rc.d "$SERVICE_NAME" defaults >/dev/null 2>&1 || true
-      command -v chkconfig >/dev/null 2>&1 && chkconfig "$SERVICE_NAME" on >/dev/null 2>&1 || true
+  chmod 755 "${_wasv_initd_prefix}${SERVICE_NAME}"
+  command -v update-rc.d >/dev/null 2>&1 && update-rc.d "$SERVICE_NAME" defaults >/dev/null 2>&1 || true
+  command -v chkconfig >/dev/null 2>&1 && chkconfig "$SERVICE_NAME" on >/dev/null 2>&1 || true
+}
+
+write_agent_service() {
+  _was_mgr="$(current_service_manager)"
+  _was_systemd_prefix="${JUSTFORWARD_SYSTEMD_UNIT_PREFIX:-/etc/systemd/system/}"
+  _was_desc="JustForward Agent"
+  if [ -n "${ACTIVE_SLOT_KEY:-}" ]; then
+    _was_desc="JustForward Agent (${ACTIVE_SLOT_KEY})"
+  fi
+  mkdir -p "$LOG_DIR" "$STATE_DIR"
+  case "$_was_mgr" in
+    systemd)
+      mkdir -p "$_was_systemd_prefix"
+      cat > "${_was_systemd_prefix}${SERVICE_NAME}.service" <<EOF
+[Unit]
+Description=${_was_desc}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${GO_AGENT_BIN} -config ${CONFIG_DIR}/config.json
+Environment=GODEBUG=disablethp=1
+Restart=always
+RestartSec=5
+LimitNOFILE=1048576
+LimitCORE=0
+StandardOutput=null
+LogRateLimitBurst=200
+
+[Install]
+WantedBy=multi-user.target
+EOF
+      systemctl daemon-reload
+      systemctl enable "$SERVICE_NAME" >/dev/null 2>&1 || true
+      ;;
+    openrc)
+      write_agent_openrc_service
+      rc-update add "$SERVICE_NAME" default >/dev/null 2>&1 || true
+      ;;
+    sysv)
+      write_agent_sysv_service
       ;;
     none)
       if [ "$NO_SERVICE" = "true" ]; then
@@ -1308,7 +1406,7 @@ start_background_nohup() {
 }
 
 start_agent_service() {
-  _sas_mgr="$(detect_service_manager)"
+  _sas_mgr="$(current_service_manager)"
   _sas_initd_prefix="${JUSTFORWARD_INITD_PREFIX:-/etc/init.d/}"
   case "$_sas_mgr" in
     systemd) systemctl restart "$SERVICE_NAME" ;;
@@ -1694,15 +1792,7 @@ refresh_slot_proxy_env() {
   if [ "$PROXY_EXPLICIT" = "true" ]; then
     return 0
   fi
-  _rspe_val=""
-  for _rspe_file in "$CONFIG_DIR/config.json" "$LEGACY_CONFIG_DIR/config.json"; do
-    if [ -f "$_rspe_file" ]; then
-      _rspe_val="$(read_json_string_field "$_rspe_file" "proxyUrl")" || { echo '[ERROR] Invalid Agent proxy configuration.' >&2; return 1; }
-      break
-    fi
-  done
-  _rspe_val="$(validate_proxy_url "$_rspe_val")" || return 1
-  export_proxy_env "$_rspe_val"
+  configure_proxy_env || return 1
 }
 
 primary_slot_has_service_unit() {
@@ -2038,8 +2128,10 @@ cleanup_previous_host_forwarding_state() {
   if [ "${ACTIVE_SLOT_ID:-primary}" = "primary" ]; then
     _cph_jump_re='-j JF_(ID|PD)_[0-9a-f]{20}$'
     _cph_chain_re='s/^-N (JF_(I[DU]|P[DC])_[0-9a-f]{20})$/\1/p'
-    _cph_comment_re='^-A .*(jf-rule-|jf-stat-)'
+    _cph_comment_re='^-A .*(jf-rule-|jf-stat-|jf-hostfw-)'
+    _cph_hostfw_chain='JF_INPUT'
     _cph_ipset_re='^JF_I[AB]_[0-9a-f]{20}(_T)?$'
+    _cph_nft_ext_prefix='jf-'
     if command -v nft >/dev/null 2>&1; then
       nft delete table inet justforward 2>/dev/null || true
       nft delete table inet justforward_traffic 2>/dev/null || true
@@ -2052,8 +2144,10 @@ cleanup_previous_host_forwarding_state() {
     _cph_KEY6="$(printf '%s' "$_cph_key6" | tr '[:lower:]' '[:upper:]')"
     _cph_jump_re="-j JF${_cph_KEY6}(ID|PD)_[0-9a-f]{16}\$"
     _cph_chain_re="s/^-N (JF${_cph_KEY6}(I[DU]|P[DC])_[0-9a-f]{16})\$/\\1/p"
-    _cph_comment_re="^-A .*(jf-${_cph_key6}-rule-|jf-${_cph_key6}-stat-)"
+    _cph_comment_re="^-A .*(jf-${_cph_key6}-rule-|jf-${_cph_key6}-stat-|jf-${_cph_key6}-hostfw-)"
+    _cph_hostfw_chain="JF_${_cph_KEY6}_IN"
     _cph_ipset_re="^JF${_cph_KEY6}I[AB]_[0-9a-f]{16}(_T)?\$"
+    _cph_nft_ext_prefix="jf-${_cph_key6}-"
     if command -v nft >/dev/null 2>&1; then
       nft delete table inet "justforward_${_cph_key8}" 2>/dev/null || true
       nft delete table inet "justforward_traffic_${_cph_key8}" 2>/dev/null || true
@@ -2061,6 +2155,30 @@ cleanup_previous_host_forwarding_state() {
       nft delete table inet "justforward_process_traffic_${_cph_key8}" 2>/dev/null || true
       nft delete table inet "justforward_connection_limits_${_cph_key8}" 2>/dev/null || true
     fi
+  fi
+
+  if command -v nft >/dev/null 2>&1; then
+    nft -a list ruleset 2>/dev/null | awk -v pfx="$_cph_nft_ext_prefix" -v is_primary="$( [ "${ACTIVE_SLOT_ID:-primary}" = "primary" ] && printf '1' || printf '0' )" '
+      /^table[[:space:]]+(inet|ip|ip6)[[:space:]]+/ {
+        fam = $2; tbl = $3; sub(/\{.*/, "", tbl); chn = ""; next
+      }
+      /^[[:space:]]*chain[[:space:]]+/ {
+        chn = $2; sub(/\{.*/, "", chn); next
+      }
+      fam != "" && tbl != "" && chn != "" {
+        if (tbl == "justforward" || tbl ~ /^justforward_/ || tbl ~ /^jf_connlimit_/) next
+        if (index($0, "comment \"" pfx "hostfw-") == 0 && index($0, "comment \"" pfx "rule-") == 0) next
+        if (is_primary == "1" && $0 ~ /comment "jf-[0-9a-f]{6}-(hostfw|rule)-/) next
+        pos = index($0, "# handle ")
+        if (pos > 0) {
+          hdl = substr($0, pos + 9)
+          gsub(/[^0-9].*$/, "", hdl)
+          if (hdl != "") print fam, tbl, chn, hdl
+        }
+      }
+    ' | while read -r _cph_fam _cph_tbl _cph_chn _cph_hdl; do
+      nft delete rule "$_cph_fam" "$_cph_tbl" "$_cph_chn" handle "$_cph_hdl" 2>/dev/null || true
+    done || true
   fi
 
   for _cph_bin in iptables ip6tables; do
@@ -2080,6 +2198,10 @@ cleanup_previous_host_forwarding_state() {
         "$_cph_bin" -w 5 -t "$_cph_table" $_cph_rule 2>/dev/null || true
       done || true
     done
+    if "$_cph_bin" -t filter -S "$_cph_hostfw_chain" >/dev/null 2>&1; then
+      "$_cph_bin" -w 5 -t filter -F "$_cph_hostfw_chain" 2>/dev/null || true
+      "$_cph_bin" -w 5 -t filter -X "$_cph_hostfw_chain" 2>/dev/null || true
+    fi
   done
   if command -v ipset >/dev/null 2>&1; then
     for _cph_set in $(ipset list -name 2>/dev/null | grep -E "$_cph_ipset_re" || true); do
@@ -2135,7 +2257,7 @@ uninstall_active_slot() {
 
 do_install() {
   require_root
-  _di_token="$1"
+  _di_token="${1:-${AGENT_TOKEN:-}}"
   [ -n "${PANEL_URL:-}" ] || { echo "[错误] 请指定 --panel 面板地址" >&2; exit 1; }
   [ -n "$_di_token" ] || { echo "[错误] 请指定 --token Agent Token" >&2; exit 1; }
   _di_canon_panel="$(canonical_panel_url "$PANEL_URL")"
@@ -2231,10 +2353,10 @@ do_install() {
 }
 
 upgrade_active_slot() {
-  _uas_cli_token="${1:-}"
+  _uas_cli_token="${1:-${AGENT_TOKEN:-}}"
   refresh_slot_proxy_env || exit 1
   read_existing_config
-  if [ "$PANEL_EXPLICIT" = "true" ] && [ -n "${PANEL_URL:-}" ]; then
+  if [ "$PANEL_URL_EXPLICIT" = "true" ] && [ -n "${PANEL_URL:-}" ]; then
     _uas_panel="$(canonical_panel_url "$PANEL_URL")"
   else
     _uas_panel="$(canonical_panel_url "${EXISTING_PANEL_URL:-}")"
@@ -2255,7 +2377,7 @@ upgrade_active_slot() {
     cp -p "$LEGACY_CONFIG_DIR/config.json" "$_du_cfg_src"
     chmod 600 "$_du_cfg_src" 2>/dev/null || true
   fi
-  if { [ "$PROXY_EXPLICIT" = "true" ] || [ "$PANEL_EXPLICIT" = "true" ] || [ "$TOKEN_EXPLICIT" = "true" ]; } && [ -f "$_du_cfg_src" ]; then
+  if { [ "$PROXY_EXPLICIT" = "true" ] || [ "$PANEL_URL_EXPLICIT" = "true" ] || [ "$TOKEN_EXPLICIT" = "true" ]; } && [ -f "$_du_cfg_src" ]; then
     _du_tmp_cfg="$(mktemp "$CONFIG_DIR/.upgrade-config.XXXXXX")"
     if command -v jq >/dev/null 2>&1; then
       if jq \
@@ -2263,7 +2385,7 @@ upgrade_active_slot() {
         --arg panel "$_uas_panel" \
         --arg token "$_uas_token" \
         --arg setProxy "$PROXY_EXPLICIT" \
-        --arg setPanel "$PANEL_EXPLICIT" \
+        --arg setPanel "$PANEL_URL_EXPLICIT" \
         --arg setToken "$TOKEN_EXPLICIT" \
         'if type == "object" then
            (if $setProxy == "true" then .proxyUrl = $proxy else . end)
@@ -2305,7 +2427,7 @@ upgrade_active_slot() {
 
 do_upgrade() {
   require_root
-  _du_cli_token="${1:-}"
+  _du_cli_token="${1:-${AGENT_TOKEN:-}}"
   acquire_installer_lock
 
   _du_slots_snapshot="$(list_installed_slots)"
@@ -2323,7 +2445,7 @@ do_upgrade() {
     return 0
   fi
 
-  if [ "$PANEL_EXPLICIT" = "true" ]; then
+  if [ "$PANEL_URL_EXPLICIT" = "true" ]; then
     _du_target_canon="$(canonical_panel_url "${PANEL_URL:-}")"
     _du_matched=""
     _du_old_ifs="$IFS"
@@ -2385,7 +2507,7 @@ do_install_tool() {
   _dit_slots_snapshot="$(list_installed_slots)"
   if [ -n "${TARGET_SLOT_ID:-}" ]; then
     _dit_slot="$TARGET_SLOT_ID"
-  elif [ "${PANEL_EXPLICIT:-false}" = "true" ] && [ -n "${PANEL_URL:-}" ]; then
+  elif [ "${PANEL_URL_EXPLICIT:-false}" = "true" ] && [ -n "${PANEL_URL:-}" ]; then
     _dit_canon="$(canonical_panel_url "$PANEL_URL")"
     _dit_matched="$(printf '%s\n' "$_dit_slots_snapshot" | awk -F '\t' -v p="$_dit_canon" 'NF >= 2 && $2 == p { print $1; exit }')"
     if [ -n "$_dit_matched" ]; then
@@ -2471,7 +2593,7 @@ do_uninstall() {
     return 0
   fi
 
-  if [ "$PANEL_EXPLICIT" = "true" ]; then
+  if [ "$PANEL_URL_EXPLICIT" = "true" ]; then
     _dun_target_canon="$(canonical_panel_url "${PANEL_URL:-}")"
     _dun_matched=""
     _dun_old_ifs="$IFS"
@@ -2851,8 +2973,8 @@ am_select_slot_interactive() {
 
 am_exec_menu_install() {
   PANEL_URL="$_am_mi_panel"
-  PANEL_EXPLICIT="true"
-  TOKEN="$_am_mi_token"
+  PANEL_URL_EXPLICIT="true"
+  AGENT_TOKEN="$_am_mi_token"
   TOKEN_EXPLICIT="true"
   ALL_INSTANCES="false"
   JUSTFORWARD_AGENT_PROXY="$_am_mi_proxy"
@@ -2863,7 +2985,7 @@ am_exec_menu_install() {
   RELEASE_VERSION="$_am_mi_rel_ver"
   FALLBACK_RELEASE_VERSION="$_am_mi_fb_ver"
   ACTION="install"
-  do_install "$TOKEN"
+  do_install "$AGENT_TOKEN"
 }
 
 am_menu_install() {
@@ -3009,12 +3131,12 @@ am_exec_menu_upgrade() {
   ALL_INSTANCES="$_am_mu_all"
   TARGET_SLOT_ID="$_am_mu_slot"
   PANEL_URL="$_am_mu_panel"
-  PANEL_EXPLICIT="$_am_mu_panel_explicit"
+  PANEL_URL_EXPLICIT="$_am_mu_panel_explicit"
   RELEASE_VERSION="$_am_mu_rel_ver"
   FALLBACK_RELEASE_VERSION="$_am_mu_fb_ver"
   GITHUB_ACCELERATOR_URL="$_am_mu_accel_url"
   GITHUB_ACCELERATOR_ENABLED="$_am_mu_accel_enabled"
-  TOKEN=""
+  AGENT_TOKEN=""
   TOKEN_EXPLICIT="false"
   PROXY_EXPLICIT="${_AM_INIT_PROXY_EXPLICIT:-false}"
   JUSTFORWARD_AGENT_PROXY="${_AM_INIT_PROXY:-}"
@@ -3138,7 +3260,7 @@ am_menu_upgrade() {
 am_exec_menu_install_tool() {
   TARGET_SLOT_ID="$_am_mit_slot"
   PANEL_URL="$_am_mit_panel"
-  PANEL_EXPLICIT="$_am_mit_panel_explicit"
+  PANEL_URL_EXPLICIT="$_am_mit_panel_explicit"
   ALL_INSTANCES="false"
   RELEASE_VERSION="${_AM_DEFAULT_RELEASE_VERSION:-}"
   FALLBACK_RELEASE_VERSION="${_AM_DEFAULT_FALLBACK_VERSION:-}"
@@ -3208,7 +3330,7 @@ am_menu_install_tool() {
 
 am_control_active_slot_service() {
   _am_cs_act="$1"
-  _am_cs_mgr="$(detect_service_manager)"
+  _am_cs_mgr="$(current_service_manager)"
   _am_cs_initd_prefix="${JUSTFORWARD_INITD_PREFIX:-/etc/init.d/}"
   case "$_am_cs_mgr" in
     systemd)
@@ -3333,7 +3455,7 @@ am_menu_status_logs() {
     set -eu
     activate_slot "$AM_PICK_SLOT"
     _am_msl_st="$(am_active_slot_status_text)"
-    _am_msl_mgr="$(detect_service_manager)"
+    _am_msl_mgr="$(current_service_manager)"
     _am_msl_pids="$(find_agent_pids | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
     am_tty_println "========== Agent 状态 (${SERVICE_NAME}) =========="
     am_tty_println "  面板地址: ${AM_PICK_PANEL:-unknown}"
@@ -3390,7 +3512,7 @@ am_exec_menu_uninstall() {
   ALL_INSTANCES="$_am_mun_all"
   TARGET_SLOT_ID="$_am_mun_slot"
   PANEL_URL="$_am_mun_panel"
-  PANEL_EXPLICIT="$_am_mun_panel_explicit"
+  PANEL_URL_EXPLICIT="$_am_mun_panel_explicit"
   ACTION="uninstall"
   do_uninstall
 }
@@ -3503,8 +3625,8 @@ configure_options_and_proxy "$@" || { echo '[ERROR] Invalid installation options
 case "$ACTION" in
   help) show_help; exit 0 ;;
   menu) run_agent_interactive_menu ;;
-  install) do_install "$TOKEN" ;;
-  upgrade|update) do_upgrade "$TOKEN" ;;
+  install) do_install "$AGENT_TOKEN" ;;
+  upgrade|update) do_upgrade "$AGENT_TOKEN" ;;
   install-tool) do_install_tool "$TOOL_TARGET" ;;
   uninstall|remove|delete) do_uninstall ;;
   *)

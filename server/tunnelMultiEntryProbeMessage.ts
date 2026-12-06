@@ -23,14 +23,14 @@ export function tunnelMultiEntryProbeMessage(input: {
     pending: false,
     message: sample.isTimeout ? "隧道跳探测超时" : null,
     hopLabel: `${sample.hopIndex + 1}/${sample.hopCount} ${sample.fromHostId}->${sample.toHostId}`,
-    method: "tcp",
+    method: "ping",
   }));
-  // No report is not a failed TCP probe: retain that distinction in the UI,
+  // No report is not a failed network probe: retain that distinction in the UI,
   // without writing fabricated timeouts or packet-loss samples to history.
   for (const hostId of missingEntryHostIds) details.push({
     fromHostId: hostId, toHostId: firstTarget || null, hopIndex: 0, hopCount: input.hopCount,
     latencyMs: null, isTimeout: false, recordedAt: 0, success: false, pending: warmingUp,
-    message: warmingUp ? "等待探测结果" : "未收到探测结果", hopLabel: `1/${input.hopCount} ${hostId}->${firstTarget}`, method: "tcp",
+    message: warmingUp ? "等待探测结果" : "未收到探测结果", hopLabel: `1/${input.hopCount} ${hostId}->${firstTarget}`, method: "ping",
   });
   details.sort((a, b) => a.hopIndex - b.hopIndex || Number(a.fromHostId) - Number(b.fromHostId));
   return {

@@ -7,7 +7,7 @@ import { HOST_TABLE_COLUMNS, defaultHostTableLayout, hostTableColumns } from "@s
 import ListSettings, { ListSettingsContent } from "./ListSettings";
 import ColumnResizeHandle from "./ColumnResizeHandle";
 import { RuleUsageSummary } from "./rules/RuleUsageSummary";
-import { Table, TableHead, TableHeader, TableRow } from "./ui/table";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "./ui/table";
 import {
   AUTO_FIT_BREATHING_PX,
   clampAutoFitWidth,
@@ -233,7 +233,7 @@ test("host and rule tables fill their containers while only the last visible col
   assert.match(handle, /current\.renderedWidth \+ event\.clientX - current\.startX/);
 });
 
-test("table column headers default to center alignment without left/right header overrides", () => {
+test("table column headers and body cells default to center alignment without left/right overrides", () => {
   const html = renderToStaticMarkup(
     <Table>
       <TableHeader>
@@ -241,11 +241,19 @@ test("table column headers default to center alignment without left/right header
           <TableHead>名称</TableHead>
         </TableRow>
       </TableHeader>
+      <TableBody>
+        <TableRow>
+          <TableCell>示例</TableCell>
+        </TableRow>
+      </TableBody>
     </Table>,
   );
   const thClass = html.match(/<th\b[^>]*class="([^"]+)"/)?.[1] ?? "";
   assert.match(thClass, /(?:^|\s)text-center(?:\s|$)/);
   assert.doesNotMatch(thClass, /(?:^|\s)text-left(?:\s|$)/);
+  const tdClass = html.match(/<td\b[^>]*class="([^"]+)"/)?.[1] ?? "";
+  assert.match(tdClass, /(?:^|\s)text-center(?:\s|$)/);
+  assert.doesNotMatch(tdClass, /(?:^|\s)text-left(?:\s|$)/);
 
   for (const name of ["Hosts", "Rules", "Tunnels", "ForwardGroups", "Users"]) {
     const source = readFileSync(`client/src/pages/${name}.tsx`, "utf8");
@@ -254,7 +262,17 @@ test("table column headers default to center alignment without left/right header
     assert.ok(headerStart !== -1 && headerEnd !== -1, `${name} TableHeader`);
     const header = source.slice(headerStart, headerEnd);
     assert.doesNotMatch(header, /\btext-left\b|\btext-right\b/, `${name} TableHeader should stay center-aligned`);
+    const tableStart = source.indexOf("<Table floatingScrollbar");
+    const tableEnd = source.indexOf("</Table>", tableStart);
+    assert.ok(tableStart !== -1 && tableEnd !== -1, `${name} Table`);
+    const tableMarkup = source.slice(tableStart, tableEnd);
+    assert.doesNotMatch(tableMarkup, /<TableCell[^>]*\btext-right\b/, `${name} TableCell should stay center-aligned`);
   }
+
+  const rulesSource = readFileSync("client/src/pages/Rules.tsx", "utf8");
+  assert.match(rulesSource, /case "status": return <div className="flex justify-center">\{renderRuleTableStatus\(rule\)\}<\/div>;/);
+  assert.match(rulesSource, /renderRuleTableStatus[\s\S]*translateText\("在线"\)[\s\S]*translateText\("检测中"\)[\s\S]*translateText\("离线"\)/);
+  assert.doesNotMatch(rulesSource, /const renderRuleTableRow[\s\S]*column\.id === "actions" && "text-right"/);
 
   const tunnelsSource = readFileSync("client/src/pages/Tunnels.tsx", "utf8");
   assert.match(tunnelsSource, /inline-flex items-center justify-center gap-1/);

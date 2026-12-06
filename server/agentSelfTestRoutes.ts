@@ -1,12 +1,19 @@
 import { Router, Request, Response } from "express";
 import * as db from "./db";
-import { buildMetaAgentSelfTestPayload, buildRuleAgentSelfTestPayload, parseSelfTestMeta } from "./agentRouteUtils";
+import { claimPendingSelfTestsForAgent, parseSelfTestMeta } from "./agentRouteUtils";
 import { recordTunnelHopTestResult } from "./tunnelHopTestState";
 import { recordHopTestResult } from "./hopTestState";
 import { appendPanelLog } from "./_core/panelLogger";
 import { getAgentHostIdentityFromRequest } from "./agentAuth";
 import { normalizeLinkProbeMethod } from "@shared/latencyProbe";
-import { structuredLinkTestMessage, tunnelHopLatencyMode, tunnelHopModeText } from "./linkTestMessages";
+import {
+  cleanTunnelSeriesLabel,
+  resolveSegmentProbeMethod,
+  structuredLinkTestMessage,
+  tunnelHopLatencyMode,
+  tunnelHopModeText,
+  tunnelProbeMethod,
+} from "./linkTestMessages";
 import {
   canReuseRecentTunnelLatencySample,
   combineTunnelRuleLatencySample,
@@ -29,20 +36,6 @@ import { FORWARD_TUNNEL_LATENCY_WAIT_MS } from "./selfTestTiming";
 import { settleManualTunnelProbeBatch } from "./tunnelManualProbe";
 import { settleRuleTunnelProbeBatch } from "./ruleTunnelManualProbe";
 import { settleForwardChainProbeBatch } from "./forwardChainManualProbe";
-
-async function resolveSelfTestTarget(rule: any) {
-  return rule?.targetIp;
-}
-
-function tunnelSeriesKey(value: unknown, fallback: string) {
-  const key = String(value || fallback).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
-  return (key || fallback).slice(0, 64);
-}
-
-function tunnelSeriesLabel(value: unknown, fallback: string) {
-  const label = String(value || fallback).trim().replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ");
-  return (label || fallback).slice(0, 96);
-}
 
 async function isTunnelDetailsCurrent(tunnel: any, details: any[]) {
   const tunnelId = Number(tunnel?.id || 0);
@@ -142,7 +135,7 @@ async function loadFreshTunnelAutoDetails(tunnel: any, latestLatency: any) {
       hopCount: detail.hopCount,
       hopLabel: `${detail.hopIndex + 1}/${detail.hopCount} ${fromId || fromName}->${toId || toName}`,
       routeLabel: `${fromName} -> ${toName}`,
-      method: "tcp",
+      method: tunnelProbeMethod(tunnel),
       pending: false,
     };
   });
@@ -279,7 +272,7 @@ agentRouter.post("/api/agent/selftest-result", async (req: Request, res: Respons
           for (const detail of aggregate.details || []) {
             branchIndex += 1;
             const key = branchIndex === 1 ? "primary" : `exit-${branchIndex}`;
-            const label = tunnelSeriesLabel((detail as any).routeLabel || (detail as any).hopLabel, `出口 ${branchIndex}`);
+            const label = cleanTunnelSeriesLabel((detail as any).routeLabel || (detail as any).hopLabel, `出口 ${branchIndex}`);
             const branchLatency = typeof (detail as any).latencyMs === "number" && (detail as any).latencyMs > 0 ? Number((detail as any).latencyMs) : null;
             await db.insertTunnelLatencyStat({
               tunnelId: aggregate.tunnelId,
@@ -356,7 +349,7 @@ agentRouter.post("/api/agent/selftest-result", async (req: Request, res: Respons
                 hopCount: typeof detail.hopCount === "number" && Number.isInteger(detail.hopCount) && detail.hopCount > 0 ? detail.hopCount : null,
                 hopLabel: typeof detail.hopLabel === "string" ? detail.hopLabel : null,
                 routeLabel: typeof detail.routeLabel === "string" ? detail.routeLabel : null,
-                method: typeof detail.method === "string" ? detail.method : "tcp",
+                method: resolveSegmentProbeMethod(detail.method, tunnelProbeMethod(tunnel)),
                 pending: detail.pending === true,
                 groupKey: typeof detail.groupKey === "string" ? detail.groupKey : null,
                 groupLabel: typeof detail.groupLabel === "string" ? detail.groupLabel : null,
@@ -543,21 +536,11 @@ agentRouter.post("/api/agent/selftest-pull", async (req: Request, res: Response)
       return;
     }
     const pendingTests = await db.getPendingForwardTestsByHost(host.id);
-    const selfTests: any[] = [];
-    for (const t of pendingTests) {
-      const claimed = await db.markForwardTestRunning(t.id);
-      if (!claimed) continue;
-      const meta = parseSelfTestMeta((t as any).requestMessage ?? (t as any).message);
-      const metaSelfTest = buildMetaAgentSelfTestPayload(t, meta);
-      if (metaSelfTest) {
-        selfTests.push(metaSelfTest);
-        continue;
-      }
-      const rule = await db.getForwardRuleById(t.ruleId);
-      if (!rule) continue;
-      const targetIp = await resolveSelfTestTarget(rule);
-      selfTests.push(buildRuleAgentSelfTestPayload(t, rule, targetIp));
-    }
+    const selfTests = await claimPendingSelfTestsForAgent({
+      pendingTests,
+      markRunning: (testId) => db.markForwardTestRunning(testId),
+      resolveRule: (ruleId) => db.getForwardRuleById(ruleId),
+    });
     res.json({ success: true, selfTests });
   } catch (error) {
     console.error("[Agent SelfTest Pull] Error:", error);

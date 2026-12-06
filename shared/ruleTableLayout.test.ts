@@ -34,17 +34,23 @@ test("API schema rejects unbounded, malformed and unknown settings", () => {
   }
 });
 
-test("group column is available to all accounts without resetting saved list preferences", () => {
-  const oldOrder = RULE_TABLE_COLUMNS.filter(column => column.id !== "groups").map(column => column.id);
-  const layout = normalizeRuleTableLayout({ order: oldOrder, hidden: ["daily"], widths: { name: 180 } });
-  assert.deepEqual(layout.order.slice(0, -1), oldOrder);
-  assert.equal(layout.order.at(-1), "groups");
-  assert.equal(layout.widths.name, 180);
-  assert.deepEqual(layout.hidden, ["daily"]);
-  for (const admin of [true, false]) {
-    assert.ok(ruleTableColumns(layout, admin).some(column => column.id === "groups"));
-    assert.ok(!ruleTableColumns({ ...layout, hidden: [...layout.hidden, "groups"] }, admin).some(column => column.id === "groups"));
+test("retired groups column is stripped during normalization without resetting saved list preferences", () => {
+  const savedOrder = ["entry", "groups", ...RULE_TABLE_COLUMNS.map(column => column.id).filter(id => id !== "entry")];
+  const saved = { order: savedOrder, hidden: ["groups", "daily"], widths: { groups: 200, name: 180 } };
+  assert.equal(ruleTableLayoutSchema.safeParse(saved).success, false);
+  assert.equal(ruleTableLayoutSchema.safeParse({ ...defaultRuleTableLayout(), hidden: ["groups"] }).success, false);
+  assert.equal(ruleTableLayoutSchema.safeParse({ ...defaultRuleTableLayout(), widths: { groups: 180 } }).success, false);
+
+  for (const input of [saved, JSON.stringify(saved)]) {
+    const layout = normalizeRuleTableLayout(input);
+    assert.deepEqual(layout.order, savedOrder.filter(id => id !== "groups"));
+    assert.deepEqual(layout.hidden, ["daily"]);
+    assert.deepEqual(layout.widths, { name: 180 });
+    for (const admin of [true, false]) {
+      assert.ok(!ruleTableColumns(layout, admin, true).some(column => (column.id as string) === "groups"));
+    }
   }
+  assert.deepEqual(normalizeRuleTableLayout({ ...saved, arbitrary: true }), defaultRuleTableLayout());
 });
 
 test("quota is an independent optional column and older saved layouts keep their preferences", () => {

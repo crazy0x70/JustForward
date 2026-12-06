@@ -30,6 +30,8 @@ type portLimitFirewall interface {
 
 type systemPortLimitFirewall struct{}
 
+var portLimitMu sync.Mutex
+
 var portLimitHealth struct {
 	sync.Mutex
 	signature string
@@ -313,6 +315,8 @@ func reconcileLimitPlan(fw portLimitFirewall, binary, dispatch string, desired m
 }
 
 func syncPortAccessLimits(fw portLimitFirewall, specs []portAccessLimitSpec, checkOnly bool) error {
+	portLimitMu.Lock()
+	defer portLimitMu.Unlock()
 	normalized, err := normalizedPortLimits(specs)
 	if err != nil {
 		return err

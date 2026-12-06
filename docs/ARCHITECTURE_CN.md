@@ -84,7 +84,7 @@ Agent 使用一次性挑战认证与端到端加密信封（`server/agentCrypto.
 - 流量与累计计数。
 - 规则和隧道延迟探测。
 - 链路自测与测速。
-- Agent 安装包与结构化升级指令。
+- Agent 安装脚本与结构化升级指令（安装脚本统一源自 `scripts/install-agent.sh`，编译期内联至服务端产物；二进制直接从 GitHub Releases 下载并校验 SHA-256）。
 
 SSE 不是唯一正确性来源。连接中断时，周期心跳仍会收敛期望状态；面板重启、Agent 重启或动作失败后，期望状态对账会补发缺失配置。
 
@@ -134,6 +134,8 @@ Agent 主流程：
 | `agent/metrics.go` | 流量、延迟和主机指标 |
 | `agent/port_forward_runtime.go` | 端口转发与 Realm/Socat/内核 NAT 运行时 |
 | `agent/gost_additive_sync.go` | GOST 共享运行时增量同步 |
+| `agent/host_firewall.go` | 宿主机防火墙（UFW/firewalld/iptables/nftables）槽位级自动放行与回收 |
+| `agent/instance_context.go` | 多面板同机隔离槽位布局与命名空间映射 |
 
 持久状态主要位于 `/var/lib/justforward-agent`，日志默认位于 `/var/log/justforward-agent`。托管服务和配置使用 `/etc/justforward`、`justforward-*.service` 及独立运行时二进制。
 

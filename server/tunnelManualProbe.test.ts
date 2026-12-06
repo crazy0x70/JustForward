@@ -85,8 +85,11 @@ test("durable batches recover after a real process restart and preserve timeout/
         }), /rollback/);
         assert.equal((await runtime.queryRaw('SELECT * FROM "forward_tests"')).length, 0);
         assert.equal((await loadTunnel()).lastTestStatus, null);
-        const old = await manual.queueManualTunnelProbeBatch(tunnel, probes);
-        assert.equal((await batchRows(old.batchId)).length, 2);
+        const old = await manual.queueManualTunnelProbeBatch(tunnel, probes.map(probe => ({ ...probe, method: "tcp" })));
+        const queuedRows = await batchRows(old.batchId);
+        assert.equal(queuedRows.length, 2);
+        assert.equal(queuedRows.every(row => JSON.parse(row.requestMessage).method === "ping"), true,
+          "caller-supplied probe.method must not overwrite the planned probeMethod");
         assert.equal((await manual.queueManualTunnelProbeBatch(tunnel, probes)).batchId, old.batchId, "repeat click reuses the live batch");
         await metrics.insertTunnelLatencyStat({ tunnelId: 1, latencyMs: 4, isTimeout: false },
           { preserveMessage: true, message: JSON.stringify({ kind: "tunnel-entry-group-summary", details: [] }) });
@@ -100,6 +103,7 @@ test("durable batches recover after a real process restart and preserve timeout/
         assert.equal(partial.details[0].pending, true);
         assert.equal(partial.details[1].pending, false);
         assert.equal(partial.details[1].latencyMs, 11);
+        assert.equal(partial.details[1].method, "ping", "partial settlement must preserve ping instead of overwriting with tcp");
         // A changed topology supersedes, but is never overwritten by old reports.
         const newer = await manual.queueManualTunnelProbeBatch(tunnel, probes.map(probe => ({ ...probe, targetPort: probe.targetPort + 1 })));
         assert.notEqual(newer.batchId, old.batchId);
@@ -114,6 +118,8 @@ test("durable batches recover after a real process restart and preserve timeout/
         const recovered = await loadTunnel();
         assert.equal(recovered.lastTestStatus, "success");
         assert.equal(recovered.lastLatencyMs, 26);
+        assert.equal(JSON.parse(recovered.lastTestMessage).details.every(detail => detail.method === "ping"), true,
+          "final settlement must preserve ping probe method on forward tunnels");
         assert.equal(Number(recovered.isRunning), 1, "probe completion never changes runtime state");
         const batch = (await runtime.queryRaw('SELECT "batchId" FROM "forward_tests" WHERE "batchId" LIKE \'tp-%\' ORDER BY "id" DESC LIMIT 1'))[0].batchId;
         const samplesBefore = (await runtime.queryRaw('SELECT * FROM "tunnel_latency_stats"')).length;

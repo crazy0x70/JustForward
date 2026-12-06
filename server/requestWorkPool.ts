@@ -15,6 +15,7 @@ export function createRequestWorkPool({ concurrency, maxQueued, queueTimeoutMs }
       await new Promise<void>((resolve, reject) => {
         const waiter = { start: () => { clearTimeout(timer); active++; resolve(); } };
         const timer = setTimeout(() => { queue.delete(waiter); reject(busy()); }, queueTimeoutMs);
+        timer.unref?.();
         queue.add(waiter);
       });
     } else active++;

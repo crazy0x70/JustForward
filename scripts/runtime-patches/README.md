@@ -92,7 +92,8 @@ cleanup on `ParseService` error, UDP destination/source-IP preservation, gracefu
 multiplex session retirement, and required component registration.
 
 Bump `JUSTFORWARD_RUNTIME_VERSION` in `shared/runtimeBuild.ts` (and synchronize
-`scripts/install-agent.sh` / `server/agentInstallScripts.ts`) when runtime protocol
+`scripts/install-agent.sh`, which is the single canonical source embedded by
+`server/agentInstallScripts.ts`) when runtime protocol
 compatibility changes; `scripts/build-agent-release.sh` and
 `.github/workflows/build-release.yml` build `gost-amd64` / `gost-arm64` and record
 their checksums in `SHA256SUMS`.

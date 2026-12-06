@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { and, desc, eq, ne } from "drizzle-orm";
 import { configAuditEvents } from "../drizzle/schema";
-import { getDb, insertAndGetId } from "./dbRuntime";
+import { afterDatabaseCommit, executeRaw, getDatabaseKind, getDb, insertAndGetId, isDatabaseTransactionActive } from "./dbRuntime";
 import { invalidateAgentStableHeartbeatPlan } from "./agentHeartbeatGate";
 
 export type ConfigAuditContext = {
@@ -109,7 +109,10 @@ export async function recordConfigAuditEvent(input: {
   const diff = buildDiff(input.before, input.after);
   if (input.action === "update" && Object.keys(diff).length === 0) return 0;
   const context = currentConfigAuditContext();
+  const usePgSavepoint = getDatabaseKind() === "postgresql" && isDatabaseTransactionActive();
+  const savepoint = usePgSavepoint ? `jf_audit_${randomUUID().replace(/-/g, "")}` : "";
   try {
+    if (usePgSavepoint) await executeRaw(`SAVEPOINT ${savepoint}`);
     const revision = await insertAndGetId("config_audit_events", {
       resourceType: input.resourceType,
       resourceId,
@@ -125,12 +128,19 @@ export async function recordConfigAuditEvent(input: {
       diffJson: stableJson(diff),
       configHash: hashConfig(input.after),
     });
+    if (usePgSavepoint) await executeRaw(`RELEASE SAVEPOINT ${savepoint}`);
     if (input.action !== "dispatch") {
       const hostId = Number(input.hostId || 0);
-      invalidateAgentStableHeartbeatPlan(hostId > 0 ? hostId : undefined);
+      await afterDatabaseCommit(() => {
+        invalidateAgentStableHeartbeatPlan(hostId > 0 ? hostId : undefined);
+      });
     }
     return revision;
   } catch (error) {
+    if (usePgSavepoint) {
+      await executeRaw(`ROLLBACK TO SAVEPOINT ${savepoint}`).catch(() => undefined);
+      await executeRaw(`RELEASE SAVEPOINT ${savepoint}`).catch(() => undefined);
+    }
     console.warn(`[ConfigAudit] write failed resource=${input.resourceType}:${resourceId}: ${error instanceof Error ? error.message : String(error)}`);
     return 0;
   }

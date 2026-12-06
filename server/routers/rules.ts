@@ -8,38 +8,27 @@ import { trafficRulesRouter } from "./rules.traffic";
 import { canUseForwardRuleResource, getLinkAccessScope } from "../linkAccessView";
 import { isManagedForwardGroupChildRule } from "../forwardRuleVisibility";
 import { assertRuleWritable } from "../../shared/ruleLimits";
-import { personalRuleGroupsRouter } from "./rules.groups";
-import { ruleGroupFilterSchema, personalRuleGroupChangeFilterSchema, type PersonalRuleGroupChangeFilter } from "../../shared/ruleGroups";
-import { getRulePersonalGroupIds, assertPersonalRuleGroups } from "../repositories/ruleGroupRepository";
 import { displayQueries } from "../displayQueryCache";
 import { ruleTasksRouter } from "./rules.tasks";
 
 async function withRuleResourceAccess<T extends any>(value: T, user: { id: number; role: string }): Promise<T> {
-  const scope = user.role === "admin" ? null : await getLinkAccessScope(user);
-  const rules: any[] = Array.isArray(value) ? value : value && Array.isArray((value as any).items) ? (value as any).items : value ? [value] : [];
-  const ownIds = rules.filter(rule => Number(rule.userId) === user.id).map(rule => Number(rule.id));
-  const groups = new Map<number, number[]>();
-  for (let offset = 0; offset < ownIds.length; offset += 400) {
-    for (const [id, ids] of await getRulePersonalGroupIds(user.id, ownIds.slice(offset, offset + 400))) groups.set(id, ids);
-  }
+  if (user.role === "admin" || !value) return value;
+  const scope = await getLinkAccessScope(user);
   const decorate = (rule: any) => ({
     ...rule,
-    personalGroupIds: groups.get(Number(rule.id)) || [],
-    ...(scope ? { resourceAccessAllowed: canUseForwardRuleResource(rule, scope) } : {}),
+    resourceAccessAllowed: canUseForwardRuleResource(rule, scope),
   });
   if (Array.isArray(value)) return value.map(decorate) as T;
-  if (value && Array.isArray((value as any).items)) {
+  if (Array.isArray((value as any).items)) {
     return { ...value, items: (value as any).items.map(decorate) } as T;
   }
-  return (value ? decorate(value) : value) as T;
+  return decorate(value) as T;
 }
 
 
 type RuleListCategory = "all" | "local" | "tunnel" | "chain" | "group";
 type RuleResourceType = "local" | "tunnel" | "chain" | "group";
 type RuleListFilters = {
-  personalGroupId?: number | null;
-  personalGroupChange?: PersonalRuleGroupChangeFilter;
   userId?: number;
   scope?: "self" | "all";
   entryHostId?: number | null;
@@ -62,9 +51,6 @@ async function getRuleListRepositoryInput(
     : user.id;
   return {
     ownerUserId,
-    personalGroupId: input.personalGroupId,
-    personalGroupChange: input.personalGroupChange,
-    personalGroupOwnerId: user.id,
     searchVisibleHostIds: accessScope
       ? Array.from(accessScope.useHostIds || accessScope.hostIds)
       : undefined,
@@ -107,8 +93,6 @@ export const rulesRouter = router({
     }),
   listPage: protectedProcedure
     .input(z.object({
-      personalGroupId: ruleGroupFilterSchema,
-      personalGroupChange: personalRuleGroupChangeFilterSchema.optional(),
       page: z.number().int().positive().default(1),
       pageSize: z.number().int().min(1).max(100).default(12),
       userId: z.number().optional(),
@@ -120,7 +104,6 @@ export const rulesRouter = router({
       search: z.string().trim().max(200).optional().default(""),
     }))
     .query(async ({ input, ctx }) => {
-      if (input.personalGroupChange) await assertPersonalRuleGroups(ctx.user.id, input.personalGroupChange.groupIds);
       const repositoryInput = await getRuleListRepositoryInput(input, ctx.user);
       const query = { ...repositoryInput, page: input.page, pageSize: input.pageSize };
       const page = await displayQueries.get(ctx.user, "rules.page", query,
@@ -129,7 +112,6 @@ export const rulesRouter = router({
     }),
   listSummary: protectedProcedure
     .input(z.object({
-      personalGroupId: ruleGroupFilterSchema,
       userId: z.number().optional(),
       scope: z.enum(["self", "all"]).optional(),
       entryHostId: z.number().int().positive().nullable().optional(),
@@ -181,23 +163,24 @@ export const rulesRouter = router({
   reorder: protectedProcedure
     .input(z.object({
       category: z.enum(["local", "tunnel", "chain", "group"]),
-      ids: z.array(z.number().int().positive()).min(1),
+      ids: z.array(z.number().int().positive()).min(1).max(2000),
       startIndex: z.number().int().min(0).max(1_000_000).optional().default(0),
     }))
     .mutation(async ({ input, ctx }) => {
       if (ctx.user.role !== "admin") {
         // Validate the entire batch before the first write.
-        for (const id of input.ids) {
-          const rule = await db.getForwardRuleById(id);
-          if (!rule) throw new Error("规则不存在");
-          assertRuleWritable(ctx.user, rule);
+        for (let offset = 0; offset < input.ids.length; offset += 50) {
+          const rules = await Promise.all(input.ids.slice(offset, offset + 50).map((id) => db.getForwardRuleById(id)));
+          for (const rule of rules) {
+            if (!rule) throw new Error("规则不存在");
+            assertRuleWritable(ctx.user, rule);
+          }
         }
       }
       await db.reorderForwardRules(input.category, input.ids, ctx.user.role === "admin" ? undefined : ctx.user.id, input.startIndex);
       return { success: true };
     }),
   ...portsRulesRouter._def.procedures,
-  ...personalRuleGroupsRouter._def.procedures,
   ...crudRulesRouter._def.procedures,
   ...ruleTasksRouter._def.procedures,
   ...trafficRulesRouter._def.procedures,

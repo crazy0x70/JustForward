@@ -6,12 +6,14 @@ import { isHostMetricsWatching, pushAgentRefresh } from "./agentEvents";
 import { invalidateAgentDesiredStateCache } from "./agentHeartbeatRoute";
 import { clearTunnelRuntimeStatus } from "./tunnelRuntimeStatus";
 import {
+  combineAgentProbeCounts,
   isAgentForwardGroupLatencyResult,
   isAgentHostTrafficStat,
   isAgentTcpingResult,
   isAgentTrafficStat,
   isAgentTunnelTcpingResult,
   normalizeAgentProbeCounts,
+  optionalAgentProbeCounts,
   hasAgentProbeCounter,
   type AgentForwardGroupLatencyResult,
   type AgentHostTrafficStat,
@@ -19,6 +21,7 @@ import {
   type AgentTrafficStat,
   type AgentTunnelTcpingResult,
 } from "../shared/agentDtos";
+import { cleanTunnelSeriesKey, cleanTunnelSeriesLabel } from "./linkTestMessages";
 import { recordForwardGroupAutoHopLatency } from "./forwardGroupAutoLatencyState";
 import { getTunnelAutoHopAggregate, recordTunnelAutoHopLatency } from "./tunnelAutoLatencyState";
 import { getTunnelMultiEntryLatency, recordTunnelMultiEntryLatency } from "./tunnelMultiEntryLatencyState";
@@ -83,15 +86,6 @@ async function refreshUserRuleAgents(userId: number, reason: string) {
   });
 }
 
-function cleanTunnelSeriesKey(value: unknown) {
-  const key = String(value || "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
-  return key.slice(0, 64);
-}
-
-function cleanTunnelSeriesLabel(value: unknown, fallback: string) {
-  const label = String(value || "").trim().replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ");
-  return (label || fallback).slice(0, 96);
-}
 function isJustForwardTunnel(tunnel: any) {
   return String(tunnel?.mode || "").toLowerCase() === "justforward";
 }
@@ -430,6 +424,21 @@ function tunnelBranchPriorityRank(key: unknown, index: number): [number, number]
   return [3, index];
 }
 
+function pickFallbackTunnelBranch<T extends { key?: string; latencyMs: number | null; isTimeout: boolean }>(
+  branches: T[],
+  strategy: unknown,
+): T | undefined {
+  if (String(strategy || "").trim().toLowerCase() !== "fallback") return undefined;
+  return branches
+    .map((branch, index) => ({ branch, index }))
+    .filter(({ branch }) => !branch.isTimeout && Number(branch.latencyMs || 0) > 0)
+    .sort((left, right) => {
+      const [leftGroup, leftOrder] = tunnelBranchPriorityRank(left.branch.key, left.index);
+      const [rightGroup, rightOrder] = tunnelBranchPriorityRank(right.branch.key, right.index);
+      return leftGroup - rightGroup || leftOrder - rightOrder || left.index - right.index;
+    })[0]?.branch;
+}
+
 export function summarizeTunnelBranches(
   branches: Array<{
     key?: string;
@@ -440,65 +449,31 @@ export function summarizeTunnelBranches(
   }>,
   options?: { strategy?: string },
 ) {
-  const indexed = branches.map((branch, index) => ({ branch, index }));
-  const successful = indexed.filter(({ branch }) => !branch.isTimeout && Number(branch.latencyMs || 0) > 0);
-  const normalizeBranchCounts = (branch: typeof branches[number]) => {
-    const rawCount = Number(branch.probeCount);
-    const probeCount = Number.isInteger(rawCount) && rawCount >= 1 && rawCount <= 1024 ? rawCount : 1;
-    const rawSuccesses = Number(branch.probeSuccesses);
-    const hasSuccesses = branch.probeSuccesses !== undefined
-      && branch.probeSuccesses !== null
-      && Number.isInteger(rawSuccesses);
-    const probeSuccesses = Math.max(0, Math.min(
-      probeCount,
-      hasSuccesses ? rawSuccesses : (branch.isTimeout ? 0 : probeCount),
-    ));
-    return { probeCount, probeSuccesses };
-  };
-  const isFallback = String(options?.strategy || "").trim().toLowerCase() === "fallback";
-  const prioritizedSuccessful = isFallback
-    ? [...successful].sort((left, right) => {
-      const [leftGroup, leftOrder] = tunnelBranchPriorityRank(left.branch.key, left.index);
-      const [rightGroup, rightOrder] = tunnelBranchPriorityRank(right.branch.key, right.index);
-      return leftGroup - rightGroup || leftOrder - rightOrder || left.index - right.index;
-    })
-    : successful;
+  const successful = branches.filter((branch) => !branch.isTimeout && Number(branch.latencyMs || 0) > 0);
+  const normalizeBranchCounts = (branch: typeof branches[number]) =>
+    normalizeAgentProbeCounts(branch, { legacyZeroAsSuccess: false });
   const successfulCounts = successful
-    .map(({ branch }) => normalizeBranchCounts(branch))
+    .map(normalizeBranchCounts)
     .sort((left, right) => right.probeSuccesses / right.probeCount - left.probeSuccesses / left.probeCount);
-  const allCounts = branches.map(normalizeBranchCounts);
-  const activeFallbackBranch = isFallback ? prioritizedSuccessful[0]?.branch : undefined;
-  const result: {
-    unavailable: boolean;
-    partial: boolean;
-    latencyMs: number | null;
-    probeCount?: number;
-    probeSuccesses?: number;
-  } = {
-    unavailable: successful.length === 0,
+  const activeFallbackBranch = pickFallbackTunnelBranch(branches, options?.strategy);
+  const unavailable = successful.length === 0;
+  const counts = activeFallbackBranch
+    ? normalizeBranchCounts(activeFallbackBranch)
+    : successfulCounts.length > 0
+      ? successfulCounts[0]
+      : branches.length > 0
+        ? combineAgentProbeCounts(branches)
+        : { probeCount: 1, probeSuccesses: 0 };
+  return {
+    unavailable,
     partial: successful.length > 0 && successful.length < branches.length,
     latencyMs: activeFallbackBranch
       ? Number(activeFallbackBranch.latencyMs)
       : successful.length > 0
-        ? Math.max(...successful.map(({ branch }) => Number(branch.latencyMs)))
+        ? Math.max(...successful.map((branch) => Number(branch.latencyMs)))
         : null,
+    ...optionalAgentProbeCounts(counts, !unavailable),
   };
-  let probeCount = 1;
-  let probeSuccesses = result.unavailable ? 0 : 1;
-  if (activeFallbackBranch) {
-    ({ probeCount, probeSuccesses } = normalizeBranchCounts(activeFallbackBranch));
-  } else if (successfulCounts.length > 0) {
-    ({ probeCount, probeSuccesses } = successfulCounts[0]);
-  } else if (allCounts.length > 0) {
-    probeCount = Math.max(...allCounts.map((counts) => counts.probeCount), 1);
-    const ratio = Math.min(...allCounts.map((counts) => counts.probeSuccesses / counts.probeCount));
-    probeSuccesses = Math.max(0, Math.min(probeCount, Math.floor(ratio * probeCount + 1e-9)));
-  }
-  if (probeCount !== 1 || probeSuccesses !== (result.unavailable ? 0 : 1)) {
-    result.probeCount = probeCount;
-    result.probeSuccesses = probeSuccesses;
-  }
-  return result;
 }
 
 /**
@@ -523,16 +498,8 @@ export function combineTunnelRuleProbeCounts(input: {
   // the new column's zero default, which normalizeAgentProbeCounts recognizes
   // as one successful probe at this database-read boundary.
   const tunnel = normalizeAgentProbeCounts(input.tunnel);
-  const probeCount = Math.max(target.probeCount, tunnel.probeCount, 1);
-  if (input.combinedIsTimeout) return { probeCount, probeSuccesses: 0 };
-  const successRatio = Math.min(
-    target.probeSuccesses / target.probeCount,
-    tunnel.probeSuccesses / tunnel.probeCount,
-  );
-  return {
-    probeCount,
-    probeSuccesses: Math.max(0, Math.min(probeCount, Math.floor(successRatio * probeCount + 1e-9))),
-  };
+  const combined = combineAgentProbeCounts([target, tunnel]);
+  return input.combinedIsTimeout ? { probeCount: combined.probeCount, probeSuccesses: 0 } : combined;
 }
 
 function compactHostTraffic(value: unknown): AgentHostTrafficStat | null {
@@ -1079,7 +1046,7 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
             latencyMs: latencyValue,
             isTimeout,
             probeCount: report.probeCount,
-            probeSuccesses: report.probeSuccesses,
+            probeSuccesses: isTimeout ? 0 : report.probeSuccesses,
             generation: multiEntryGeneration,
             pathKey: seriesKey || "default",
             toHostId: tunnelProbeTargetHostId(tunnel, hops, exitNodes, report, seriesKey),
@@ -1145,7 +1112,7 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
             latencyMs: latencyValue,
             isTimeout,
             probeCount: report.probeCount,
-            probeSuccesses: report.probeSuccesses,
+            probeSuccesses: isTimeout ? 0 : report.probeSuccesses,
             generation: topologyKey,
             pathKey: seriesKey,
             allowEarlyFailure: true,
@@ -1162,7 +1129,7 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
             latencyMs: latencyValue,
             isTimeout,
             probeCount: report.probeCount,
-            probeSuccesses: report.probeSuccesses,
+            probeSuccesses: isTimeout ? 0 : report.probeSuccesses,
             generation: topologyKey,
             pathKey: seriesKey,
             fromHostId: Number(host.id),
@@ -1175,7 +1142,7 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
             latencyMs: latencyValue,
             isTimeout,
             probeCount: Number(report.probeCount) || 1,
-            probeSuccesses: Number(report.probeSuccesses) || 0,
+            probeSuccesses: isTimeout ? 0 : (Number(report.probeSuccesses) || 0),
           });
           continue;
         }
@@ -1187,7 +1154,7 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
             latencyMs: latencyValue,
             isTimeout,
             probeCount: report.probeCount,
-            probeSuccesses: report.probeSuccesses,
+            probeSuccesses: isTimeout ? 0 : report.probeSuccesses,
             generation: topologyKey,
             fromHostId: Number(host.id),
             toHostId: tunnelProbeTargetHostId(tunnel, hops, exitNodes, report, seriesKey),
@@ -1213,7 +1180,7 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
           latencyMs: latencyValue,
           isTimeout,
           probeCount: Number(report.probeCount) || 1,
-          probeSuccesses: Number(report.probeSuccesses) || 0,
+          probeSuccesses: isTimeout ? 0 : (Number(report.probeSuccesses) || 0),
           seriesKey: "total",
           seriesLabel: "总延迟",
         }, { preserveMessage: true });
@@ -1286,18 +1253,7 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
       const summary = summarizeTunnelBranches(branches, { strategy: branchStrategy });
       // The total is the active fallback branch or maximum available alternative,
       // not every branch concatenated. Its diagram must describe that same path and generation.
-      const isFallbackStrategy = branchStrategy.trim().toLowerCase() === "fallback";
-      const fallbackRepresentative = isFallbackStrategy
-        ? branches
-          .map((branch, index) => ({ branch, index }))
-          .filter(({ branch }) => !branch.isTimeout && Number(branch.latencyMs || 0) > 0)
-          .sort((left, right) => {
-            const [leftGroup, leftOrder] = tunnelBranchPriorityRank(left.branch.key, left.index);
-            const [rightGroup, rightOrder] = tunnelBranchPriorityRank(right.branch.key, right.index);
-            return leftGroup - rightGroup || leftOrder - rightOrder || left.index - right.index;
-          })[0]?.branch
-        : undefined;
-      const representative = fallbackRepresentative
+      const representative = pickFallbackTunnelBranch(branches, branchStrategy)
         ?? [...branches].sort((a, b) => Number(b.latencyMs || 0) - Number(a.latencyMs || 0))[0];
       const currentProbeMessage = multiEntry && representative
         ? liveProbeMessage(representative.key, relayFailover ? 2 : Math.max(1, hops.length - 1), summary.latencyMs)
@@ -1473,7 +1429,7 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
             latencyMs,
             isTimeout,
             probeCount: Number(report.probeCount) || 1,
-            probeSuccesses: Number(report.probeSuccesses) || 0,
+            probeSuccesses: isTimeout ? 0 : (Number(report.probeSuccesses) || 0),
             healthStatus: report.healthStatus || null,
             healthPending: !!report.healthPending,
           },

@@ -266,6 +266,34 @@ test("installDockerPanelOverlayFromRegistry verifies digests, installs overlay a
     assert.equal(bakedRes.status, 0, bakedRes.stderr);
     assert.deepEqual(JSON.parse(bakedRes.stdout), { baked: true, version: "0.0.3" });
     assert.equal(fs.existsSync(runtimeRoot), false, "superseded overlay must be removed when container image is newer");
+
+    // 5. docker-entrypoint.sh refuses to activate an overlay whose releaseDir symlinks outside runtimeRoot
+    const escapedTarget = path.join(tmpDir, "outside-overlay");
+    fs.mkdirSync(path.join(escapedTarget, "dist"), { recursive: true });
+    fs.mkdirSync(path.join(escapedTarget, "client", "dist"), { recursive: true });
+    fs.writeFileSync(path.join(escapedTarget, "dist", "index.js"), "process.stdout.write('ESCAPED');\n");
+    fs.writeFileSync(path.join(escapedTarget, "client", "dist", "index.html"), "<html>escaped</html>");
+    fs.mkdirSync(path.join(runtimeRoot, "releases"), { recursive: true });
+    const symlinkRelease = path.join(runtimeRoot, "releases", "v0.0.9");
+    fs.symlinkSync(escapedTarget, symlinkRelease);
+    fs.writeFileSync(path.join(runtimeRoot, "current.json"), JSON.stringify({
+      version: "0.0.9",
+      agentVersion: "0.0.9",
+      releaseDir: symlinkRelease,
+    }));
+    const escapedRes = spawnSync("/bin/sh", [entrypoint, "node", "dist/index.js"], {
+      cwd: tmpDir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        JUSTFORWARD_IMAGE_VERSION: "0.0.1",
+        JUSTFORWARD_PANEL_RUNTIME_DIR: runtimeRoot,
+        DATABASE_CONFIG_PATH: path.join(tmpDir, "data", "database.json"),
+        SQLITE_PATH: path.join(tmpDir, "data", "justforward.db"),
+      },
+    });
+    assert.equal(escapedRes.status, 0, escapedRes.stderr);
+    assert.deepEqual(JSON.parse(escapedRes.stdout), { baked: true, version: "0.0.1" });
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

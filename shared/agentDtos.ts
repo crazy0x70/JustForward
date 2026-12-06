@@ -48,7 +48,7 @@ export type AgentTunnelTcpingResult = AgentProbeCounter & {
   tunnelId: number;
   targetIp?: string;
   targetPort?: number;
-  method?: "tcp" | "tcping" | string;
+  method?: "tcp" | "tcping" | "ping" | string;
   probeKey?: string;
   topologyKey?: string;
   latencyMs?: number | null;
@@ -135,6 +135,37 @@ export function normalizeAgentProbeCounts(value: {
   return { probeCount, probeSuccesses };
 }
 
+/**
+ * Combine hop/segment probe counters conservatively along a serial path.
+ * A packet completes the path only if every hop succeeds, so retain the
+ * largest attempt count and the lowest per-hop success ratio.
+ */
+export function combineAgentProbeCounts(
+  samples: Array<{ probeCount?: unknown; probeSuccesses?: unknown; isTimeout?: unknown }>,
+  options: AgentProbeCountNormalizationOptions = { legacyZeroAsSuccess: false },
+): AgentProbeCounts {
+  if (!samples.length) return { probeCount: 1, probeSuccesses: 0 };
+  const normalized = samples.map((sample) => normalizeAgentProbeCounts(sample, options));
+  const probeCount = Math.max(...normalized.map((item) => item.probeCount), 1);
+  const ratio = Math.min(...normalized.map((item) => item.probeSuccesses / item.probeCount));
+  return {
+    probeCount,
+    probeSuccesses: Math.max(0, Math.min(probeCount, Math.floor(ratio * probeCount + 1e-9))),
+  };
+}
+
+/**
+ * Omit counters for legacy 1/1 (success) or 1/0 (failure) samples so existing
+ * return shapes stay unchanged unless packet-level counters carry extra detail.
+ */
+export function optionalAgentProbeCounts(
+  counts: AgentProbeCounts,
+  succeeded: boolean,
+): Partial<AgentProbeCounts> {
+  if (counts.probeCount === 1 && counts.probeSuccesses === (succeeded ? 1 : 0)) return {};
+  return { probeCount: counts.probeCount, probeSuccesses: counts.probeSuccesses };
+}
+
 export type SelfTestMeta =
   | {
       kind: "forward-group";
@@ -154,6 +185,7 @@ export type SelfTestMeta =
       tunnelId: number;
       targetIp?: string;
       targetPort?: number;
+      method?: "tcp" | "ping";
       wireGuardPeerId?: string;
     }
   | {
@@ -161,6 +193,7 @@ export type SelfTestMeta =
       tunnelId: number;
       targetIp?: string;
       targetPort?: number;
+      method?: "tcp" | "ping";
       hopLabel?: string;
       routeLabel?: string;
       batchId?: string;
@@ -285,7 +318,17 @@ function validAgentProbeResult(item: any, idKey: string) {
 
 export function isSelfTestMeta(value: unknown): value is SelfTestMeta {
   const meta = value as Partial<SelfTestMeta>;
-  if (!meta || typeof meta.kind !== "string") return false;
-  if (meta.kind === "forward-chain" || meta.kind === "forward-group") return Number.isFinite(Number((meta as any).groupId));
-  return Number.isFinite(Number((meta as any).tunnelId));
+  if (!meta || typeof meta !== "object" || typeof meta.kind !== "string") return false;
+  if (meta.kind === "forward-chain" || meta.kind === "forward-group") {
+    return Number.isFinite(Number((meta as any).groupId));
+  }
+  if (
+    meta.kind === "tunnel"
+    || meta.kind === "tunnel-hop"
+    || meta.kind === "forward-via-tunnel"
+    || meta.kind === "forward-via-tunnel-entry"
+  ) {
+    return Number.isFinite(Number((meta as any).tunnelId));
+  }
+  return false;
 }

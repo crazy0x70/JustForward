@@ -44,13 +44,15 @@ import { mergeAgentReportedAddress } from "./agentAddressState";
 import { registerAgentStatusRoutes } from "./agentStatusRoutes";
 import { registerAgentSelfTestRoutes } from "./agentSelfTestRoutes";
 import { registerAgentReportRoutes } from "./agentReportRoutes";
-import { invalidateAgentDesiredStateCache, registerAgentHeartbeatRoute } from "./agentHeartbeatRoute";
-import { handleHostAddressChanged, refreshAgentsAffectedByHostAddress } from "./hostAddressRuntime";
-import { clearTunnelRuntimeStatusForHost } from "./tunnelRuntimeStatus";
+import {
+  invalidateAgentDesiredStateCache,
+  registerAgentHeartbeatRoute,
+  resetAgentRuntimeStateForRecovery,
+} from "./agentHeartbeatRoute";
+import { handleHostAddressChanged } from "./hostAddressRuntime";
 import { recordAuthenticatedAgentActivity } from "./agentActivity";
 import { issueAgentAuthChallenges } from "./agentAuthChallenge";
 import { panelCryptoNowMs } from "./panelClock";
-import { runAgentRuntimeRecovery } from "./agentRuntimeRecovery";
 import { observePresenceCapableHostActivity } from "./agentFastLiveness";
 import { updateHostOccupiedPorts } from "./hostOccupiedPorts";
 import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
@@ -62,7 +64,7 @@ const VERBOSE_AGENT_EVENTS = /^(1|true|yes|on)$/i.test(String(process.env.JUSTFO
 const AGENT_FIREWALL_COUNTER_REFRESH_VERSION = "2.2.178";
 const AGENT_PROTOCOL_GUARD_BACKEND_VERSION = "2.2.127";
 
-agentRouter.use((req, res, next) => {
+agentRouter.use((_req, res, next) => {
   res.setHeader("X-JustForward-Agent-Auth", "challenge-v2");
   next();
 });
@@ -113,16 +115,6 @@ async function authenticateAgentDownloadRequest(req: Request) {
   const host = await db.getHostByAgentToken(token);
   if (!host) return null;
   return { host, token };
-}
-
-async function resetAgentRuntimeStateAfterReconnect(hostId: number, reason: string, force = false) {
-  await runAgentRuntimeRecovery(hostId, { preserveReportedRuntime: false, force }, async () => {
-    await db.resetAgentRuntimeStateForHost(hostId);
-    clearTunnelRuntimeStatusForHost(hostId);
-    invalidateAgentDesiredStateCache(hostId);
-    await refreshAgentsAffectedByHostAddress(hostId, reason);
-    appendPanelLog("info", `[AgentRecovery] host=${hostId} reason=${reason} runtime state marked for reapply`);
-  });
 }
 
 function prepareAgentDesiredStateResync(hostId: number) {
@@ -341,10 +333,10 @@ async function openOwnedAgentEventStream(input: {
       );
     }
     if (upgradedFirewallCounterAgent) {
-      await resetAgentRuntimeStateAfterReconnect(host.id, "agent-firewall-counter-upgrade");
+      await resetAgentRuntimeStateForRecovery(host.id, "agent-firewall-counter-upgrade");
     }
     if (upgradedProtocolGuardBackendAgent) {
-      await resetAgentRuntimeStateAfterReconnect(host.id, "agent-protocol-guard-backend-upgrade");
+      await resetAgentRuntimeStateForRecovery(host.id, "agent-protocol-guard-backend-upgrade");
     }
     const defaultTargetVersion = isReleaseSemver(AGENT_VERSION) ? AGENT_VERSION : "";
     const requestedTargetVersion = (host as any).agentUpgradeTargetVersion || defaultTargetVersion;
@@ -355,7 +347,7 @@ async function openOwnedAgentEventStream(input: {
       await db.clearHostAgentUpgradeRequest(host.id);
     }
     if (!wasOnline) {
-      await resetAgentRuntimeStateAfterReconnect(host.id, "agent-reconnected");
+      await resetAgentRuntimeStateForRecovery(host.id, "agent-reconnected");
     }
   }
 
@@ -622,7 +614,7 @@ agentApiRouter.post("/api/agent/register", async (req: Request, res: Response) =
       );
     }
 
-    await resetAgentRuntimeStateAfterReconnect(
+    await resetAgentRuntimeStateForRecovery(
       existingHost.id,
       claim.changed ? "agent-installation-replaced" : "agent-registered",
       true,

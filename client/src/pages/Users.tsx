@@ -54,6 +54,7 @@ import DataSectionLoading from "@/components/DataSectionLoading";
 import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
 import { useLocalTableLayout } from "@/hooks/useLocalTableLayout";
 import { pollingInterval } from "@/lib/polling";
+import { formatBytesInGB as formatBytes } from "@/lib/formatBytes";
 import { adaptivePollingInterval } from "@/lib/queryPolicy";
 import { getTunnelRouteText } from "@/lib/tunnelDisplay";
 import { buildUserRuleLimitBadges } from "@/lib/userRuleLimits";
@@ -96,13 +97,6 @@ const USER_TABLE_COLUMNS: readonly TableColumn<UserTableColumnId>[] = [
   { id: "status", label: "账户状态", width: 108, min: 80, max: 1200 },
   { id: "actions", label: "操作", width: 176, min: 108, max: 1200 },
 ];
-
-function formatBytes(bytes: number | string | null | undefined): string {
-  const num = Number(bytes);
-  if (!Number.isFinite(num) || num <= 0) return "0 GB";
-  const gigabytes = num / (1024 ** 3);
-  return `${parseFloat(gigabytes.toFixed(2))} GB`;
-}
 
 function parseTrafficInputGB(value: string): number {
   const num = parseFloat(String(value).trim());
@@ -850,7 +844,6 @@ function UsersContent() {
             const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
             const isExpired = u.expiresAt && new Date(u.expiresAt) <= new Date();
             const isOverLimit = limit > 0 && used >= limit;
-            const speedLimit = Math.max(Number(u.gostRateLimitIn) || 0, Number(u.gostRateLimitOut) || 0);
 
             return (
               <div key={u.id} className="rounded-lg border border-kumo-hairline bg-kumo-base p-3">
@@ -999,7 +992,7 @@ function UsersContent() {
                         <span className="text-xs text-muted-foreground font-mono">#{u.id}</span>
                       </TableCell>
                       <TableCell className="overflow-hidden py-3">
-                        <div className="flex min-w-0 items-center gap-2.5">
+                        <div className="mx-auto inline-flex max-w-full min-w-0 items-center gap-2.5 text-left">
                           <UserAvatar user={u} className="h-8 w-8 shrink-0" />
                           <div className="min-w-0 py-0.5">
                             <p className="truncate whitespace-nowrap text-sm font-medium leading-5" title={u.username || translateText("未命名")}>{u.username || translateText("未命名")}</p>
@@ -1021,9 +1014,9 @@ function UsersContent() {
                         </div>
                       </TableCell>
                       <TableCell className="overflow-hidden">
-                        <div className="min-w-0 space-y-2">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-1">
+                        <div className="mx-auto min-w-0 max-w-[13rem] space-y-2">
+                          <div className="flex items-center justify-center gap-2">
+                            <div className="flex min-w-0 items-center justify-center gap-1">
                               {isOverLimit && (
                                 <Badge variant="destructive" className="h-3.5 shrink-0 px-1 py-0 text-[11px]">{translateText("超额")}</Badge>
                               )}
@@ -1038,7 +1031,7 @@ function UsersContent() {
                         </div>
                       </TableCell>
                       <TableCell className="overflow-hidden">
-                        <div className="flex min-w-0 flex-col items-start gap-1">
+                        <div className="flex min-w-0 flex-col items-center gap-1">
                           {u.expiresAt ? (
                             <>
                               <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap">
@@ -1083,7 +1076,7 @@ function UsersContent() {
                             return <span className="whitespace-nowrap text-xs text-muted-foreground">{translateText("无限制")}</span>;
                           }
                           return (
-                            <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11px] leading-none text-muted-foreground">
+                            <div className="flex min-w-0 flex-wrap items-center justify-center gap-1.5 text-[11px] leading-none text-muted-foreground">
                               {ruleLimitBadges.map((label) => (
                                 <span key={label} className="inline-flex h-6 items-center whitespace-nowrap rounded-md border border-kumo-hairline bg-kumo-recessed px-2.5">{label}</span>
                               ))}
@@ -1096,8 +1089,8 @@ function UsersContent() {
                           {renderAccountEnabledControl(u)}
                         </div>
                       </TableCell>
-                      <TableCell className="overflow-hidden text-right whitespace-nowrap">
-                        <div className="flex items-center justify-end gap-2">
+                      <TableCell className="overflow-hidden whitespace-nowrap">
+                        <div className="flex items-center justify-center gap-2">
                           <Button
                             variant="outline"
                             size="sm"

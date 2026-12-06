@@ -13,6 +13,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
 import { pollingInterval } from "@/lib/polling";
+import { formatBytes, formatBytesInGB } from "@/lib/formatBytes";
 import { adaptivePollingInterval } from "@/lib/queryPolicy";
 import { evaluateQuickStart } from "@/lib/quickStart";
 import { trpc } from "@/lib/trpc";
@@ -59,20 +60,6 @@ type TrafficPieDatum = {
   color: string;
   percent: number;
 };
-
-function formatBytes(bytes: number | string | null | undefined): string {
-  const num = Number(bytes);
-  if (!num || Number.isNaN(num)) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
-  const index = Math.min(units.length - 1, Math.floor(Math.log(Math.abs(num)) / Math.log(1024)));
-  return `${parseFloat((num / 1024 ** index).toFixed(index === 0 ? 0 : 2))} ${units[index]}`;
-}
-
-function formatQuotaBytes(bytes: number | string | null | undefined): string {
-  const num = Number(bytes);
-  if (!Number.isFinite(num) || num <= 0) return "0 GB";
-  return `${parseFloat((num / (1024 ** 3)).toFixed(2))} GB`;
-}
 
 function formatTrafficTime(value: string | Date): string {
   const date = new Date(value);
@@ -183,15 +170,6 @@ function CircularProgress({ value, color }: { value: number; color: string }) {
         />
       </svg>
       <span className="absolute text-sm font-bold tabular-nums">{Math.round(value)}%</span>
-    </div>
-  );
-}
-
-function FixedColorProgress({ value, color, className = "" }: { value: number; color: string; className?: string }) {
-  const normalized = Math.max(0, Math.min(100, Number(value) || 0));
-  return (
-    <div className={`relative h-4 w-full overflow-hidden rounded-full bg-secondary ${className}`}>
-      <div className="h-full w-full origin-left rounded-full transition-transform duration-300 ease-[cubic-bezier(.22,1,.36,1)] motion-reduce:transition-none" style={{ transform: `scaleX(${normalized / 100})`, backgroundColor: color }} />
     </div>
   );
 }
@@ -589,8 +567,8 @@ function DashboardContent() {
   const expiry = canForward ? getExpiryStatus(accountExpiresAt) : { label: "---", tone: "normal" as const };
   const quotaExpiryText = canForward ? formatDate(accountExpiresAt) : "---";
   const quotaProgressText = trafficLimit > 0
-    ? `${formatQuotaBytes(trafficUsed)} / ${formatQuotaBytes(trafficLimit)} (${trafficPercent}%)`
-    : translateText("{0} / 不限", [formatQuotaBytes(trafficUsed)]);
+    ? `${formatBytesInGB(trafficUsed)} / ${formatBytesInGB(trafficLimit)} (${trafficPercent}%)`
+    : translateText("{0} / 不限", [formatBytesInGB(trafficUsed)]);
   const quotaProgressValue = trafficLimit > 0 ? trafficPercent : 0;
 
   const tunnelRuleTrafficData = useMemo(
