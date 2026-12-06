@@ -56,7 +56,9 @@ import {
   validatePortRangeInputs,
 } from "@/lib/portRange";
 import {
+  formatTunnelTestToastMessage,
   getTunnelCardRouteSummary,
+  isTunnelTestPendingResult,
   tunnelEndpointName,
 } from "@/lib/tunnelDisplay";
 import {
@@ -94,6 +96,7 @@ import {
   MagnifyingGlassIcon,
   PencilSimpleIcon,
   PlusIcon,
+  PulseIcon,
   SpinnerGapIcon,
   TrashIcon,
 } from "@phosphor-icons/react";
@@ -113,7 +116,7 @@ const TUNNEL_TABLE_COLUMNS: readonly TableColumn<TunnelTableColumnId>[] = [
   { id: "latency", label: "链路延迟", width: 112, min: 84, max: 1200 },
   { id: "limits", label: "限速 / 倍率", width: 136, min: 88, max: 1200 },
   { id: "status", label: "状态", width: 140, min: 84, max: 1200 },
-  { id: "actions", label: "操作", width: 180, min: 100, max: 1200 },
+  { id: "actions", label: "操作", width: 204, min: 120, max: 1200 },
 ];
 
 const TUNNEL_LB_OPTIONS: Array<{ value: TunnelLoadBalanceStrategy; label: string }> = [
@@ -409,6 +412,69 @@ function TunnelsContent() {
     onError: (err) => toast.error(err.message || translateText("删除隧道失败")),
   });
 
+  const [testingId, setTestingId] = useState<number | null>(null);
+  const testPollRunRef = useRef(0);
+  useEffect(() => () => {
+    testPollRunRef.current += 1;
+  }, []);
+
+  const pollTunnelTestResult = async (tunnelId: number, runId: number) => {
+    const maxAttempts = 35;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      await new Promise((resolve) => window.setTimeout(resolve, 400));
+      if (testPollRunRef.current !== runId) return;
+      try {
+        const row: any = await utils.tunnels.getById.fetch({ id: tunnelId }, { staleTime: 0 });
+        if (testPollRunRef.current !== runId) return;
+        if (row && !isTunnelTestPendingResult({ status: row.lastTestStatus, message: row.lastTestMessage })) {
+          invalidateAll();
+          setTestingId(null);
+          if (row.lastTestStatus === "success" || (row.lastTestStatus !== "failed" && row.latestLatencyMs != null && !row.latestLatencyIsTimeout)) {
+            toast.success(
+              formatTunnelTestToastMessage(
+                row.lastTestMessage,
+                row.latestLatencyMs != null
+                  ? translateText("隧道连通性正常（{0}ms）", [Math.round(Number(row.latestLatencyMs))])
+                  : translateText("隧道连通性测试成功"),
+              ),
+            );
+          } else {
+            toast.error(formatTunnelTestToastMessage(row.lastTestMessage, translateText("隧道连通性测试失败")));
+          }
+          return;
+        }
+      } catch {
+        // Retry until polling budget is exhausted.
+      }
+    }
+    if (testPollRunRef.current !== runId) return;
+    invalidateAll();
+    setTestingId(null);
+    toast.info(translateText("隧道测试已下发，请稍候查看延迟结果"));
+  };
+
+  const testMutation = trpc.tunnels.test.useMutation({
+    onSuccess: (result: any, variables) => {
+      void utils.tunnels.listPage.invalidate();
+      if (isTunnelTestPendingResult(result)) {
+        const runId = ++testPollRunRef.current;
+        void pollTunnelTestResult(Number(variables.id), runId);
+        return;
+      }
+      invalidateAll();
+      setTestingId((prev) => (prev === Number(variables.id) ? null : prev));
+      if (result?.success === false || result?.status === "failed") {
+        toast.error(formatTunnelTestToastMessage(result?.message, translateText("隧道连通性测试失败")));
+      } else {
+        toast.success(formatTunnelTestToastMessage(result?.message, translateText("隧道连通性测试成功")));
+      }
+    },
+    onError: (err, variables) => {
+      setTestingId((prev) => (prev === Number(variables.id) ? null : prev));
+      toast.error(formatTunnelTestToastMessage(err?.message, translateText("隧道测试失败")));
+    },
+  });
+
   const [optimisticOrder, setOptimisticOrder] = useState<number[] | null>(null);
   const reorderReqRef = useRef(0);
   const reorderMutation = trpc.tunnels.reorder.useMutation({
@@ -595,6 +661,22 @@ function TunnelsContent() {
     const includeSwitch = options.includeSwitch !== false;
     return (
       <div className={cn("flex shrink-0 items-center gap-1", options.centered ? "justify-center" : "justify-end")}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="h-7 w-7"
+          title={translateText("链路延迟")}
+          aria-label={translateText("链路延迟")}
+          disabled={testingId === Number(tunnel.id)}
+          onClick={() => {
+            testPollRunRef.current += 1;
+            setTestingId(Number(tunnel.id));
+            testMutation.mutate({ id: Number(tunnel.id) });
+          }}
+        >
+          {testingId === Number(tunnel.id) ? <SpinnerGapIcon className="h-3.5 w-3.5 animate-spin" /> : <PulseIcon className="h-3.5 w-3.5" />}
+        </Button>
         <LinkSpeedTestButton resourceType="tunnel" resourceId={tunnel.id} name={tunnel.name} />
         {includeSwitch && (
           <Switch

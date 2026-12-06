@@ -24,6 +24,14 @@ import {
 } from "../migration";
 import { resolveAuthCaptchaConfig, toPublicAuthCaptchaConfig } from "../authCaptchaConfig";
 import { pushAgentRefresh, requestHostTcping } from "../agentEvents";
+import { getConfiguredPanelUrl, normalizePanelUrl } from "../agentPanelUrl";
+import {
+  clearPanelUrlRollout,
+  dismissPanelUrlRolloutAlert,
+  getPanelUrlRolloutStatus,
+  startPanelUrlRollout,
+  type PanelUrlRolloutSummary,
+} from "../agentPanelUrlRollout";
 import { invalidateAgentDesiredStateCache } from "../agentHeartbeatRoute";
 import { dashboardSummaries, operationsSummaries } from "../backgroundSummaryCache";
 import { displayQueries } from "../displayQueryCache";
@@ -62,7 +70,9 @@ import {
   isReleaseSemver,
 } from "../../shared/versions";
 import {
+  applyGithubAccelerator,
   buildDockerComposePanelCommand,
+  effectiveGithubAccelerator,
   githubDownloadCandidates,
   normalizeGithubAcceleratorUrl,
   panelUpdateGithubAccelerator,
@@ -90,6 +100,7 @@ const logPageInputSchema = z.object({
   level: panelLogLevelSchema.default("all"),
   limit: z.number().int().min(1).max(500).default(200),
   offset: z.number().int().min(0).default(0),
+  all: z.boolean().optional(),
 });
 const siteTitleSchema = z.string().trim().max(64);
 const brandLogoSchema = z.string().max(150 * 1024);
@@ -130,11 +141,11 @@ function isUpdateAutoCheckEnabled(all: Record<string, string | null | undefined>
 
 function githubAcceleratorSettingsFromRecord(
   all: Record<string, string | null | undefined>,
-): GithubAcceleratorSettings {
+) {
   return {
     enabled: all.githubAcceleratorEnabled === "true",
     url: all.githubAcceleratorUrl ?? "",
-    panelUpdateEnabled: all.githubAcceleratorPanelUpdateEnabled === "true",
+    panelUpdateEnabled: all.githubAcceleratorPanelUpdateEnabled !== "false",
   };
 }
 
@@ -232,6 +243,11 @@ function compareVersions(a: string, b: string) {
   return va.pre.localeCompare(vb.pre, undefined, { numeric: true });
 }
 
+const GITHUB_API_FETCH_TIMEOUT_MS = 4_500;
+const GITHUB_WEB_FETCH_TIMEOUT_MS = 5_000;
+const GITHUB_ASSET_PROBE_TIMEOUT_MS = 4_000;
+const REGISTRY_FETCH_TIMEOUT_MS = 6_000;
+
 function githubRepoParts(repoUrl: string) {
   const match = repoUrl.match(/github\.com\/([^/]+)\/([^/#?]+)/i);
   if (!match) throw new Error("GitHub 仓库地址格式不正确");
@@ -243,16 +259,6 @@ function githubApiBase(repoUrl: string) {
   return `https://api.github.com/repos/${owner}/${repo}`;
 }
 
-function githubRawMainUrl(repoUrl: string, filePath: string) {
-  const { owner, repo } = githubRepoParts(repoUrl);
-  return `https://raw.githubusercontent.com/${owner}/${repo}/main/${filePath.replace(/^\/+/, "")}`;
-}
-
-function githubRawRefUrl(repoUrl: string, ref: string, filePath: string) {
-  const { owner, repo } = githubRepoParts(repoUrl);
-  return `https://raw.githubusercontent.com/${owner}/${repo}/${encodeURIComponent(ref)}/${filePath.replace(/^\/+/, "")}`;
-}
-
 function noCacheUrl(url: string) {
   const sep = url.includes("?") ? "&" : "?";
   return `${url}${sep}_=${Date.now()}`;
@@ -261,13 +267,17 @@ function noCacheUrl(url: string) {
 async function fetchGithubJson<T>(
   url: string,
   accelerator?: GithubAcceleratorConfig | null,
+  options?: { acceleratedOnly?: boolean; timeoutMs?: number },
 ): Promise<T> {
-  const candidates = githubDownloadCandidates(url, accelerator);
+  const timeoutMs = options?.timeoutMs ?? GITHUB_WEB_FETCH_TIMEOUT_MS;
+  const allCandidates = githubDownloadCandidates(url, accelerator);
+  const candidates = options?.acceleratedOnly ? allCandidates.slice(0, 1) : allCandidates;
   let lastError: unknown = null;
   for (const candidate of candidates) {
     try {
       const res = await fetch(noCacheUrl(candidate), {
         cache: "no-store",
+        signal: AbortSignal.timeout(timeoutMs),
         headers: {
           "Accept": "application/vnd.github+json",
           "Cache-Control": "no-cache",
@@ -288,14 +298,20 @@ async function fetchTextNoCache(
   url: string,
   accelerator?: GithubAcceleratorConfig | null,
   validate?: (text: string) => boolean,
+  options?: { acceleratedOnly?: boolean; timeoutMs?: number; accept?: string; appendNoCache?: boolean },
 ): Promise<string> {
-  const candidates = githubDownloadCandidates(url, accelerator);
+  const timeoutMs = options?.timeoutMs ?? GITHUB_WEB_FETCH_TIMEOUT_MS;
+  const allCandidates = githubDownloadCandidates(url, accelerator);
+  const candidates = options?.acceleratedOnly ? allCandidates.slice(0, 1) : allCandidates;
   let lastError: unknown = null;
   for (const candidate of candidates) {
     try {
-      const res = await fetch(noCacheUrl(candidate), {
+      const targetUrl = options?.appendNoCache === false ? candidate : noCacheUrl(candidate);
+      const res = await fetch(targetUrl, {
         cache: "no-store",
+        signal: AbortSignal.timeout(timeoutMs),
         headers: {
+          ...(options?.accept ? { Accept: options.accept } : {}),
           "Cache-Control": "no-cache",
           "Pragma": "no-cache",
           "User-Agent": `JustForward/${APP_VERSION}`,
@@ -312,9 +328,160 @@ async function fetchTextNoCache(
   throw lastError instanceof Error ? lastError : new Error("GitHub 文本请求失败");
 }
 
-function parseAgentVersionFromVersionsText(text: string) {
-  const match = text.match(/AGENT_VERSION\s*=\s*["']v?([^"']+)["']/);
-  return match?.[1] ? normalizeVersion(match[1]) : "";
+function extractReleaseTagFromUrl(value: string | null | undefined) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  const match = raw.match(/\/releases\/tag\/([^/?#"'<\s]+)/i);
+  if (!match?.[1]) return "";
+  try {
+    return decodeURIComponent(match[1]).trim();
+  } catch {
+    return match[1].trim();
+  }
+}
+
+function extractReleaseTagFromHtml(html: string, owner: string, repo: string) {
+  const canonicalMatch = html.match(/<link\b[^>]*\brel=["']canonical["'][^>]*\bhref=["']([^"']+)["']/i)
+    || html.match(/<link\b[^>]*\bhref=["']([^"']+)["'][^>]*\brel=["']canonical["']/i);
+  const canonicalTag = extractReleaseTagFromUrl(canonicalMatch?.[1]);
+  if (isReleaseSemver(canonicalTag)) return canonicalTag;
+  const escapedOwner = owner.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedRepo = repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`/${escapedOwner}/${escapedRepo}/releases/tag/([^"'?#<\\s]+)`, "gi");
+  for (const match of html.matchAll(pattern)) {
+    let tag = match[1] || "";
+    try {
+      tag = decodeURIComponent(tag).trim();
+    } catch {
+      tag = tag.trim();
+    }
+    if (isReleaseSemver(tag)) return tag;
+  }
+  return "";
+}
+
+function parseLatestReleaseFromAtom(xml: string, repoUrl: string): GithubReleaseInfo | null {
+  const baseRepoUrl = repoUrl.replace(/\/+$/, "");
+  let firstPreRelease: GithubReleaseInfo | null = null;
+  for (const match of xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)) {
+    const body = match[1] || "";
+    const linkMatch = body.match(/<link\b[^>]*\bhref=["']([^"']*\/releases\/tag\/[^"']+)["']/i);
+    let tag = extractReleaseTagFromUrl(linkMatch?.[1]);
+    if (!tag) {
+      const idMatch = body.match(/<id>\s*tag:github\.com,\d+:Repository\/\d+\/([^<\s]+)\s*<\/id>/i);
+      if (idMatch?.[1]) {
+        try {
+          tag = decodeURIComponent(idMatch[1]).trim();
+        } catch {
+          tag = idMatch[1].trim();
+        }
+      }
+    }
+    if (!isReleaseSemver(tag)) continue;
+    const normalized = normalizeVersion(tag);
+    const updatedMatch = body.match(/<(?:updated|published)>([^<]+)<\/(?:updated|published)>/i);
+    const release: GithubReleaseInfo = {
+      tag_name: tag,
+      html_url: `${baseRepoUrl}/releases/tag/${encodeURIComponent(tag)}`,
+      published_at: updatedMatch?.[1]?.trim() || undefined,
+      prerelease: normalized.includes("-"),
+      draft: false,
+    };
+    if (!normalized.includes("-")) return release;
+    if (!firstPreRelease) firstPreRelease = release;
+  }
+  return firstPreRelease;
+}
+
+async function fetchGithubLatestReleaseViaWeb(
+  repoUrl: string,
+  accelerator?: GithubAcceleratorConfig | null,
+  options?: { acceleratedOnly?: boolean; timeoutMs?: number },
+): Promise<GithubReleaseInfo | null> {
+  const { owner, repo } = githubRepoParts(repoUrl);
+  const baseRepoUrl = `https://github.com/${owner}/${repo}`;
+  const latestUrl = `${baseRepoUrl}/releases/latest`;
+  const atomUrl = `${baseRepoUrl}/releases.atom`;
+  const timeoutMs = options?.timeoutMs ?? GITHUB_WEB_FETCH_TIMEOUT_MS;
+  const effective = effectiveGithubAccelerator(accelerator);
+  const modes: Array<GithubAcceleratorConfig | null> = effective.enabled
+    ? (options?.acceleratedOnly ? [effective] : [effective, null])
+    : [null];
+
+  let lastError: unknown = null;
+  for (const mode of modes) {
+    const latestCandidate = mode ? applyGithubAccelerator(latestUrl, mode) : latestUrl;
+    try {
+      const res = await fetch(latestCandidate, {
+        redirect: "manual",
+        cache: "no-store",
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          "Accept": "text/html,application/xhtml+xml",
+          "Cache-Control": "no-cache",
+          "Pragma": "no-cache",
+          "User-Agent": `JustForward/${APP_VERSION}`,
+        },
+      });
+      const locationTag = extractReleaseTagFromUrl(res.headers.get("location"));
+      if (isReleaseSemver(locationTag)) {
+        void res.body?.cancel?.().catch(() => {});
+        return {
+          tag_name: locationTag,
+          html_url: `${baseRepoUrl}/releases/tag/${encodeURIComponent(locationTag)}`,
+          draft: false,
+        };
+      }
+      const responseUrlTag = extractReleaseTagFromUrl(res.url);
+      if (res.ok && isReleaseSemver(responseUrlTag)) {
+        void res.body?.cancel?.().catch(() => {});
+        return {
+          tag_name: responseUrlTag,
+          html_url: `${baseRepoUrl}/releases/tag/${encodeURIComponent(responseUrlTag)}`,
+          draft: false,
+        };
+      }
+      if (res.ok) {
+        const html = await res.text();
+        const htmlTag = extractReleaseTagFromHtml(html, owner, repo);
+        if (isReleaseSemver(htmlTag)) {
+          return {
+            tag_name: htmlTag,
+            html_url: `${baseRepoUrl}/releases/tag/${encodeURIComponent(htmlTag)}`,
+            draft: false,
+          };
+        }
+      } else {
+        void res.body?.cancel?.().catch(() => {});
+        lastError = new Error(`GitHub Web Release 请求失败：${res.status} ${res.statusText}`);
+      }
+    } catch (error) {
+      lastError = error;
+    }
+
+    try {
+      const xml = await fetchTextNoCache(
+        atomUrl,
+        mode,
+        (text) => /<entry\b/i.test(text),
+        {
+          acceleratedOnly: !!mode,
+          timeoutMs,
+          accept: "application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+          appendNoCache: false,
+        },
+      );
+      const atomRelease = parseLatestReleaseFromAtom(xml, baseRepoUrl);
+      if (atomRelease) return atomRelease;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  if (lastError) {
+    throw lastError instanceof Error ? lastError : new Error("GitHub Web Release 请求失败");
+  }
+  return null;
 }
 
 function releaseSemver(release: GithubReleaseInfo) {
@@ -330,27 +497,63 @@ function releaseHasAgentBinaryAssets(release?: GithubReleaseInfo | null) {
   });
 }
 
+function isExistingReleaseAssetStatus(status: number) {
+  return status === 200 || status === 206 || status === 302;
+}
+
 async function fetchReleaseAgentVersion(
   panelVersion: string,
   accelerator?: GithubAcceleratorConfig | null,
   release?: GithubReleaseInfo | null,
 ) {
   const normalized = normalizeVersion(panelVersion);
-  if (isReleaseSemver(normalized) && releaseHasAgentBinaryAssets(release)) {
+  if (!isReleaseSemver(normalized)) return "";
+  if (releaseHasAgentBinaryAssets(release)) {
     return normalized;
   }
-  if (!isReleaseSemver(normalized)) return "";
-  for (const ref of [`v${normalized}`, normalized]) {
+  if (release && Array.isArray(release.assets)) {
+    return "";
+  }
+  const assetUrl = `${REPO_URL}/releases/download/v${normalized}/justforward-agent-linux-amd64`;
+  const candidates = githubDownloadCandidates(assetUrl, accelerator);
+  for (const candidate of candidates) {
+    let headStatus = 0;
     try {
-      const text = await fetchTextNoCache(
-        githubRawRefUrl(REPO_URL, ref, "shared/versions.ts"),
-        accelerator,
-        (value) => /AGENT_VERSION\s*=\s*["']v?[^"']+["']/.test(value),
-      );
-      const agentVersion = parseAgentVersionFromVersionsText(text);
-      if (isReleaseSemver(agentVersion)) return agentVersion;
+      const headRes = await fetch(candidate, {
+        method: "HEAD",
+        redirect: "manual",
+        cache: "no-store",
+        signal: AbortSignal.timeout(GITHUB_ASSET_PROBE_TIMEOUT_MS),
+        headers: {
+          "Cache-Control": "no-cache",
+          "Pragma": "no-cache",
+          "User-Agent": `JustForward/${APP_VERSION}`,
+        },
+      });
+      headStatus = headRes.status;
+      void headRes.body?.cancel?.().catch(() => {});
+      if (isExistingReleaseAssetStatus(headStatus)) return normalized;
     } catch {
-      // Try the next tag format.
+      // Fall back to a 1-byte Range GET below in case HEAD is rejected or unsupported.
+    }
+    if (headStatus === 404) continue;
+    try {
+      const getRes = await fetch(candidate, {
+        method: "GET",
+        redirect: "manual",
+        cache: "no-store",
+        signal: AbortSignal.timeout(GITHUB_ASSET_PROBE_TIMEOUT_MS),
+        headers: {
+          "Range": "bytes=0-0",
+          "Cache-Control": "no-cache",
+          "Pragma": "no-cache",
+          "User-Agent": `JustForward/${APP_VERSION}`,
+        },
+      });
+      void getRes.body?.cancel?.().catch(() => {});
+      if (isExistingReleaseAssetStatus(getRes.status)) return normalized;
+    } catch {
+      // Try the next candidate.
     }
   }
   return "";
@@ -404,15 +607,21 @@ async function fetchRegistryJson<T>(url: string, accept: string, scope: string):
     "Pragma": "no-cache",
     "User-Agent": `JustForward/${APP_VERSION}`,
   };
-  let res = await fetch(url, { cache: "no-store", headers });
+  let res = await fetch(url, {
+    cache: "no-store",
+    signal: AbortSignal.timeout(REGISTRY_FETCH_TIMEOUT_MS),
+    headers,
+  });
   if (res.status === 401) {
     const challenge = parseBearerChallenge(res.headers.get("www-authenticate"));
     if (challenge?.realm) {
+      void res.body?.cancel?.().catch(() => {});
       const tokenUrl = new URL(challenge.realm);
       if (challenge.service) tokenUrl.searchParams.set("service", challenge.service);
       tokenUrl.searchParams.set("scope", challenge.scope || scope);
       const tokenRes = await fetch(tokenUrl, {
         cache: "no-store",
+        signal: AbortSignal.timeout(REGISTRY_FETCH_TIMEOUT_MS),
         headers: { "User-Agent": `JustForward/${APP_VERSION}` },
       });
       if (!tokenRes.ok) throw new Error(`Docker 镜像令牌请求失败：${tokenRes.status} ${tokenRes.statusText}`);
@@ -421,6 +630,7 @@ async function fetchRegistryJson<T>(url: string, accept: string, scope: string):
       if (!token) throw new Error("Docker 镜像令牌为空");
       res = await fetch(url, {
         cache: "no-store",
+        signal: AbortSignal.timeout(REGISTRY_FETCH_TIMEOUT_MS),
         headers: { ...headers, Authorization: `Bearer ${token}` },
       });
     }
@@ -555,82 +765,135 @@ async function withLatestAgentVersion(
   }
 }
 
+function buildReleaseUpdateCandidate(
+  release: GithubReleaseInfo | null | undefined,
+  checkedAt: string,
+): { info: UpdateInfo; release: GithubReleaseInfo } | null {
+  if (!release || release.draft) return null;
+  const panelSemver = releaseSemver(release);
+  if (!panelSemver) return null;
+  const inferredAgentVersion = releaseHasAgentBinaryAssets(release) ? panelSemver : null;
+  return {
+    info: makeUpdateInfo(
+      release.tag_name || `v${panelSemver}`,
+      "release",
+      checkedAt,
+      release.html_url || null,
+      release.published_at || null,
+      inferredAgentVersion,
+    ),
+    release,
+  };
+}
+
 async function fetchLatestUpdateInfo(): Promise<UpdateInfo> {
   const checkedAt = new Date().toISOString();
   const api = githubApiBase(REPO_URL);
   const accelerator = await readPanelUpdateAccelerator();
-  const candidates: Array<{ info: UpdateInfo; release?: GithubReleaseInfo | null }> = [];
   const errors: string[] = [];
 
-  try {
-    const latest = await fetchGithubJson<GithubReleaseInfo>(`${api}/releases/latest`, accelerator);
-    const latestPanelSemver = releaseSemver(latest);
-    const inferredAgentVersion = latestPanelSemver && releaseHasAgentBinaryAssets(latest) ? latestPanelSemver : null;
-    candidates.push({
-      info: makeUpdateInfo(latest.tag_name || null, "release", checkedAt, latest.html_url || null, latest.published_at || null, inferredAgentVersion),
-      release: latest,
-    });
-  } catch (releaseError: any) {
-    errors.push(releaseError?.message || "GitHub Release 检查失败");
+  const finalize = async (info: UpdateInfo, release?: GithubReleaseInfo | null) => {
+    return ensureUpdateDeployable(await withLatestAgentVersion(info, accelerator, release));
+  };
+
+  const tryApiLatestRelease = async (
+    targetAccelerator: GithubAcceleratorConfig | null,
+    options?: { acceleratedOnly?: boolean; timeoutMs?: number },
+  ) => {
     try {
-      const releases = await fetchGithubJson<GithubReleaseInfo[]>(`${api}/releases?per_page=15`, accelerator);
+      const latest = await fetchGithubJson<GithubReleaseInfo>(
+        `${api}/releases/latest`,
+        targetAccelerator,
+        { acceleratedOnly: options?.acceleratedOnly, timeoutMs: options?.timeoutMs ?? GITHUB_API_FETCH_TIMEOUT_MS },
+      );
+      return buildReleaseUpdateCandidate(latest, checkedAt);
+    } catch (releaseError: any) {
+      errors.push(releaseError?.message || "GitHub Release 检查失败");
+      return null;
+    }
+  };
+
+  const tryWebLatestRelease = async (
+    targetAccelerator: GithubAcceleratorConfig | null,
+    options?: { acceleratedOnly?: boolean; timeoutMs?: number },
+  ) => {
+    try {
+      const webRelease = await fetchGithubLatestReleaseViaWeb(REPO_URL, targetAccelerator, {
+        acceleratedOnly: options?.acceleratedOnly,
+        timeoutMs: options?.timeoutMs ?? GITHUB_WEB_FETCH_TIMEOUT_MS,
+      });
+      return buildReleaseUpdateCandidate(webRelease, checkedAt);
+    } catch (webError: any) {
+      errors.push(webError?.message || "GitHub Web Release 检查失败");
+      return null;
+    }
+  };
+
+  const tryApiReleaseList = async (
+    targetAccelerator: GithubAcceleratorConfig | null,
+    options?: { acceleratedOnly?: boolean; timeoutMs?: number },
+  ) => {
+    try {
+      const releases = await fetchGithubJson<GithubReleaseInfo[]>(
+        `${api}/releases?per_page=15`,
+        targetAccelerator,
+        { acceleratedOnly: options?.acceleratedOnly, timeoutMs: options?.timeoutMs ?? GITHUB_API_FETCH_TIMEOUT_MS },
+      );
       const fallbackRelease = Array.isArray(releases)
         ? releases.find((item) => !item?.draft && !!releaseSemver(item))
         : null;
-      if (fallbackRelease) {
-        const panelSemver = releaseSemver(fallbackRelease);
-        const inferredAgentVersion = panelSemver && releaseHasAgentBinaryAssets(fallbackRelease) ? panelSemver : null;
-        candidates.push({
-          info: makeUpdateInfo(
-            fallbackRelease.tag_name || null,
-            "release",
-            checkedAt,
-            fallbackRelease.html_url || null,
-            fallbackRelease.published_at || null,
-            inferredAgentVersion,
-          ),
-          release: fallbackRelease,
-        });
-      }
+      return buildReleaseUpdateCandidate(fallbackRelease, checkedAt);
     } catch (listError: any) {
       errors.push(listError?.message || "GitHub Releases 列表检查失败");
+      return null;
     }
+  };
+
+  if (accelerator.enabled) {
+    const acceleratedApi = await tryApiLatestRelease(accelerator, {
+      acceleratedOnly: true,
+      timeoutMs: GITHUB_API_FETCH_TIMEOUT_MS,
+    });
+    if (acceleratedApi) return finalize(acceleratedApi.info, acceleratedApi.release);
+
+    const acceleratedWeb = await tryWebLatestRelease(accelerator, {
+      acceleratedOnly: true,
+      timeoutMs: GITHUB_WEB_FETCH_TIMEOUT_MS,
+    });
+    if (acceleratedWeb) return finalize(acceleratedWeb.info, acceleratedWeb.release);
   }
 
+  const directApi = await tryApiLatestRelease(null, { timeoutMs: GITHUB_API_FETCH_TIMEOUT_MS });
+  if (directApi) return finalize(directApi.info, directApi.release);
+
+  const directWeb = await tryWebLatestRelease(null, {
+    timeoutMs: accelerator.enabled ? GITHUB_API_FETCH_TIMEOUT_MS : GITHUB_WEB_FETCH_TIMEOUT_MS,
+  });
+  if (directWeb) return finalize(directWeb.info, directWeb.release);
+
+  const directList = await tryApiReleaseList(null, { timeoutMs: GITHUB_API_FETCH_TIMEOUT_MS });
+  if (directList) return finalize(directList.info, directList.release);
+
   try {
-    const tags = await fetchGithubJson<Array<{ name?: string }>>(`${api}/tags?per_page=50`, accelerator);
-    const versionTags = tags
-      .map((t) => t.name)
-      .filter((name): name is string => !!name && isReleaseSemver(name))
-      .sort((a, b) => compareVersions(b, a));
+    const tags = await fetchGithubJson<Array<{ name?: string }>>(
+      `${api}/tags?per_page=50`,
+      accelerator,
+      { timeoutMs: GITHUB_API_FETCH_TIMEOUT_MS },
+    );
+    const versionTags = Array.isArray(tags)
+      ? tags
+          .map((t) => t.name)
+          .filter((name): name is string => !!name && isReleaseSemver(name))
+          .sort((a, b) => compareVersions(b, a))
+      : [];
     const tagVersion = versionTags[0] || null;
-    if (tagVersion) candidates.push({ info: makeUpdateInfo(tagVersion, "tag", checkedAt) });
+    if (tagVersion) {
+      return finalize(makeUpdateInfo(tagVersion, "tag", checkedAt), null);
+    }
   } catch (tagError: any) {
     errors.push(tagError?.message || "GitHub Tag 检查失败");
   }
 
-  try {
-    const text = await fetchTextNoCache(
-      githubRawMainUrl(REPO_URL, "shared/versions.ts"),
-      accelerator,
-      (value) => /APP_VERSION\s*=\s*["']v?[^"']+["']/.test(value),
-    );
-    const match = text.match(/APP_VERSION\s*=\s*["']v?([^"']+)["']/);
-    const parsedMainVersion = match?.[1] ? normalizeVersion(match[1]) : "";
-    const mainVersion = isReleaseSemver(parsedMainVersion) ? `v${parsedMainVersion}` : null;
-    const parsedMainAgentVersion = parseAgentVersionFromVersionsText(text);
-    const mainAgentVersion = isReleaseSemver(parsedMainAgentVersion) ? parsedMainAgentVersion : null;
-    if (mainVersion) candidates.push({ info: makeUpdateInfo(mainVersion, "main", checkedAt, null, null, mainAgentVersion) });
-  } catch (mainError: any) {
-    errors.push(mainError?.message || "main 分支版本检查失败");
-  }
-
-  const latest = candidates
-    .filter((item) => !!item.info.latestVersion)
-    .sort((a, b) => compareVersions(b.info.latestVersion || "0", a.info.latestVersion || "0"))[0];
-  if (latest) {
-    return ensureUpdateDeployable(await withLatestAgentVersion(latest.info, accelerator, latest.release));
-  }
   return { ...makeUpdateInfo(null, null, checkedAt), error: errors[0] || "检查更新失败" };
 }
 
@@ -966,11 +1229,7 @@ function buildAdminSystemSettings(all: Record<string, string | null>, req?: Requ
     authTurnstileSecretKeyMasked: maskSecretValue(captcha.turnstileSecretKey),
     allowPrivateRuleTargets: all.allowPrivateRuleTargets === "true",
     sequentialPortAllocation: true,
-    githubAccelerator: {
-      enabled: all.githubAcceleratorEnabled === "true",
-      url: all.githubAcceleratorUrl ?? "",
-      panelUpdateEnabled: all.githubAcceleratorPanelUpdateEnabled === "true",
-    },
+    githubAccelerator: githubAcceleratorSettingsFromRecord(all),
     updateAutoCheckEnabled: isUpdateAutoCheckEnabled(all),
     database: databaseSettingsSummary(all),
     mysql: {
@@ -1052,14 +1311,27 @@ export const systemRouter = router({
       }),
     )
     .mutation(async ({ input }) => {
+      let panelUrlRollout: PanelUrlRolloutSummary | undefined;
       if (input.panelPublicUrl !== undefined) {
         const v = input.panelPublicUrl.trim();
         if (v && !/^https?:\/\//i.test(v)) {
           throw new Error("面板后端地址必须以 http:// 或 https:// 开头");
         }
-        const normalized = v.replace(/\/+$/, "");
+        const normalized = v ? normalizePanelUrl(v) : "";
+        if (v && !normalized) {
+          throw new Error("Agent 连接地址格式无效，请填写不包含账号、查询参数或锚点的 http:// 或 https:// 地址");
+        }
+        const previousPanelUrl = await getConfiguredPanelUrl();
         await db.setSetting("panelPublicUrl", normalized || null);
         console.info(`[Settings] panelPublicUrl ${normalized ? "updated" : "cleared"}`);
+        if (normalized && normalized !== previousPanelUrl) {
+          panelUrlRollout = await startPanelUrlRollout({
+            targetPanelUrl: normalized,
+            previousPanelUrl,
+          });
+        } else if (!normalized) {
+          clearPanelUrlRollout();
+        }
       }
       if (input.siteTitle !== undefined) {
         const title = input.siteTitle.trim();
@@ -1143,7 +1415,10 @@ export const systemRouter = router({
         updateCheckInFlight = null;
         console.info("[Settings] GitHub accelerator settings updated");
       }
-      return { success: true };
+      return {
+        success: true,
+        ...(panelUrlRollout ? { panelUrlRollout } : {}),
+      };
     }),
 
   updateWebPort: adminProcedure
@@ -1193,6 +1468,27 @@ export const systemRouter = router({
         port: result.configuredPort,
         sharedWithWebPort: result.sharedWithWebPort,
       };
+    }),
+
+  panelUrlRolloutStatus: adminProcedure.query(() => {
+    return getPanelUrlRolloutStatus();
+  }),
+
+  triggerPanelUrlRollout: adminProcedure.mutation(async () => {
+    const configured = await getConfiguredPanelUrl();
+    if (!configured) {
+      throw new TRPCError({ code: "BAD_REQUEST", message: "请先保存有效的 Agent 连接地址" });
+    }
+    return startPanelUrlRollout({
+      targetPanelUrl: configured,
+      previousPanelUrl: configured,
+    });
+  }),
+
+  dismissPanelUrlRolloutAlert: adminProcedure
+    .input(z.object({ rolloutId: z.string().min(1).max(128).optional() }).optional())
+    .mutation(({ input }) => {
+      return dismissPanelUrlRolloutAlert(input?.rolloutId);
     }),
 
   backupSummary: adminProcedure.query(async () => {
@@ -1355,6 +1651,7 @@ export const systemRouter = router({
         level: input?.level || "all",
         limit: input?.limit,
         offset: input?.offset,
+        all: input?.all,
       });
       return {
         ...page,

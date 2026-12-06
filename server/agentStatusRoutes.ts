@@ -16,6 +16,11 @@ import { agentStatusOrderGuard, agentStatusOrderingKey } from "./agentStatusOrde
 import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
 import { isRealmTunnelProtocol } from "../shared/forwardTypes";
 import { realmTunnelSupportsUdp } from "./realmTunnelProtocol";
+import { AGENT_TUNNEL_PATHS } from "./agentEncryptionMiddleware";
+import { recordPanelUrlStatus, recordPanelUrlVerification } from "./agentPanelUrlRollout";
+
+AGENT_TUNNEL_PATHS.add("/api/agent/panel-url-verify");
+AGENT_TUNNEL_PATHS.add("/api/agent/panel-url-status");
 
 function isJustForwardTunnel(tunnel: any) {
   return String(tunnel?.mode || "").toLowerCase() === "justforward";
@@ -597,6 +602,54 @@ agentRouter.post("/api/agent/rule-status", async (req: Request, res: Response) =
     res.status(result.status).json(result.body);
   } catch (error) {
     console.error("[Agent Rule Status] Error:", error);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// Agent 面板连接地址连通性验证 & 更新结果上报
+agentRouter.post("/api/agent/panel-url-verify", async (req: Request, res: Response) => {
+  try {
+    const host = await getAgentHostFromRequest(req);
+    if (!host) {
+      res.status(401).json({ error: "Invalid token" });
+      return;
+    }
+    const result = recordPanelUrlVerification({
+      host,
+      rolloutId: typeof req.body?.rolloutId === "string" ? req.body.rolloutId : "",
+      targetPanelUrl: typeof req.body?.targetPanelUrl === "string" ? req.body.targetPanelUrl : "",
+      previousPanelUrl: typeof req.body?.previousPanelUrl === "string" ? req.body.previousPanelUrl : "",
+    });
+    res.json(result);
+  } catch (error) {
+    console.error("[Agent Panel URL Verify] Error:", error);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+agentRouter.post("/api/agent/panel-url-status", async (req: Request, res: Response) => {
+  try {
+    const host = await getAgentHostFromRequest(req);
+    if (!host) {
+      res.status(401).json({ error: "Invalid token" });
+      return;
+    }
+    const status = String(req.body?.status || "").trim().toLowerCase();
+    if (status !== "applied" && status !== "failed") {
+      res.status(400).json({ error: "status must be applied or failed" });
+      return;
+    }
+    const result = recordPanelUrlStatus({
+      host,
+      rolloutId: typeof req.body?.rolloutId === "string" ? req.body.rolloutId : "",
+      status,
+      targetPanelUrl: typeof req.body?.targetPanelUrl === "string" ? req.body.targetPanelUrl : "",
+      currentPanelUrl: typeof req.body?.currentPanelUrl === "string" ? req.body.currentPanelUrl : "",
+      error: typeof req.body?.error === "string" ? req.body.error : "",
+    });
+    res.json(result);
+  } catch (error) {
+    console.error("[Agent Panel URL Status] Error:", error);
     res.status(500).json({ error: "Internal server error" });
   }
 });

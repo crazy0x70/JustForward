@@ -14,6 +14,8 @@ import {
   type InsertForwardGroupMember,
 } from "../../drizzle/schema";
 import { pushAgentRefresh } from "../agentEvents";
+import { isPresenceCapableHostConfirmedOffline } from "../agentFastLiveness";
+import { invalidateAgentDesiredStateCache } from "../agentHeartbeatRoute";
 import { appendPanelLog } from "../_core/panelLogger";
 import { forwardGroupDdnsHostValue, normalizeForwardGroupRecordType, splitForwardGroupDdnsValues, type ForwardGroupRecordType } from "../../shared/forwardGroupDdns";
 
@@ -1164,24 +1166,99 @@ export async function getForwardGroupOptions(allowedGroupIds?: number[]) {
     : await query.orderBy(asc(forwardGroups.sortOrder), desc(forwardGroups.createdAt), desc(forwardGroups.id));
   if (rows.length === 0) return [];
   const ids = rows.map((group: any) => Number(group.id));
-  const members = await db
-    .select()
-    .from(forwardGroupMembers)
-    .where(inArray(forwardGroupMembers.groupId, ids))
-    .orderBy(asc(forwardGroupMembers.priority), asc(forwardGroupMembers.id));
+  const [members, templateRules, childRules] = await Promise.all([
+    db
+      .select()
+      .from(forwardGroupMembers)
+      .where(inArray(forwardGroupMembers.groupId, ids))
+      .orderBy(asc(forwardGroupMembers.priority), asc(forwardGroupMembers.id)),
+    db
+      .select({
+        id: forwardRules.id,
+        userId: forwardRules.userId,
+        forwardGroupId: forwardRules.forwardGroupId,
+        isEnabled: forwardRules.isEnabled,
+        pendingDelete: forwardRules.pendingDelete,
+        name: forwardRules.name,
+        sourcePort: forwardRules.sourcePort,
+      })
+      .from(forwardRules)
+      .where(and(
+        inArray(forwardRules.forwardGroupId, ids),
+        eq(forwardRules.isForwardGroupTemplate, true),
+        eq(forwardRules.pendingDelete, false),
+      )),
+    db
+      .select({
+        id: forwardRules.id,
+        hostId: forwardRules.hostId,
+        forwardGroupId: forwardRules.forwardGroupId,
+        forwardGroupRuleId: forwardRules.forwardGroupRuleId,
+        forwardGroupMemberId: forwardRules.forwardGroupMemberId,
+        isEnabled: forwardRules.isEnabled,
+        isRunning: forwardRules.isRunning,
+        pendingDelete: forwardRules.pendingDelete,
+        runtimeDiagnostic: forwardRules.runtimeDiagnostic,
+      })
+      .from(forwardRules)
+      .where(and(
+        inArray(forwardRules.forwardGroupId, ids),
+        eq(forwardRules.isForwardGroupTemplate, false),
+        isNotNull(forwardRules.forwardGroupRuleId),
+        eq(forwardRules.pendingDelete, false),
+      )),
+  ]);
   const hydratedMembers = await hydrateForwardGroupMemberEntryAddresses(members as any[]);
   const membersByGroupId = new Map<number, any[]>();
+  const templatesByGroupId = new Map<number, any[]>();
+  const childrenByGroupId = new Map<number, any[]>();
   for (const member of hydratedMembers) {
     const groupId = Number(member.groupId);
     const list = membersByGroupId.get(groupId) || [];
     list.push(member);
     membersByGroupId.set(groupId, list);
   }
-  return rows.map((group: any) => ({
-    ...group,
-    groupMode: groupModeOf(group),
-    members: membersByGroupId.get(Number(group.id)) || [],
-  }));
+  for (const rule of templateRules as any[]) {
+    const groupId = Number(rule.forwardGroupId || 0);
+    const list = templatesByGroupId.get(groupId) || [];
+    list.push(rule);
+    templatesByGroupId.set(groupId, list);
+  }
+  for (const rule of childRules as any[]) {
+    const groupId = Number(rule.forwardGroupId || 0);
+    const list = childrenByGroupId.get(groupId) || [];
+    list.push(rule);
+    childrenByGroupId.set(groupId, list);
+  }
+  return rows.map((group: any) => {
+    const groupId = Number(group.id);
+    const groupMembers = membersByGroupId.get(groupId) || [];
+    const groupTemplates = templatesByGroupId.get(groupId) || [];
+    const templateOwnerById = new Map<number, number>(
+      groupTemplates.map((rule: any) => [Number(rule.id), Number(rule.userId || 0)]),
+    );
+    const runtime = summarizeForwardGroupRuntime({
+      group,
+      members: groupMembers,
+      templateRules: groupTemplates,
+      childRules: childrenByGroupId.get(groupId) || [],
+    });
+    return {
+      ...group,
+      groupMode: groupModeOf(group),
+      templateRuleCount: groupTemplates.length,
+      runtimeStatus: runtime.status,
+      runtimeExpectedRuleCount: runtime.expectedRuleCount,
+      runtimeConfiguredRuleCount: runtime.configuredRuleCount,
+      runtimeRunningRuleCount: runtime.runningRuleCount,
+      runtimeFailedRuleCount: runtime.failedRuleCount,
+      ruleRuntimeStatuses: runtime.ruleStatuses.map((status) => ({
+        ...status,
+        userId: templateOwnerById.get(Number(status.templateRuleId)) ?? 0,
+      })),
+      members: groupMembers,
+    };
+  });
 }
 
 export async function getForwardGroupById(id: number) {
@@ -1898,7 +1975,9 @@ async function hydrateForwardGroupMemberEntryAddresses(members: any[], options: 
       entryAddress: entryAddressForHost(hostById.get(hostId)),
       host: hostById.has(hostId) ? {
         ...hostById.get(hostId),
-        isOnline: !!hostById.get(hostId)?.isOnline && isFreshHostHeartbeat(hostById.get(hostId)?.lastHeartbeat),
+        isOnline: !!hostById.get(hostId)?.isOnline
+          && isFreshHostHeartbeat(hostById.get(hostId)?.lastHeartbeat)
+          && !isPresenceCapableHostConfirmedOffline(hostId),
       } : null,
     };
   });
@@ -2788,9 +2867,16 @@ async function refreshRuleEndpoints(rule: any, reason: string) {
     }
   }
   await afterDatabaseCommit(() => {
+    invalidateAgentDesiredStateCache(hostId);
     pushAgentRefresh(hostId, reason, { urgent: true });
-    if (tunnelEntryHostId > 0) pushAgentRefresh(tunnelEntryHostId, `${reason}-entry`, { urgent: true });
-    if (tunnelExitHostId > 0) pushAgentRefresh(tunnelExitHostId, `${reason}-exit`, { urgent: true });
+    if (tunnelEntryHostId > 0) {
+      invalidateAgentDesiredStateCache(tunnelEntryHostId);
+      pushAgentRefresh(tunnelEntryHostId, `${reason}-entry`, { urgent: true });
+    }
+    if (tunnelExitHostId > 0) {
+      invalidateAgentDesiredStateCache(tunnelExitHostId);
+      pushAgentRefresh(tunnelExitHostId, `${reason}-exit`, { urgent: true });
+    }
   });
 }
 
@@ -2811,7 +2897,10 @@ async function refreshForwardChainRuntime(groupId: number, reason: string) {
     const hostId = Number(rule?.hostId || 0);
     if (hostId > 0) hostIds.add(hostId);
   }
-  for (const hostId of hostIds) pushAgentRefresh(hostId, `${reason}-chain-${groupId}`, { urgent: true });
+  for (const hostId of hostIds) {
+    invalidateAgentDesiredStateCache(hostId);
+    pushAgentRefresh(hostId, `${reason}-chain-${groupId}`, { urgent: true });
+  }
   if (hostIds.size > 0) {
     appendPanelLog("info", `[ForwardChain] refresh group=${groupId} reason=${reason} hosts=${Array.from(hostIds).join(",")}`);
   }

@@ -481,6 +481,7 @@ function sendAgentEvent(hostId: number, event: string, data: any) {
   }
   const logPush = event === "agent-upgrade"
     || event === "agent-uninstall"
+    || event === "agent-panel-url"
     || (event === "agent-desired-state" && VERBOSE_AGENT_EVENTS);
   if (logPush) {
     console.info(`[AgentEvent] host=${hostId} event=${event} pushed`);
@@ -600,6 +601,27 @@ export function hasHostTcpingRequest(hostId: number) {
 
 export function clearHostTcpingRequest(hostId: number) {
   hostTcpingRequestUntil.delete(Number(hostId));
+}
+
+export type AgentPanelUrlPushPayload = {
+  targetPanelUrl: string;
+  rolloutId: string;
+  issuedAt: number;
+};
+
+export function pushAgentPanelUrl(hostId: number, payload: AgentPanelUrlPushPayload) {
+  const id = Number(hostId);
+  if (!Number.isFinite(id) || id <= 0) return false;
+  const targetPanelUrl = String(payload?.targetPanelUrl || "").trim();
+  const rolloutId = String(payload?.rolloutId || "").trim();
+  const issuedAt = Number(payload?.issuedAt || Date.now());
+  if (!targetPanelUrl || !rolloutId) return false;
+  invalidateAgentStableHeartbeatPlan(id);
+  return sendAgentEvent(id, "agent-panel-url", {
+    targetPanelUrl,
+    rolloutId,
+    issuedAt,
+  });
 }
 
 // pushAgentDesiredState 将 desiredState + runningRules 直接经 SSE 推送给 Agent，

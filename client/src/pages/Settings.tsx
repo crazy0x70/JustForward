@@ -1,6 +1,7 @@
 import { getFormatLocale } from "@/i18n";
 import { t as translateText } from "@/i18n";
 import AuthCaptchaSettingsFields from "@/components/AuthCaptchaSettingsFields";
+import AgentPanelUrlSection from "@/components/settings/AgentPanelUrlSection";
 import { normalizeAuthCaptchaProvider, type AuthCaptchaProvider } from "@shared/authCaptcha";
 import { useAuth } from "@/_core/hooks/useAuth";
 import DashboardLayout from "@/components/DashboardLayout";
@@ -25,7 +26,6 @@ import { SlidingTabsList } from "@/components/ui/sliding-tabs";
 import DataSectionLoading from "@/components/DataSectionLoading";
 import { pollingInterval } from "@/lib/polling";
 import { adaptivePollingInterval, isAuthenticationFailure } from "@/lib/queryPolicy";
-import { assessPanelBackendUrl } from "@/lib/panelBackendUrlWarning";
 import { trpc } from "@/lib/trpc";
 import { PANEL_UPGRADE_REFRESH_DELAY_SECONDS } from "@/lib/panelUpgrade";
 import { compressImageFile, imageDataUrlSize } from "@/lib/imageUpload";
@@ -147,7 +147,6 @@ function isValidWebPort(value: string) {
 
 const directForwardProtocolKeys = [...FORWARD_TYPES] as const;
 const tunnelForwardProtocolKeys = [...TUNNEL_PROTOCOLS];
-const LOG_PAGE_SIZE = 200;
 type PanelLogLevel = "all" | "info" | "warn" | "error" | "log";
 type PanelLogSummary = Record<PanelLogLevel, number>;
 const EMPTY_PANEL_LOG_SUMMARY: PanelLogSummary = { all: 0, info: 0, warn: 0, error: 0, log: 0 };
@@ -338,13 +337,11 @@ function SettingsContent() {
 function PanelLogsSection() {
   const [panelLogLevel, setPanelLogLevel] = useState<PanelLogLevel>("all");
   const [exportLevel, setExportLevel] = useState<PanelLogLevel>("all");
-  const [panelLogOffset, setPanelLogOffset] = useState(0);
   const panelLogSummaryRef = useRef<PanelLogSummary>(EMPTY_PANEL_LOG_SUMMARY);
 
   const { data: panelLogs, isLoading: panelLogsLoading, isFetching: panelLogsFetching, refetch: refetchPanelLogs } = trpc.system.panelLogs.useQuery({
     level: panelLogLevel,
-    limit: LOG_PAGE_SIZE,
-    offset: panelLogOffset,
+    all: true,
   }, {
     placeholderData: (previousData) => previousData,
     refetchInterval: adaptivePollingInterval(pollingInterval("log")),
@@ -365,7 +362,6 @@ function PanelLogsSection() {
   const clearLogsMutation = trpc.system.clearPanelLogs.useMutation({
     onSuccess: async () => {
       toast.success(translateText("日志已清空"));
-      setPanelLogOffset(0);
       await refetchPanelLogs();
     },
     onError: (err) => toast.error(err.message || translateText("清空日志失败")),
@@ -379,19 +375,6 @@ function PanelLogsSection() {
   };
 
   const panelLogEntries = panelLogs?.logs || [];
-  const resetPanelLogs = (level: PanelLogLevel) => {
-    setPanelLogLevel(level);
-    setPanelLogOffset(0);
-  };
-  const refreshPanelLogs = () => {
-    if (panelLogOffset === 0) {
-      refetchPanelLogs();
-      return;
-    }
-    setPanelLogOffset(0);
-  };
-  const panelLogStart = panelLogEntries.length > 0 ? (panelLogs?.offset || 0) + 1 : 0;
-  const panelLogEnd = (panelLogs?.offset || 0) + panelLogEntries.length;
   if (panelLogs?.summary) {
     panelLogSummaryRef.current = normalizePanelLogSummary(panelLogs.summary as Partial<PanelLogSummary>);
   }
@@ -415,40 +398,48 @@ function PanelLogsSection() {
                 {translateText("面板日志")}
               </CardTitle>
             </div>
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-              <div className="flex items-center gap-2">
-                <Select value={exportLevel} onValueChange={(value) => setExportLevel(value as typeof exportLevel)}>
-                  <SelectTrigger className="h-9 w-28">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {levelTabs.map((tab) => (
-                      <SelectItem key={tab.value} value={tab.value}>{tab.label}</SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => exportLogsMutation.mutate({ level: exportLevel })}
-                  disabled={exportLogsMutation.isPending}
-                >
-                  <DownloadSimpleIcon className="h-3.5 w-3.5" />
-                  {translateText("导出日志")}
-                </Button>
-              </div>
-              <Button variant="outline" size="sm" onClick={refreshPanelLogs} disabled={panelLogsFetching}>
+            <div className="flex flex-wrap items-center gap-2">
+              <Select value={exportLevel} onValueChange={(value) => setExportLevel(value as PanelLogLevel)}>
+                <SelectTrigger className="h-9 w-32 text-sm">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {levelTabs.map((tab) => (
+                    <SelectItem key={tab.value} value={tab.value}>{tab.label}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <Button
+                variant="outline"
+                className="h-9 text-sm"
+                onClick={() => exportLogsMutation.mutate({ level: exportLevel })}
+                disabled={exportLogsMutation.isPending}
+              >
+                <DownloadSimpleIcon className="h-4 w-4" />
+                {translateText("导出日志")}
+              </Button>
+              <Button
+                variant="outline"
+                className="h-9 text-sm"
+                onClick={() => refetchPanelLogs()}
+                disabled={panelLogsFetching}
+              >
                 {translateText("刷新")}
               </Button>
-              <Button variant="destructive" size="sm" onClick={() => clearLogsMutation.mutate()} disabled={clearLogsMutation.isPending}>
+              <Button
+                variant="destructive"
+                className="h-9 text-sm"
+                onClick={() => clearLogsMutation.mutate()}
+                disabled={clearLogsMutation.isPending}
+              >
                 {translateText("清空日志")}
               </Button>
             </div>
           </div>
         </CardHeader>
-        <CardContent>
-          <Tabs value={panelLogLevel} onValueChange={(v) => resetPanelLogs(v as typeof panelLogLevel)} className="space-y-3">
-            <TabsList className="grid h-auto w-full grid-cols-2 bg-muted/50 sm:grid-cols-5">
+        <CardContent className="space-y-4">
+          <Tabs value={panelLogLevel} onValueChange={(v) => setPanelLogLevel(v as PanelLogLevel)}>
+            <TabsList className="grid h-auto w-full grid-cols-2 gap-1 bg-muted/50 p-1 sm:grid-cols-5">
               {levelTabs.map((tab) => (
                 <TabsTrigger key={tab.value} value={tab.value} className="min-w-0 gap-1.5 text-xs">
                   {tab.label}
@@ -458,15 +449,18 @@ function PanelLogsSection() {
             </TabsList>
           </Tabs>
           {panelLogsLoading ? (
-            <DataSectionLoading label={translateText("正在加载面板日志")} minHeight="h-80" />
+            <DataSectionLoading label={translateText("正在加载面板日志")} minHeight="h-[28rem] max-h-[65vh]" />
           ) : (
-            <div className="h-80 overflow-y-auto overflow-x-hidden rounded-lg border border-kumo-hairline bg-kumo-recessed p-3 font-mono text-xs leading-relaxed">
+            <div className="h-[28rem] max-h-[65vh] overflow-y-auto overflow-x-hidden rounded-lg border border-kumo-hairline bg-kumo-recessed p-3 font-mono text-xs leading-relaxed">
               {panelLogEntries.length === 0 ? (
                 <div className="flex h-full items-center justify-center text-muted-foreground">{translateText("暂无日志")}</div>
               ) : (
                 <div className="space-y-1">
                   {panelLogEntries.map((entry: any) => (
-                    <div key={entry.id} className="grid gap-2 sm:grid-cols-[150px_56px_1fr]">
+                    <div
+                      key={entry.id}
+                      className="grid gap-2 [content-visibility:auto] [contain-intrinsic-size:auto_22px] sm:grid-cols-[150px_56px_1fr]"
+                    >
                       <span className="text-muted-foreground">{new Date(entry.createdAt).toLocaleString(getFormatLocale())}</span>
                       <span className={logLevelClass(entry.level)}>{String(entry.level).toUpperCase()}</span>
                       <span className="whitespace-pre-wrap break-words text-foreground/90">{entry.message}</span>
@@ -476,29 +470,11 @@ function PanelLogsSection() {
               )}
             </div>
           )}
-          <div className="mt-3 flex flex-col gap-2 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
             <span>
-              {translateText("当前显示 ")}{panelLogStart}-{panelLogEnd} / {panelLogs?.total || 0}{translateText(" 条")}
+              {translateText("共 {0} 条日志", [panelLogs?.total ?? panelLogEntries.length])}
               {panelLogsFetching && !panelLogsLoading ? translateText("，正在刷新") : ""}
             </span>
-            <div className="flex gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setPanelLogOffset(Math.max(0, panelLogOffset - LOG_PAGE_SIZE))}
-                disabled={panelLogsFetching || panelLogOffset <= 0}
-              >
-                {translateText("较新")}
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setPanelLogOffset(panelLogs?.nextOffset || 0)}
-                disabled={panelLogsFetching || !panelLogs?.hasMore}
-              >
-                {translateText("更早")}
-              </Button>
-            </div>
           </div>
         </CardContent>
       </Card>
@@ -1605,13 +1581,14 @@ function SystemInfoSection() {
   const [allowPrivateRuleTargets, setAllowPrivateRuleTargets] = useState(false);
   const [forwardProtocols, setForwardProtocols] = useState<ForwardProtocolSettings>(() => normalizeForwardProtocolSettings());
   const [githubAcceleratorEnabled, setGithubAcceleratorEnabled] = useState(false);
-  const [githubAcceleratorPanelUpdateEnabled, setGithubAcceleratorPanelUpdateEnabled] = useState(false);
+  const [githubAcceleratorPanelUpdateEnabled, setGithubAcceleratorPanelUpdateEnabled] = useState(true);
   const [githubAcceleratorUrlInput, setGithubAcceleratorUrlInput] = useState(defaultGithubAcceleratorUrl);
   const [allowMultiDeviceLogin, setAllowMultiDeviceLogin] = useState(false);
   const [updateAutoCheckEnabled, setUpdateAutoCheckEnabled] = useState(true);
 
   const [showForwardProtocolDialog, setShowForwardProtocolDialog] = useState(false);
   const [savingSetting, setSavingSetting] = useState<SystemSettingsSaveKey | null>(null);
+  const [lastStartedPanelUrlRolloutId, setLastStartedPanelUrlRolloutId] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [showUpgradeConfirm, setShowUpgradeConfirm] = useState(false);
 
@@ -1637,7 +1614,7 @@ function SystemInfoSection() {
     setUpdateAutoCheckEnabled(s.upgrade?.autoCheckEnabled !== false);
     setForwardProtocols(normalizeForwardProtocolSettings(s.forwardProtocols));
     setGithubAcceleratorEnabled(!!s.githubAccelerator?.enabled);
-    setGithubAcceleratorPanelUpdateEnabled(!!s.githubAccelerator?.panelUpdateEnabled);
+    setGithubAcceleratorPanelUpdateEnabled(s.githubAccelerator?.panelUpdateEnabled !== false);
     setGithubAcceleratorUrlInput(s.githubAccelerator?.url || "");
   }, [settings]);
 
@@ -1673,10 +1650,18 @@ function SystemInfoSection() {
   }, [upgradeStatus?.job?.status, upgradeStatus?.job?.error]);
 
   const updateSettingsMutation = trpc.system.updateSettings.useMutation({
-    onSuccess: () => {
+    onSuccess: (result, variables) => {
       utils.system.adminSettings.invalidate();
       utils.system.getSettings.invalidate();
       void utils.system.upgradeStatus.invalidate();
+      if (variables?.panelPublicUrl !== undefined) {
+        if (result?.panelUrlRollout) {
+          utils.system.panelUrlRolloutStatus.setData(undefined, result.panelUrlRollout);
+          setLastStartedPanelUrlRolloutId(result.panelUrlRollout.rolloutId);
+        } else {
+          void utils.system.panelUrlRolloutStatus.invalidate();
+        }
+      }
       toast.success(translateText("面板设置已保存"));
       void utils.system.publicInfo.invalidate();
     },
@@ -1993,29 +1978,14 @@ function SystemInfoSection() {
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="settings-panel-public-url">{translateText("后端访问地址")}</Label>
-              <div className="flex flex-col gap-2 sm:flex-row">
-                <Input
-                  id="settings-panel-public-url"
-                  placeholder={translateText("例如：https://agent.example.com 或 http://1.2.3.4:54322")}
-                  value={panelUrlInput}
-                  onChange={(e) => setPanelUrlInput(e.target.value)}
-                  className="flex-1"
-                />
-                <Button onClick={handleSavePanelUrl} disabled={isSavingSetting("panelUrl")}>
-                  {translateText("保存")}
-                </Button>
-              </div>
-              {assessPanelBackendUrl(panelUrlInput.trim() || (typeof window !== "undefined" ? window.location.origin : "")).level === "loopback" && (
-                <div role="alert" className="flex items-start gap-2 rounded-lg border border-kumo-line bg-kumo-recessed p-2.5 text-xs text-kumo-default">
-                  <WarningIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <p className="font-medium">
-                    {translateText("当前检测到回环地址，远程 Linux 节点无法通过 localhost/127.0.0.1 连接面板，请填写公网 IP 或域名。")}
-                  </p>
-                </div>
-              )}
-            </div>
+            <AgentPanelUrlSection
+              panelUrlInput={panelUrlInput}
+              configuredPanelUrl={String((settings as any)?.panelPublicUrl || "")}
+              onPanelUrlInputChange={setPanelUrlInput}
+              onSave={handleSavePanelUrl}
+              saving={isSavingSetting("panelUrl")}
+              startedRolloutId={lastStartedPanelUrlRolloutId}
+            />
 
             {!isDockerBackendPort && (
               <>

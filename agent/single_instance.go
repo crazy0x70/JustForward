@@ -20,10 +20,13 @@ const (
 )
 
 var (
-	errAgentInstanceLocked      = errors.New("agent instance already running")
-	agentInstanceLockCandidates = defaultAgentInstanceLockCandidates
-	retainedAgentInstanceLockMu sync.Mutex
-	retainedAgentInstanceLocks  = map[*agentInstanceLock]*os.File{}
+	errAgentInstanceLocked                 = errors.New("agent instance already running")
+	agentInstanceLockCandidates            = defaultAgentInstanceLockCandidates
+	agentInstanceLockCandidatesForPanelKey = defaultAgentInstanceLockCandidatesForPanelKey
+	retainedAgentInstanceLockMu            sync.Mutex
+	retainedAgentInstanceLocks             = map[*agentInstanceLock]*os.File{}
+	activeInstanceLockMu                   sync.Mutex
+	activeInstanceLock                     *agentInstanceLock
 )
 
 type agentInstanceLock struct {
@@ -78,6 +81,88 @@ func defaultAgentInstanceLockCandidates(configPath string) []string {
 		candidates = append(candidates, cleaned)
 	}
 	return candidates
+}
+
+func defaultAgentInstanceLockCandidatesForPanelKey(configPath, panelKey string) []string {
+	panelKey = strings.TrimSpace(panelKey)
+	if panelKey == "" {
+		return nil
+	}
+	lockName := "panel-" + panelKey + ".lock"
+	var raw []string
+	if envDir := strings.TrimSpace(os.Getenv("JUSTFORWARD_AGENT_LOCK_DIR")); envDir != "" {
+		raw = append(raw, filepath.Join(envDir, lockName))
+	}
+	raw = append(raw,
+		filepath.Join(defaultPanelRunLockRootDir, lockName),
+		filepath.Join(defaultPanelTmpLockRootDir, lockName),
+	)
+	if trimmed := strings.TrimSpace(configPath); trimmed != "" {
+		raw = append(raw, filepath.Join(filepath.Dir(trimmed), lockName))
+	}
+	seen := make(map[string]bool, len(raw))
+	candidates := make([]string, 0, len(raw))
+	for _, p := range raw {
+		cleaned := filepath.Clean(strings.TrimSpace(p))
+		if cleaned == "" || cleaned == "." || seen[cleaned] {
+			continue
+		}
+		seen[cleaned] = true
+		candidates = append(candidates, cleaned)
+	}
+	return candidates
+}
+
+func acquireAgentInstanceLockForPanelKey(configPath, panelKey string) (*agentInstanceLock, bool, error) {
+	candidates := agentInstanceLockCandidatesForPanelKey(configPath, panelKey)
+	if len(candidates) == 0 {
+		return nil, false, errors.New("no candidate paths configured for panel instance lock")
+	}
+	var lastOpenErr error
+	for _, candidate := range candidates {
+		lock, contended, err := acquireAgentInstanceLockAt(candidate)
+		if err == nil {
+			return lock, false, nil
+		}
+		if contended {
+			return nil, true, err
+		}
+		lastOpenErr = err
+	}
+	return nil, false, fmt.Errorf("unable to open any agent instance lock path (%s): %w", strings.Join(candidates, ", "), lastOpenErr)
+}
+
+func setActiveAgentInstanceLock(lock *agentInstanceLock) {
+	activeInstanceLockMu.Lock()
+	activeInstanceLock = lock
+	activeInstanceLockMu.Unlock()
+}
+
+func currentActiveAgentInstanceLock() *agentInstanceLock {
+	activeInstanceLockMu.Lock()
+	defer activeInstanceLockMu.Unlock()
+	return activeInstanceLock
+}
+
+func swapActiveAgentInstanceLock(newLock *agentInstanceLock) {
+	activeInstanceLockMu.Lock()
+	oldLock := activeInstanceLock
+	activeInstanceLock = newLock
+	activeInstanceLockMu.Unlock()
+	if oldLock != nil && oldLock != newLock {
+		_ = oldLock.Close()
+	}
+}
+
+func closeActiveAgentInstanceLock() error {
+	activeInstanceLockMu.Lock()
+	lock := activeInstanceLock
+	activeInstanceLock = nil
+	activeInstanceLockMu.Unlock()
+	if lock == nil {
+		return nil
+	}
+	return lock.Close()
 }
 
 // acquireAgentInstanceLock acquires an exclusive non-blocking OS lock with

@@ -44,6 +44,7 @@ import {
 import { createContext, useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { prefetchRoute } from "@/lib/routeModules";
 import { useLocation } from "wouter";
+import { Alert, AlertDescription, AlertTitle } from "./ui/alert";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
 import {
@@ -365,6 +366,25 @@ function DashboardLayoutContent({
     retry: false,
   });
 
+  const { data: panelUrlRollout } = trpc.system.panelUrlRolloutStatus.useQuery(undefined, {
+    enabled: isAdmin,
+    refetchInterval: (query) => {
+      if (isAuthenticationFailure(query.state.error)) return false;
+      const data = query.state.data;
+      if (data?.status === "running") return 2000;
+      return data?.hasAlert && !data?.dismissed ? 30_000 : false;
+    },
+    refetchOnWindowFocus: true,
+    retry: false,
+  });
+
+  const dismissPanelUrlAlertMutation = trpc.system.dismissPanelUrlRolloutAlert.useMutation({
+    onSuccess: () => {
+      void utils.system.panelUrlRolloutStatus.invalidate();
+    },
+    onError: (error) => toast.error(error.message || translateText("操作失败")),
+  });
+
   const startUpgradeMutation = trpc.system.startUpgrade.useMutation({
     onSuccess: (data) => {
       const targetVersion = data?.targetVersion || upgradeTargetVersion || "";
@@ -666,6 +686,15 @@ function DashboardLayoutContent({
 
   const currentPath = location.split("?")[0] || "/";
   const activeMenuItem = allMenuItems.find((item) => item.path === currentPath);
+  const showPanelUrlRolloutAlert = isAdmin && Boolean(panelUrlRollout?.hasAlert) && !panelUrlRollout?.dismissed;
+  const failedPanelUrlHosts = useMemo(
+    () => (panelUrlRollout?.hosts || []).filter((host) => host.status === "failed" || host.status === "timeout"),
+    [panelUrlRollout?.hosts],
+  );
+  const failedPanelUrlPreviewNames = failedPanelUrlHosts
+    .slice(0, 3)
+    .map((host) => host.hostName || `#${host.hostId}`)
+    .join("、");
   const upgradeJob = upgradeStatus?.job;
   const displayUpgradeJob = useMemo(() => {
     if (upgradeRefreshScheduled) {
@@ -1023,6 +1052,57 @@ function DashboardLayoutContent({
           </div>
         )}
         <main data-theme-part="content" data-mobile-main="true" className="min-w-0 flex-1 px-3.5 pb-6 pt-4 sm:px-6 sm:py-6 lg:px-8">
+          <div className="mx-auto w-full max-w-[1600px] min-w-0">
+            {showPanelUrlRolloutAlert && panelUrlRollout && (
+              <Alert variant="destructive" className="mb-4">
+                <WarningIcon className="h-4 w-4" />
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0 space-y-1">
+                    <AlertTitle>{translateText("Agent 连接地址通信告警")}</AlertTitle>
+                    <AlertDescription className="break-words text-xs sm:text-sm">
+                      {failedPanelUrlHosts.length > 3
+                        ? translateText(
+                            "{0} 等 {1} 台主机的 Agent 无法连通新的 Agent 连接地址（{2}），请检查网络或面板地址配置。",
+                            [failedPanelUrlPreviewNames, failedPanelUrlHosts.length, panelUrlRollout.targetPanelUrl],
+                          )
+                        : failedPanelUrlHosts.length > 0
+                          ? translateText(
+                              "{0}（共 {1} 台主机）的 Agent 无法连通新的 Agent 连接地址（{2}），请检查网络或面板地址配置。",
+                              [failedPanelUrlPreviewNames, failedPanelUrlHosts.length, panelUrlRollout.targetPanelUrl],
+                            )
+                          : translateText(
+                              "部分主机的 Agent 无法连通新的 Agent 连接地址（{0}），请检查网络或面板地址配置。",
+                              [panelUrlRollout.targetPanelUrl],
+                            )}
+                    </AlertDescription>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => navigateFromSidebar("/settings")}
+                    >
+                      {translateText("前往设置")}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={dismissPanelUrlAlertMutation.isPending}
+                      onClick={() =>
+                        dismissPanelUrlAlertMutation.mutate({
+                          rolloutId: panelUrlRollout.rolloutId || undefined,
+                        })
+                      }
+                    >
+                      {translateText("忽略告警")}
+                    </Button>
+                  </div>
+                </div>
+              </Alert>
+            )}
+          </div>
           <div key={location} className="route-content-enter mx-auto w-full max-w-[1600px] min-w-0">
             {children}
           </div>

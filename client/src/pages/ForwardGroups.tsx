@@ -199,7 +199,28 @@ export function ForwardGroupsContent({
     return map;
   }, [hosts]);
 
-  const refreshInterval = visiblePollingInterval("slow", true);
+  const getEntryHosts = (group: any) => {
+    if (!Array.isArray(group?.members)) return [];
+    return group.members
+      .filter((m: any) => Number(m?.hostId || 0) > 0)
+      .map((m: any) => hostById.get(Number(m.hostId)) || m.host)
+      .filter(Boolean);
+  };
+
+  const hasPendingPortForward = (groups: unknown): boolean => (
+    Array.isArray(groups) && groups.some((group: any) => (
+      group?.isEnabled !== false
+      && resolvePortForwardOperationalStatus({
+        isEnabled: group?.isEnabled !== false,
+        entryHosts: getEntryHosts(group),
+        entryRuntime: group?.entryRuntime,
+      })?.state === "pending"
+    ))
+  );
+
+  const [hasPendingGroup, setHasPendingGroup] = useState(false);
+  const fastRefreshInterval = adaptivePollingInterval(visiblePollingInterval("fast", true));
+  const slowRefreshInterval = adaptivePollingInterval(visiblePollingInterval("slow", true));
   const groupPageQuery = trpc.forwardGroups.listPage.useQuery(
     {
       groupMode: "port",
@@ -208,12 +229,24 @@ export function ForwardGroupsContent({
       pageSize: PAGE_SIZE,
     },
     {
-      refetchInterval: adaptivePollingInterval(refreshInterval),
+      refetchInterval: (query) => (
+        hasPendingPortForward((query.state.data as any)?.items)
+          ? fastRefreshInterval(query)
+          : slowRefreshInterval(query)
+      ),
       refetchOnWindowFocus: true,
-      staleTime: 20_000,
+      staleTime: hasPendingGroup ? 2_000 : 20_000,
       placeholderData: (prev) => prev,
     }
   );
+
+  const anyGroupPending = useMemo(
+    () => hasPendingPortForward(groupPageQuery.data?.items),
+    [groupPageQuery.data?.items, hostById],
+  );
+  useEffect(() => {
+    setHasPendingGroup(anyGroupPending);
+  }, [anyGroupPending]);
 
   const [showDialog, setShowDialog] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -450,14 +483,6 @@ export function ForwardGroupsContent({
   };
 
   const isSaving = createMutation.isPending || updateMutation.isPending;
-
-  const getEntryHosts = (group: any) => {
-    if (!Array.isArray(group.members)) return [];
-    return group.members
-      .filter((m: any) => Number(m?.hostId || 0) > 0)
-      .map((m: any) => hostById.get(Number(m.hostId)) || m.host)
-      .filter(Boolean);
-  };
 
   const renderActions = (group: any, options: { includeSwitch?: boolean; centered?: boolean } = {}) => {
     if (!isAdmin) return null;

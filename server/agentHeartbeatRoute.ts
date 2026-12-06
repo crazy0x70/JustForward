@@ -99,6 +99,7 @@ import { exitGroupUsesMultipleExits } from "@shared/exitStrategy";
 import { hostTrafficExcluded } from "../shared/hostTrafficPolicy";
 import { normalizeGithubAcceleratorUrl } from "../shared/githubAccelerator";
 import { isReverseTunnel } from "../shared/tunnelDirection";
+import { evaluateAgentHeartbeatPanelUrl } from "./agentPanelUrlRollout";
 
 const GOST_TUNNEL_MODES = new Set(["tls", "wss", "tcp", "mtls", "mwss", "mtcp"]);
 const RUNTIME_CONFIG_DIR = "/etc/justforward/runtime";
@@ -192,6 +193,7 @@ export function stableDesiredStateHash(actions: any[]): string {
       configRevision: _rev,
       configHash: _hash,
       forceRuntimeSync: _forceRuntimeSync,
+      reportStatus: _reportStatus,
       ...rest
     } = action || {};
     return rest;
@@ -207,6 +209,7 @@ export function invalidateAgentDesiredStateCache(
   if (!Number.isInteger(id) || id <= 0) return;
   agentDesiredStateSendCache.delete(id);
   agentStableHeartbeatPlanCache.invalidate(id);
+  agentHeartbeatGate.clear(id);
   setBoundedMapValue(agentConfigRevisionByHost, id, (agentConfigRevisionByHost.get(id) || 0) + 1, AGENT_HOST_CACHE_MAX);
 }
 
@@ -1153,6 +1156,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
               targetPort: primaryExitDial.port,
               networkInterface: ruleIface || undefined,
               portForward: realmPortSpec,
+              ...(runtimeBool(rule.isRunning) ? {} : { reportStatus: true }),
             });
 
             activeRulesForLimits.push(rule);
@@ -1355,6 +1359,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
               proxyProtocolVersion: gostTunnelGuardProxyPlan.version,
               rateLimitMbps: effectiveScalarRateLimitMbps(limits),
             }),
+            ...(runtimeBool(rule.isRunning) ? {} : { reportStatus: true }),
           });
 
           activeRulesForLimits.push(rule);
@@ -1540,6 +1545,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
           targetPort,
           networkInterface: ruleIface || undefined,
           portForward: directGuardOwnsPort ? undefined : portSpec,
+          ...(runtimeBool(rule.isRunning) ? {} : { reportStatus: true }),
         });
 
         activeRulesForLimits.push(rule);
@@ -1929,8 +1935,9 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         || hasQueuedIperf3AgentTasks(logHostId)
         || hasQueuedLinkSpeedTasks(logHostId);
 
+      const previousSentSignature = agentDesiredStateSendCache.get(logHostId)?.signature;
       const sendDesiredState = shouldSendDesiredState(logHostId, desiredStateHash, forceReconcile, responseIssuedAt);
-      if (sendDesiredState) {
+      if (sendDesiredState && previousSentSignature !== desiredStateHash) {
         for (const action of orderedActions) {
           agentStatusOrderGuard.expect(
             agentStatusOrderingKey(logHostId, action),
@@ -2019,6 +2026,12 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         metricsWatching,
       });
 
+      const panelUrlUpdate = evaluateAgentHeartbeatPanelUrl({
+        host,
+        reportedPanelUrl: req.body?.panelUrl,
+        configuredPanelUrl: allSettings.panelPublicUrl || "",
+      });
+
       res.json({
         success: true,
         actions: [],
@@ -2037,6 +2050,7 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
         presenceSupported: true,
         metricsOnly: metricsWatching && !hasInteractiveTasks && !desiredState,
         ...(metricsWatching ? { trafficReportInterval: 10 } : {}),
+        ...(panelUrlUpdate ? { panelUrlUpdate } : {}),
       });
     } catch (error) {
       if (respondAgentDatabaseBusy(error, res)) return;

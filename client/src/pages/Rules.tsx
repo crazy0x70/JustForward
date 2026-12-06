@@ -14,6 +14,7 @@ import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
 import { useRuleTableLayout } from "@/hooks/useRuleTableLayout";
 import type { RuleTableColumnId } from "@shared/ruleTableLayout";
 import { isAdminManagedRule } from "../../../shared/ruleLimits";
+import { forwardGroupRouteMembers, forwardGroupSelfTestSource } from "../../../shared/forwardGroup";
 import AutoAnimateContainer from "@/components/AutoAnimateContainer";
 import DashboardLayout from "@/components/DashboardLayout";
 import { HostStatusDot } from "@/components/HostStatusLabel";
@@ -22,7 +23,9 @@ import UserSelect from "@/components/UserSelect";
 import { MobileFilterToggle, mobileFilterPanelClass } from "@/components/MobileFilterToggle";
 import { ruleOwnerOptionIds } from "@/lib/userSelection";
 import { isCompleteRuleSortScope } from "@/lib/ruleSortScope";
+import { portEntryProbeHosts } from "@/lib/portEntryProbePlan";
 import { LatencyRating } from "@/components/LatencyRating";
+import { LinkTestProbeView, parseLinkTestMessage, type LinkTestPlannedSegment } from "@/components/LinkTestLatencySummary";
 import { PersistentPagination, usePersistentPageRequest, useServerPagination } from "@/components/PersistentPagination";
 import { SortableDragHandle, SortableItem, SortableReorderContext, useOptimisticSortableOrder, useSortableReorder } from "@/components/SortableDragHandle";
 import { Badge } from "@/components/ui/badge";
@@ -71,6 +74,7 @@ import { copyTextToClipboard } from "@/lib/clipboard";
 import { downloadTextFile } from "@/lib/fileDownload";
 import { pollingInterval } from "@/lib/polling";
 import { adaptivePollingInterval } from "@/lib/queryPolicy";
+import { handoffManualTestResult } from "@/lib/manualTestCache";
 import {
   buildStableRuleProbeMap,
   clearRuleProbeCache,
@@ -123,6 +127,7 @@ import {
   PulseIcon,
   ArrowLineDownIcon,
   ArrowLineUpIcon,
+  StethoscopeIcon,
   CheckCircleIcon,
   CaretRightIcon,
   XCircleIcon,
@@ -154,12 +159,22 @@ import {
   type ForwardProtocolKey,
 } from "@shared/forwardTypes";
 import { formatTrafficMultiplier } from "@shared/trafficMultiplier";
+import { isUdpOnlyProtocol } from "@shared/latencyProbe";
 import { Fragment, useState, useMemo, useEffect, useCallback, useRef, type ReactNode, type CSSProperties } from "react";
 import { ContentTransition } from "@/components/ui/content-transition";
 import { useMotionEnabled } from "@/components/MotionPolicy";
 import { toast } from "@/lib/localizedToast";
 import { useLocation, useSearch } from "wouter";
 import { TcpingDetailDialog } from "@/components/rules/TcpingDetailDialog";
+import {
+  addHostNodeMeta,
+  addTunnelHostNodeMeta,
+  addNodeMetaAliases,
+  findHostByAddress,
+  hostDisplayName,
+  hostNodeMeta,
+  targetGeoNodeMeta,
+} from "@/lib/linkTestNodeMeta";
 import { getTunnelExitNames, getTunnelHopIds, getTunnelRouteText, tunnelHopHostName } from "@/lib/tunnelDisplay";
 import {
   preferLastKnownForwardRuleVisualStatus,
@@ -1147,6 +1162,38 @@ function getForwardGroupKindLabel(group: any | null | undefined) {
   return group?.groupType === "tunnel" ? translateText("隧道组") : translateText("主机组");
 }
 
+type RuleTargetGeo = {
+  address: string;
+  resolvedAddress: string;
+  geoCountryCode: string;
+  geoCountryName: string | null;
+  geoRegion: string | null;
+  geoEmoji: string | null;
+  geoLatitudeMicro: number | null;
+  geoLongitudeMicro: number | null;
+};
+
+function normalizeAddressKey(value: unknown) {
+  return String(value || "")
+    .trim()
+    .replace(/^\[/, "")
+    .replace(/\]$/, "")
+    .toLowerCase();
+}
+
+function ruleRouteHostIds(rule: any, tunnelById: Map<number, any>, forwardGroupById: Map<number, any>) {
+  const group = rule.forwardGroupId ? forwardGroupById.get(Number(rule.forwardGroupId)) : null;
+  if (isTunnelForwardRule(rule)) {
+    return getTunnelHopIds(tunnelById.get(Number(rule.tunnelId)));
+  }
+  if (group && group.groupType !== "tunnel") {
+    const member = forwardGroupRouteMembers(group)
+      .find((item: any) => item.memberType !== "tunnel" && Number(item.hostId || 0) > 0);
+    if (member) return [Number(member.hostId)];
+  }
+  return [Number(rule.hostId || 0)].filter((id) => id > 0);
+}
+
 function isValidPort(port: number, allowZero = false) {
   return Number.isInteger(port) && port >= (allowZero ? 0 : 1) && port <= 65535;
 }
@@ -1580,6 +1627,7 @@ function RulesContent() {
   };
 
   const [trafficDetailRule, setTrafficDetailRule] = useState<{ id: number; name: string; isForwardChain?: boolean } | null>(null);
+  const [selfTestRule, setSelfTestRule] = useState<{ id: number; name: string } | null>(null);
 
   const setRouteMode = (mode: RuleRouteMode) => {
     if (mode === form.routeMode) return;
@@ -3155,6 +3203,34 @@ function RulesContent() {
     Array.from(new Set(filteredRules.map((rule: any) => Number(rule.id)).filter((id: number) => Number.isInteger(id) && id > 0)))
       .sort((a, b) => a - b)
   ), [filteredRules]);
+  const selfTestRuleDetail = useMemo(() => {
+    if (!selfTestRule) return null;
+    return (rules || [])
+      .find((rule: any) => Number(rule.id) === Number(selfTestRule.id)) || null;
+  }, [rules, selfTestRule?.id]);
+  const selfTestTargetAddress = useMemo(() => {
+    const target = String(selfTestRuleDetail?.targetIp || "").trim();
+    return target ? normalizeAddressKey(target) : "";
+  }, [selfTestRuleDetail?.targetIp]);
+  const ruleTargetGeoAddresses = useMemo(() => (
+    selfTestTargetAddress ? [selfTestTargetAddress] : []
+  ), [selfTestTargetAddress]);
+  const { data: ruleTargetGeoRows } = trpc.rules.targetGeoBatch.useQuery(
+    { targets: ruleTargetGeoAddresses },
+    {
+      enabled: ruleTargetGeoAddresses.length > 0,
+      staleTime: 24 * 60 * 60 * 1000,
+      refetchOnWindowFocus: false,
+    }
+  );
+  const targetGeoByAddress = useMemo(() => {
+    const map = new Map<string, RuleTargetGeo>();
+    (ruleTargetGeoRows || []).forEach((row: any) => {
+      if (!row?.target || !row.geo) return;
+      map.set(normalizeAddressKey(row.target), row.geo as RuleTargetGeo);
+    });
+    return map;
+  }, [ruleTargetGeoRows]);
 
   const { data: totalTrafficSummary } = trpc.rules.trafficSummary.useQuery(
     { hours: 24, range: "total", ruleIds: visibleRuleIdsForMetrics },
@@ -4000,6 +4076,301 @@ function RulesContent() {
     const entryHost = getRuleEntryHost(rule);
     return entryHost?.name || getHostName(Number(rule.hostId));
   };
+
+  const selfTestLinkTestNodeData = useMemo(() => {
+    const meta: Record<string, any> = {};
+    const rule = selfTestRuleDetail;
+    if (!rule) {
+      return { nodeMeta: meta, sourceLabel: selfTestRule?.name || translateText("源节点"), targetLabel: selfTestRule?.name || translateText("目标"), plannedSegments: [] as LinkTestPlannedSegment[] };
+    }
+
+    const routeGroup = rule.forwardGroupId ? forwardGroupById.get(Number(rule.forwardGroupId)) : null;
+    const routeMember = routeGroup && !isForwardChainGroup(routeGroup) ? forwardGroupRouteMembers(routeGroup)[0] : null;
+    const tunnelId = Number(rule.tunnelId || routeMember?.tunnelId || 0);
+    const tunnel = tunnelId ? tunnelById.get(tunnelId) : null;
+    const hostById = addTunnelHostNodeMeta(meta, tunnel, hosts);
+    const hostForRouteId = (hostId: number) => hostById.get(Number(hostId));
+    const chainGroup = rule.forwardGroupId ? forwardGroupById.get(Number(rule.forwardGroupId)) : null;
+    const chainEntryGroup = chainGroup && isForwardChainGroup(chainGroup) && Number(chainGroup.entryGroupId || 0) > 0
+      ? forwardGroupById.get(Number(chainGroup.entryGroupId))
+      : null;
+    const chainEntryMembers = chainEntryGroup && normalizeForwardGroupModeForRule(chainEntryGroup) === "entry" ? enabledHostMembers(chainEntryGroup) : [];
+    const tunnelEntryGroup = tunnel && Number((tunnel as any).entryGroupId || 0) > 0
+      ? forwardGroupById.get(Number((tunnel as any).entryGroupId)) || (tunnel as any).entryGroup
+      : null;
+    const tunnelEntryMembers = tunnelEntryGroup && normalizeForwardGroupModeForRule(tunnelEntryGroup) === "entry" ? enabledHostMembers(tunnelEntryGroup) : [];
+    const tunnelEntryMemberByHostId = new Map<number, any>();
+    tunnelEntryMembers.forEach((member: any) => {
+      const hostId = Number(member?.hostId || 0);
+      if (hostId > 0) tunnelEntryMemberByHostId.set(hostId, member);
+    });
+    const labelForRouteHostId = (hostId: number) => {
+      const host = hostForRouteId(hostId);
+      const member = tunnelEntryMemberByHostId.get(Number(hostId));
+      return hostDisplayName(host)
+        || String(member?.name || member?.remark || "").trim()
+        || (tunnel ? tunnelHopHostName(tunnel, hostId, hosts) : "")
+        || translateText("主机 #{0}", [hostId]);
+    };
+    const routeHostIds = ruleRouteHostIds(rule, tunnelById, forwardGroupById);
+    routeHostIds.forEach((hostId: number, index: number) => {
+      const host = hostForRouteId(Number(hostId));
+      addHostNodeMeta(meta, host, [
+        index === 0 ? "入口" : "",
+        index === routeHostIds.length - 1 ? "出口" : "",
+        tunnel ? labelForRouteHostId(hostId) : "",
+        tunnel ? tunnelHopHostName(tunnel, hostId, hosts) : "",
+        `主机${hostId}`,
+        `主机 #${hostId}`,
+      ]);
+    });
+
+    const sourceHost = hostForRouteId(Number(routeHostIds[0] || rule.hostId || 0)) || getRuleEntryHost(rule);
+    const exitHost = hostForRouteId(Number(routeHostIds[routeHostIds.length - 1] || 0));
+    if (sourceHost) addHostNodeMeta(meta, sourceHost, ["入口", "源节点"]);
+    chainEntryMembers.forEach((entryMember: any) => {
+      const entryHost = hostForRouteId(Number(entryMember.hostId || 0));
+      addHostNodeMeta(meta, entryHost, [
+        "入口",
+        "源节点",
+        `主机${entryMember.hostId || ""}`,
+        `主机 #${entryMember.hostId || ""}`,
+      ]);
+    });
+    tunnelEntryMembers.forEach((entryMember: any) => {
+      const entryHostId = Number(entryMember.hostId || 0);
+      const entryHost = hostForRouteId(entryHostId);
+      addHostNodeMeta(meta, entryHost, [
+        "入口",
+        "源节点",
+        labelForRouteHostId(entryHostId),
+        entryMember.entryAddress,
+        `主机${entryHostId || ""}`,
+        `主机 #${entryHostId || ""}`,
+      ]);
+    });
+    if (exitHost) addHostNodeMeta(meta, exitHost, ["出口"]);
+
+    const targetIp = String(rule.targetIp || "").trim();
+    const targetText = formatAddressWithPort(targetIp || "-", Number(rule.targetPort || 0) || "-") || translateText("目标");
+    const ruleLabel = String(rule.name || selfTestRule?.name || translateText("规则 #{0}", [rule.id || "-"])).trim();
+    const targetHost = findHostByAddress(hosts, targetIp);
+    if (targetHost) {
+      addHostNodeMeta(meta, targetHost);
+      const hostMeta = {
+        ...hostNodeMeta(targetHost),
+        label: ruleLabel,
+      };
+      addNodeMetaAliases(meta, [
+        ruleLabel,
+        targetIp,
+        targetText,
+        `目标 ${targetText}`,
+        `目标 ${targetIp}:${rule.targetPort || "-"}`,
+        "目标",
+        translateText("目标"),
+        "目的节点",
+        translateText("目的节点"),
+      ], hostMeta);
+    } else {
+      const targetGeo = targetGeoByAddress.get(normalizeAddressKey(targetIp));
+      const targetMeta = targetGeoNodeMeta(ruleLabel, targetIp || targetText, targetGeo);
+      addNodeMetaAliases(meta, [
+        ruleLabel,
+        targetIp,
+        targetText,
+        `目标 ${targetText}`,
+        `目标 ${targetIp}:${rule.targetPort || "-"}`,
+        "目标",
+        translateText("目标"),
+        "目的节点",
+        translateText("目的节点"),
+      ], targetMeta);
+    }
+
+    const portEntries = portEntryProbeHosts(routeGroup, hosts || []);
+    if (portEntries.length) {
+      const plannedSegments: LinkTestPlannedSegment[] = portEntries.map(entry => {
+        addHostNodeMeta(meta, entry.host, [entry.label, `主机 #${entry.hostId}`, `主机${entry.hostId}`]);
+        return {from:entry.label, to:ruleLabel, fromHostId:entry.hostId,
+          toHostId:Number(targetHost?.id || 0) || null, hopIndex:0, hopCount:1,
+          fromMeta:meta[entry.label], toMeta:meta[ruleLabel]};
+      });
+      return {nodeMeta:meta,sourceLabel:portEntries.map(entry => entry.label).join(" / "),targetLabel:ruleLabel,plannedSegments};
+    }
+    const routeHosts = routeHostIds
+      .map((hostId: number) => hostForRouteId(Number(hostId)))
+      .filter(Boolean);
+    const plannedSegments: LinkTestPlannedSegment[] = [];
+    const isChainRule = !!chainGroup && isForwardChainGroup(chainGroup);
+    const routeHopCount = Math.max(0, routeHostIds.length - 1);
+    const pathHopCount = isChainRule
+      ? (chainEntryMembers.length > 0 ? 1 : 0) + routeHopCount + 1
+      : routeHopCount;
+    if (chainEntryMembers.length > 0 && routeHosts[0]) {
+      const firstChainHost = routeHosts[0];
+      const firstChainHostId = Number(routeHostIds[0] || 0);
+      chainEntryMembers.forEach((entryMember: any) => {
+        const entryHostId = Number(entryMember.hostId || 0);
+        const entryHost = hostForRouteId(entryHostId);
+        plannedSegments.push({
+          from: hostDisplayName(entryHost) || translateText("入口主机 #{0}", [entryMember.hostId || "-"]),
+          to: hostDisplayName(firstChainHost),
+          fromHostId: entryHostId || null,
+          toHostId: firstChainHostId || null,
+          hopIndex: 0,
+          hopCount: pathHopCount,
+          fromMeta: meta[hostDisplayName(entryHost)] || meta[String(entryMember.hostId || "")],
+          toMeta: meta[hostDisplayName(firstChainHost)],
+        });
+      });
+    }
+    const tunnelLatencyMs = typeof (tunnel as any)?.latestLatencyMs === "number" && Number.isFinite((tunnel as any).latestLatencyMs)
+      ? Number((tunnel as any).latestLatencyMs)
+      : typeof (tunnel as any)?.lastLatencyMs === "number" && Number.isFinite((tunnel as any).lastLatencyMs)
+        ? Number((tunnel as any).lastLatencyMs)
+        : null;
+    const tunnelLatencyIsTimeout = !!(tunnel as any)?.latestLatencyIsTimeout || ((tunnel as any)?.lastTestStatus === "failed" && tunnelLatencyMs === null);
+    const nodeMetaForHostId = (hostId: number) => {
+      const host = hostForRouteId(hostId);
+      return meta[hostDisplayName(host)] || meta[labelForRouteHostId(hostId)] || meta[String(hostId)] || undefined;
+    };
+    const createTunnelPlannedSegment = (
+      fromHostId: number,
+      toHostId: number,
+      useTunnelLatencyFallback: boolean,
+      hopIndex: number,
+    ): LinkTestPlannedSegment => ({
+      from: labelForRouteHostId(fromHostId),
+      to: labelForRouteHostId(toHostId),
+      fromHostId: fromHostId || null,
+      toHostId: toHostId || null,
+      hopIndex,
+      hopCount: pathHopCount,
+      fromMeta: nodeMetaForHostId(fromHostId),
+      toMeta: nodeMetaForHostId(toHostId),
+      success: tunnelLatencyMs !== null && useTunnelLatencyFallback
+        ? true
+        : tunnelLatencyIsTimeout && useTunnelLatencyFallback
+          ? false
+          : undefined,
+      latencyMs: tunnelLatencyMs !== null && useTunnelLatencyFallback ? tunnelLatencyMs : null,
+      message: tunnelLatencyIsTimeout && useTunnelLatencyFallback ? translateText("隧道段失败") : null,
+      method: null,
+      pending: false,
+    });
+    const tunnelEntryHostIds = tunnel
+      ? Array.from(new Set([
+        Number(routeHostIds[0] || (tunnel as any).entryHostId || 0),
+        ...(tunnelEntryMembers.length > 0
+          ? tunnelEntryMembers.map((member: any) => Number(member?.hostId || 0))
+          : Array.isArray((tunnel as any).entryHostIds)
+            ? (tunnel as any).entryHostIds.map((hostId: any) => Number(hostId || 0))
+            : []),
+      ].filter((hostId: number) => Number.isFinite(hostId) && hostId > 0)))
+      : [];
+    const tunnelExitStrategy = String((tunnel as any)?.loadBalanceStrategy || "").trim().toLowerCase();
+    const tunnelMultiExitEnabled = !!tunnel
+      && ((tunnel as any).loadBalanceEnabled === true || Number((tunnel as any).loadBalanceEnabled) === 1)
+      && tunnelExitStrategy !== "none"
+      && routeHostIds.length === 2;
+    const tunnelExitHostIds = tunnelMultiExitEnabled
+      ? Array.from(new Set([
+        Number(routeHostIds[routeHostIds.length - 1] || (tunnel as any).exitHostId || 0),
+        ...(Array.isArray((tunnel as any).loadBalanceExits)
+          ? (tunnel as any).loadBalanceExits
+            .filter((item: any) => item?.isEnabled == null || item?.isEnabled === true || Number(item?.isEnabled) === 1)
+            .map((item: any) => Number(item?.hostId || item?.host?.id || 0))
+          : []),
+      ].filter((hostId: number) => Number.isFinite(hostId) && hostId > 0)))
+      : [];
+    const hasTunnelMultiEntry = !!tunnel && tunnelEntryHostIds.length > 1;
+    const hasTunnelMultiExit = tunnelExitHostIds.length > 1;
+    if (hasTunnelMultiExit) {
+      const entryIdsForExits = hasTunnelMultiEntry
+        ? tunnelEntryHostIds
+        : [Number(routeHostIds[0] || (tunnel as any).entryHostId || 0)].filter((hostId) => Number.isFinite(hostId) && hostId > 0);
+      entryIdsForExits.forEach((entryHostId) => {
+        tunnelExitHostIds.forEach((exitHostId) => {
+          if (entryHostId !== exitHostId) {
+            plannedSegments.push(createTunnelPlannedSegment(entryHostId, exitHostId, false, 0));
+          }
+        });
+      });
+    } else if (hasTunnelMultiEntry) {
+      const lastHostId = Number(routeHostIds[routeHostIds.length - 1] || (tunnel as any).exitHostId || 0);
+      const restRouteHostIds = routeHostIds.filter((hostId: number) => !tunnelEntryHostIds.includes(Number(hostId)));
+      const nextHostId = Number(restRouteHostIds[0] || lastHostId || (tunnel as any).exitHostId || 0);
+      if (nextHostId > 0) {
+        tunnelEntryHostIds.forEach((entryHostId) => {
+          if (entryHostId !== nextHostId) {
+            plannedSegments.push(createTunnelPlannedSegment(entryHostId, nextHostId, false, 0));
+          }
+        });
+      }
+      for (let index = 0; index < restRouteHostIds.length - 1; index += 1) {
+        plannedSegments.push(createTunnelPlannedSegment(
+          Number(restRouteHostIds[index]),
+          Number(restRouteHostIds[index + 1]),
+          false,
+          index + 1,
+        ));
+      }
+    } else {
+      for (let index = 0; index < routeHostIds.length - 1; index += 1) {
+        const singleTunnelSegment = routeHostIds.length - 1 === 1;
+        plannedSegments.push(createTunnelPlannedSegment(
+          Number(routeHostIds[index]),
+          Number(routeHostIds[index + 1]),
+          singleTunnelSegment,
+          index + (chainEntryMembers.length > 0 ? 1 : 0),
+        ));
+      }
+    }
+    if (hasTunnelMultiExit) {
+      tunnelExitHostIds.forEach((exitHostId) => {
+        plannedSegments.push({
+          from: labelForRouteHostId(exitHostId),
+          to: ruleLabel,
+          fromHostId: exitHostId || null,
+          toHostId: Number(targetHost?.id || 0) || null,
+          hopIndex: isChainRule ? Math.max(0, pathHopCount - 1) : null,
+          hopCount: isChainRule ? pathHopCount : null,
+          fromMeta: nodeMetaForHostId(exitHostId),
+          toMeta: meta[ruleLabel] || meta[targetText] || meta[targetIp],
+        });
+      });
+    } else {
+      const exitHostForTarget = routeHosts[routeHosts.length - 1] || sourceHost;
+      if (exitHostForTarget) {
+        const exitHostId = Number(exitHostForTarget.id || routeHostIds[routeHostIds.length - 1] || 0);
+        plannedSegments.push({
+          from: hostDisplayName(exitHostForTarget),
+          to: ruleLabel,
+          fromHostId: exitHostId || null,
+          toHostId: Number(targetHost?.id || 0) || null,
+          hopIndex: isChainRule ? Math.max(0, pathHopCount - 1) : null,
+          hopCount: isChainRule ? pathHopCount : null,
+          fromMeta: meta[hostDisplayName(exitHostForTarget)],
+          toMeta: meta[ruleLabel] || meta[targetText] || meta[targetIp],
+        });
+      }
+    }
+
+    return {
+      nodeMeta: meta,
+      sourceLabel: chainEntryMembers.length > 0
+        ? chainEntryMembers
+          .map((member: any) => hostDisplayName(hostForRouteId(Number(member.hostId || 0))) || translateText("入口主机 #{0}", [member.hostId || "-"]))
+          .filter(Boolean)
+          .join(" / ")
+        : tunnelEntryHostIds.length > 1
+          ? tunnelEntryHostIds.map((hostId) => labelForRouteHostId(hostId)).filter(Boolean).join(" / ")
+          : hostDisplayName(sourceHost) || getRuleEntryHostName(rule),
+      targetLabel: ruleLabel,
+      plannedSegments,
+    };
+  }, [forwardGroupById, getRuleEntryHost, hosts, selfTestRule?.name, selfTestRuleDetail, targetGeoByAddress, tunnelById]);
 
   const getTransferResourceLabel = (type: RuleTransferScopeType, resource: any) => {
     if (!resource) return "";
@@ -5083,6 +5454,9 @@ function RulesContent() {
       return <div className={cn("flex items-center gap-1", justifyClass)}>
         <span className="text-[11px] text-muted-foreground">{translateText("仅可查看")}</span>
         <Button variant="ghost" size="icon" className="h-8 w-8" title={translateText("查看链路延迟")} aria-label={translateText("查看链路延迟")} onClick={() => setTrafficDetailRule({ id: rule.id, name: rule.name, isForwardChain: getRuleCategory(rule, forwardGroupById) === "chain" })}><PulseIcon className="h-3.5 w-3.5" /></Button>
+        {isRuleSupported(rule) && (
+          <Button variant="ghost" size="icon" className="h-8 w-8" title={translateText("链路延迟")} aria-label={translateText("链路延迟")} onClick={() => setSelfTestRule({ id: rule.id, name: rule.name })}><StethoscopeIcon className="h-3.5 w-3.5" /></Button>
+        )}
       </div>;
     }
     const supported = isRuleSupported(rule);
@@ -5123,6 +5497,16 @@ function RulesContent() {
           aria-label={translateText("查看链路延迟")}
         >
           <PulseIcon className="h-3.5 w-3.5" />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="h-8 w-8"
+          onClick={() => setSelfTestRule({ id: rule.id, name: rule.name })}
+          title={translateText("链路延迟")}
+          aria-label={translateText("链路延迟")}
+        >
+          <StethoscopeIcon className="h-3.5 w-3.5" />
         </Button>
         <Button
           variant="ghost"
@@ -6144,6 +6528,20 @@ function RulesContent() {
           onOpenChange={(v) => {
             if (!v) setTrafficDetailRule(null);
           }}
+        />
+      )}
+
+      {selfTestRule && (
+        <SelfTestDialog
+          ruleId={selfTestRule.id}
+          ruleName={selfTestRule.name}
+          isUdpOnly={isUdpOnlyProtocol(selfTestRuleDetail?.protocol)}
+          sourceLabel={selfTestLinkTestNodeData.sourceLabel}
+          targetLabel={selfTestLinkTestNodeData.targetLabel}
+          nodeMeta={selfTestLinkTestNodeData.nodeMeta}
+          plannedSegments={selfTestLinkTestNodeData.plannedSegments}
+          open={!!selfTestRule}
+          onOpenChange={(v) => { if (!v) setSelfTestRule(null); }}
         />
       )}
 
@@ -7243,6 +7641,224 @@ function RulesContent() {
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+function SelfTestDialog({
+  ruleId,
+  ruleName,
+  isUdpOnly,
+  sourceLabel,
+  targetLabel,
+  nodeMeta,
+  plannedSegments,
+  open,
+  onOpenChange,
+}: {
+  ruleId: number;
+  ruleName: string;
+  isUdpOnly?: boolean;
+  sourceLabel?: string;
+  targetLabel?: string;
+  nodeMeta?: Record<string, any>;
+  plannedSegments?: LinkTestPlannedSegment[];
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+}) {
+  const utils = trpc.useUtils();
+  const [optimisticTesting, setOptimisticTesting] = useState(false);
+  const [activeTestId, setActiveTestId] = useState<number | null>(null);
+  const manualTestRef = useRef(false);
+  const { data: latest } = trpc.rules.latestTest.useQuery(
+    { ruleId, includeActive: optimisticTesting },
+    {
+      enabled: open,
+      refetchInterval: adaptivePollingInterval(pollingInterval("interactive", open)),
+      refetchOnWindowFocus: false,
+    }
+  );
+  const startMutation = trpc.rules.startSelfTest.useMutation({
+    onSuccess: (data) => {
+      const nextTestId = Number(data?.id) || 0;
+      if (nextTestId > 0) {
+        setActiveTestId(nextTestId);
+      } else {
+        setOptimisticTesting(false);
+        setActiveTestId(null);
+        manualTestRef.current = false;
+      }
+      utils.rules.latestTest.invalidate({ ruleId });
+    },
+    onError: (e) => {
+      setOptimisticTesting(false);
+      setActiveTestId(null);
+      manualTestRef.current = false;
+      toast.error(e?.message || translateText("下发失败"));
+    },
+  });
+
+  const status = latest?.status as string | undefined;
+  const isServerTesting = status === "pending" || status === "running";
+  const isTerminalStatus = !!status && !isServerTesting;
+  const latestTestId = Number((latest as any)?.id) || 0;
+  useEffect(() => {
+    if (!open) {
+      setOptimisticTesting(false);
+      setActiveTestId(null);
+      manualTestRef.current = false;
+    }
+  }, [open]);
+  useEffect(() => {
+    if (!optimisticTesting || !activeTestId || !isTerminalStatus) return;
+    if (latestTestId >= activeTestId) {
+      handoffManualTestResult(
+        latest,
+        (result) => utils.rules.latestTest.setData(
+          { ruleId, includeActive: false },
+          result,
+        ),
+        () => setOptimisticTesting(false),
+      );
+      void Promise.all([
+        utils.rules.trafficSummary.invalidate(),
+        utils.rules.tcpingSeries.invalidate({ ruleId }),
+        utils.rules.probeStatistics.invalidate({ ruleId }),
+        utils.rules.listPage.invalidate(),
+        utils.rules.list.invalidate(),
+      ]);
+      setActiveTestId(null);
+      if (status === "success") manualTestRef.current = false;
+    }
+  }, [activeTestId, isTerminalStatus, latest, latestTestId, optimisticTesting, ruleId, status, utils]);
+  useEffect(() => {
+    if (!startMutation.isError) return;
+    setOptimisticTesting(false);
+    setActiveTestId(null);
+  }, [startMutation.isError]);
+  const isTesting = startMutation.isPending || optimisticTesting || isServerTesting;
+  const isSuccess = status === "success";
+  const isTimeout = status === "timeout";
+  const awaitingNewTest = optimisticTesting && (!activeTestId || latestTestId < activeTestId);
+  const displayedMessage = awaitingNewTest ? null : latest?.message;
+  const parsedMessage = useMemo(() => parseLinkTestMessage(displayedMessage), [displayedMessage]);
+  const testSource = forwardGroupSelfTestSource(latest);
+  const testSegments: LinkTestPlannedSegment[] | undefined = parsedMessage.kind === "port-entry-summary" ? undefined : testSource ? [{
+    from: testSource.label,
+    to: testSource.targetLabel || targetLabel || ruleName,
+    fromHostId: testSource.hostId,
+    toHostId: null,
+    fromMeta: nodeMeta?.[String(testSource.hostId)],
+    toMeta: nodeMeta?.[testSource.targetLabel || targetLabel || ruleName],
+  }] : plannedSegments;
+  const plannedSegmentCount = testSegments?.length || parsedMessage.details.length || 0;
+  const hasMultiHopChain = useMemo(() => {
+    const hasConnectedMultiHop = (
+      edges: Array<{ from: string; to: string; fromHostId?: number | null; toHostId?: number | null; hopIndex?: number | null; hopCount?: number | null }>,
+    ) => {
+      if (edges.length < 2) return false;
+      if (edges.some((edge) => Number(edge.hopCount || 0) >= 2 || (edge.hopIndex != null && Number(edge.hopIndex) >= 1))) return true;
+      const normalize = (value: string) => value.replace(/^第\s*\d+\s*跳\s*/i, "").replace(/^\d+\s*\/\s*\d+\s*/, "").replace(/\s+/g, " ").trim().toLowerCase();
+      const keyOf = (hostId: number | null | undefined, label: string) => (
+        hostId && Number(hostId) > 0 ? `host:${Number(hostId)}` : normalize(label)
+      );
+      const fromKeys = new Set<string>();
+      const fromLabels = new Set<string>();
+      const normalized = edges.map((edge) => {
+        const fromKey = keyOf(edge.fromHostId, edge.from);
+        const toKey = keyOf(edge.toHostId, edge.to);
+        const fromLabel = normalize(edge.from);
+        const toLabel = normalize(edge.to);
+        if (fromKey && toKey && fromKey !== toKey) {
+          fromKeys.add(fromKey);
+          if (fromLabel) fromLabels.add(fromLabel);
+        }
+        return { fromKey, toKey, toLabel };
+      });
+      return normalized.some((edge) => (
+        !!edge.fromKey
+        && !!edge.toKey
+        && edge.fromKey !== edge.toKey
+        && (fromKeys.has(edge.toKey) || (!!edge.toLabel && fromLabels.has(edge.toLabel)))
+      ));
+    };
+    if (testSegments && hasConnectedMultiHop(testSegments)) return true;
+    const detailEdges = parsedMessage.details.map((detail) => {
+      const route = String(detail.routeLabel || detail.hopLabel || "").replace(/^第\s*\d+\s*跳\s*/, "").replace(/\s+/g, " ").trim();
+      const parts = route.split(/\s*(?:->|→|=>|至|到)\s*/).map((part) => part.trim()).filter(Boolean);
+      return {
+        from: parts[0] || "",
+        to: parts.slice(1).join(" -> "),
+        fromHostId: detail.fromHostId,
+        toHostId: detail.toHostId,
+        hopIndex: detail.hopIndex,
+        hopCount: detail.hopCount,
+      };
+    });
+    return hasConnectedMultiHop(detailEdges);
+  }, [parsedMessage.details, testSegments]);
+  const probeDialogSizeClass = hasMultiHopChain || plannedSegmentCount >= 3 ? "sm:max-w-4xl" : plannedSegmentCount >= 2 ? "sm:max-w-3xl" : "sm:max-w-xl";
+  const lastFailureToastKey = useRef("");
+  useEffect(() => {
+    if (!open) {
+      lastFailureToastKey.current = "";
+      return;
+    }
+    const message = parsedMessage.message.trim();
+    if (!isTesting && manualTestRef.current && latest && !isSuccess && isTerminalStatus) {
+      const key = `${ruleId}:${status}:${latest?.updatedAt || ""}:${message}`;
+      if (lastFailureToastKey.current !== key) {
+        lastFailureToastKey.current = key;
+        manualTestRef.current = false;
+        toast.error(isTimeout ? translateText("转发链路自测超时") : translateText("转发链路自测失败"), { duration: 5000 });
+      }
+    }
+  }, [open, isTesting, isSuccess, isTerminalStatus, isTimeout, latest, latest?.updatedAt, parsedMessage.message, ruleId, status]);
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className={`${probeDialogSizeClass} min-w-0`}>
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <PulseIcon className="h-5 w-5" />{translateText("链路延迟")}</DialogTitle>
+          <DialogDescription>{ruleName}</DialogDescription>
+        </DialogHeader>
+
+        {isUdpOnly && <p className="text-xs leading-5 text-muted-foreground">{translateText("UDP 延迟仅供参考，不代表实际延迟。")}</p>}
+
+        <LinkTestProbeView
+          parsed={parsedMessage}
+          fallbackLatencyMs={!awaitingNewTest && typeof latest?.latencyMs === "number" && latest.latencyMs > 0 ? latest.latencyMs : null}
+          isSuccess={isSuccess}
+          isTesting={isTesting}
+          sourceLabel={testSource?.label || sourceLabel}
+          targetLabel={targetLabel}
+          nodeMeta={nodeMeta}
+          plannedSegments={testSegments}
+          ignorePlannedResultsWhenDetailsPresent
+          compactFrom={3}
+          roomyNodes
+          mobileStacked
+          wrapDesktopRows
+        />
+
+        <DialogFooter className="gap-2">
+          <Button
+            className="w-full min-w-0 gap-2 sm:w-auto sm:min-w-[112px]"
+            disabled={isTesting}
+            onClick={() => {
+              manualTestRef.current = true;
+              setOptimisticTesting(true);
+              setActiveTestId(null);
+              startMutation.mutate({ ruleId });
+            }}
+          >
+            <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+              {isTesting ? <SpinnerGapIcon className="h-4 w-4 animate-spin" /> : <PulseIcon className="h-4 w-4" />}
+            </span>
+            {isTesting ? translateText("探测中...") : translateText("检测链路延迟")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

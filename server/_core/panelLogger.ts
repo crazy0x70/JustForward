@@ -55,9 +55,37 @@ export async function getFilteredPanelLogs(level: PanelLogFilterLevel = "all") {
   return level === "all" ? currentLogs : currentLogs.filter((entry) => entry.level === level);
 }
 
-export async function getPanelLogPage(input: { level?: PanelLogFilterLevel; limit?: number | null; offset?: number | null } = {}) {
+export async function getPanelLogPage(
+  input: { level?: PanelLogFilterLevel; limit?: number | null; offset?: number | null; all?: boolean } = {},
+) {
+  const level = input.level || "all";
+  if (input.all === true) {
+    const allLogs = await readRecentJsonLogsAsync(PANEL_LOG_FILE) as PanelLogEntry[];
+    const summary = { all: 0, log: 0, info: 0, warn: 0, error: 0 };
+    const matched: PanelLogEntry[] = [];
+    for (const entry of allLogs) {
+      const entryLevel = String(entry.level || "").trim().toLowerCase() || "log";
+      summary.all += 1;
+      if (entryLevel === "log" || entryLevel === "info" || entryLevel === "warn" || entryLevel === "error") {
+        summary[entryLevel] += 1;
+      }
+      if (level === "all" || entryLevel === level) {
+        matched.push(entry);
+      }
+    }
+    const logs = matched.reverse();
+    return {
+      logs,
+      total: logs.length,
+      summary,
+      limit: logs.length || 1,
+      offset: 0,
+      hasMore: false,
+      nextOffset: logs.length,
+    };
+  }
   const page = await readRecentJsonLogPageAsync<PanelLogEntry>(PANEL_LOG_FILE, {
-    level: input.level || "all",
+    level,
     limit: input.limit,
     offset: input.offset,
   });

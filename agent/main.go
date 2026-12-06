@@ -620,6 +620,7 @@ type heartbeatResp struct {
 	LinkSpeedTasks          []linkSpeedTask          `json:"linkSpeedTasks"`
 	AgentUpgrade            *agentUpgrade            `json:"agentUpgrade"`
 	AgentUninstall          *agentUninstallDirective `json:"agentUninstall,omitempty"`
+	PanelURLUpdate          *agentPanelURLUpdate     `json:"panelUrlUpdate,omitempty"`
 	StateSignatures         map[string]string        `json:"stateSignatures,omitempty"`
 	RequestLocalState       bool                     `json:"requestLocalState,omitempty"`
 	ForceTCPing             bool                     `json:"forceTcping"`
@@ -2225,11 +2226,12 @@ func main() {
 	if err != nil {
 		fatal("single-instance lock: %v", err)
 	}
-	defer instanceLock.Close()
+	setActiveAgentInstanceLock(instanceLock)
+	defer closeActiveAgentInstanceLock()
 
 	cleanupStaleUpgradeBackups()
 	if reexecPath := runAgentLoop(cfg); reexecPath != "" {
-		_ = instanceLock.Close()
+		_ = closeActiveAgentInstanceLock()
 		if err := executeForegroundReexec(reexecPath, os.Args, os.Environ(), execReplaceProcess); err != nil {
 			fatal("re-exec upgraded agent %s: %v", reexecPath, err)
 		}
@@ -3023,6 +3025,326 @@ func currentPanelURL(cfg Config) string {
 	return strings.TrimRight(cfg.PanelURL, "/")
 }
 
+type agentPanelURLUpdate struct {
+	TargetPanelURL string `json:"targetPanelUrl"`
+	RolloutID      string `json:"rolloutId"`
+	IssuedAt       int64  `json:"issuedAt,omitempty"`
+}
+
+type panelURLVerifyResp struct {
+	Success          bool   `json:"success"`
+	HostID           int    `json:"hostId"`
+	VerifiedPanelURL string `json:"verifiedPanelUrl"`
+}
+
+const panelURLUpdateFailureCooldown = 45 * time.Second
+
+var panelURLUpdateState = struct {
+	mu             sync.Mutex
+	inFlight       bool
+	inFlightKey    string
+	pending        *agentPanelURLUpdate
+	failedCooldown map[string]time.Time
+}{
+	failedCooldown: map[string]time.Time{},
+}
+
+var panelURLVerifyHTTPClientFn = func() *http.Client {
+	return &http.Client{
+		Timeout:   8 * time.Second,
+		Transport: agentSyncHTTPClient.Transport,
+	}
+}
+
+func setActiveInstancePanelKey(panelKey string) {
+	instanceContextMu.Lock()
+	activeInstancePanelKey = strings.TrimSpace(panelKey)
+	instanceContextMu.Unlock()
+}
+
+func validateTargetPanelURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("target panelUrl is empty")
+	}
+	if len(trimmed) > 2048 || strings.ContainsAny(trimmed, " \t\r\n\\") {
+		return "", fmt.Errorf("target panelUrl contains invalid characters")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Hostname() == "" {
+		return "", fmt.Errorf("invalid target panelUrl")
+	}
+	if !strings.EqualFold(parsed.Scheme, "http") && !strings.EqualFold(parsed.Scheme, "https") {
+		return "", fmt.Errorf("target panelUrl must use http or https")
+	}
+	if parsed.User != nil {
+		return "", fmt.Errorf("target panelUrl must not contain userinfo")
+	}
+	if parsed.RawQuery != "" || strings.Contains(trimmed, "?") {
+		return "", fmt.Errorf("target panelUrl must not contain query parameters")
+	}
+	if parsed.Fragment != "" || strings.Contains(trimmed, "#") {
+		return "", fmt.Errorf("target panelUrl must not contain fragment")
+	}
+	canon := canonicalPanelURL(trimmed)
+	if canon == "" || normalizePanelURL(canon) == "" {
+		return "", fmt.Errorf("invalid canonical target panelUrl")
+	}
+	return canon, nil
+}
+
+func updateConfigFilePanelURL(configPath, newPanelURL string) error {
+	configPath = strings.TrimSpace(configPath)
+	if configPath == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return fmt.Errorf("read config %s: %w", configPath, err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("parse config %s: %w", configPath, err)
+	}
+	if doc == nil {
+		return fmt.Errorf("config %s is not a JSON object", configPath)
+	}
+	if existing, ok := doc["panelUrl"].(string); ok && existing == newPanelURL {
+		return nil
+	}
+	doc["panelUrl"] = newPanelURL
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode config %s: %w", configPath, err)
+	}
+	encoded = append(encoded, '\n')
+	if err := writeConfigFileAtomic(configPath, encoded); err != nil {
+		return fmt.Errorf("write config %s: %w", configPath, err)
+	}
+	return nil
+}
+
+func reportPanelURLStatus(
+	client *http.Client,
+	cfg Config,
+	panelURL string,
+	rolloutID string,
+	status string,
+	targetPanelURL string,
+	currentURL string,
+	errMsg string,
+) error {
+	if strings.TrimSpace(panelURL) == "" {
+		return nil
+	}
+	payload := map[string]any{
+		"rolloutId":       rolloutID,
+		"status":          status,
+		"targetPanelUrl":  targetPanelURL,
+		"currentPanelUrl": currentURL,
+	}
+	if strings.TrimSpace(errMsg) != "" {
+		payload["error"] = strings.TrimSpace(errMsg)
+	}
+	var out map[string]any
+	return postWithClientToPanelURL(client, cfg, panelURL, "/api/agent/panel-url-status", payload, &out)
+}
+
+func panelURLDirectiveDedupKey(directive agentPanelURLUpdate) string {
+	keyTarget := strings.TrimSpace(directive.TargetPanelURL)
+	if canon, err := validateTargetPanelURL(directive.TargetPanelURL); err == nil {
+		keyTarget = canon
+	}
+	return strings.TrimSpace(directive.RolloutID) + "|" + keyTarget
+}
+
+func handlePanelURLUpdateDirective(cfg Config, directive agentPanelURLUpdate) {
+	if agentSuperseded.Load() || agentShuttingDown.Load() {
+		return
+	}
+	dedupKey := panelURLDirectiveDedupKey(directive)
+
+	now := time.Now()
+	panelURLUpdateState.mu.Lock()
+	if panelURLUpdateState.inFlight {
+		if dedupKey != panelURLUpdateState.inFlightKey {
+			if panelURLUpdateState.pending == nil ||
+				directive.IssuedAt == 0 ||
+				panelURLUpdateState.pending.IssuedAt == 0 ||
+				directive.IssuedAt >= panelURLUpdateState.pending.IssuedAt {
+				queued := directive
+				panelURLUpdateState.pending = &queued
+			}
+		}
+		panelURLUpdateState.mu.Unlock()
+		return
+	}
+	for k, until := range panelURLUpdateState.failedCooldown {
+		if !now.Before(until) {
+			delete(panelURLUpdateState.failedCooldown, k)
+		}
+	}
+	if until, ok := panelURLUpdateState.failedCooldown[dedupKey]; ok && now.Before(until) {
+		panelURLUpdateState.mu.Unlock()
+		return
+	}
+	panelURLUpdateState.inFlight = true
+	panelURLUpdateState.inFlightKey = dedupKey
+	panelURLUpdateState.mu.Unlock()
+
+	current := directive
+	currentKey := dedupKey
+	for {
+		err := applyPanelURLUpdate(cfg, current)
+
+		panelURLUpdateState.mu.Lock()
+		if err != nil {
+			if len(panelURLUpdateState.failedCooldown) >= 64 {
+				panelURLUpdateState.failedCooldown = map[string]time.Time{}
+			}
+			panelURLUpdateState.failedCooldown[currentKey] = time.Now().Add(panelURLUpdateFailureCooldown)
+		} else {
+			delete(panelURLUpdateState.failedCooldown, currentKey)
+		}
+
+		var nextDirective *agentPanelURLUpdate
+		for panelURLUpdateState.pending != nil {
+			candidate := panelURLUpdateState.pending
+			panelURLUpdateState.pending = nil
+			if agentSuperseded.Load() || agentShuttingDown.Load() {
+				break
+			}
+			candKey := panelURLDirectiveDedupKey(*candidate)
+			now = time.Now()
+			for k, until := range panelURLUpdateState.failedCooldown {
+				if !now.Before(until) {
+					delete(panelURLUpdateState.failedCooldown, k)
+				}
+			}
+			if until, ok := panelURLUpdateState.failedCooldown[candKey]; ok && now.Before(until) {
+				continue
+			}
+			nextDirective = candidate
+			currentKey = candKey
+			panelURLUpdateState.inFlightKey = candKey
+			break
+		}
+
+		if nextDirective == nil {
+			panelURLUpdateState.inFlight = false
+			panelURLUpdateState.inFlightKey = ""
+			panelURLUpdateState.mu.Unlock()
+			return
+		}
+		panelURLUpdateState.mu.Unlock()
+		current = *nextDirective
+	}
+}
+
+func applyPanelURLUpdate(cfg Config, directive agentPanelURLUpdate) error {
+	if agentSuperseded.Load() || agentShuttingDown.Load() {
+		return nil
+	}
+	verifyClient := panelURLVerifyHTTPClientFn()
+	rawCurrentURL := currentPanelURL(cfg)
+	previousURL := canonicalPanelURL(rawCurrentURL)
+	if previousURL == "" {
+		previousURL = strings.TrimRight(strings.TrimSpace(rawCurrentURL), "/")
+	}
+
+	canonicalTarget, err := validateTargetPanelURL(directive.TargetPanelURL)
+	if err != nil {
+		logf("panel URL update rejected rollout=%s target=%s err=%v", compactLogField(directive.RolloutID, 64), compactLogField(directive.TargetPanelURL, 200), err)
+		_ = reportPanelURLStatus(verifyClient, cfg, previousURL, directive.RolloutID, "failed", strings.TrimSpace(directive.TargetPanelURL), previousURL, err.Error())
+		return err
+	}
+
+	if canonicalTarget == previousURL {
+		if strings.TrimSpace(activeConfigPath) != "" {
+			if cfgErr := updateConfigFilePanelURL(activeConfigPath, canonicalTarget); cfgErr != nil {
+				logf("panel URL config sync failed rollout=%s target=%s err=%v", compactLogField(directive.RolloutID, 64), compactLogField(canonicalTarget, 200), cfgErr)
+				_ = reportPanelURLStatus(verifyClient, cfg, previousURL, directive.RolloutID, "failed", canonicalTarget, previousURL, cfgErr.Error())
+				return cfgErr
+			}
+		}
+		_ = reportPanelURLStatus(verifyClient, cfg, canonicalTarget, directive.RolloutID, "applied", canonicalTarget, canonicalTarget, "")
+		return nil
+	}
+
+	newPanelKey := panelURLKey(canonicalTarget)
+	oldPanelKey := currentInstancePanelKey()
+	var acquiredNewLock *agentInstanceLock
+	lockSwapped := false
+	defer func() {
+		if acquiredNewLock != nil && !lockSwapped {
+			_ = acquiredNewLock.Close()
+		}
+	}()
+
+	if newPanelKey != "" && newPanelKey != oldPanelKey {
+		newLock, contended, lockErr := acquireAgentInstanceLockForPanelKey(activeConfigPath, newPanelKey)
+		if lockErr != nil {
+			reportErr := lockErr
+			if contended {
+				reportErr = fmt.Errorf("panel URL conflict: another Agent instance already manages %s: %v", canonicalTarget, lockErr)
+			}
+			logf("panel URL update aborted on instance lock rollout=%s target=%s contended=%v err=%v", compactLogField(directive.RolloutID, 64), compactLogField(canonicalTarget, 200), contended, reportErr)
+			_ = reportPanelURLStatus(verifyClient, cfg, previousURL, directive.RolloutID, "failed", canonicalTarget, previousURL, reportErr.Error())
+			return reportErr
+		}
+		acquiredNewLock = newLock
+	}
+
+	var verifyResp panelURLVerifyResp
+	verifyErr := postWithClientToPanelURL(
+		verifyClient,
+		cfg,
+		canonicalTarget,
+		"/api/agent/panel-url-verify",
+		map[string]any{
+			"rolloutId":        directive.RolloutID,
+			"targetPanelUrl":   canonicalTarget,
+			"previousPanelUrl": previousURL,
+			"agentVersion":     Version,
+		},
+		&verifyResp,
+	)
+	if verifyErr == nil && (!verifyResp.Success || verifyResp.HostID <= 0) {
+		verifyErr = fmt.Errorf("panel connectivity verification returned invalid response")
+	}
+	if verifyErr != nil {
+		logf("panel URL connectivity test failed rollout=%s target=%s keeping=%s err=%v", compactLogField(directive.RolloutID, 64), compactLogField(canonicalTarget, 200), compactLogField(previousURL, 200), verifyErr)
+		_ = reportPanelURLStatus(verifyClient, cfg, previousURL, directive.RolloutID, "failed", canonicalTarget, previousURL, verifyErr.Error())
+		return verifyErr
+	}
+
+	if strings.TrimSpace(activeConfigPath) != "" {
+		if cfgErr := updateConfigFilePanelURL(activeConfigPath, canonicalTarget); cfgErr != nil {
+			logf("panel URL config write failed rollout=%s target=%s keeping=%s err=%v", compactLogField(directive.RolloutID, 64), compactLogField(canonicalTarget, 200), compactLogField(previousURL, 200), cfgErr)
+			_ = reportPanelURLStatus(verifyClient, cfg, previousURL, directive.RolloutID, "failed", canonicalTarget, previousURL, cfgErr.Error())
+			return cfgErr
+		}
+	}
+
+	if acquiredNewLock != nil {
+		swapActiveAgentInstanceLock(acquiredNewLock)
+		lockSwapped = true
+	}
+	if newPanelKey != "" {
+		setActiveInstancePanelKey(newPanelKey)
+	}
+	setRuntimePanelURL(canonicalTarget)
+	logf("panel URL updated rollout=%s from=%s to=%s", compactLogField(directive.RolloutID, 64), compactLogField(previousURL, 200), compactLogField(canonicalTarget, 200))
+
+	cfgForTarget := cfg
+	cfgForTarget.PanelURL = canonicalTarget
+	if statusErr := reportPanelURLStatus(verifyClient, cfgForTarget, canonicalTarget, directive.RolloutID, "applied", canonicalTarget, canonicalTarget, ""); statusErr != nil {
+		logf("panel URL applied status report failed rollout=%s target=%s err=%v", compactLogField(directive.RolloutID, 64), compactLogField(canonicalTarget, 200), statusErr)
+	}
+	wakeHeartbeat()
+	return nil
+}
+
 func register(cfg Config) error {
 	if agentSuperseded.Load() {
 		return nil
@@ -3038,6 +3360,7 @@ func register(cfg Config) error {
 	}
 	payload := map[string]any{
 		"token":         cfg.Token,
+		"panelUrl":      currentPanelURL(cfg),
 		"ip":            primaryIP,
 		"ipv4":          ipv4,
 		"ipv6":          ipv6,
@@ -3226,6 +3549,7 @@ func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
 		heartbeatStaticChanged(currentStatic, previousStatic) ||
 		time.Since(previousStatic.ReportedAt) >= heartbeatStaticReportInterval
 	payload := map[string]any{
+		"panelUrl":                  currentPanelURL(cfg),
 		"linkSpeedSupported":        true,
 		"agentBootId":               agentBootID,
 		"agentBootedAt":             time.Now().Unix() - uptimeValue,
@@ -3307,6 +3631,9 @@ func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
 	}
 	if resp.AgentUpgrade != nil {
 		go selfUpgrade(cfg, resp.AgentUpgrade)
+	}
+	if resp.PanelURLUpdate != nil {
+		go handlePanelURLUpdateDirective(cfg, *resp.PanelURLUpdate)
 	}
 	for _, task := range resp.LookingGlassTests {
 		go handleLookingGlassTask(cfg, task)
@@ -4241,6 +4568,13 @@ func runAgentEventStream(cfg Config) error {
 						go triggerImmediateSelfTestPull(cfg)
 					}
 					wakeHeartbeatFromSSE(refresh.Urgent)
+				} else if msg.Type == "agent-panel-url" {
+					var update agentPanelURLUpdate
+					if err := json.Unmarshal(msg.Data, &update); err != nil {
+						logf("decode agent-panel-url payload: %v", err)
+					} else {
+						go handlePanelURLUpdateDirective(cfg, update)
+					}
 				} else if msg.Type == "agent-desired-state" {
 					var push agentDesiredStatePush
 					if err := json.Unmarshal(msg.Data, &push); err != nil {
@@ -9997,6 +10331,9 @@ func postOnceWithClientToPanelURL(client *http.Client, cfg Config, panelURL stri
 	}
 	if decryptErr != nil {
 		return wrapAgentRequestAttemptError(decryptErr, auth, authResult, responseAuthenticated)
+	}
+	if path == "/api/agent/panel-url-verify" && !decryptedResponse {
+		return wrapAgentRequestAttemptError(fmt.Errorf("panel verification response was not encrypted"), auth, authResult, false)
 	}
 	if err := json.Unmarshal(decodedBody, out); err != nil {
 		return wrapAgentRequestAttemptError(err, auth, authResult, responseAuthenticated)
