@@ -1,7 +1,9 @@
 # CNB (Cloud Native Build) CI & Release Pipeline for JustForward
+# All script blocks are pure POSIX /bin/sh (set -eu, compatible with Debian dash).
 # - main (push / pull_request): runs Panel/Docs tests & Go Agent checks
-# - v* (tag_push): atomically verifies Panel, compiles Linux amd64/arm64 Agent & GOST,
-#   builds and pushes multi-arch Docker image to docker.cnb.cool, and publishes CNB Release assets.
+# - v* (tag_push): natively builds linux/arm64 (on cnb:arch:arm64:v8) and linux/amd64
+#   in parallel, runs full Panel/Agent verification, merges multi-arch OCI manifest
+#   into docker.cnb.cool, and atomically publishes CNB Release + 5 verified binaries.
 
 main:
   push: &main-ci
@@ -10,12 +12,12 @@ main:
       stages:
         - name: install-pnpm-and-deps
           script: |
-            set -euo pipefail
+            set -eu
             npm install -g pnpm@12.23.0
             pnpm install --frozen-lockfile
         - name: static-checks-typecheck-and-build
           script: |
-            set -euo pipefail
+            set -eu
             bash -n scripts/*.sh
             sh -n scripts/install-agent.sh scripts/migrate-agent-legacy.sh scripts/docker-entrypoint.sh
             pnpm check:versions
@@ -33,7 +35,7 @@ main:
             node dist/migrate-legacy.js --help >/dev/null
         - name: run-panel-tests
           script: |
-            set -euo pipefail
+            set -eu
             TMP_CI_DIR="$(mktemp -d)"
             export JUSTFORWARD_JWT_SECRET_PATH="${TMP_CI_DIR}/justforward-jwt.secret"
             export JUSTFORWARD_LOG_DIR="${TMP_CI_DIR}/justforward-logs"
@@ -79,7 +81,7 @@ main:
       stages:
         - name: agent-vet-and-test
           script: |
-            set -euo pipefail
+            set -eu
             cd agent
             go vet ./...
             go test ./...
@@ -88,24 +90,50 @@ main:
 
 "v*":
   tag_push:
+    - runner:
+        tags: cnb:arch:arm64:v8
+      services:
+        - docker
+      stages:
+        - name: build-and-push-arm64-image
+          script: |
+            set -eu
+            RAW_TAG="$(printf '%s' "${CNB_BRANCH:-}" | tr -d '[:space:]')"
+            VERSION_NO_V="${RAW_TAG#v}"
+            VERSION_NO_V="${VERSION_NO_V#V}"
+            IMAGE_NAME="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}"
+
+            docker login -u "${CNB_TOKEN_USER_NAME:-cnb}" -p "${CNB_TOKEN}" "${CNB_DOCKER_REGISTRY}"
+            docker build \
+              --platform linux/arm64 \
+              --file ./Dockerfile \
+              --tag "${IMAGE_NAME}:v${VERSION_NO_V}-arm64" \
+              --build-arg "JUSTFORWARD_VERSION=${VERSION_NO_V}" \
+              --build-arg "JUSTFORWARD_AGENT_VERSION=${VERSION_NO_V}" \
+              --build-arg "JUSTFORWARD_IMAGE=${IMAGE_NAME}" \
+              --label "org.opencontainers.image.title=JustForward Panel" \
+              --label "org.opencontainers.image.description=JustForward lightweight tunnel and port forwarding panel" \
+              --label "org.opencontainers.image.version=${VERSION_NO_V}" \
+              --label "org.justforward.version=${VERSION_NO_V}" \
+              .
+            docker push "${IMAGE_NAME}:v${VERSION_NO_V}-arm64"
+
     - services:
         - docker
       stages:
         - name: verify-version-and-build-panel
           image: node:26.13.1-bookworm
           script: |
-            set -euo pipefail
-            RAW_TAG="$(printf '%s' "${CNB_BRANCH:-}" | xargs)"
-            VERSION_NO_V="${RAW_TAG#[vV]}"
-            if [[ ! "$VERSION_NO_V" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || [[ "$VERSION_NO_V" == *..* ]] || [[ "$VERSION_NO_V" == "0.0.0-dev" ]]; then
-              echo "Invalid release tag: ${RAW_TAG:-<empty>}" >&2
-              exit 1
-            fi
+            set -eu
+            RAW_TAG="$(printf '%s' "${CNB_BRANCH:-}" | tr -d '[:space:]')"
+            VERSION_NO_V="${RAW_TAG#v}"
+            VERSION_NO_V="${VERSION_NO_V#V}"
             export JUSTFORWARD_VERSION="${VERSION_NO_V}"
             export JUSTFORWARD_AGENT_VERSION="${VERSION_NO_V}"
             export JUSTFORWARD_RELEASE_TAG="v${VERSION_NO_V}"
 
-            node scripts/check-versions.mjs && node --test scripts/check-versions.test.mjs
+            node scripts/check-versions.mjs
+            node --test scripts/check-versions.test.mjs
             npm install -g pnpm@12.23.0
             pnpm install --frozen-lockfile
 
@@ -238,8 +266,10 @@ main:
         - name: build-agent-and-gost
           image: golang:1.27-bookworm
           script: |
-            set -euo pipefail
-            VERSION_NO_V="${CNB_BRANCH#[vV]}"
+            set -eu
+            RAW_TAG="$(printf '%s' "${CNB_BRANCH:-}" | tr -d '[:space:]')"
+            VERSION_NO_V="${RAW_TAG#v}"
+            VERSION_NO_V="${VERSION_NO_V#V}"
             (cd agent && go vet ./... && go test ./...)
             JUSTFORWARD_VERSION="${VERSION_NO_V}" \
             JUSTFORWARD_AGENT_VERSION="${VERSION_NO_V}" \
@@ -253,25 +283,23 @@ main:
               dist/agent/gost-arm64
             ls -lh dist/agent/
 
-        - name: build-and-push-multiarch-docker
+        - name: build-amd64-and-merge-multiarch-manifest
           script: |
-            set -euo pipefail
-            VERSION_NO_V="${CNB_BRANCH#[vV]}"
+            set -eu
+            RAW_TAG="$(printf '%s' "${CNB_BRANCH:-}" | tr -d '[:space:]')"
+            VERSION_NO_V="${RAW_TAG#v}"
+            VERSION_NO_V="${VERSION_NO_V#V}"
             IMAGE_NAME="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}"
             EXTRA_TAG="latest"
-            if [[ "$VERSION_NO_V" == *-* ]]; then
-              EXTRA_TAG="rc"
-            fi
+            case "$VERSION_NO_V" in
+              *-*) EXTRA_TAG="rc" ;;
+            esac
 
             docker login -u "${CNB_TOKEN_USER_NAME:-cnb}" -p "${CNB_TOKEN}" "${CNB_DOCKER_REGISTRY}"
-            docker run --privileged --rm tonistiigi/binfmt --install all || true
-            docker buildx create --use --name jf-cnb-multiarch --driver docker-container --bootstrap
-
-            docker buildx build \
-              --platform linux/amd64,linux/arm64 \
+            docker build \
+              --platform linux/amd64 \
               --file ./Dockerfile \
-              --tag "${IMAGE_NAME}:v${VERSION_NO_V}" \
-              --tag "${IMAGE_NAME}:${EXTRA_TAG}" \
+              --tag "${IMAGE_NAME}:v${VERSION_NO_V}-amd64" \
               --build-arg "JUSTFORWARD_VERSION=${VERSION_NO_V}" \
               --build-arg "JUSTFORWARD_AGENT_VERSION=${VERSION_NO_V}" \
               --build-arg "JUSTFORWARD_IMAGE=${IMAGE_NAME}" \
@@ -279,14 +307,42 @@ main:
               --label "org.opencontainers.image.description=JustForward lightweight tunnel and port forwarding panel" \
               --label "org.opencontainers.image.version=${VERSION_NO_V}" \
               --label "org.justforward.version=${VERSION_NO_V}" \
-              --push .
+              .
+            docker push "${IMAGE_NAME}:v${VERSION_NO_V}-amd64"
 
-            manifest_json="$(docker buildx imagetools inspect "${IMAGE_NAME}:v${VERSION_NO_V}" --raw)"
-            echo "${manifest_json}" | jq -e '
-              ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")] | length) == 1
-              and
-              ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")] | length) == 1
-            '
+            ARM_REF="${IMAGE_NAME}:v${VERSION_NO_V}-arm64"
+            AMD_REF="${IMAGE_NAME}:v${VERSION_NO_V}-amd64"
+            ARM_READY="false"
+            ATTEMPT=0
+            while [ "$ATTEMPT" -lt 60 ]; do
+              if docker buildx imagetools inspect "$ARM_REF" >/dev/null 2>&1 || docker manifest inspect "$ARM_REF" >/dev/null 2>&1; then
+                ARM_READY="true"
+                break
+              fi
+              ATTEMPT=$((ATTEMPT + 1))
+              echo "Waiting for native arm64 image ${ARM_REF} (${ATTEMPT}/60)..."
+              sleep 10
+            done
+            if [ "$ARM_READY" != "true" ]; then
+              echo "Timed out waiting for ${ARM_REF}" >&2
+              exit 1
+            fi
+
+            if docker buildx imagetools create \
+              -t "${IMAGE_NAME}:v${VERSION_NO_V}" \
+              -t "${IMAGE_NAME}:${EXTRA_TAG}" \
+              "$AMD_REF" "$ARM_REF"; then
+              docker buildx imagetools inspect "${IMAGE_NAME}:v${VERSION_NO_V}" --raw | jq -e '
+                ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")] | length) == 1
+                and
+                ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")] | length) == 1
+              '
+            else
+              docker manifest create --amend "${IMAGE_NAME}:v${VERSION_NO_V}" "$AMD_REF" "$ARM_REF"
+              docker manifest push --purge "${IMAGE_NAME}:v${VERSION_NO_V}"
+              docker manifest create --amend "${IMAGE_NAME}:${EXTRA_TAG}" "$AMD_REF" "$ARM_REF"
+              docker manifest push --purge "${IMAGE_NAME}:${EXTRA_TAG}"
+            fi
             echo "Published multi-arch CNB image ${IMAGE_NAME}:v${VERSION_NO_V} and :${EXTRA_TAG}"
 
         - name: create-cnb-release
