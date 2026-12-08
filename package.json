@@ -47,6 +47,7 @@
     "build": "vite build && node scripts/check-client-delivery.mjs && node esbuild.config.mjs",
     "build:client": "vite build && node scripts/check-client-delivery.mjs",
     "build:server": "node esbuild.config.mjs",
+    "build:dataplane": "cargo build --release --manifest-path dataplane/Cargo.toml",
     "test:i18n": "node --import tsx --test client/src/i18n/language.test.ts client/src/i18n/runtime.test.ts client/src/i18n/ui-coverage.test.tsx client/src/components/ui/sliding-tabs.test.tsx server/localeHint.test.ts",
     "docs:dev": "vitepress dev docs",
     "docs:build": "vitepress build docs",

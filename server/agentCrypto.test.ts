@@ -332,3 +332,24 @@ test("encrypted envelope rejects non-canonical hex and uppercase MAC replays", (
   );
   resetAgentCryptoCaches();
 });
+
+test("Agent auth accepts raw Buffer body directly and O(1) indexed candidate lists", () => {
+  resetAgentCryptoCaches();
+  const tokens = Array.from({ length: 64 }, (_, i) => `fleet-token-${i}`);
+  const target = tokens[47];
+  const bodyStr = JSON.stringify({ v: 1, iv: "00".repeat(16), ct: "aa".repeat(128), mac: "bb".repeat(32), ts: 1_784_700_000_000 });
+  const bodyBuf = Buffer.from(bodyStr, "utf8");
+  const ts = panelCryptoNowMs();
+  const nonce = "0123456789abcdef0123456789abcdef";
+  const raw = v1Proof({ token: target, method: "POST", path: "/api/sync", bodyText: bodyStr, ts, nonce });
+  const verified = verifyAgentAuthProofDetails({
+    raw,
+    candidateTokens: tokens,
+    method: "POST",
+    path: "/api/sync",
+    bodyText: bodyBuf,
+    nowMs: ts,
+  });
+  assert.deepEqual(verified, { token: target, version: "v1" });
+  resetAgentCryptoCaches();
+});

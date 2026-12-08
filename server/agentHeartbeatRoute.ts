@@ -157,48 +157,80 @@ function runtimeBool(value: unknown, fallback = false): boolean {
   return typeof normalized === "boolean" ? normalized : fallback;
 }
 
-function canonicalizeStateSection(value: any): any {
+const DESIRED_ACTION_OMITTED_KEYS = new Set([
+  "issuedAt",
+  "configRevision",
+  "configHash",
+  "forceRuntimeSync",
+  "reportStatus",
+]);
+
+function canonicalJsonString(value: any, omitObjectKeys?: ReadonlySet<string>): string | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
   if (Array.isArray(value)) {
-    return value
-      .map((item) => {
-        const canonical = canonicalizeStateSection(item);
-        return { canonical, key: JSON.stringify(canonical) ?? "" };
-      })
-      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-      .map((entry) => entry.canonical);
-  }
-  if (value && typeof value === "object") {
-    const out: Record<string, any> = {};
-    for (const key of Object.keys(value).sort()) {
-      const next = canonicalizeStateSection(value[key]);
-      if (next !== undefined) out[key] = next;
+    const items: Array<{ key: string; serialized: string }> = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      const serialized = canonicalJsonString(value[i]);
+      items[i] = serialized === undefined
+        ? { key: "", serialized: "null" }
+        : { key: serialized, serialized };
     }
-    return out;
+    items.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    let out = "[";
+    for (let i = 0; i < items.length; i += 1) {
+      if (i > 0) out += ",";
+      out += items[i].serialized;
+    }
+    return `${out}]`;
   }
-  return value;
+  if (typeof value.toJSON === "function") {
+    return JSON.stringify(value);
+  }
+  const keys = Object.keys(value).sort();
+  let out = "{";
+  let first = true;
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (omitObjectKeys?.has(key)) continue;
+    const serialized = canonicalJsonString(value[key]);
+    if (serialized === undefined) continue;
+    if (!first) out += ",";
+    first = false;
+    out += `${JSON.stringify(key)}:${serialized}`;
+  }
+  return `${out}}`;
 }
 
 export function stableStateSignature(value: any): string {
   return crypto
     .createHash("sha256")
-    .update(JSON.stringify(canonicalizeStateSection(value)))
+    .update(canonicalJsonString(value) ?? "null")
     .digest("hex")
     .slice(0, 24);
 }
 
 export function stableDesiredStateHash(actions: any[]): string {
-  const stripped = (actions || []).map((action) => {
-    const {
-      issuedAt: _issuedAt,
-      configRevision: _rev,
-      configHash: _hash,
-      forceRuntimeSync: _forceRuntimeSync,
-      reportStatus: _reportStatus,
-      ...rest
-    } = action || {};
-    return rest;
-  });
-  return stableStateSignature(stripped);
+  const list = actions || [];
+  const items: Array<{ key: string; serialized: string }> = new Array(list.length);
+  for (let i = 0; i < list.length; i += 1) {
+    const serialized = canonicalJsonString(list[i] || {}, DESIRED_ACTION_OMITTED_KEYS) ?? "{}";
+    items[i] = { key: serialized, serialized };
+  }
+  items.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  let joined = "[";
+  for (let i = 0; i < items.length; i += 1) {
+    if (i > 0) joined += ",";
+    joined += items[i].serialized;
+  }
+  joined += "]";
+  return crypto
+    .createHash("sha256")
+    .update(joined)
+    .digest("hex")
+    .slice(0, 24);
 }
 
 export function invalidateAgentDesiredStateCache(

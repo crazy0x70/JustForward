@@ -191,75 +191,117 @@ function toPlainRow(row: unknown): any {
 
 function createSqliteConstructor(sqliteModule: NodeSqliteModule): SqliteDatabaseConstructor {
   const { DatabaseSync, backup } = sqliteModule;
+  const STMT_CACHE_MAX = 256;
+  const TX_CONTROL_SQL_RE = /^\s*(?:BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
+  const DDL_SQL_RE = /^\s*(?:CREATE|ALTER|DROP|REINDEX|VACUUM|ATTACH|DETACH)\b/i;
+  const PRAGMA_SQL_RE = /^\s*PRAGMA\b/i;
+
+  type CachedStatementEntry = {
+    stmt: import("node:sqlite").StatementSync;
+    inUse: boolean;
+  };
+
+  function configureNativeStatement(stmt: import("node:sqlite").StatementSync) {
+    if (typeof stmt.setAllowBareNamedParameters === "function") {
+      stmt.setAllowBareNamedParameters(true);
+    }
+    if (typeof stmt.setAllowUnknownNamedParameters === "function") {
+      stmt.setAllowUnknownNamedParameters(true);
+    }
+    return stmt;
+  }
 
   class NodeSqliteStatement<BindParameters extends unknown[] = any[], Result = any>
     implements SqliteStatement<BindParameters, Result> {
-    readonly #stmt: import("node:sqlite").StatementSync;
+    readonly #db: import("node:sqlite").DatabaseSync;
+    readonly #sql: string;
+    readonly #entry: CachedStatementEntry | null;
+    readonly #ownedStmt: import("node:sqlite").StatementSync | null;
+    readonly #onDdlRun: (() => void) | null;
     #rawMode = false;
     #pluckMode = false;
     #safeIntegers = false;
 
-    constructor(stmt: import("node:sqlite").StatementSync) {
-      this.#stmt = stmt;
-      if (typeof this.#stmt.setAllowBareNamedParameters === "function") {
-        this.#stmt.setAllowBareNamedParameters(true);
+    constructor(
+      db: import("node:sqlite").DatabaseSync,
+      sql: string,
+      entry: CachedStatementEntry | null,
+      ownedStmt: import("node:sqlite").StatementSync | null,
+      onDdlRun: (() => void) | null = null,
+    ) {
+      this.#db = db;
+      this.#sql = sql;
+      this.#entry = entry;
+      this.#ownedStmt = ownedStmt;
+      this.#onDdlRun = onDdlRun;
+    }
+
+    #withLease<T>(fn: (stmt: import("node:sqlite").StatementSync) => T): T {
+      const entry = this.#entry;
+      if (entry && !entry.inUse) {
+        entry.inUse = true;
+        try {
+          entry.stmt.setReturnArrays(this.#rawMode || this.#pluckMode);
+          entry.stmt.setReadBigInts(this.#safeIntegers);
+          return fn(entry.stmt);
+        } finally {
+          entry.inUse = false;
+        }
       }
-      if (typeof this.#stmt.setAllowUnknownNamedParameters === "function") {
-        this.#stmt.setAllowUnknownNamedParameters(true);
-      }
+      const stmt = this.#ownedStmt ?? configureNativeStatement(this.#db.prepare(this.#sql));
+      stmt.setReturnArrays(this.#rawMode || this.#pluckMode);
+      stmt.setReadBigInts(this.#safeIntegers);
+      return fn(stmt);
     }
 
     get source(): string {
-      return this.#stmt.sourceSQL;
+      return this.#withLease((stmt) => stmt.sourceSQL);
     }
 
     get reader(): boolean {
-      return this.#stmt.columns().length > 0;
+      return this.#withLease((stmt) => stmt.columns().length > 0);
     }
 
     raw(toggle = true): this {
       this.#rawMode = Boolean(toggle);
       if (this.#rawMode) this.#pluckMode = false;
-      this.#stmt.setReturnArrays(this.#rawMode || this.#pluckMode);
       return this;
     }
 
     pluck(toggle = true): this {
       this.#pluckMode = Boolean(toggle);
       if (this.#pluckMode) this.#rawMode = false;
-      this.#stmt.setReturnArrays(this.#rawMode || this.#pluckMode);
       return this;
     }
 
     safeIntegers(toggle = true): this {
       this.#safeIntegers = Boolean(toggle);
-      this.#stmt.setReadBigInts(this.#safeIntegers);
       return this;
     }
 
     columns(): SqliteColumnMetadata[] {
-      return this.#stmt.columns();
+      return this.#withLease((stmt) => stmt.columns());
     }
 
     run(...params: BindParameters): SqliteRunResult {
       const bindArgs = normalizeBindArgs(params);
-      let result: import("node:sqlite").StatementResultingChanges;
-      if (this.#safeIntegers) {
-        result = this.#stmt.run(...bindArgs);
-      } else {
+      const safeIntegers = this.#safeIntegers;
+      const result = this.#withLease((stmt) => {
+        if (safeIntegers) return stmt.run(...bindArgs);
         // node:sqlite throws ERR_OUT_OF_RANGE on lastInsertRowid > MAX_SAFE_INTEGER when readBigInts is false.
-        this.#stmt.setReadBigInts(true);
+        stmt.setReadBigInts(true);
         try {
-          result = this.#stmt.run(...bindArgs);
+          return stmt.run(...bindArgs);
         } finally {
-          this.#stmt.setReadBigInts(false);
+          stmt.setReadBigInts(false);
         }
-      }
+      });
+      if (this.#onDdlRun) this.#onDdlRun();
       const rowid = result.lastInsertRowid;
       return {
         changes: Number(result.changes),
         lastInsertRowid:
-          !this.#safeIntegers
+          !safeIntegers
           && typeof rowid === "bigint"
           && rowid >= Number.MIN_SAFE_INTEGER
           && rowid <= Number.MAX_SAFE_INTEGER
@@ -269,7 +311,7 @@ function createSqliteConstructor(sqliteModule: NodeSqliteModule): SqliteDatabase
     }
 
     get(...params: BindParameters): Result | undefined {
-      const row = this.#stmt.get(...normalizeBindArgs(params));
+      const row = this.#withLease((stmt) => stmt.get(...normalizeBindArgs(params)));
       if (row === undefined) return undefined;
       if (this.#pluckMode) return (row as unknown as unknown[])[0] as Result;
       if (this.#rawMode) return row as Result;
@@ -277,14 +319,22 @@ function createSqliteConstructor(sqliteModule: NodeSqliteModule): SqliteDatabase
     }
 
     all(...params: BindParameters): Result[] {
-      const rows = this.#stmt.all(...normalizeBindArgs(params));
-      if (this.#pluckMode) return rows.map((row) => (row as unknown as unknown[])[0]) as Result[];
+      const rows = this.#withLease((stmt) => stmt.all(...normalizeBindArgs(params))) as unknown[];
+      if (this.#pluckMode) {
+        for (let i = 0; i < rows.length; i += 1) rows[i] = (rows[i] as unknown[])[0];
+        return rows as Result[];
+      }
       if (this.#rawMode) return rows as Result[];
-      return rows.map((row) => toPlainRow(row)) as Result[];
+      for (let i = 0; i < rows.length; i += 1) rows[i] = toPlainRow(rows[i]);
+      return rows as Result[];
     }
 
     *iterate(...params: BindParameters): IterableIterator<Result> {
-      for (const row of this.#stmt.iterate(...normalizeBindArgs(params))) {
+      // Dedicated statement per iterator guarantees safe concurrent or nested execution.
+      const stmt = configureNativeStatement(this.#db.prepare(this.#sql));
+      stmt.setReturnArrays(this.#rawMode || this.#pluckMode);
+      stmt.setReadBigInts(this.#safeIntegers);
+      for (const row of stmt.iterate(...normalizeBindArgs(params))) {
         if (this.#pluckMode) {
           yield (row as unknown as unknown[])[0] as Result;
         } else if (this.#rawMode) {
@@ -300,6 +350,7 @@ function createSqliteConstructor(sqliteModule: NodeSqliteModule): SqliteDatabase
     readonly #db: import("node:sqlite").DatabaseSync;
     readonly #filename: string;
     readonly #readonly: boolean;
+    readonly #stmtCache = new Map<string, CachedStatementEntry>();
     #transactionDepth = 0;
     #savepointSeq = 0;
 
@@ -354,10 +405,39 @@ function createSqliteConstructor(sqliteModule: NodeSqliteModule): SqliteDatabase
     prepare<BindParameters extends unknown[] = any[], Result = any>(
       sql: string,
     ): SqliteStatement<BindParameters, Result> {
-      return new NodeSqliteStatement<BindParameters, Result>(this.#db.prepare(sql));
+      if (DDL_SQL_RE.test(sql)) {
+        this.#stmtCache.clear();
+        const stmt = configureNativeStatement(this.#db.prepare(sql));
+        return new NodeSqliteStatement<BindParameters, Result>(this.#db, sql, null, stmt, () => this.#stmtCache.clear());
+      }
+      if (PRAGMA_SQL_RE.test(sql)) {
+        const stmt = configureNativeStatement(this.#db.prepare(sql));
+        return new NodeSqliteStatement<BindParameters, Result>(this.#db, sql, null, stmt);
+      }
+      let entry = this.#stmtCache.get(sql);
+      if (entry) {
+        this.#stmtCache.delete(sql);
+        this.#stmtCache.set(sql, entry);
+        return new NodeSqliteStatement<BindParameters, Result>(this.#db, sql, entry, null);
+      }
+      const stmt = configureNativeStatement(this.#db.prepare(sql));
+      entry = { stmt, inUse: false };
+      if (this.#stmtCache.size >= STMT_CACHE_MAX) {
+        for (const [evictKey, evictEntry] of this.#stmtCache) {
+          if (!evictEntry.inUse) {
+            this.#stmtCache.delete(evictKey);
+            break;
+          }
+        }
+      }
+      this.#stmtCache.set(sql, entry);
+      return new NodeSqliteStatement<BindParameters, Result>(this.#db, sql, entry, null);
     }
 
     exec(sql: string): this {
+      if (!TX_CONTROL_SQL_RE.test(sql)) {
+        this.#stmtCache.clear();
+      }
       this.#db.exec(sql);
       return this;
     }
@@ -365,7 +445,7 @@ function createSqliteConstructor(sqliteModule: NodeSqliteModule): SqliteDatabase
     pragma(source: string, options?: SqlitePragmaOptions): any {
       const trimmed = String(source || "").trim();
       const sql = /^pragma\b/i.test(trimmed) ? trimmed : `PRAGMA ${trimmed}`;
-      const rows = new NodeSqliteStatement(this.#db.prepare(sql)).all();
+      const rows = new NodeSqliteStatement(this.#db, sql, null, configureNativeStatement(this.#db.prepare(sql))).all();
       if (options?.simple) {
         if (rows.length === 0) return undefined;
         const first = rows[0] as Record<string, unknown>;
@@ -470,6 +550,7 @@ function createSqliteConstructor(sqliteModule: NodeSqliteModule): SqliteDatabase
     }
 
     close(): this {
+      this.#stmtCache.clear();
       if (this.#db.isOpen) {
         this.#db.close();
       }

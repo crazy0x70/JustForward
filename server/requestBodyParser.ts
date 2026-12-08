@@ -156,8 +156,12 @@ export function createBoundedBodyParser(options: {
     timer.unref();
     req.once("aborted", release);
     req.socket.once("close", release);
-    const verify = (_req: Request, _res: Response, buffer: Buffer) => {
-      if (!agentBypass && buffer.length > MB) chargeLargeBody();
+    const verify = (verifiedReq: Request, _res: Response, buffer: Buffer) => {
+      if (agentBypass) {
+        (verifiedReq as any).rawBodyBuffer = buffer;
+      } else if (buffer.length > MB) {
+        chargeLargeBody();
+      }
     };
     const parser = json
       ? express.json({ limit: jsonLimitBytes, verify })

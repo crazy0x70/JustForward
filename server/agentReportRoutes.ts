@@ -1,10 +1,15 @@
 import { Router, Request, Response } from "express";
 import * as db from "./db";
-import { sourceAnalyticsEnabled, parseSourceObservations, recordOperationsTraffic, recordOperationsSources } from "./repositories/operationsRepository";
-import { reconcileRuleLimits, recordRuleQuotaTraffic } from "./ruleLimits";
-import { isHostMetricsWatching, pushAgentRefresh } from "./agentEvents";
-import { invalidateAgentDesiredStateCache } from "./agentHeartbeatRoute";
+import { sourceAnalyticsEnabled, parseSourceObservations } from "./repositories/operationsRepository";
+import { isHostMetricsWatching } from "./agentEvents";
 import { clearTunnelRuntimeStatus } from "./tunnelRuntimeStatus";
+import { resolveEnabledTunnelEntryHostIds } from "./userAgentRefresh";
+import {
+  enqueueTrafficIngest,
+  shouldAccountForwardRuleTraffic,
+  trafficAccountingHostIds,
+} from "./trafficIngestPipeline";
+export { shouldAccountForwardRuleTraffic, trafficAccountingHostIds };
 import {
   combineAgentProbeCounts,
   isAgentForwardGroupLatencyResult,
@@ -30,14 +35,12 @@ import { completeLookingGlassAgentTask, updateLookingGlassAgentTaskProgress, typ
 import { completeIperf3AgentTask } from "./iperf3AgentTasks";
 import { claimLinkSpeedTask, reportLinkSpeedTask } from "./linkSpeedTasks";
 import { getAgentHostIdentityFromRequest } from "./agentAuth";
-import { applyTrafficMultiplier, normalizeTrafficMultiplier } from "../shared/trafficMultiplier";
 import { mapWithConcurrency } from "./asyncPool";
 import { forwardGroupProbeTopologyKey, tunnelProbeTopologyKey } from "./probeTopology";
 import { isReverseTunnel } from "../shared/tunnelDirection";
 import { observeReverseTunnelConnection, reverseTunnelProbeKey } from "./reverseTunnelStatus";
-import { trafficBillingUserLockKey, withKeyedTaskLock } from "./keyedTaskLock";
+import { withKeyedTaskLock } from "./keyedTaskLock";
 import { isTunnelRelayFailover, tunnelRelayCandidates } from "../shared/tunnelRelay";
-import { tunnelRuntimeFamily } from "./tunnelRuntimePlan";
 import { exitGroupUsesMultipleExits } from "../shared/exitStrategy";
 import { isRuleLatencyReportMethodCompatible } from "../shared/latencyProbe";
 import {
@@ -54,106 +57,6 @@ import { probeCounterSnapshot, type ProbeCounterSnapshot } from "./repositories/
 import { agentProbeCounterReportGate } from "./agentProbeCounterReportGate";
 
 const VERBOSE_AGENT_REPORTS = /^(1|true|yes|on)$/i.test(String(process.env.JUSTFORWARD_VERBOSE_AGENT_REPORTS || ""));
-
-async function refreshUserRuleAgents(userId: number, reason: string) {
-  const rules = await db.getForwardRulesForUserSync(userId);
-  const hostIds = new Set<number>();
-  const tunnelIds = new Set<number>();
-  for (const rule of rules as any[]) {
-    if (rule.hostId) hostIds.add(Number(rule.hostId));
-    if (rule.tunnelId) tunnelIds.add(Number(rule.tunnelId));
-  }
-  for (const tunnelId of tunnelIds) {
-    const tunnel = await db.getTunnelById(tunnelId);
-    if (!tunnel) continue;
-    await db.updateTunnel(tunnelId, { isRunning: false } as any);
-    for (const entryHostId of await tunnelEntryHostIds(tunnel)) hostIds.add(entryHostId);
-    if (Number(tunnel.exitHostId) > 0) hostIds.add(Number(tunnel.exitHostId));
-    for (const hop of await db.getTunnelHops(tunnelId)) {
-      if (Number((hop as any)?.hostId) > 0) hostIds.add(Number((hop as any).hostId));
-    }
-    for (const exitNode of await db.getTunnelExitNodes(tunnelId)) {
-      if (Number((exitNode as any)?.hostId) > 0) hostIds.add(Number((exitNode as any).hostId));
-    }
-  }
-  await afterDatabaseCommit(() => {
-    for (const tunnelId of tunnelIds) clearTunnelRuntimeStatus(tunnelId);
-    for (const hostId of hostIds) {
-      if (hostId > 0) {
-        invalidateAgentDesiredStateCache(hostId);
-        pushAgentRefresh(hostId, reason, { urgent: true });
-      }
-    }
-  });
-}
-
-function isJustForwardTunnel(tunnel: any) {
-  return String(tunnel?.mode || "").toLowerCase() === "justforward";
-}
-
-function tunnelUsesExtraExitHosts(tunnel: any) {
-  return !!tunnel?.loadBalanceEnabled
-    && String(tunnel?.loadBalanceStrategy || "").trim().toLowerCase() !== "none";
-}
-
-async function withTrafficAccountingUserLocks<T>(userIds: number[], task: () => Promise<T>): Promise<T> {
-  const keys = Array.from(new Set(userIds
-    .map((id) => Math.floor(Number(id) || 0))
-    .filter((id) => id > 0)))
-    .sort((left, right) => left - right)
-    .map(trafficBillingUserLockKey);
-  const run = (index: number): Promise<T> => index >= keys.length
-    ? task()
-    : withKeyedTaskLock(keys[index], () => run(index + 1));
-  return run(0);
-}
-
-export function trafficAccountingHostIds(
-  rule: any,
-  tunnel: any | null,
-  entryHostIds: Set<number> | undefined,
-  extraExitHostIds: Set<number> | undefined,
-) {
-  if (!tunnel) return new Set([Number(rule.hostId || 0)]);
-  const family = tunnelRuntimeFamily(tunnel);
-  if (isJustForwardTunnel(tunnel) || family === "gost" || family === "realm") {
-    return entryHostIds && entryHostIds.size > 0
-      ? new Set(entryHostIds)
-      : new Set([Number(tunnel.entryHostId || 0)]);
-  }
-  const ids = new Set<number>([Number(tunnel.exitHostId || 0)]);
-  if (tunnelUsesExtraExitHosts(tunnel)) {
-    for (const hostId of extraExitHostIds || []) ids.add(Number(hostId));
-  }
-  return ids;
-}
-
-export function shouldAccountForwardRuleTraffic(rule: any, group: any | null) {
-  const groupId = Number(rule?.forwardGroupId || 0);
-  const templateId = Number(rule?.forwardGroupRuleId || 0);
-  const memberId = Number(rule?.forwardGroupMemberId || 0);
-  if (!groupId || !templateId || !memberId) return true;
-  if (String(group?.groupMode || "failover") !== "chain") return true;
-  const members = [...(group.members || [])]
-    .filter((member: any) => !!member.isEnabled)
-    .sort((a: any, b: any) => Number(a.priority) - Number(b.priority));
-  const firstMember = members[0] as any;
-  if (Number(firstMember?.id || 0) !== memberId) return false;
-  const firstHostId = Number(firstMember?.hostId || 0);
-  if (!firstHostId) return true;
-  return Number(rule?.hostId || 0) === firstHostId;
-}
-
-function quotaTrafficMultiplierForRule(rule: any, tunnel: any | null, group: any | null) {
-  const groupId = Number(rule?.forwardGroupId || 0);
-  if (groupId > 0) {
-    if (group && ["port", "chain", "failover"].includes(String(group?.groupMode || "failover"))) {
-      return normalizeTrafficMultiplier(group?.trafficMultiplier);
-    }
-  }
-  if (tunnel) return normalizeTrafficMultiplier((tunnel as any).trafficMultiplier);
-  return 100;
-}
 
 const trafficReportLogIntervalMs = 10_000;
 const tcpingReportLogIntervalMs = 30_000;
@@ -291,22 +194,7 @@ function compactTrafficStats(value: unknown): AgentTrafficStat[] {
   return stats;
 }
 
-async function tunnelEntryHostIds(tunnel: any) {
-  const ids = new Set<number>();
-  const primary = Number(tunnel?.entryHostId || 0);
-  if (primary > 0) ids.add(primary);
-  const entryGroupId = Number(tunnel?.entryGroupId || 0);
-  if (entryGroupId > 0) {
-    const group = await db.getForwardGroupById(entryGroupId) as any;
-    if (group?.isEnabled && String(group.groupMode || "") === "entry") {
-      for (const member of group.members || []) {
-        const hostId = member?.isEnabled !== false && member?.memberType === "host" ? Number(member.hostId || 0) : 0;
-        if (hostId > 0) ids.add(hostId);
-      }
-    }
-  }
-  return ids;
-}
+const tunnelEntryHostIds = resolveEnabledTunnelEntryHostIds;
 
 export function tunnelProbeTargetHostId(
   tunnel: any,
@@ -624,15 +512,6 @@ agentRouter.post("/api/agent/traffic", async (req: Request, res: Response) => {
   let logHostId = 0;
   let logHostName = "";
   let reportedStatCount = 0;
-  let acceptedStatCount = 0;
-  let routedAwayStatCount = 0;
-  let ignoredStatCount = 0;
-  let acceptedBytesIn = 0;
-  let acceptedBytesOut = 0;
-  let strictTrafficAccounting = false;
-  let trafficReportId = "";
-  let trafficReportProducerId = "";
-  let duplicateTrafficReport = false;
   try {
     const host = await getAgentHostIdentityFromRequest(req);
     if (!host) {
@@ -644,10 +523,10 @@ agentRouter.post("/api/agent/traffic", async (req: Request, res: Response) => {
     const sourceSamples = analyticsEnabled && typeof req.body?.reportId === "string" ? parseSourceObservations(req.body?.sourceSamples) : [];
     const reportedRuleIds = sourceSamples.map(row => row.ruleId);
     logHostName = cleanTunnelSeriesLabel((host as any).name, "-");
-    trafficReportId = typeof req.body?.reportId === "string"
+    const trafficReportId = typeof req.body?.reportId === "string"
       ? req.body.reportId.trim().slice(0, 128)
       : "";
-    trafficReportProducerId = typeof req.body?.reportProducerId === "string"
+    const trafficReportProducerId = typeof req.body?.reportProducerId === "string"
       ? req.body.reportProducerId.trim().slice(0, 128)
       : "";
 
@@ -664,211 +543,23 @@ agentRouter.post("/api/agent/traffic", async (req: Request, res: Response) => {
       res.status(400).json({ error: "stats array or hostTraffic is required" });
       return;
     }
-    // An idle Agent may only report the host-wide network counters. Avoid
-    // opening the full traffic transaction and querying billing/rule/tunnel
-    // context when there are no rule deltas to account.
-    if (stats.length === 0 && sourceSamples.length === 0) {
-      await db.withDatabaseTransaction(async () => {
-        duplicateTrafficReport = false;
-        if (trafficReportId && !await db.claimAgentTrafficReport(host.id, trafficReportId, trafficReportProducerId)) {
-          duplicateTrafficReport = true;
-          return;
-        }
-        if (hostTraffic) {
-          await db.recordHostTrafficSample(host.id, {
-            bytesIn: Number(hostTraffic.bytesIn) || 0,
-            bytesOut: Number(hostTraffic.bytesOut) || 0,
-          });
-        }
-        if (analyticsEnabled && trafficReportId) await recordOperationsSources(host, [], new Map(), new Map(), req.body?.sourceStatus, req.body?.sourceSampledAt);
-      }, { retryConflicts: true });
-      if (duplicateTrafficReport) {
-        logTrafficReportSummary({
-          hostId: logHostId,
-          hostName: logHostName,
-          reported: 0,
-          accepted: 0,
-          routedAway: 0,
-          ignored: 0,
-          bytesIn: 0,
-          bytesOut: 0,
-          hostBytesIn: hostTraffic ? Number(hostTraffic.bytesIn) || 0 : undefined,
-          hostBytesOut: hostTraffic ? Number(hostTraffic.bytesOut) || 0 : undefined,
-          duplicate: true,
-          durationMs: Date.now() - requestStartedAt,
-        });
-        res.json({ success: true, duplicate: true, sourceAnalyticsEnabled: analyticsEnabled });
-        return;
-      }
-      const durationMs = Date.now() - requestStartedAt;
-      logTrafficReportSummary({
-        hostId: logHostId,
-        hostName: logHostName,
-        reported: 0,
-        accepted: 0,
-        routedAway: 0,
-        ignored: 0,
-        bytesIn: 0,
-        bytesOut: 0,
-        hostBytesIn: hostTraffic ? Number(hostTraffic.bytesIn) || 0 : undefined,
-        hostBytesOut: hostTraffic ? Number(hostTraffic.bytesOut) || 0 : undefined,
-        durationMs,
-      });
-      if (durationMs >= 2_000 && shouldLogReport(`traffic-slow:${logHostId}`, 60_000)) {
-        console.warn(`[Agent Traffic] slow host=${logHostId} name=${logHostName || "-"} stats=0 duration=${durationMs}ms`);
-      }
-      // No rule delta means the panel cannot infer whether this host is on a
-      // strict quota/billing path. Preserve the Agent's last confirmed policy.
-      res.json({ success: true, sourceAnalyticsEnabled: analyticsEnabled });
-      return;
-    }
 
-    const preliminaryTrafficContexts = await db.getForwardRuleTrafficContextsByIds(
-      [...reportedRuleIds, ...stats.map((stat) => Number(stat.ruleId))],
-    );
-    const accountingUserIds = (preliminaryTrafficContexts as any[])
-      .map((context) => Number(context?.rule?.userId || 0))
-      .filter((userId) => userId > 0);
-    await withTrafficAccountingUserLocks(accountingUserIds, () => db.withDatabaseTransaction(async () => {
-      // Every retry rebuilds response bookkeeping as well as database writes.
-      duplicateTrafficReport = false;
-      acceptedStatCount = routedAwayStatCount = ignoredStatCount = 0;
-      acceptedBytesIn = acceptedBytesOut = 0;
-      strictTrafficAccounting = false;
-      if (trafficReportId && !await db.claimAgentTrafficReport(host.id, trafficReportId, trafficReportProducerId)) {
-        duplicateTrafficReport = true;
-        return;
-      }
-      if (hostTraffic) {
-        await db.recordHostTrafficSample(host.id, {
-          bytesIn: Number(hostTraffic.bytesIn) || 0,
-          bytesOut: Number(hostTraffic.bytesOut) || 0,
-        });
-      }
+    const outcome = await enqueueTrafficIngest({
+      host,
+      analyticsEnabled,
+      sourceSamples,
+      reportedRuleIds,
+      sourceStatus: req.body?.sourceStatus,
+      sourceSampledAt: req.body?.sourceSampledAt,
+      trafficReportId,
+      trafficReportProducerId,
+      stats,
+      hostTraffic,
+      logSample: logTrafficReportSample,
+    });
 
-    const quotaTrafficByUser = new Map<number, number>();
-    const trafficBatch: db.TrafficStatBatchItem[] = [];
-    const trafficContexts = await db.getForwardRuleTrafficContextsByIds([...reportedRuleIds, ...stats.map((stat) => Number(stat.ruleId))]);
-    const contextsByRuleId = new Map((trafficContexts as any[]).map((context) => [Number(context.rule.id), context]));
-    const tunnelContextsById = new Map<number, any>();
-    for (const context of trafficContexts as any[]) {
-      const tunnelId = Number(context?.tunnel?.id || 0);
-      if (tunnelId > 0 && !tunnelContextsById.has(tunnelId)) {
-        tunnelContextsById.set(tunnelId, context.tunnel);
-      }
-    }
-    const tunnelContexts = Array.from(tunnelContextsById.values());
-    const tunnelIds = Array.from(tunnelContextsById.keys());
-    const [entryHostIdPairs, tunnelExitNodes] = await Promise.all([
-      Promise.all(tunnelContexts.map(async (tunnel) => [Number(tunnel.id), await tunnelEntryHostIds(tunnel)] as const)),
-      tunnelIds.length > 0
-        ? db.getTunnelExitNodesByTunnelIds(tunnelIds)
-        : Promise.resolve([]),
-    ]);
-    const entryHostsByTunnelId = new Map<number, Set<number>>(entryHostIdPairs);
-    const extraExitHostsByTunnelId = new Map<number, Set<number>>();
-    for (const node of tunnelExitNodes as any[]) {
-      const tunnelId = Number(node?.tunnelId || 0);
-      const hostId = Number(node?.hostId || 0);
-      if (tunnelId <= 0 || hostId <= 0 || node?.isEnabled === false) continue;
-      const hosts = extraExitHostsByTunnelId.get(tunnelId) || new Set<number>();
-      hosts.add(hostId);
-      extraExitHostsByTunnelId.set(tunnelId, hosts);
-    }
-    for (const stat of stats) {
-      const bytesIn = Number(stat.bytesIn) || 0;
-      const bytesOut = Number(stat.bytesOut) || 0;
-      const context = contextsByRuleId.get(Number(stat.ruleId)) as any;
-      if (!context) {
-        ignoredStatCount += 1;
-        continue;
-      }
-      const { rule, tunnel, group } = context;
-      if ((rule as any).pendingDelete || !(rule as any).isEnabled) {
-        ignoredStatCount += 1;
-        continue;
-      }
-      if (!shouldAccountForwardRuleTraffic(rule, group)) {
-        ignoredStatCount += 1;
-        continue;
-      }
-      const tunnelId = Number((rule as any).tunnelId || 0);
-      const accountingHostIds = trafficAccountingHostIds(
-        rule,
-        tunnel,
-        entryHostsByTunnelId.get(Number(tunnel?.id || tunnelId)),
-        extraExitHostsByTunnelId.get(Number(tunnel?.id || tunnelId)),
-      );
-      if (!accountingHostIds.has(Number(host.id))) {
-        routedAwayStatCount += 1;
-        const ruleBytes = bytesIn + bytesOut;
-        if (ruleBytes > 0 && tunnel && !isJustForwardTunnel(tunnel)) {
-          logTrafficReportSample(
-            `tunnel:${host.id}:${tunnelId}:${rule.id}`,
-            `[TunnelTraffic] host=${host.id} tunnel=${tunnelId} rule=${rule.id}`,
-            bytesIn,
-            bytesOut,
-            stat.connections || 0,
-          );
-        }
-        continue;
-      }
-      trafficBatch.push({
-        stat: {
-          ruleId: stat.ruleId,
-          hostId: host.id,
-          bytesIn,
-          bytesOut,
-          connections: stat.connections || 0,
-        },
-        userId: Number(rule.userId),
-      });
-      acceptedStatCount += 1;
-      acceptedBytesIn += bytesIn;
-      acceptedBytesOut += bytesOut;
-      const ruleBytes = bytesIn + bytesOut;
-      if (ruleBytes > 0) {
-        logTrafficReportSample(
-          `rule:${host.id}:${rule.id}`,
-          `[Traffic] host=${host.id} rule=${rule.id}`,
-          bytesIn,
-          bytesOut,
-          stat.connections || 0,
-        );
-        const quotaBytes = applyTrafficMultiplier(ruleBytes, quotaTrafficMultiplierForRule(rule, tunnel, group));
-        quotaTrafficByUser.set(rule.userId, (quotaTrafficByUser.get(rule.userId) || 0) + quotaBytes);
-      }
-    }
-
-    await db.insertTrafficStatsBatch(trafficBatch);
-    await recordOperationsTraffic(trafficBatch, contextsByRuleId, host);
-    if (analyticsEnabled && trafficReportId) await recordOperationsSources(host, sourceSamples, contextsByRuleId, entryHostsByTunnelId, req.body?.sourceStatus, req.body?.sourceSampledAt);
-    await recordRuleQuotaTraffic(trafficBatch, contextsByRuleId);
-
-    // 累加用户已用流量
-    const quotaUsers = await db.addUsersTrafficBatch(quotaTrafficByUser);
-    for (const user of quotaUsers) {
-
-      // 检查用户流量配额
-      if (user) {
-        if (Number(user.trafficLimit || 0) > 0) strictTrafficAccounting = true;
-        // 流量超额：自动禁用该用户所有规则
-        if (user.trafficLimit > 0 && user.trafficUsed >= user.trafficLimit) {
-          console.log(`[Traffic] User ${user.id} traffic exceeded limit, disabling rules`);
-          await db.setUserForwardAccess(user.id, false, "traffic_limit");
-          await refreshUserRuleAgents(user.id, "traffic-limit-exceeded");
-        }
-        // 账户到期：自动禁用该用户所有规则
-        if (user.expiresAt && new Date(user.expiresAt) <= new Date()) {
-          console.log(`[Traffic] User ${user.id} account expired, disabling rules`);
-          await db.setUserForwardAccess(user.id, false, "expired");
-          await refreshUserRuleAgents(user.id, "user-expired");
-        }
-      }
-    }
-    }, { retryConflicts: true }));
-
-    if (duplicateTrafficReport) {
+    const durationMs = Date.now() - requestStartedAt;
+    if (outcome.duplicate) {
       logTrafficReportSummary({
         hostId: logHostId,
         hostName: logHostName,
@@ -878,28 +569,24 @@ agentRouter.post("/api/agent/traffic", async (req: Request, res: Response) => {
         ignored: 0,
         bytesIn: 0,
         bytesOut: 0,
+        hostBytesIn: !outcome.hasRuleOrSourceWork && hostTraffic ? Number(hostTraffic.bytesIn) || 0 : undefined,
+        hostBytesOut: !outcome.hasRuleOrSourceWork && hostTraffic ? Number(hostTraffic.bytesOut) || 0 : undefined,
         duplicate: true,
-        durationMs: Date.now() - requestStartedAt,
+        durationMs,
       });
       res.json({ success: true, duplicate: true, sourceAnalyticsEnabled: analyticsEnabled });
       return;
     }
 
-    // Run after the accounting transaction commits so counters cannot be read
-    // partially and a rolled-back report cannot publish a quota transition.
-    if (await reconcileRuleLimits((preliminaryTrafficContexts as any[])
-      .filter(context => Number(context.rule.forwardGroupRuleId) > 0 || Number(context.rule.trafficLimit) > 0 || context.rule.expiresAt || context.rule.ruleLimitReason)
-      .map(context => Number(context.rule.forwardGroupRuleId || context.rule.id)))) strictTrafficAccounting = true;
-    const durationMs = Date.now() - requestStartedAt;
     logTrafficReportSummary({
       hostId: logHostId,
       hostName: logHostName,
       reported: reportedStatCount,
-      accepted: acceptedStatCount,
-      routedAway: routedAwayStatCount,
-      ignored: ignoredStatCount,
-      bytesIn: acceptedBytesIn,
-      bytesOut: acceptedBytesOut,
+      accepted: outcome.acceptedStatCount,
+      routedAway: outcome.routedAwayStatCount,
+      ignored: outcome.ignoredStatCount,
+      bytesIn: outcome.acceptedBytesIn,
+      bytesOut: outcome.acceptedBytesOut,
       hostBytesIn: hostTraffic ? Number(hostTraffic.bytesIn) || 0 : undefined,
       hostBytesOut: hostTraffic ? Number(hostTraffic.bytesOut) || 0 : undefined,
       durationMs,
@@ -908,12 +595,19 @@ agentRouter.post("/api/agent/traffic", async (req: Request, res: Response) => {
       console.warn(`[Agent Traffic] slow host=${logHostId} name=${logHostName || "-"} stats=${reportedStatCount} duration=${durationMs}ms`);
     }
 
+    if (!outcome.hasRuleOrSourceWork) {
+      // No rule delta means the panel cannot infer whether this host is on a
+      // strict quota/billing path. Preserve the Agent's last confirmed policy.
+      res.json({ success: true, sourceAnalyticsEnabled: analyticsEnabled });
+      return;
+    }
+
     res.json({
       success: true,
       sourceAnalyticsEnabled: analyticsEnabled,
       trafficReportInterval: selectAgentTrafficReportInterval({
         metricsWatching: isHostMetricsWatching(Number(host.id)),
-        strictAccounting: strictTrafficAccounting,
+        strictAccounting: outcome.strictTrafficAccounting,
       }),
     });
   } catch (error) {

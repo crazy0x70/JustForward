@@ -210,6 +210,9 @@ func trafficByteDeltas(previous trafficPrevState, ruleID int, counters trafficCo
 // selected forwarding engine. Closed/replaced guards are never misattributed.
 func guardNativeTrafficSnapshot(states []localRuleState) map[string]nativeTrafficSample {
 	result := map[string]nativeTrafficSample{}
+	for port, sample := range rustDataplane.trafficSnapshot(states) {
+		result[port] = sample
+	}
 	protocolGuardMu.Lock()
 	defer protocolGuardMu.Unlock()
 	for _, state := range states {

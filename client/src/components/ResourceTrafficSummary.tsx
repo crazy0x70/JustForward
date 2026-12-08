@@ -1,5 +1,6 @@
 import { ArrowDownLeftIcon, ArrowUpRightIcon } from "@phosphor-icons/react";
 import { t } from "../i18n";
+import { formatBytesTabular as formatBytes } from "../lib/formatBytes";
 
 export type ResourceTrafficTotals = {
   bytesIn: number;
@@ -8,14 +9,6 @@ export type ResourceTrafficTotals = {
   ruleCount: number;
   daily?: { bytesIn: number; bytesOut: number; totalBytes: number };
 };
-
-function formatBytes(value: number) {
-  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
-  let size = Math.max(0, Number(value) || 0);
-  let unit = 0;
-  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit++; }
-  return `${size.toFixed(unit === 0 || size >= 100 ? 0 : 2)} ${units[unit]}`;
-}
 
 export function ResourceTrafficSummary({ summary, compact = false, showRuleCount = true, table = false, resettable = false }: {
   summary?: ResourceTrafficTotals;

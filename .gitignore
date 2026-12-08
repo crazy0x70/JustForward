@@ -52,3 +52,6 @@ temp/
 agent/agent
 agent/justforward-agent-*
 agent/*.exe
+
+# Rust dataplane build output
+dataplane/target/

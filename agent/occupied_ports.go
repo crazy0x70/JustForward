@@ -399,7 +399,14 @@ func collectOwnedInstancePortsByProtocol() ownedInstancePorts {
 		}
 	}
 
-	// 4. Live in-process Protocol Guard listeners & backends.
+	// 4. Live in-process Protocol Guard & Rust dataplane listeners & backends.
+	for _, rule := range rustDataplane.activeGuardRules() {
+		owned.record(rule.ListenPort, rule.Protocol)
+		owned.record(rule.BackendPort, rule.Protocol)
+		if strings.TrimSpace(rule.TargetIP) == "127.0.0.1" {
+			owned.record(rule.TargetPort, rule.Protocol)
+		}
+	}
 	protocolGuardMu.Lock()
 	for _, srv := range protocolGuards {
 		if srv == nil {
@@ -599,6 +606,14 @@ func isGuardBackendProtocolOwnedByThisAgent(ruleID int, port int, forwardType st
 	proto = strings.ToLower(strings.TrimSpace(proto))
 	if proto != "udp" {
 		proto = "tcp"
+	}
+
+	for _, rule := range rustDataplane.activeGuardRules() {
+		if rule.RuleID == ruleID && (rule.BackendPort == port || rule.TargetPort == port) {
+			if (proto == "tcp" && guardTCPEnabled(rule)) || (proto == "udp" && guardUDPEnabled(rule)) {
+				return true
+			}
+		}
 	}
 
 	protocolGuardMu.Lock()
@@ -888,6 +903,11 @@ func remapSnapshotInternalLoopbackPorts(
 	if authoritativeGuards {
 		now := time.Now()
 		liveGuardRuleIDs := map[int]bool{}
+		for _, rule := range rustDataplane.activeGuardRules() {
+			if rule.RuleID > 0 {
+				liveGuardRuleIDs[rule.RuleID] = true
+			}
+		}
 		protocolGuardMu.Lock()
 		for _, srv := range protocolGuards {
 			if srv != nil && srv.rule.RuleID > 0 {

@@ -789,6 +789,14 @@ func isPortOwnedByAnotherActiveRule(ruleID, port int) bool {
 	}
 	desiredRunningRuleMu.Unlock()
 
+	for _, rule := range rustDataplane.activeGuardRules() {
+		if rule.RuleID > 0 && rule.RuleID != ruleID {
+			if rule.ListenPort == port || rule.BackendPort == port {
+				return true
+			}
+		}
+	}
+
 	protocolGuardMu.Lock()
 	for _, srv := range protocolGuards {
 		if srv != nil && srv.rule.RuleID > 0 && srv.rule.RuleID != ruleID {
@@ -2010,6 +2018,7 @@ func stopAllProtocolGuards() {
 		delete(protocolGuards, k)
 	}
 	protocolGuardMu.Unlock()
+	stopRustDataplane()
 	for _, g := range guards {
 		if g != nil {
 			g.close()

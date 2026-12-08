@@ -707,6 +707,9 @@ async function connectDatabaseOnce(config: DatabaseConfig | null) {
   fs.mkdirSync(path.dirname(normalized.path), { recursive: true });
   _sqlite = new Database(normalized.path);
   _sqlite.pragma("journal_mode = WAL");
+  _sqlite.pragma("synchronous = NORMAL");
+  _sqlite.pragma("temp_store = MEMORY");
+  _sqlite.pragma("cache_size = -32000");
   _sqlite.pragma("foreign_keys = ON");
   _db = await createSqliteDrizzleDatabase(_sqlite);
   _kind = "sqlite";
@@ -829,6 +832,21 @@ export async function withDatabaseTransaction<T>(work: () => Promise<T>, options
   ));
 }
 
+async function executeWithTransactionHooks<T>(
+  runner: (afterCommit: Array<() => Promise<void> | void>, afterSettled: Array<() => Promise<void> | void>) => Promise<T>,
+): Promise<T> {
+  const afterCommit: Array<() => Promise<void> | void> = [];
+  const afterSettled: Array<() => Promise<void> | void> = [];
+  let result: T;
+  try {
+    result = await runner(afterCommit, afterSettled);
+  } finally {
+    await runAfterSettledCallbacks(afterSettled);
+  }
+  await runAfterCommitCallbacks(afterCommit);
+  return result;
+}
+
 async function runDatabaseTransaction<T>(work: () => Promise<T>, attempt: TransactionAttemptState): Promise<T> {
   if (transactionContext.getStore()) return work();
   if (!_db || !_kind) await connectDatabase();
@@ -836,79 +854,58 @@ async function runDatabaseTransaction<T>(work: () => Promise<T>, attempt: Transa
     if (!_pool) throw new DatabaseNotConfiguredError("MySQL database is not connected");
     const pool = _pool;
     const { drizzle: drizzleMysql } = await import("drizzle-orm/mysql2");
-    const connection = await pool.getConnection();
-    const afterCommit: Array<() => Promise<void> | void> = [];
-    const afterSettled: Array<() => Promise<void> | void> = [];
-    let result: T;
-    try {
+    return executeWithTransactionHooks(async (afterCommit, afterSettled) => {
+      const connection = await pool.getConnection();
       try {
         await connection.beginTransaction();
         const db = drizzleMysql(reportingDatabaseClient(connection) as any) as Db;
-        result = await transactionContext.run({ db, mysqlConnection: connection, afterCommit, afterSettled }, work);
+        const result = await transactionContext.run({ db, mysqlConnection: connection, afterCommit, afterSettled }, work);
         await connection.commit();
+        return result;
       } catch (error) {
         await connection.rollback().then(() => { attempt.rolledBack = true; }).catch(() => undefined);
         throw error;
       } finally {
         connection.release();
       }
-    } finally {
-      await runAfterSettledCallbacks(afterSettled);
-    }
-    await runAfterCommitCallbacks(afterCommit);
-    return result;
+    });
   }
   if (_kind === "postgresql") {
     if (!_pgPool) throw new DatabaseNotConfiguredError("PostgreSQL database is not connected");
     const pool = _pgPool;
     const { drizzle: drizzlePostgres } = await import("drizzle-orm/node-postgres");
-    const client = await pool.connect();
-    const afterCommit: Array<() => Promise<void> | void> = [];
-    const afterSettled: Array<() => Promise<void> | void> = [];
-    let result: T;
-    try {
+    return executeWithTransactionHooks(async (afterCommit, afterSettled) => {
+      const client = await pool.connect();
       try {
         await client.query("BEGIN");
         const db = drizzlePostgres(reportingDatabaseClient(client) as any) as Db;
-        result = await transactionContext.run({ db, postgresClient: client, afterCommit, afterSettled }, work);
+        const result = await transactionContext.run({ db, postgresClient: client, afterCommit, afterSettled }, work);
         await client.query("COMMIT");
+        return result;
       } catch (error) {
         await client.query("ROLLBACK").then(() => { attempt.rolledBack = true; }).catch(() => undefined);
         throw error;
       } finally {
         client.release();
       }
-    } finally {
-      await runAfterSettledCallbacks(afterSettled);
-    }
-    await runAfterCommitCallbacks(afterCommit);
-    return result;
+    });
   }
   if (_kind === "sqlite") {
     if (!_sqlite || !_db) throw new DatabaseNotConfiguredError("SQLite database is not connected");
     const sqlite = _sqlite;
     const db = _db;
-    const afterCommit: Array<() => Promise<void> | void> = [];
-    const afterSettled: Array<() => Promise<void> | void> = [];
-    let result: T;
-    try {
-      result = await withSqliteConnectionLock(sqlite, async () => {
-        let transactionResult: T;
+    return executeWithTransactionHooks((afterCommit, afterSettled) =>
+      withSqliteConnectionLock(sqlite, async () => {
         try {
           sqlite.exec("BEGIN IMMEDIATE");
-          transactionResult = await transactionContext.run({ db, sqlite, afterCommit, afterSettled }, work);
+          const result = await transactionContext.run({ db, sqlite, afterCommit, afterSettled }, work);
           sqlite.exec("COMMIT");
+          return result;
         } catch (error) {
           try { sqlite.exec("ROLLBACK"); attempt.rolledBack = true; } catch { /* transaction may already be closed */ }
           throw error;
         }
-        return transactionResult;
-      }, "transaction");
-    } finally {
-      await runAfterSettledCallbacks(afterSettled);
-    }
-    await runAfterCommitCallbacks(afterCommit);
-    return result;
+      }, "transaction"));
   }
   throw new DatabaseNotConfiguredError();
 }

@@ -13,9 +13,13 @@ export const isOperationsSourceAnalyticsEnabled = sourceAnalyticsEnabled;
 
 // Called inside the traffic report's existing transaction, after report deduplication.
 // Only accepted accounting deltas enter this history, never relay/exit duplicates.
-export async function recordOperationsTraffic(items: any[], contexts: Map<number, any>, host: any) {
+export async function recordOperationsTrafficMultiHost(
+  entries: Array<{ stat: any; userId: number; host: any }>,
+  contexts: Map<number, any>,
+) {
+  if (entries.length === 0) return;
   const dayStart = operationsDay(Date.now() / 1000);
-  const rawRows = items.map(({ stat, userId }) => {
+  const rawRows = entries.map(({ stat, userId, host }) => {
     const context = contexts.get(Number(stat.ruleId));
     const rule = context?.rule;
     const logicalRuleId = Number(rule?.forwardGroupRuleId || stat.ruleId);
@@ -27,12 +31,19 @@ export async function recordOperationsTraffic(items: any[], contexts: Map<number
   });
   const merged = new Map<string, any[]>();
   for (const row of rawRows) {
-    const key = `${row[1]}:${row[3]}:${row[5]}`;
+    const key = `${row[1]}:${row[2]}:${row[3]}:${row[5]}`;
     const previous = merged.get(key);
     if (previous) { for (const i of [9, 10, 11]) previous[i] += row[i]; }
     else merged.set(key, row);
   }
   await upsertRows("operations_traffic_daily", ["dayStart", "ruleId", "hostId", "userId", "logicalRuleId", "resourceKey", "ruleName", "hostName", "resourceName", "bytesIn", "bytesOut", "connections"], [...merged.values()], ["dayStart", "ruleId", "hostId", "userId", "resourceKey"], ["bytesIn", "bytesOut", "connections"]);
+}
+
+export async function recordOperationsTraffic(items: any[], contexts: Map<number, any>, host: any) {
+  await recordOperationsTrafficMultiHost(
+    items.map(({ stat, userId }) => ({ stat, userId, host })),
+    contexts,
+  );
 }
 
 async function upsertRows(table: string, columns: string[], rows: any[][], keys: string[], sums: string[]) {

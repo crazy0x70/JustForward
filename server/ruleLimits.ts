@@ -147,11 +147,11 @@ export async function refreshRuleLimitAgents(policy: any) {
   for (const id of hosts) if (id > 0) pushAgentRefresh(id, "rule-limits-changed", { urgent: true });
 }
 
-export async function reconcileRuleLimits(ids?: number[], forceRefresh = false) {
-  if (ids?.length === 0) return false;
+export async function reconcileRuleLimitsWithStrictIds(ids?: number[], forceRefresh = false): Promise<Set<number>> {
+  if (ids?.length === 0) return new Set();
   return withKeyedTaskLock("rule-limits-reconcile", async () => {
     const candidates = await getRuleLimitPolicies(ids);
-    if (!forceRefresh && !candidates.some(rule => Number(rule.trafficLimit) > 0 || rule.expiresAt || rule.ruleLimitReason)) return false;
+    if (!forceRefresh && !candidates.some(rule => Number(rule.trafficLimit) > 0 || rule.expiresAt || rule.ruleLimitReason)) return new Set();
     // Keep first-time baseline initialization consistent with traffic reports.
     // Do not perform network/runtime notifications while holding a DB transaction.
     const changedPolicies = await withDatabaseTransaction(async () => {
@@ -174,6 +174,14 @@ export async function reconcileRuleLimits(ids?: number[], forceRefresh = false) 
     });
     for (const transition of changedPolicies.transitions) console.info(`[RuleLimits] rule=${transition.id} state=${transition.reason || "available"}`);
     for (const policy of changedPolicies.refresh) await refreshRuleLimitAgents(policy);
-    return changedPolicies.policies.some(policy => Number(policy.trafficLimit) > 0);
+    return new Set(
+      changedPolicies.policies
+        .filter(policy => Number(policy.trafficLimit) > 0)
+        .map(policy => Number(policy.id)),
+    );
   });
+}
+
+export async function reconcileRuleLimits(ids?: number[], forceRefresh = false) {
+  return (await reconcileRuleLimitsWithStrictIds(ids, forceRefresh)).size > 0;
 }

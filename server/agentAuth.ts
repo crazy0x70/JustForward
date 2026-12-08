@@ -1,23 +1,15 @@
 import type { Request } from "express";
 import * as db from "./db";
-import { agentTokenFingerprint, parseAgentAuthProof, verifyAgentAuthProofDetails } from "./agentCrypto";
+import { findTokenByFingerprint, parseAgentAuthProof, verifyAgentAuthProofDetails } from "./agentCrypto";
 import { recordAuthenticatedAgentActivity } from "./agentActivity";
 
 export const AGENT_AUTH_RESULT_HEADER = "X-JustForward-Agent-Auth-Result";
 export const AGENT_AUTH_RESULT_ACCEPTED = "accepted";
 export const AGENT_AUTH_RESULT_REJECTED = "rejected";
 
-let indexedTokens: string[] | null = null;
-let tokenByFingerprint = new Map<string, string>();
-
 function tokenCandidateForProof(raw: string, tokens: string[]) {
   const proof = parseAgentAuthProof(raw);
-  if (!proof) return null;
-  if (indexedTokens !== tokens) {
-    indexedTokens = tokens;
-    tokenByFingerprint = new Map(tokens.map((token) => [agentTokenFingerprint(token), token]));
-  }
-  return tokenByFingerprint.get(proof.fingerprint) || null;
+  return proof ? findTokenByFingerprint(tokens, proof.fingerprint) || null : null;
 }
 
 export function getResolvedAgentToken(req: Request): string | undefined {
@@ -92,9 +84,9 @@ export async function getCandidateAgentTokens() {
 
 export async function resolveAgentTokenFromAuthorization(
   req: Request,
-  bodyText = "",
+  bodyText: string | Buffer = "",
   nowMs?: number,
-  challengeBodyText = bodyText,
+  challengeBodyText: string | Buffer = bodyText,
 ) {
   const authHeader = req.headers.authorization;
   if (!authHeader?.startsWith("Bearer ")) return null;

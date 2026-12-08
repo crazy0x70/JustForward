@@ -118,6 +118,48 @@ test("NodeSqliteStatement handles large lastInsertRowid and safeIntegers(true) w
   }
 });
 
+test("NodeSqliteDatabase LRU statement cache isolates raw/pluck/object modes and invalidates on DDL", async () => {
+  const Database = await loadSqliteDriver();
+  const db = new Database(":memory:");
+  try {
+    db.exec("CREATE TABLE cache_items (id INTEGER PRIMARY KEY, val TEXT)");
+    db.prepare("INSERT INTO cache_items (id, val) VALUES (?, ?)").run(1, "alpha");
+    db.prepare("INSERT INTO cache_items (id, val) VALUES (?, ?)").run(2, "beta");
+
+    const sql = "SELECT id, val FROM cache_items ORDER BY id";
+    const asRaw = db.prepare(sql).raw(true);
+    const asPluck = db.prepare(sql).pluck(true);
+    const asObj = db.prepare(sql);
+    assert.deepEqual(asRaw.all(), [[1, "alpha"], [2, "beta"]]);
+    assert.deepEqual(asPluck.all(), [1, 2]);
+    assert.deepEqual(asObj.all(), [{ id: 1, val: "alpha" }, { id: 2, val: "beta" }]);
+
+    // Re-entrant iteration + cached get() must not clash
+    const iterated: unknown[] = [];
+    for (const row of asObj.iterate()) {
+      iterated.push(row);
+      assert.deepEqual(db.prepare("SELECT id, val FROM cache_items WHERE id = ?").get(1), { id: 1, val: "alpha" });
+    }
+    assert.equal(iterated.length, 2);
+
+    // DDL exec invalidates cached statement cleanly
+    db.exec("ALTER TABLE cache_items ADD COLUMN extra TEXT DEFAULT 'ok'");
+    assert.deepEqual(db.prepare("SELECT id, val, extra FROM cache_items WHERE id = ?").get(1), {
+      id: 1, val: "alpha", extra: "ok",
+    });
+
+    // DDL executed via prepare().run() (as executeRaw does during online migrations) must also invalidate cache
+    const cachedSelectAll = db.prepare("SELECT * FROM cache_items WHERE id = ?");
+    assert.deepEqual(cachedSelectAll.get(1), { id: 1, val: "alpha", extra: "ok" });
+    db.prepare("ALTER TABLE cache_items ADD COLUMN note TEXT DEFAULT 'migrated'").run();
+    assert.deepEqual(db.prepare("SELECT * FROM cache_items WHERE id = ?").get(1), {
+      id: 1, val: "alpha", extra: "ok", note: "migrated",
+    });
+  } finally {
+    db.close();
+  }
+});
+
 test("load-test agent-package.json does not depend on better-sqlite3", () => {
   const pkgPath = path.resolve(process.cwd(), "scripts/load-test/agent-package.json");
   const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { dependencies?: Record<string, string> };

@@ -14,7 +14,7 @@ import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
 import { useRuleTableLayout } from "@/hooks/useRuleTableLayout";
 import type { RuleTableColumnId } from "@shared/ruleTableLayout";
 import { isAdminManagedRule } from "../../../shared/ruleLimits";
-import { forwardGroupRouteMembers, forwardGroupSelfTestSource } from "../../../shared/forwardGroup";
+import { forwardGroupRouteMembers } from "../../../shared/forwardGroup";
 import AutoAnimateContainer from "@/components/AutoAnimateContainer";
 import DashboardLayout from "@/components/DashboardLayout";
 import { HostStatusDot } from "@/components/HostStatusLabel";
@@ -25,7 +25,7 @@ import { ruleOwnerOptionIds } from "@/lib/userSelection";
 import { isCompleteRuleSortScope } from "@/lib/ruleSortScope";
 import { portEntryProbeHosts } from "@/lib/portEntryProbePlan";
 import { LatencyRating } from "@/components/LatencyRating";
-import { LinkTestProbeView, parseLinkTestMessage, type LinkTestPlannedSegment } from "@/components/LinkTestLatencySummary";
+import { type LinkTestPlannedSegment } from "@/components/LinkTestLatencySummary";
 import { PersistentPagination, usePersistentPageRequest, useServerPagination } from "@/components/PersistentPagination";
 import { SortableDragHandle, SortableItem, SortableReorderContext, useOptimisticSortableOrder, useSortableReorder } from "@/components/SortableDragHandle";
 import { Badge } from "@/components/ui/badge";
@@ -74,7 +74,6 @@ import { copyTextToClipboard } from "@/lib/clipboard";
 import { downloadTextFile } from "@/lib/fileDownload";
 import { pollingInterval } from "@/lib/polling";
 import { adaptivePollingInterval } from "@/lib/queryPolicy";
-import { handoffManualTestResult } from "@/lib/manualTestCache";
 import {
   buildStableRuleProbeMap,
   clearRuleProbeCache,
@@ -166,7 +165,6 @@ import { useMotionEnabled } from "@/components/MotionPolicy";
 import { toast } from "@/lib/localizedToast";
 import { useLocation, useSearch } from "wouter";
 import { TcpingDetailDialog } from "@/components/rules/TcpingDetailDialog";
-import { ChainedRouteBanner, formatChainedNodeTooltipLines } from "@/components/rules/ChainedRouteBanner";
 import {
   addHostNodeMeta,
   addTunnelHostNodeMeta,
@@ -184,36 +182,63 @@ import {
 import {
   formatAddressWithPort,
   isValidRuleTargetHost as isValidTargetHost,
-  splitRuleTargetLine as splitFailoverTargetLine,
 } from "@/lib/ruleTargetAddress";
 import { buildLinkAvailabilityIndex } from "@/lib/linkAvailability";
 import { useUrlTab } from "@/hooks/useUrlTab";
 import { useIsMobile } from "@/hooks/useMobile";
+import { formatBytesTabular as formatBytes } from "@/lib/formatBytes";
+import { SelfTestDialog } from "@/components/rules/RuleSelfTestDialog";
+import {
+  EMPTY_RULE_CATEGORY_COUNTS,
+  RULE_CATEGORIES,
+  RULE_CATEGORY_STORAGE_KEY,
+  RULE_FILTER_RESOURCE_STORAGE_KEY,
+  clearRuleTrafficStatCaches,
+  desktopRuleTypeLabels,
+  formatFailoverTargetsText,
+  formatRuleRemoteAddressesText,
+  getStoredRuleCardSize,
+  getStoredRuleGroupCollapsed,
+  getStoredRulePageSize,
+  getStoredRuleViewMode,
+  getStoredString,
+  isForwardRuleVisibleByFilters,
+  isValidPort,
+  localizePortPolicyRangeText,
+  normalizePositiveRuleNumber,
+  normalizeRuleCategoryCounts,
+  normalizeRuleForwardType,
+  normalizeRuleProtocol,
+  normalizeRuleResourceFilter,
+  parseRemoteAddressesInput,
+  parseRuleFailoverTargets,
+  parseRuleResourceFilter,
+  readCachedRuleCategoryCounts,
+  ruleCategoryCountsEqual,
+  ruleFilterStorageKey,
+  ruleTypeDescriptions,
+  sanitizeRuleTransferFilePart,
+  storeRuleCardSize,
+  storeRuleGroupCollapsed,
+  storeRulePageSize,
+  storeRuleViewMode,
+  storeString,
+  writeCachedRuleCategoryCounts,
+  type RuleCardSize,
+  type RuleCategory,
+  type RuleCategoryCounts,
+  type RuleDisplayMode,
+  type RuleFilterState,
+  type RuleGroupCollapsedState,
+  type RuleGroupType,
+  type RulePageSize,
+  type RuleProtocol,
+  type RuleResourceFilter,
+  type RuleTransferScopeType,
+  type RuleViewMode,
+} from "@/lib/rulePageHelpers";
 
-function formatBytes(n: number): string {
-  if (!n || n <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let i = 0;
-  let v = n;
-  while (v >= 1024 && i < units.length - 1) {
-    v /= 1024;
-    i += 1;
-  }
-  return `${v.toFixed(v >= 100 || i === 0 ? 0 : 2)} ${units[i]}`;
-}
 
-function clearRuleTrafficStatCaches() {
-  if (typeof window === "undefined") return;
-  try {
-    Object.keys(window.localStorage)
-      .filter((key) => key.startsWith("justforward.stat.rules.traffic."))
-      .forEach((key) => window.localStorage.removeItem(key));
-  } catch {
-    // Local UI cache only; ignore storage failures.
-  }
-}
-
-type RuleProtocol = "tcp" | "udp" | "both";
 type RuleRouteMode = "local" | "tunnel" | "chain" | "group";
 
 
@@ -331,32 +356,8 @@ const gostTunnelModes = new Set([
 ]);
 const unsupportedProtocolTitle = translateText("当前转发方式已停用，请编辑并切换到可用资源");
 const revokedResourceTitle = translateText("资源授权已失效，请编辑规则并选择当前有权限的端口转发或隧道");
-const desktopRuleTypeLabels = {
-  local: translateText("端口转发"),
-  tunnel: translateText("隧道转发"),
-  chain: translateText("端口转发"),
-  group: translateText("端口转发"),
-} as const;
-const ruleTypeDescriptions = {
-  local: translateText("使用已保存端口转发"),
-  tunnel: translateText("通过隧道出口转发"),
-  chain: translateText("使用已保存端口转发"),
-  group: translateText("使用已保存端口转发"),
-} as const;
-
-type RuleViewMode = "card" | "table";
-type RuleCardSize = "standard" | "compact";
-type RuleDisplayMode = RuleCardSize | "table";
-type RulePageSize = 12 | 24 | 36 | 48;
-type RuleGroupType = keyof typeof desktopRuleTypeLabels;
-type RuleGroupCollapsedState = Partial<Record<RuleGroupType, boolean>>;
-type RuleCategory = "all" | "local" | "tunnel" | "chain" | "group";
-type RuleCategoryCounts = Record<RuleCategory, number>;
-type RuleTransferScopeType = Exclude<RuleCategory, "all">;
-type RuleResourceFilter = "all" | `${RuleTransferScopeType}` | `${RuleTransferScopeType}:${number}`;
 type BatchEditFormData = Pick<RuleFormData, "routeMode" | "forwardType" | "tunnelId" | "forwardGroupId" | "targetIp" | "targetPort">;
 
-const RULE_CATEGORIES = ["all", "local", "tunnel"] as const;
 const ruleTransferScopeLabels: Record<RuleTransferScopeType, string> = {
   local: translateText("端口转发"),
   tunnel: translateText("隧道转发"),
@@ -376,186 +377,11 @@ type FluxImportLineResult = {
   message: string;
 };
 
-function localizePortPolicyRangeText(rangeText?: string | null): string {
-  if (!rangeText) return "";
-  if (rangeText === "不限制") return translateText("不限制");
-  if (rangeText === "无可用端口") return translateText("无可用端口");
-  return rangeText;
-}
-
-function parseRuleResourceFilter(value: unknown): { type: RuleTransferScopeType | null; id: number | null } {
-  const raw = String(value || "").trim();
-  if (!raw || raw === "all") return { type: null, id: null };
-  const [type, idText] = raw.split(":", 2);
-  if (!(ruleTransferScopeOptions as readonly { value: string }[]).some((item) => item.value === type)) {
-    return { type: null, id: null };
-  }
-  const id = idText ? Number(idText) : 0;
-  return {
-    type: type as RuleTransferScopeType,
-    id: Number.isInteger(id) && id > 0 ? id : null,
-  };
-}
-
-function normalizeRuleResourceFilter(value: unknown): RuleResourceFilter {
-  const parsed = parseRuleResourceFilter(value);
-  if (!parsed.type) return "all";
-  return parsed.id ? `${parsed.type}:${parsed.id}` : parsed.type;
-}
-
-const RULE_VIEW_MODE_STORAGE_KEY = "justforward.rules.viewMode";
-const RULE_CARD_SIZE_STORAGE_KEY = "justforward.rules.cardSize";
-const RULE_PAGE_SIZE_STORAGE_KEY = "justforward.rules.pageSize";
-const RULE_GROUP_COLLAPSED_STORAGE_KEY = "justforward.rules.groupCollapsed";
-const RULE_CATEGORY_STORAGE_KEY = "justforward.rules.category";
-const RULE_FILTER_RESOURCE_STORAGE_KEY = "justforward.rules.filterResource";
 const RULE_SORT_CATEGORY_ORDER: RuleTransferScopeType[] = ["local", "tunnel", "chain", "group"];
 const RULE_SORT_CATEGORY_RANK = new Map<RuleTransferScopeType, number>(
   RULE_SORT_CATEGORY_ORDER.map((category, index) => [category, index]),
 );
 const RULE_PAGE_SIZE_OPTIONS: RulePageSize[] = [12, 24, 36, 48];
-const EMPTY_RULE_CATEGORY_COUNTS: RuleCategoryCounts = { all: 0, local: 0, tunnel: 0, chain: 0, group: 0 };
-const RULE_CATEGORY_COUNTS_CACHE_PREFIX = "justforward.rules.categoryCounts.v2.";
-
-function normalizeRuleCategoryCounts(value: unknown): RuleCategoryCounts {
-  const source = value && typeof value === "object" ? value as Record<string, unknown> : {};
-  const count = (key: RuleCategory) => Math.max(0, Math.floor(Number(source[key]) || 0));
-  const local = count("local");
-  const tunnel = count("tunnel");
-  const chain = count("chain");
-  const group = count("group");
-  return {
-    all: Math.max(0, Math.floor(Number(source.all) || local + tunnel + chain + group)),
-    local,
-    tunnel,
-    chain,
-    group,
-  };
-}
-
-function readCachedRuleCategoryCounts(cacheKey: string): RuleCategoryCounts | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const raw = window.localStorage.getItem(`${RULE_CATEGORY_COUNTS_CACHE_PREFIX}${cacheKey}`);
-    return raw ? normalizeRuleCategoryCounts(JSON.parse(raw)) : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeCachedRuleCategoryCounts(cacheKey: string, counts: RuleCategoryCounts) {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(`${RULE_CATEGORY_COUNTS_CACHE_PREFIX}${cacheKey}`, JSON.stringify(counts));
-  } catch {
-    // Local UI cache only; ignore storage failures.
-  }
-}
-
-function ruleCategoryCountsEqual(a: RuleCategoryCounts, b: RuleCategoryCounts) {
-  return RULE_CATEGORIES.every((category) => a[category] === b[category]);
-}
-
-function getStoredRuleViewMode(): RuleViewMode {
-  if (typeof window === "undefined") return "card";
-  try {
-    const value = window.localStorage.getItem(RULE_VIEW_MODE_STORAGE_KEY);
-    return value === "table" ? value : "card";
-  } catch {
-    return "card";
-  }
-}
-
-function storeRuleViewMode(viewMode: RuleViewMode) {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(RULE_VIEW_MODE_STORAGE_KEY, viewMode);
-  } catch {
-    // Ignore storage failures so the page still works in restricted browsers.
-  }
-}
-
-function getStoredRuleCardSize(): RuleCardSize {
-  return "standard";
-}
-
-function storeRuleCardSize(cardSize: RuleCardSize) {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(RULE_CARD_SIZE_STORAGE_KEY, cardSize);
-  } catch {
-    // Ignore storage failures so the page still works in restricted browsers.
-  }
-}
-
-function getStoredRulePageSize(fallback: RulePageSize = 12): RulePageSize {
-  if (typeof window === "undefined") return fallback;
-  try {
-    const value = Number(window.localStorage.getItem(RULE_PAGE_SIZE_STORAGE_KEY)) as RulePageSize;
-    return RULE_PAGE_SIZE_OPTIONS.includes(value) ? value : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function storeRulePageSize(pageSize: RulePageSize) {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(RULE_PAGE_SIZE_STORAGE_KEY, String(pageSize));
-  } catch {
-    // Ignore storage failures so the page still works in restricted browsers.
-  }
-}
-
-function getStoredRuleGroupCollapsed(): RuleGroupCollapsedState {
-  if (typeof window === "undefined") return {};
-  try {
-    const raw = window.localStorage.getItem(RULE_GROUP_COLLAPSED_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return {};
-    const next: RuleGroupCollapsedState = {};
-    (["local", "tunnel", "chain", "group"] as RuleGroupType[]).forEach((type) => {
-      if (typeof parsed[type] === "boolean") next[type] = parsed[type];
-    });
-    return next;
-  } catch {
-    return {};
-  }
-}
-
-function storeRuleGroupCollapsed(state: RuleGroupCollapsedState) {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(RULE_GROUP_COLLAPSED_STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // Ignore storage failures so the page still works in restricted browsers.
-  }
-}
-
-function getStoredString(key: string, fallback: string) {
-  if (typeof window === "undefined") return fallback;
-  try {
-    const value = window.localStorage.getItem(key);
-    return value || fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function storeString(key: string, value: string) {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(key, value);
-  } catch {
-    // Ignore storage failures so the page still works in restricted browsers.
-  }
-}
-
-function ruleFilterStorageKey(key: string, user: { id?: number; role?: string } | null | undefined) {
-  const identity = user?.id ? `${String(user.role || "user")}-${Number(user.id)}` : "guest";
-  return `${key}.${identity}`;
-}
 
 function getRuleForwardGroupKind(rule: any, forwardGroupById: Map<number, any>): "local" | "chain" | "group" | null {
   const groupId = Number(rule?.forwardGroupId || 0);
@@ -584,19 +410,6 @@ function getRuleDisplayType(rule: any, forwardGroupById: Map<number, any>): Rule
   return getRuleCategory(rule, forwardGroupById);
 }
 
-type RuleFilterState = {
-  filterUser: string;
-  filterResource: RuleResourceFilter;
-  ruleCategory: RuleCategory;
-  searchQuery: string;
-  isAdmin: boolean;
-  userId?: number | null;
-  hostById: Map<number, any>;
-  tunnelById: Map<number, any>;
-  userById: Map<number, any>;
-  forwardGroupById: Map<number, any>;
-  getRuleEntryHostId: (rule: any) => number;
-};
 
 type RuleSortableRenderState = {
   itemProps: any;
@@ -687,167 +500,6 @@ function RuleCardModeTransition({
 }
 
 
-function addRuleSearchPart(parts: string[], value: unknown) {
-  const text = String(value ?? "").trim();
-  if (text) parts.push(text);
-}
-
-function addRuleSearchPort(parts: string[], port: unknown, label: string) {
-  const text = String(port ?? "").trim();
-  if (!text || text === "0") return;
-  addRuleSearchPart(parts, text);
-  addRuleSearchPart(parts, `${label}${text}`);
-  addRuleSearchPart(parts, `:${text}`);
-}
-
-function addRuleSearchHostParts(parts: string[], host: any | null | undefined, port?: number | string) {
-  if (!host) return;
-  addRuleSearchPart(parts, host.name);
-  addRuleSearchPart(parts, host.displayRemark);
-  addRuleSearchPart(parts, host.remark);
-  addRuleSearchPart(parts, host.description);
-  addRuleSearchPart(parts, host.hostname);
-  addRuleSearchPart(parts, host.ip);
-  addRuleSearchPart(parts, host.ipv4);
-  addRuleSearchPart(parts, host.ipv6);
-  addRuleSearchPart(parts, host.entryIp);
-  addRuleSearchPart(parts, host.tunnelEntryIp);
-  addRuleSearchPart(parts, host.ddnsDomain);
-  addRuleSearchPart(parts, host.geoCountryName);
-  addRuleSearchPart(parts, host.geoRegion);
-  getHostEntryAddresses(host).forEach((entry) => {
-    addRuleSearchPart(parts, entry.label);
-    addRuleSearchPart(parts, entry.value);
-    if (port !== undefined) addRuleSearchPart(parts, formatAddressWithPort(entry.value, port));
-  });
-}
-
-function addRuleSearchUserParts(parts: string[], owner: any | null | undefined) {
-  if (!owner) return;
-  addRuleSearchPart(parts, owner.name);
-  addRuleSearchPart(parts, owner.username);
-  addRuleSearchPart(parts, owner.displayRemark);
-  addRuleSearchPart(parts, owner.email);
-  addRuleSearchPart(parts, owner.id ? `用户 #${owner.id}` : "");
-}
-
-function addRuleSearchTunnelParts(parts: string[], tunnel: any | null | undefined, filters: RuleFilterState) {
-  if (!tunnel) return;
-  addRuleSearchPart(parts, tunnel.name);
-  addRuleSearchPart(parts, tunnel.mode);
-  addRuleSearchPart(parts, tunnel.id ? `隧道 #${tunnel.id}` : "");
-  try {
-    addRuleSearchPart(parts, getTunnelRouteText(tunnel, Array.from(filters.hostById.values())));
-  } catch {
-    // Ignore route text failures; individual hop names are still indexed below.
-  }
-  getTunnelHopIds(tunnel).forEach((hostId: number) => {
-    addRuleSearchHostParts(parts, filters.hostById.get(Number(hostId)), undefined);
-  });
-}
-
-function addRuleSearchForwardGroupParts(parts: string[], group: any | null | undefined, filters: RuleFilterState, port?: number | string) {
-  if (!group) return;
-  addRuleSearchPart(parts, group.name);
-  addRuleSearchPart(parts, group.domain);
-  addRuleSearchPart(parts, group.remark);
-  addRuleSearchPart(parts, group.displayRemark);
-  addRuleSearchPart(parts, group.description);
-  addRuleSearchPart(parts, group.id ? `${getForwardGroupKindLabel(group)} #${group.id}` : "");
-  addRuleSearchPart(parts, getForwardGroupKindLabel(group));
-  addRuleSearchPart(parts, desktopRuleTypeLabels[getRuleForwardGroupKind({ forwardGroupId: group.id }, filters.forwardGroupById) || "group"]);
-  if (group.domain && port !== undefined) addRuleSearchPart(parts, formatAddressWithPort(group.domain, port));
-
-  const entryGroup = (isForwardChainGroup(group) || normalizeForwardGroupModeForRule(group) === "port") && Number(group.entryGroupId || 0) > 0
-    ? filters.forwardGroupById.get(Number(group.entryGroupId))
-    : null;
-  if (entryGroup) addRuleSearchForwardGroupParts(parts, entryGroup, filters, port);
-
-  (group.members || []).forEach((member: any) => {
-    addRuleSearchPart(parts, member.entryAddress);
-    addRuleSearchPart(parts, member.connectHost);
-    if (member.entryAddress && port !== undefined) addRuleSearchPart(parts, formatAddressWithPort(member.entryAddress, port));
-    if (Number(member.hostId || 0) > 0) addRuleSearchHostParts(parts, filters.hostById.get(Number(member.hostId)), port);
-    if (Number(member.tunnelId || 0) > 0) addRuleSearchTunnelParts(parts, filters.tunnelById.get(Number(member.tunnelId)), filters);
-  });
-}
-
-function buildRuleSearchText(rule: any, filters: RuleFilterState) {
-  const parts: string[] = [];
-  const sourcePort = Number(rule?.sourcePort || 0);
-  const targetPort = Number(rule?.targetPort || 0);
-  const targetIp = String(rule?.targetIp || "").trim();
-  const category = getRuleCategory(rule, filters.forwardGroupById);
-  const group = rule?.forwardGroupId ? filters.forwardGroupById.get(Number(rule.forwardGroupId)) : null;
-  const tunnel = rule?.tunnelId ? filters.tunnelById.get(Number(rule.tunnelId)) : null;
-  const entryHostId = filters.getRuleEntryHostId(rule);
-
-  addRuleSearchPart(parts, rule?.name);
-  addRuleSearchPart(parts, rule?.id ? `规则 #${rule.id}` : "");
-  addRuleSearchPart(parts, desktopRuleTypeLabels[category]);
-  addRuleSearchPart(parts, ruleTypeDescriptions[category]);
-  addRuleSearchPart(parts, rule?.forwardType);
-  addRuleSearchPart(parts, FORWARD_TYPE_LABELS[rule?.forwardType as ForwardType]);
-  addRuleSearchPart(parts, formatForwardRuleProtocol(rule?.protocol));
-  addRuleSearchPart(parts, rule?.protocol);
-  addRuleSearchPort(parts, sourcePort, "入口端口");
-  addRuleSearchPort(parts, targetPort, "目标端口");
-  addRuleSearchPart(parts, targetIp);
-  if (targetIp && targetPort > 0) addRuleSearchPart(parts, formatAddressWithPort(targetIp, targetPort));
-  if (sourcePort > 0 && targetIp && targetPort > 0) addRuleSearchPart(parts, `${sourcePort}->${formatAddressWithPort(targetIp, targetPort)}`);
-
-  const storedHostId = Number(rule?.hostId || 0);
-  if (!entryHostId || entryHostId === storedHostId) {
-    addRuleSearchHostParts(parts, filters.hostById.get(storedHostId), sourcePort);
-  } else {
-    addRuleSearchHostParts(parts, filters.hostById.get(entryHostId), sourcePort);
-  }
-  addRuleSearchTunnelParts(parts, tunnel, filters);
-  addRuleSearchForwardGroupParts(parts, group, filters, sourcePort);
-  addRuleSearchUserParts(parts, filters.userById.get(Number(rule?.userId || 0)));
-
-  parseRuleFailoverTargets(rule?.failoverTargets).forEach((target) => {
-    addRuleSearchPart(parts, target.targetIp);
-    addRuleSearchPort(parts, target.targetPort, "备用端口");
-    if (target.targetIp && target.targetPort > 0) addRuleSearchPart(parts, formatAddressWithPort(target.targetIp, target.targetPort));
-  });
-
-  return parts.join("\n").toLowerCase();
-}
-
-function isRuleSearchMatch(rule: any, filters: RuleFilterState) {
-  const tokens = String(filters.searchQuery || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return true;
-  const searchText = buildRuleSearchText(rule, filters);
-  return tokens.every((token) => searchText.includes(token));
-}
-function isForwardRuleVisibleByFilters(rule: any, filters: RuleFilterState) {
-  if (filters.isAdmin) {
-    if (filters.filterUser === "self" && Number(rule.userId) !== Number(filters.userId)) {
-      return false;
-    }
-    if (filters.filterUser !== "all" && filters.filterUser !== "self" && Number(rule.userId) !== Number(filters.filterUser)) {
-      return false;
-    }
-  }
-  const resourceFilter = parseRuleResourceFilter(filters.filterResource);
-  if (resourceFilter.type) {
-    const group = rule?.forwardGroupId ? filters.forwardGroupById.get(Number(rule.forwardGroupId)) : null;
-    const resourceType = getRuleCategory(rule, filters.forwardGroupById);
-    if (resourceType !== resourceFilter.type) return false;
-    if (resourceFilter.id) {
-      const resourceId = resourceType === "tunnel"
-        ? Number(rule?.tunnelId || 0)
-        : Number(rule?.forwardGroupId || 0);
-      if (resourceId !== resourceFilter.id || (resourceType !== "tunnel" && !group)) return false;
-    }
-  }
-  if (filters.ruleCategory !== "all") {
-    if (getRuleCategory(rule, filters.forwardGroupById) !== filters.ruleCategory) return false;
-  }
-  if (!isRuleSearchMatch(rule, filters)) return false;
-  return true;
-}
 
 function getTunnelDisplay(tunnel: any | null | undefined, _showNginxLabel = false) {
   const mode = String(tunnel?.mode || "").toLowerCase();
@@ -1195,17 +847,6 @@ function ruleRouteHostIds(rule: any, tunnelById: Map<number, any>, forwardGroupB
   return [Number(rule.hostId || 0)].filter((id) => id > 0);
 }
 
-function isValidPort(port: number, allowZero = false) {
-  return Number.isInteger(port) && port >= (allowZero ? 0 : 1) && port <= 65535;
-}
-
-function normalizeRuleProtocol(value: unknown): RuleProtocol {
-  return value === "tcp" || value === "udp" || value === "both" ? value : "both";
-}
-
-function normalizeRuleForwardType(value: unknown): ForwardType {
-  return FORWARD_TYPES.includes(value as ForwardType) ? (value as ForwardType) : "iptables";
-}
 
 function getForwardGroupRuleForwardType(group: any | null | undefined, fallback: ForwardType | undefined = "iptables"): ForwardType {
   if (!group) return fallback || "iptables";
@@ -1213,85 +854,11 @@ function getForwardGroupRuleForwardType(group: any | null | undefined, fallback:
   return normalizeRuleForwardType(group?.forwardType || fallback);
 }
 
-function normalizePositiveRuleNumber(value: unknown, fallback: number) {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
-
-function sanitizeRuleTransferFilePart(value: string) {
-  return value
-    .trim()
-    .replace(/[\\/:*?"<>|]+/g, "-")
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "")
-    .slice(0, 48) || "rules";
-}
-
-function parseRuleFailoverTargets(raw: unknown) {
-  if (!raw) return [];
-  try {
-    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .map((target: any) => ({
-        targetIp: String(target?.targetIp || "").trim(),
-        targetPort: Number(target?.targetPort || 0),
-      }))
-      .filter((target) => target.targetIp && isValidPort(target.targetPort))
-      .slice(0, 20);
-  } catch {
-    return [];
-  }
-}
 
 function normalizeProxyProtocolVersion(value: unknown): ProxyProtocolVersion {
   return Number(value) === 2 ? 2 : 1;
 }
 
-function formatFailoverTargetsText(raw: unknown) {
-  return parseRuleFailoverTargets(raw)
-    .map((target) => `${target.targetIp.includes(":") ? `[${target.targetIp}]` : target.targetIp}:${target.targetPort}`)
-    .join("\n");
-}
-
-function parseRemoteAddressesInput(text: string): {
-  targets: Array<{ targetIp: string; targetPort: number }>;
-  error?: string;
-} {
-  const lines = String(text || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  if (lines.length === 0) return { targets: [] };
-  if (lines.length > 21) return { targets: [], error: translateText("远程地址最多支持 21 个（1 个主地址 + 20 个扩展地址）") };
-  const targets: Array<{ targetIp: string; targetPort: number }> = [];
-  for (let index = 0; index < lines.length; index += 1) {
-    const parsed = splitFailoverTargetLine(lines[index]);
-    if (!parsed) continue;
-    if ("error" in parsed) return { targets: [], error: translateText("第 {0} 行：{1}", [index + 1, parsed.error]) };
-    const targetIp = parsed.targetIp;
-    const targetPort = parsed.targetPort;
-    if (!isValidTargetHost(targetIp)) {
-      return { targets: [], error: translateText("第 {0} 行：地址格式不正确", [index + 1]) };
-    }
-    if (!isValidPort(targetPort)) {
-      return { targets: [], error: translateText("第 {0} 行：端口必须在 1-65535 之间", [index + 1]) };
-    }
-    targets.push({ targetIp, targetPort });
-  }
-  return { targets };
-}
-
-function formatRuleRemoteAddressesText(targetIp: unknown, targetPort: unknown, failoverTargetsRaw: unknown): string {
-  const lines: string[] = [];
-  const primaryIp = String(targetIp || "").trim();
-  const primaryPort = Number(targetPort || 0);
-  if (primaryIp && primaryPort > 0) {
-    lines.push(`${primaryIp.includes(":") ? `[${primaryIp}]` : primaryIp}:${primaryPort}`);
-  }
-  for (const extra of parseRuleFailoverTargets(failoverTargetsRaw)) {
-    lines.push(`${extra.targetIp.includes(":") ? `[${extra.targetIp}]` : extra.targetIp}:${extra.targetPort}`);
-  }
-  return lines.join("\n");
-}
 
 function RulesContent() {
   const confirmDialog = useConfirmDialog();
@@ -2883,6 +2450,12 @@ function RulesContent() {
     userById,
     forwardGroupById,
     getRuleEntryHostId: getRuleEntryHostIdForSort,
+    getHostEntryAddresses,
+    getRuleCategory,
+    getRuleForwardGroupKind,
+    getForwardGroupKindLabel,
+    normalizeForwardGroupModeForRule,
+    isForwardChainGroup,
   }), [filterResource, forwardGroupById, getRuleEntryHostIdForSort, hostById, ruleCategory, ruleSearchQuery, filterUser, tunnelById, user?.id, user?.role, userById]);
   const baseScopedRules = useMemo(() => rules || [], [rules]);
   const [stableFilteredRules, setStableFilteredRules] = useState<any[]>([]);
@@ -7645,313 +7218,6 @@ function RulesContent() {
   );
 }
 
-function SelfTestDialog({
-  ruleId,
-  ruleName,
-  isUdpOnly,
-  sourceLabel,
-  targetLabel,
-  nodeMeta,
-  plannedSegments,
-  open,
-  onOpenChange,
-}: {
-  ruleId: number;
-  ruleName: string;
-  isUdpOnly?: boolean;
-  sourceLabel?: string;
-  targetLabel?: string;
-  nodeMeta?: Record<string, any>;
-  plannedSegments?: LinkTestPlannedSegment[];
-  open: boolean;
-  onOpenChange: (v: boolean) => void;
-}) {
-  const utils = trpc.useUtils();
-  const [optimisticTesting, setOptimisticTesting] = useState(false);
-  const [activeTestId, setActiveTestId] = useState<number | null>(null);
-  const manualTestRef = useRef(false);
-  const { data: latest } = trpc.rules.latestTest.useQuery(
-    { ruleId, includeActive: optimisticTesting },
-    {
-      enabled: open,
-      refetchInterval: adaptivePollingInterval(pollingInterval("interactive", open)),
-      refetchOnWindowFocus: false,
-    }
-  );
-  const { data: linkTopology } = trpc.rules.linkTopology.useQuery(
-    { ruleId },
-    {
-      enabled: open,
-      staleTime: 10_000,
-      refetchOnMount: "always",
-      refetchOnWindowFocus: false,
-    },
-  );
-  const chainedFinalTargetIp = linkTopology?.isChained ? String(linkTopology.finalTargetIp || "").trim() : "";
-  const { data: chainedTargetGeoRows } = trpc.rules.targetGeoBatch.useQuery(
-    { targets: chainedFinalTargetIp ? [chainedFinalTargetIp] : [] },
-    {
-      enabled: open && !!linkTopology?.isChained && !!chainedFinalTargetIp,
-      staleTime: 24 * 60 * 60 * 1000,
-      refetchOnWindowFocus: false,
-    },
-  );
-  const startMutation = trpc.rules.startSelfTest.useMutation({
-    onSuccess: (data) => {
-      const nextTestId = Number(data?.id) || 0;
-      if (nextTestId > 0) {
-        setActiveTestId(nextTestId);
-      } else {
-        setOptimisticTesting(false);
-        setActiveTestId(null);
-        manualTestRef.current = false;
-      }
-      utils.rules.latestTest.invalidate({ ruleId });
-      utils.rules.linkTopology.invalidate({ ruleId });
-    },
-    onError: (e) => {
-      setOptimisticTesting(false);
-      setActiveTestId(null);
-      manualTestRef.current = false;
-      toast.error(e?.message || translateText("下发失败"));
-    },
-  });
-
-  const status = latest?.status as string | undefined;
-  const isServerTesting = status === "pending" || status === "running";
-  const isTerminalStatus = !!status && !isServerTesting;
-  const latestTestId = Number((latest as any)?.id) || 0;
-  useEffect(() => {
-    if (!open) {
-      setOptimisticTesting(false);
-      setActiveTestId(null);
-      manualTestRef.current = false;
-    }
-  }, [open]);
-  useEffect(() => {
-    if (!optimisticTesting || !activeTestId || !isTerminalStatus) return;
-    if (latestTestId >= activeTestId) {
-      handoffManualTestResult(
-        latest,
-        (result) => utils.rules.latestTest.setData(
-          { ruleId, includeActive: false },
-          result,
-        ),
-        () => setOptimisticTesting(false),
-      );
-      void Promise.all([
-        utils.rules.trafficSummary.invalidate(),
-        utils.rules.tcpingSeries.invalidate({ ruleId }),
-        utils.rules.probeStatistics.invalidate({ ruleId }),
-        utils.rules.listPage.invalidate(),
-        utils.rules.list.invalidate(),
-      ]);
-      setActiveTestId(null);
-      if (status === "success") manualTestRef.current = false;
-    }
-  }, [activeTestId, isTerminalStatus, latest, latestTestId, optimisticTesting, ruleId, status, utils]);
-  useEffect(() => {
-    if (!startMutation.isError) return;
-    setOptimisticTesting(false);
-    setActiveTestId(null);
-  }, [startMutation.isError]);
-  const isTesting = startMutation.isPending || optimisticTesting || isServerTesting;
-  const isSuccess = status === "success";
-  const isTimeout = status === "timeout";
-  const awaitingNewTest = optimisticTesting && (!activeTestId || latestTestId < activeTestId);
-  const displayedMessage = awaitingNewTest ? null : latest?.message;
-  const parsedMessage = useMemo(() => parseLinkTestMessage(displayedMessage), [displayedMessage]);
-  const testSource = forwardGroupSelfTestSource(latest);
-  const isChainedTopology = !!linkTopology?.isChained && Array.isArray(linkTopology.plannedSegments) && linkTopology.plannedSegments.length > 0;
-  const mergedNodeMeta = useMemo(() => {
-    if (!isChainedTopology || !linkTopology) return nodeMeta;
-    const next: Record<string, any> = {
-      ...(nodeMeta || {}),
-      ...(linkTopology.nodeMeta || {}),
-    };
-    const geoRow = (chainedTargetGeoRows || []).find((row: any) => (
-      String(row?.target || "").trim().toLowerCase() === chainedFinalTargetIp.toLowerCase()
-    ));
-    if (geoRow?.geo && linkTopology.targetLabel) {
-      const existing = next[linkTopology.targetLabel] || next[linkTopology.targetLabel.toLowerCase()];
-      if (!existing?.countryCode) {
-        const enriched = targetGeoNodeMeta(
-          linkTopology.targetLabel,
-          linkTopology.finalTarget || chainedFinalTargetIp,
-          geoRow.geo,
-        );
-        addNodeMetaAliases(next, [
-          linkTopology.targetLabel,
-          linkTopology.finalTarget,
-          chainedFinalTargetIp,
-          linkTopology.finalTarget ? `目标 ${linkTopology.finalTarget}` : "",
-        ], enriched);
-      }
-    }
-    return next;
-  }, [chainedFinalTargetIp, chainedTargetGeoRows, isChainedTopology, linkTopology, nodeMeta]);
-  const mergedNodeTooltips = useMemo<Record<string, ReactNode> | undefined>(() => {
-    const raw = linkTopology?.isChained ? linkTopology.nodeTooltips : undefined;
-    if (!raw || typeof raw !== "object") return undefined;
-    const entries = Object.entries(raw);
-    if (!entries.length) return undefined;
-    const map: Record<string, ReactNode> = {};
-    for (const [key, value] of entries) {
-      const formattedLines = formatChainedNodeTooltipLines(value as any);
-      if (!value || formattedLines.length === 0) continue;
-      map[key] = (
-        <div className="space-y-1">
-          <div className="font-semibold text-foreground">{value.title}</div>
-          {formattedLines.map((line: string, lineIndex: number) => (
-            <div key={`${key}-${lineIndex}`} className="text-muted-foreground">{line}</div>
-          ))}
-        </div>
-      );
-    }
-    return Object.keys(map).length > 0 ? map : undefined;
-  }, [linkTopology]);
-  const testSegments: LinkTestPlannedSegment[] | undefined = parsedMessage.kind === "port-entry-summary"
-    ? undefined
-    : isChainedTopology && linkTopology
-      ? linkTopology.plannedSegments.map((segment: any) => ({
-        ...segment,
-        fromMeta: (segment.fromHostId ? mergedNodeMeta?.[String(segment.fromHostId)] : undefined)
-          || mergedNodeMeta?.[segment.from]
-          || segment.fromMeta,
-        toMeta: (segment.toHostId ? mergedNodeMeta?.[String(segment.toHostId)] : undefined)
-          || mergedNodeMeta?.[segment.to]
-          || segment.toMeta,
-      }))
-      : testSource ? [{
-        from: testSource.label,
-        to: testSource.targetLabel || targetLabel || ruleName,
-        fromHostId: testSource.hostId,
-        toHostId: null,
-        fromMeta: nodeMeta?.[String(testSource.hostId)],
-        toMeta: nodeMeta?.[testSource.targetLabel || targetLabel || ruleName],
-      }] : plannedSegments;
-  const effectiveSourceLabel = isChainedTopology && linkTopology?.sourceLabel
-    ? linkTopology.sourceLabel
-    : testSource?.label || sourceLabel;
-  const effectiveTargetLabel = isChainedTopology && linkTopology?.targetLabel
-    ? linkTopology.targetLabel
-    : targetLabel;
-  const plannedSegmentCount = testSegments?.length || parsedMessage.details.length || 0;
-  const hasMultiHopChain = useMemo(() => {
-    const hasConnectedMultiHop = (
-      edges: Array<{ from: string; to: string; fromHostId?: number | null; toHostId?: number | null; hopIndex?: number | null; hopCount?: number | null }>,
-    ) => {
-      if (edges.length < 2) return false;
-      if (edges.some((edge) => Number(edge.hopCount || 0) >= 2 || (edge.hopIndex != null && Number(edge.hopIndex) >= 1))) return true;
-      const normalize = (value: string) => value.replace(/^第\s*\d+\s*跳\s*/i, "").replace(/^\d+\s*\/\s*\d+\s*/, "").replace(/\s+/g, " ").trim().toLowerCase();
-      const keyOf = (hostId: number | null | undefined, label: string) => (
-        hostId && Number(hostId) > 0 ? `host:${Number(hostId)}` : normalize(label)
-      );
-      const fromKeys = new Set<string>();
-      const fromLabels = new Set<string>();
-      const normalized = edges.map((edge) => {
-        const fromKey = keyOf(edge.fromHostId, edge.from);
-        const toKey = keyOf(edge.toHostId, edge.to);
-        const fromLabel = normalize(edge.from);
-        const toLabel = normalize(edge.to);
-        if (fromKey && toKey && fromKey !== toKey) {
-          fromKeys.add(fromKey);
-          if (fromLabel) fromLabels.add(fromLabel);
-        }
-        return { fromKey, toKey, toLabel };
-      });
-      return normalized.some((edge) => (
-        !!edge.fromKey
-        && !!edge.toKey
-        && edge.fromKey !== edge.toKey
-        && (fromKeys.has(edge.toKey) || (!!edge.toLabel && fromLabels.has(edge.toLabel)))
-      ));
-    };
-    if (testSegments && hasConnectedMultiHop(testSegments)) return true;
-    const detailEdges = parsedMessage.details.map((detail) => {
-      const route = String(detail.routeLabel || detail.hopLabel || "").replace(/^第\s*\d+\s*跳\s*/, "").replace(/\s+/g, " ").trim();
-      const parts = route.split(/\s*(?:->|→|=>|至|到)\s*/).map((part) => part.trim()).filter(Boolean);
-      return {
-        from: parts[0] || "",
-        to: parts.slice(1).join(" -> "),
-        fromHostId: detail.fromHostId,
-        toHostId: detail.toHostId,
-        hopIndex: detail.hopIndex,
-        hopCount: detail.hopCount,
-      };
-    });
-    return hasConnectedMultiHop(detailEdges);
-  }, [parsedMessage.details, testSegments]);
-  const probeDialogSizeClass = hasMultiHopChain || plannedSegmentCount >= 3 ? "sm:max-w-4xl" : plannedSegmentCount >= 2 ? "sm:max-w-3xl" : "sm:max-w-xl";
-  const lastFailureToastKey = useRef("");
-  useEffect(() => {
-    if (!open) {
-      lastFailureToastKey.current = "";
-      return;
-    }
-    const message = parsedMessage.message.trim();
-    if (!isTesting && manualTestRef.current && latest && !isSuccess && isTerminalStatus) {
-      const key = `${ruleId}:${status}:${latest?.updatedAt || ""}:${message}`;
-      if (lastFailureToastKey.current !== key) {
-        lastFailureToastKey.current = key;
-        manualTestRef.current = false;
-        toast.error(isTimeout ? translateText("转发链路自测超时") : translateText("转发链路自测失败"), { duration: 5000 });
-      }
-    }
-  }, [open, isTesting, isSuccess, isTerminalStatus, isTimeout, latest, latest?.updatedAt, parsedMessage.message, ruleId, status]);
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className={`${probeDialogSizeClass} min-w-0`}>
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <PulseIcon className="h-5 w-5" />{translateText("链路延迟")}</DialogTitle>
-          <DialogDescription>{ruleName}</DialogDescription>
-        </DialogHeader>
-
-        {isUdpOnly && <p className="text-xs leading-5 text-muted-foreground">{translateText("UDP 延迟仅供参考，不代表实际延迟。")}</p>}
-
-        {isChainedTopology && linkTopology?.chainItems?.length >= 2 && (
-          <ChainedRouteBanner items={linkTopology.chainItems} finalTarget={linkTopology.finalTarget} />
-        )}
-
-        <LinkTestProbeView
-          parsed={parsedMessage}
-          fallbackLatencyMs={!awaitingNewTest && typeof latest?.latencyMs === "number" && latest.latencyMs > 0 ? latest.latencyMs : null}
-          isSuccess={isSuccess}
-          isTesting={isTesting}
-          sourceLabel={effectiveSourceLabel}
-          targetLabel={effectiveTargetLabel}
-          nodeMeta={mergedNodeMeta}
-          nodeTooltips={mergedNodeTooltips}
-          plannedSegments={testSegments}
-          ignorePlannedResultsWhenDetailsPresent
-          compactFrom={3}
-          roomyNodes
-          mobileStacked
-          wrapDesktopRows
-        />
-
-        <DialogFooter className="gap-2">
-          <Button
-            className="w-full min-w-0 gap-2 sm:w-auto sm:min-w-[112px]"
-            disabled={isTesting}
-            onClick={() => {
-              manualTestRef.current = true;
-              setOptimisticTesting(true);
-              setActiveTestId(null);
-              startMutation.mutate({ ruleId });
-            }}
-          >
-            <span aria-hidden="true" className="pointer-events-none inline-flex h-4 w-4 shrink-0 items-center justify-center">
-              {isTesting ? <SpinnerGapIcon className="h-4 w-4 animate-spin" /> : <PulseIcon className="h-4 w-4" />}
-            </span>
-            {isTesting ? translateText("探测中...") : translateText("检测链路延迟")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
 
 export default function RulesPage() {
   return (

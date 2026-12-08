@@ -104,14 +104,16 @@ export async function agentEncryptionMiddleware(req: Request, res: Response, nex
     return;
   }
 
-  const rawBodyText = JSON.stringify(req.body);
+  const rawBodyInput: string | Buffer = Buffer.isBuffer((req as any).rawBodyBuffer)
+    ? (req as any).rawBodyBuffer
+    : JSON.stringify(req.body);
   const isSyncRequest = req.path === "/api/sync";
   let token: string | null = null;
   let payload: any = null;
   const protocolNowMs = panelCryptoNowMs();
   let authStage = "resolve-token";
   try {
-    token = await resolveAgentTokenFromAuthorization(req, rawBodyText, protocolNowMs);
+    token = await resolveAgentTokenFromAuthorization(req, rawBodyInput, protocolNowMs);
     if (token) {
       if (hasVerifiedAgentAuthProof(req)) {
         res.setHeader(AGENT_AUTH_RESULT_HEADER, AGENT_AUTH_RESULT_ACCEPTED);
@@ -120,6 +122,7 @@ export async function agentEncryptionMiddleware(req: Request, res: Response, nex
       payload = decryptPayload(req.body, token, {
         validateTimestamp: !hasClocklessAgentAuth(req),
         nowMs: protocolNowMs,
+        skipEnvelopeValidation: true,
       });
     } else if (hasSignedAgentAuthAttempt(req)) {
       authStage = "verify-proof";
@@ -128,10 +131,16 @@ export async function agentEncryptionMiddleware(req: Request, res: Response, nex
       let resolved;
       try {
         authStage = "decrypt-candidates";
-        resolved = decryptPayloadWithCandidates(req.body, await getCandidateAgentTokens(), { nowMs: protocolNowMs });
+        resolved = decryptPayloadWithCandidates(req.body, await getCandidateAgentTokens(), {
+          nowMs: protocolNowMs,
+          skipEnvelopeValidation: true,
+        });
       } catch {
         authStage = "refresh-token-candidates";
-        resolved = decryptPayloadWithCandidates(req.body, await db.getAgentAuthTokenCandidates({ force: true }), { nowMs: protocolNowMs });
+        resolved = decryptPayloadWithCandidates(req.body, await db.getAgentAuthTokenCandidates({ force: true }), {
+          nowMs: protocolNowMs,
+          skipEnvelopeValidation: true,
+        });
       }
       token = resolved.token;
       payload = resolved.payload;

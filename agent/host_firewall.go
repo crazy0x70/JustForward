@@ -444,6 +444,10 @@ func collectManagedHostFirewallPorts() []hostFirewallPortSpec {
 		addRuleState(state)
 	}
 
+	for _, rule := range rustDataplane.activeGuardRules() {
+		add(rule.ListenPort, rule.Protocol)
+	}
+
 	protocolGuardMu.Lock()
 	for _, srv := range protocolGuards {
 		if srv != nil {

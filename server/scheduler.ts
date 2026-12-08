@@ -1,9 +1,7 @@
 import * as db from "./db";
 import { LATENCY_HISTORY_HOURS } from "../shared/latencyHistory";
-import { pushAgentRefresh } from "./agentEvents";
-import { invalidateAgentDesiredStateCache } from "./agentHeartbeatRoute";
-import { clearTunnelRuntimeStatus } from "./tunnelRuntimeStatus";
 import { reconcileRuleLimits } from "./ruleLimits";
+import { refreshUserRuleAgents } from "./userAgentRefresh";
 import { appendPanelLog } from "./_core/panelLogger";
 import { parseSelfTestMeta } from "./agentRouteUtils";
 import { recordTunnelHopTestResult } from "./tunnelHopTestState";
@@ -37,47 +35,6 @@ type TimedOutForwardTest = {
 
 function timeoutSecondsForForwardTest(test: TimedOutForwardTest) {
   return selfTestTimeoutSeconds(parseSelfTestMeta(test.requestMessage ?? test.message));
-}
-
-async function refreshUserRuleAgents(userId: number, reason: string) {
-  const rules = await db.getForwardRulesForUserSync(userId);
-  const hostIds = new Set<number>();
-  const tunnelIds = new Set<number>();
-  for (const rule of rules as any[]) {
-    if (rule.hostId) hostIds.add(Number(rule.hostId));
-    if (rule.tunnelId) tunnelIds.add(Number(rule.tunnelId));
-  }
-  for (const tunnelId of tunnelIds) {
-    const tunnel = await db.getTunnelById(tunnelId);
-    if (!tunnel) continue;
-    await db.updateTunnel(tunnelId, { isRunning: false } as any);
-    clearTunnelRuntimeStatus(tunnelId);
-    const entryHostId = Number(tunnel.entryHostId);
-    const exitHostId = Number(tunnel.exitHostId);
-    if (Number.isFinite(entryHostId) && entryHostId > 0) hostIds.add(entryHostId);
-    if (Number.isFinite(exitHostId) && exitHostId > 0) hostIds.add(exitHostId);
-    const entryGroupId = Number((tunnel as any).entryGroupId || 0);
-    if (entryGroupId > 0) {
-      const group = await db.getForwardGroupById(entryGroupId) as any;
-      for (const member of group?.members || []) {
-        if (member?.memberType === "host" && member?.isEnabled !== false && Number(member.hostId) > 0) {
-          hostIds.add(Number(member.hostId));
-        }
-      }
-    }
-    for (const hop of await db.getTunnelHops(tunnelId)) {
-      if (Number((hop as any)?.hostId) > 0) hostIds.add(Number((hop as any).hostId));
-    }
-    for (const exitNode of await db.getTunnelExitNodes(tunnelId)) {
-      if (Number((exitNode as any)?.hostId) > 0) hostIds.add(Number((exitNode as any).hostId));
-    }
-  }
-  for (const hostId of hostIds) {
-    if (hostId > 0) {
-      invalidateAgentDesiredStateCache(hostId);
-      pushAgentRefresh(hostId, reason, { urgent: true });
-    }
-  }
 }
 
 async function runMonthlyTrafficReset() {

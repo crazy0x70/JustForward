@@ -11,3 +11,4 @@ docs
 *.md
 !.dockerignore
 !server/assets/ip2region/NOTICE.md
+dataplane/target
