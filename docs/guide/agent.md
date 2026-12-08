@@ -23,6 +23,10 @@ curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts
 ```bash
 curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
   sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
+
+# 中国大陆主机使用 CNB 国内源加速下载（等价于 --github-accelerator https://cnb.cool/crazy0x70/JustForward）
+curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | \
+  sh -s -- --cnb --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
 ```
 
 首次安装需要 Linux 主机、root 权限，以及主机能够访问面板和下载源。Agent 不支持安装在 Windows 上。

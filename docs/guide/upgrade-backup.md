@@ -84,7 +84,7 @@ docker exec justforward-panel node -p 'process.env.JUSTFORWARD_IMAGE_VERSION || 
 - 开启 **「启用 GitHub 加速地址」** 后，面板生成的 Agent 安装指令以及 Agent 在线自升级下载会优先使用该加速站。
 - 在此基础上同时开启 **「面板更新使用加速站」** 后，面板自身的版本检查与 Release 查询也会优先使用该加速站（仅开启「面板更新使用加速站」而未开启总开关不会生效；关闭后恢复直连，请求加速站失败时自动回退直连）。
 
-GitHub 加速不会作用于 `ghcr.io` Docker 镜像拉取。如需更换镜像源，请直接修改 `docker-compose.yml` 中的 `image` 地址。
+GitHub 加速地址支持通用反代前缀（如 `https://ghfast.top`）以及官方 CNB 国内镜像（`https://cnb.cool/crazy0x70/JustForward`）。填写 CNB 地址并开启「面板更新使用加速站」时，面板更新检查、节点二进制下载与 Docker 热升级镜像层（`docker.cnb.cool/crazy0x70/justforward`）均会自动优先走 CNB 国内源；如需修改 Compose 基础镜像源，直接将 `docker-compose.yml` 中的 `image` 改为 `docker.cnb.cool/crazy0x70/justforward:latest` 即可。
 
 ## Agent 升级
 

@@ -857,6 +857,24 @@ func TestSelfUpgradeUsesGithubAcceleratorAndFallsBackToDirectOnBadMirror(t *test
 	})
 }
 
+func TestApplyUpgradeGithubAcceleratorSupportsCnbMirror(t *testing.T) {
+	prevRepo := upgradeReleaseRepoURL
+	upgradeReleaseRepoURL = defaultAgentReleaseRepoURL
+	defer func() { upgradeReleaseRepoURL = prevRepo }()
+
+	target := "https://github.com/crazy0x70/JustForward/releases/download/v0.0.7/justforward-agent-linux-amd64"
+	want := "https://cnb.cool/crazy0x70/JustForward/-/releases/download/v0.0.7/justforward-agent-linux-amd64"
+	for _, accel := range []string{"https://cnb.cool/crazy0x70/JustForward", "https://cnb.cool/crazy0x70/JustForward/", "https://cnb.cool"} {
+		if got := applyUpgradeGithubAccelerator(target, accel); got != want {
+			t.Fatalf("applyUpgradeGithubAccelerator(%q, %q) = %q, want %q", target, accel, got, want)
+		}
+	}
+	thirdParty := "https://github.com/zhboner/realm/releases/download/v2.9.6/realm.tar.gz"
+	if got := applyUpgradeGithubAccelerator(thirdParty, "https://cnb.cool/crazy0x70/JustForward"); got != thirdParty {
+		t.Fatalf("expected third-party repo URL to stay direct for CNB mirror, got %q", got)
+	}
+}
+
 func resetAgentUninstallTestHooks(t *testing.T) {
 	t.Helper()
 	resetSelfUpgradeTestHooks(t)

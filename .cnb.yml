@@ -1,0 +1,307 @@
+# CNB (Cloud Native Build) CI & Release Pipeline for JustForward
+# - main (push / pull_request): runs Panel/Docs tests & Go Agent checks
+# - v* (tag_push): atomically verifies Panel, compiles Linux amd64/arm64 Agent & GOST,
+#   builds and pushes multi-arch Docker image to docker.cnb.cool, and publishes CNB Release assets.
+
+main:
+  push: &main-ci
+    - docker:
+        image: node:26.13.1-bookworm
+      stages:
+        - name: install-pnpm-and-deps
+          script: |
+            set -euo pipefail
+            npm install -g pnpm@12.23.0
+            pnpm install --frozen-lockfile
+        - name: static-checks-typecheck-and-build
+          script: |
+            set -euo pipefail
+            bash -n scripts/*.sh
+            sh -n scripts/install-agent.sh scripts/migrate-agent-legacy.sh scripts/docker-entrypoint.sh
+            pnpm check:versions
+            pnpm exec tsc --noEmit
+            pnpm exec tsc -p tsconfig.server.json --noEmit
+            pnpm exec tsc -p scripts/load-test/tsconfig.json --noEmit
+            pnpm build
+            pnpm docs:build
+            test -s dist/index.js
+            test -s dist/reset-admin-password.js
+            test -s dist/migrate-legacy.js
+            test -s client/dist/index.html
+            test -s docs/.vitepress/dist/index.html
+            node dist/reset-admin-password.js --help >/dev/null
+            node dist/migrate-legacy.js --help >/dev/null
+        - name: run-panel-tests
+          script: |
+            set -euo pipefail
+            TMP_CI_DIR="$(mktemp -d)"
+            export JUSTFORWARD_JWT_SECRET_PATH="${TMP_CI_DIR}/justforward-jwt.secret"
+            export JUSTFORWARD_LOG_DIR="${TMP_CI_DIR}/justforward-logs"
+            trap 'rm -rf "${TMP_CI_DIR}"' EXIT
+            pnpm test:memory
+            pnpm test:panel-update-cache
+            pnpm test:database-network
+            pnpm test:resource-traffic
+            pnpm test:security-boundaries
+            pnpm test:rule-batch
+            pnpm test:rule-tasks
+            pnpm test:list-settings
+            pnpm test:motion
+            pnpm test:auth-captcha
+            pnpm test:host-addresses
+            pnpm test:startup
+            pnpm test:login-ui
+            pnpm test:database-upgrade
+            pnpm test:user-selection
+            pnpm test:host-notifications
+            pnpm test:operations
+            pnpm test:nyanpass-import
+            pnpm test:port-entry
+            pnpm test:avatars
+            pnpm test:latency-history
+            pnpm test:agent-proxy
+            pnpm test:agent-connectivity
+            pnpm test:deployment-docs
+            pnpm test:ui
+            pnpm test:password-recovery
+            pnpm test:link-speed
+            pnpm test:network-speed
+            pnpm test:port-access-limits
+            pnpm test:host-deletion
+            pnpm test:performance
+            pnpm test:i18n
+            pnpm test:migration
+            pnpm test:selftest-dispatch
+            pnpm test:server
+
+    - docker:
+        image: golang:1.27-bookworm
+      stages:
+        - name: agent-vet-and-test
+          script: |
+            set -euo pipefail
+            cd agent
+            go vet ./...
+            go test ./...
+
+  pull_request: *main-ci
+
+"v*":
+  tag_push:
+    - services:
+        - docker
+      stages:
+        - name: verify-version-and-build-panel
+          image: node:26.13.1-bookworm
+          script: |
+            set -euo pipefail
+            RAW_TAG="$(printf '%s' "${CNB_BRANCH:-}" | xargs)"
+            VERSION_NO_V="${RAW_TAG#[vV]}"
+            if [[ ! "$VERSION_NO_V" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || [[ "$VERSION_NO_V" == *..* ]] || [[ "$VERSION_NO_V" == "0.0.0-dev" ]]; then
+              echo "Invalid release tag: ${RAW_TAG:-<empty>}" >&2
+              exit 1
+            fi
+            export JUSTFORWARD_VERSION="${VERSION_NO_V}"
+            export JUSTFORWARD_AGENT_VERSION="${VERSION_NO_V}"
+            export JUSTFORWARD_RELEASE_TAG="v${VERSION_NO_V}"
+
+            node scripts/check-versions.mjs && node --test scripts/check-versions.test.mjs
+            npm install -g pnpm@12.23.0
+            pnpm install --frozen-lockfile
+
+            bash -n scripts/*.sh
+            sh -n scripts/install-agent.sh scripts/migrate-agent-legacy.sh scripts/docker-entrypoint.sh
+            pnpm exec tsc --noEmit
+            pnpm exec tsc -p tsconfig.server.json --noEmit
+            pnpm exec tsc -p scripts/load-test/tsconfig.json --noEmit
+            pnpm build
+            test -s dist/index.js
+            test -s dist/reset-admin-password.js
+            test -s dist/migrate-legacy.js
+            test -s client/dist/index.html
+            test ! -e dist/sea-entry.cjs
+            node dist/reset-admin-password.js --help >/dev/null
+            node dist/migrate-legacy.js --help >/dev/null
+
+            TMP_CI_DIR="$(mktemp -d)"
+            export JUSTFORWARD_JWT_SECRET_PATH="${TMP_CI_DIR}/justforward-jwt.secret"
+            export JUSTFORWARD_LOG_DIR="${TMP_CI_DIR}/justforward-logs"
+            trap 'rm -rf "${TMP_CI_DIR}"' EXIT
+            pnpm test:memory
+            pnpm test:panel-update-cache
+            pnpm test:database-network
+            pnpm test:resource-traffic
+            pnpm test:security-boundaries
+            pnpm test:rule-batch
+            pnpm test:rule-tasks
+            pnpm test:list-settings
+            pnpm test:motion
+            pnpm test:auth-captcha
+            pnpm test:host-addresses
+            pnpm test:startup
+            pnpm test:login-ui
+            pnpm test:database-upgrade
+            pnpm test:user-selection
+            pnpm test:host-notifications
+            pnpm test:operations
+            pnpm test:nyanpass-import
+            pnpm test:port-entry
+            pnpm test:avatars
+            pnpm test:latency-history
+            pnpm test:agent-proxy
+            pnpm test:agent-connectivity
+            pnpm test:deployment-docs
+            pnpm test:ui
+            pnpm test:password-recovery
+            pnpm test:link-speed
+            pnpm test:network-speed
+            pnpm test:port-access-limits
+            pnpm test:host-deletion
+            pnpm test:performance
+            pnpm test:i18n
+            pnpm test:migration
+            pnpm test:selftest-dispatch
+            pnpm test:server
+
+            git fetch --tags --unshallow 2>/dev/null || git fetch --tags 2>/dev/null || true
+            IMAGE_NAME="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}" \
+            RELEASE_VERSION="v${VERSION_NO_V}" \
+            NOTES_FILE=".cnb-release-notes.md" \
+            node --input-type=module <<'NODE'
+            import { execFileSync } from "node:child_process";
+            import fs from "node:fs";
+
+            const releaseVersion = process.env.RELEASE_VERSION || "v0.0.0";
+            const imageName = process.env.IMAGE_NAME || "docker.cnb.cool/crazy0x70/justforward";
+            const notesFile = process.env.NOTES_FILE || ".cnb-release-notes.md";
+
+            const git = (args) => {
+              try {
+                return execFileSync("git", args, { encoding: "utf8" }).trim();
+              } catch {
+                return "";
+              }
+            };
+
+            const allTags = git(["tag", "-l", "v*", "--sort=-v:refname"])
+              .split("\n")
+              .map((t) => t.trim())
+              .filter((t) => t && t !== releaseVersion);
+            const prevTag = allTags[0] || "";
+            const commitRange = prevTag ? `${prevTag}..HEAD` : "HEAD";
+            const rawSubjects = git(["log", "--no-merges", "--pretty=format:%s", commitRange])
+              .split("\n")
+              .map((s) => s.trim())
+              .filter(Boolean);
+
+            const security = [];
+            const features = [];
+            const fixes = [];
+            const improvements = [];
+            for (const subject of rawSubjects) {
+              if (/^(?:merge|chore\(release\)|release\b|bump\b)/i.test(subject)) continue;
+              const clean = subject.replace(/^(?:feat|fix|security|sec|perf|refactor|docs|chore)(?:\([^)]+\))?:\s*/i, "").trim();
+              if (!clean) continue;
+              if (/^(?:sec|security)(?:\([^)]+\))?:/i.test(subject) || /漏洞|越权|注入|安全|cve|xss|csrf|ssrf|bypass|privilege/i.test(subject)) {
+                security.push(clean);
+              } else if (/^feat(?:\([^)]+\))?:/i.test(subject) || /^(?:新增|支持|加入|添加)/.test(clean)) {
+                features.push(clean);
+              } else if (/^fix(?:\([^)]+\))?:/i.test(subject) || /^(?:修复|修正|解决)/.test(clean)) {
+                fixes.push(clean);
+              } else {
+                improvements.push(clean);
+              }
+            }
+            const lines = [];
+            const pushSection = (title, items) => {
+              if (items.length === 0) return;
+              if (lines.length > 0) lines.push("");
+              lines.push(`### ${title}`);
+              for (const item of items.slice(0, 12)) lines.push(`- ${item}`);
+            };
+            pushSection("安全与漏洞修复", security);
+            pushSection("新增功能", features);
+            pushSection("问题修复", fixes);
+            pushSection("优化与改进", improvements);
+            if (lines.length === 0) {
+              lines.push("### 更新说明", "- 例行维护、稳定性改进与依赖更新。");
+            }
+            lines.push(
+              "",
+              "### 发布产物（CNB 国内镜像）",
+              `- 面板镜像（\`linux/amd64\` / \`linux/arm64\`）：\`${imageName}:${releaseVersion}\``,
+              "- 节点程序：`justforward-agent-linux-amd64`、`justforward-agent-linux-arm64`、`gost-amd64`、`gost-arm64`、`SHA256SUMS`",
+            );
+            fs.writeFileSync(notesFile, `${lines.join("\n")}\n`, "utf8");
+            NODE
+
+        - name: build-agent-and-gost
+          image: golang:1.27-bookworm
+          script: |
+            set -euo pipefail
+            VERSION_NO_V="${CNB_BRANCH#[vV]}"
+            (cd agent && go vet ./... && go test ./...)
+            JUSTFORWARD_VERSION="${VERSION_NO_V}" \
+            JUSTFORWARD_AGENT_VERSION="${VERSION_NO_V}" \
+            bash scripts/build-agent-release.sh "${VERSION_NO_V}"
+            (cd dist/agent && sha256sum -c SHA256SUMS)
+            cp dist/agent/SHA256SUMS dist/SHA256SUMS
+            chmod 755 \
+              dist/agent/justforward-agent-linux-amd64 \
+              dist/agent/justforward-agent-linux-arm64 \
+              dist/agent/gost-amd64 \
+              dist/agent/gost-arm64
+            ls -lh dist/agent/
+
+        - name: build-and-push-multiarch-docker
+          script: |
+            set -euo pipefail
+            VERSION_NO_V="${CNB_BRANCH#[vV]}"
+            IMAGE_NAME="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}"
+            EXTRA_TAG="latest"
+            if [[ "$VERSION_NO_V" == *-* ]]; then
+              EXTRA_TAG="rc"
+            fi
+
+            docker login -u "${CNB_TOKEN_USER_NAME:-cnb}" -p "${CNB_TOKEN}" "${CNB_DOCKER_REGISTRY}"
+            docker run --privileged --rm tonistiigi/binfmt --install all || true
+            docker buildx create --use --name jf-cnb-multiarch --driver docker-container --bootstrap
+
+            docker buildx build \
+              --platform linux/amd64,linux/arm64 \
+              --file ./Dockerfile \
+              --tag "${IMAGE_NAME}:v${VERSION_NO_V}" \
+              --tag "${IMAGE_NAME}:${EXTRA_TAG}" \
+              --build-arg "JUSTFORWARD_VERSION=${VERSION_NO_V}" \
+              --build-arg "JUSTFORWARD_AGENT_VERSION=${VERSION_NO_V}" \
+              --build-arg "JUSTFORWARD_IMAGE=${IMAGE_NAME}" \
+              --label "org.opencontainers.image.title=JustForward Panel" \
+              --label "org.opencontainers.image.description=JustForward lightweight tunnel and port forwarding panel" \
+              --label "org.opencontainers.image.version=${VERSION_NO_V}" \
+              --label "org.justforward.version=${VERSION_NO_V}" \
+              --push .
+
+            manifest_json="$(docker buildx imagetools inspect "${IMAGE_NAME}:v${VERSION_NO_V}" --raw)"
+            echo "${manifest_json}" | jq -e '
+              ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")] | length) == 1
+              and
+              ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")] | length) == 1
+            '
+            echo "Published multi-arch CNB image ${IMAGE_NAME}:v${VERSION_NO_V} and :${EXTRA_TAG}"
+
+        - name: create-cnb-release
+          type: git:release
+          options:
+            title: ${CNB_BRANCH}
+            descriptionFromFile: .cnb-release-notes.md
+            latest: true
+
+        - name: upload-release-assets
+          image: cnbcool/attachments:latest
+          settings:
+            attachments:
+              - "dist/agent/justforward-agent-linux-amd64"
+              - "dist/agent/justforward-agent-linux-arm64"
+              - "dist/agent/gost-amd64"
+              - "dist/agent/gost-arm64"
+              - "dist/SHA256SUMS"

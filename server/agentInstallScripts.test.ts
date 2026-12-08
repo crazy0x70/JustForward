@@ -3074,5 +3074,72 @@ download_release_binary "justforward-agent-linux-amd64" "${destBin.replace(/\\/g
   }
 });
 
+test("install-agent.sh supports --cnb / CNB mirror URL translation for latest release discovery, SHA256SUMS, and binaries while keeping third-party repos direct", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-install-cnb-test-"));
+  try {
+    const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
+    const helpers = [
+      sliceBetween(installSh, "is_enabled_value() {", "read_json_string_field() {"),
+      sliceBetween(installSh, "compute_sha256() {", "runtime_self_check() {"),
+    ].join("\n");
+    const validBin = path.join(dir, "valid-agent");
+    fs.writeFileSync(validBin, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    const validSha = crypto.createHash("sha256").update(fs.readFileSync(validBin)).digest("hex");
+    const sumsFile = path.join(dir, "SHA256SUMS");
+    fs.writeFileSync(sumsFile, `${validSha}  justforward-agent-linux-amd64\n`);
+    const destBin = path.join(dir, "out", "justforward-agent");
+    const urlsLog = path.join(dir, "urls.log");
+
+    const res = spawnSync("/bin/sh", ["-e", "-c", `
+GITHUB_REPO="https://github.com/crazy0x70/JustForward"
+RELEASE_VERSION=""
+FALLBACK_RELEASE_VERSION=""
+GITHUB_ACCELERATOR_ENABLED="true"
+GITHUB_ACCELERATOR_URL="https://cnb.cool/crazy0x70/JustForward"
+SHA256_CACHE_DIR="${path.join(dir, "cache").replace(/\\/g, "/")}"
+mkdir -p "$SHA256_CACHE_DIR"
+${helpers}
+elf_binary_healthy() { [ -s "$1" ]; }
+restore_selinux_context() { :; }
+http_get_stdout() {
+  printf 'GET %s ACCEPT=%s\\n' "$1" "\${2:-}" >> "${urlsLog.replace(/\\/g, "/")}"
+  if [ "$1" = "https://cnb.cool/crazy0x70/JustForward/-/releases" ] && [ "\${2:-}" = "application/json" ]; then
+    printf '[{"tag_name":"v0.0.7","draft":false,"prerelease":false}]'
+    return 0
+  fi
+  return 22
+}
+http_get_effective_url() { return 22; }
+http_download_file() {
+  printf 'DL %s\\n' "$1" >> "${urlsLog.replace(/\\/g, "/")}"
+  case "$1" in
+    https://cnb.cool/crazy0x70/JustForward/-/releases/download/v0.0.7/SHA256SUMS)
+      cp "${sumsFile.replace(/\\/g, "/")}" "$2"; return 0 ;;
+    https://cnb.cool/crazy0x70/JustForward/-/releases/download/v0.0.7/justforward-agent-linux-amd64)
+      cp "${validBin.replace(/\\/g, "/")}" "$2"; return 0 ;;
+  esac
+  return 22
+}
+ensure_release_version
+printf 'VER=%s\\n' "$RELEASE_VERSION"
+printf 'REALM=%s\\n' "$(github_url "https://github.com/zhboner/realm/releases/download/v2.9.6/realm.tar.gz")"
+download_release_binary "justforward-agent-linux-amd64" "${destBin.replace(/\\/g, "/")}" "JustForward Agent" ""
+`], { encoding: "utf8", timeout: 10_000 });
+
+    assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
+    assert.match(res.stdout, /^VER=0\.0\.7$/m);
+    assert.match(res.stdout, /^REALM=https:\/\/github\.com\/zhboner\/realm\/releases\/download\/v2\.9\.6\/realm\.tar\.gz$/m);
+    assert.equal(fs.existsSync(destBin), true);
+    const logLines = fs.readFileSync(urlsLog, "utf8").trim().split("\n");
+    assert.deepEqual(logLines, [
+      "GET https://cnb.cool/crazy0x70/JustForward/-/releases ACCEPT=application/json",
+      "DL https://cnb.cool/crazy0x70/JustForward/-/releases/download/v0.0.7/SHA256SUMS",
+      "DL https://cnb.cool/crazy0x70/JustForward/-/releases/download/v0.0.7/justforward-agent-linux-amd64",
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 

@@ -24,6 +24,8 @@ curl -fsSLO https://raw.githubusercontent.com/crazy0x70/JustForward/main/docker-
 docker compose up -d
 ```
 
+> **中国大陆主机镜像加速（CNB）**：可将 `docker-compose.yml` 中的 `image` 改为 `docker.cnb.cool/crazy0x70/justforward:latest`（或直接从 `https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/docker-compose.yml` 拉取），面板后台热升级也会自动从 `docker.cnb.cool` 拉取更新层。
+
 也可以直接在目录中新建 `docker-compose.yml` 并写入以下内容后执行 `docker compose up -d`：
 
 ```yaml
@@ -76,7 +78,7 @@ docker exec -u justforward:justforward -it justforward-panel node dist/reset-adm
 docker compose down && rm -rf ./data docker-compose.yml
 ```
 
-> 面板镜像发布至 `ghcr.io/crazy0x70/justforward`（`linux/amd64` 与 `linux/arm64`）；节点 Agent 与加固 GOST 运行时二进制发布在 [GitHub Releases](https://github.com/crazy0x70/JustForward/releases)，在线自升级直接从 GitHub Releases 下载并校验对应二进制（支持面板 GitHub 下载加速与节点 `proxyUrl`）。
+> 面板镜像同步发布至 `ghcr.io/crazy0x70/justforward` 与国内镜像 `docker.cnb.cool/crazy0x70/justforward`（均支持 `linux/amd64` 与 `linux/arm64`）；节点 Agent 与加固 GOST 运行时二进制同步发布在 [GitHub Releases](https://github.com/crazy0x70/JustForward/releases) 与 [CNB Releases](https://cnb.cool/crazy0x70/JustForward/-/releases)。在面板「系统设置 → GitHub 下载加速地址」填写 `https://cnb.cool/crazy0x70/JustForward` 后，面板更新检查、节点安装命令及在线自升级均会自动优先使用 CNB 国内源并在失败时回退 GitHub。
 
 ## 首次登录与节点接入（Agent）
 
@@ -97,6 +99,10 @@ curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts
 # 直连安装（可追加 --version vX.Y.Z 指定版本）
 curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
   sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
+
+# 中国大陆主机使用 CNB 国内源安装（等价于 --github-accelerator https://cnb.cool/crazy0x70/JustForward）
+curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | \
+  sh -s -- --cnb --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
 
 # 通过代理安装
 curl --proxy 'socks5h://127.0.0.1:1080' -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \

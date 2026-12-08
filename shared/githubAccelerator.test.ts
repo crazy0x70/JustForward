@@ -5,6 +5,7 @@ import {
   applyGithubAccelerator,
   buildAgentInstallerCommand,
   buildDockerComposePanelCommand,
+  cnbDockerImageFromAccelerator,
   githubDownloadCandidates,
   normalizeGithubAcceleratorUrl,
   panelUpdateGithubAccelerator,
@@ -102,5 +103,38 @@ test("builds GitHub-sourced agent install and uninstall commands without connect
   assert.equal(
     buildAgentInstallerCommand({ action: "uninstall", panelUrl: "https://panel.example.com", accelerator }),
     "curl -fsSL 'https://mirror.example.com/https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | sh -s -- --uninstall --panel 'https://panel.example.com'",
+  );
+});
+
+test("translates JustForward GitHub raw, release, API, and Docker URLs to native CNB endpoints while leaving third-party repos direct", () => {
+  for (const cnbUrl of ["https://cnb.cool/crazy0x70/JustForward", "https://cnb.cool/"]) {
+    const cnb = { enabled: true, url: cnbUrl };
+    assert.equal(
+      applyGithubAccelerator("https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh", cnb),
+      "https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh",
+    );
+    assert.equal(
+      applyGithubAccelerator("https://github.com/crazy0x70/JustForward/releases/download/v0.0.7/justforward-agent-linux-amd64", cnb),
+      "https://cnb.cool/crazy0x70/JustForward/-/releases/download/v0.0.7/justforward-agent-linux-amd64",
+    );
+    assert.equal(
+      applyGithubAccelerator("https://api.github.com/repos/crazy0x70/JustForward/releases/latest", cnb),
+      "https://cnb.cool/crazy0x70/JustForward/-/releases",
+    );
+    // Third-party repo URLs (such as realm) stay direct to avoid CNB 404s.
+    const realmUrl = "https://github.com/zhboner/realm/releases/download/v2.9.6/realm-x86_64-unknown-linux-musl.tar.gz";
+    assert.equal(applyGithubAccelerator(realmUrl, cnb), realmUrl);
+    assert.deepEqual(githubDownloadCandidates(realmUrl, cnb), [realmUrl]);
+    assert.equal(cnbDockerImageFromAccelerator(cnb), "docker.cnb.cool/crazy0x70/justforward");
+  }
+
+  assert.equal(
+    buildAgentInstallerCommand({
+      action: "install",
+      panelUrl: "https://panel.example.com",
+      token: "tok_cnb",
+      accelerator: { enabled: true, url: "https://cnb.cool/crazy0x70/JustForward" },
+    }),
+    "curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | sh -s -- --panel 'https://panel.example.com' --token 'tok_cnb' --github-accelerator 'https://cnb.cool/crazy0x70/JustForward'",
   );
 });

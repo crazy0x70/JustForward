@@ -72,8 +72,10 @@ import {
 import {
   applyGithubAccelerator,
   buildDockerComposePanelCommand,
+  cnbDockerImageFromAccelerator,
   effectiveGithubAccelerator,
   githubDownloadCandidates,
+  isCnbUrl,
   normalizeGithubAcceleratorUrl,
   panelUpdateGithubAccelerator,
   type GithubAcceleratorConfig,
@@ -275,11 +277,12 @@ async function fetchGithubJson<T>(
   let lastError: unknown = null;
   for (const candidate of candidates) {
     try {
+      const acceptHeader = isCnbUrl(candidate) ? "application/json" : "application/vnd.github+json";
       const res = await fetch(noCacheUrl(candidate), {
         cache: "no-store",
         signal: AbortSignal.timeout(timeoutMs),
         headers: {
-          "Accept": "application/vnd.github+json",
+          "Accept": acceptHeader,
           "Cache-Control": "no-cache",
           "Pragma": "no-cache",
           "User-Agent": `JustForward/${APP_VERSION}`,
@@ -576,6 +579,15 @@ export function dockerImageReferenceForVersion(version: string) {
   return `${baseImage}:v${normalizeVersion(version)}`;
 }
 
+function resolveDockerImageForVersion(version: string, accelerator?: GithubAcceleratorConfig | null) {
+  const configuredImage = String(process.env.JUSTFORWARD_IMAGE || "").trim();
+  if (!configuredImage || configuredImage.startsWith("ghcr.io/")) {
+    const cnbImage = cnbDockerImageFromAccelerator(accelerator);
+    if (cnbImage) return `${cnbImage}:v${normalizeVersion(version)}`;
+  }
+  return dockerImageReferenceForVersion(version);
+}
+
 function parseDockerImageReference(image: string) {
   const value = image.replace(/^https?:\/\//i, "").split("@")[0];
   const slashIndex = value.indexOf("/");
@@ -678,13 +690,13 @@ async function fetchDockerImageVersion(imageRef = dockerImageReference()): Promi
   return version || null;
 }
 
-async function ensureUpdateDeployable(info: UpdateInfo): Promise<UpdateInfo> {
+async function ensureUpdateDeployable(info: UpdateInfo, accelerator?: GithubAcceleratorConfig | null): Promise<UpdateInfo> {
   if (!info.latestVersion || !info.hasUpdate) {
     return { ...info, deployable: info.hasUpdate || undefined };
   }
   const expected = normalizeVersion(info.latestVersion);
   try {
-    const imageRef = dockerImageReferenceForVersion(expected);
+    const imageRef = resolveDockerImageForVersion(expected, accelerator);
     const imageVersion = await fetchDockerImageVersion(imageRef);
     const artifactVersion = imageVersion ? `v${normalizeVersion(imageVersion)}` : null;
     if (imageVersion && compareVersions(imageVersion, expected) >= 0) {
@@ -706,10 +718,14 @@ async function ensureUpdateDeployable(info: UpdateInfo): Promise<UpdateInfo> {
   }
 }
 
-async function getPanelAssetsPendingReason(targetVersion: string, operationLabel = "升级"): Promise<string | null> {
+async function getPanelAssetsPendingReason(
+  targetVersion: string,
+  operationLabel = "升级",
+  accelerator?: GithubAcceleratorConfig | null,
+): Promise<string | null> {
   const expected = normalizeVersion(targetVersion);
   try {
-    const imageRef = dockerImageReferenceForVersion(expected);
+    const imageRef = resolveDockerImageForVersion(expected, accelerator);
     const imageVersion = await fetchDockerImageVersion(imageRef);
     if (imageVersion && compareVersions(imageVersion, expected) >= 0) return null;
     const artifactVersion = imageVersion ? `v${normalizeVersion(imageVersion)}` : null;
@@ -793,7 +809,7 @@ async function fetchLatestUpdateInfo(): Promise<UpdateInfo> {
   const errors: string[] = [];
 
   const finalize = async (info: UpdateInfo, release?: GithubReleaseInfo | null) => {
-    return ensureUpdateDeployable(await withLatestAgentVersion(info, accelerator, release));
+    return ensureUpdateDeployable(await withLatestAgentVersion(info, accelerator, release), accelerator);
   };
 
   const tryApiLatestRelease = async (
@@ -801,12 +817,17 @@ async function fetchLatestUpdateInfo(): Promise<UpdateInfo> {
     options?: { acceleratedOnly?: boolean; timeoutMs?: number },
   ) => {
     try {
-      const latest = await fetchGithubJson<GithubReleaseInfo>(
+      const latest = await fetchGithubJson<GithubReleaseInfo | GithubReleaseInfo[]>(
         `${api}/releases/latest`,
         targetAccelerator,
         { acceleratedOnly: options?.acceleratedOnly, timeoutMs: options?.timeoutMs ?? GITHUB_API_FETCH_TIMEOUT_MS },
       );
-      return buildReleaseUpdateCandidate(latest, checkedAt);
+      const selected = Array.isArray(latest)
+        ? (latest.find((item) => !item?.draft && !item?.prerelease && !!releaseSemver(item))
+          || latest.find((item) => !item?.draft && !!releaseSemver(item))
+          || null)
+        : latest;
+      return buildReleaseUpdateCandidate(selected, checkedAt);
     } catch (releaseError: any) {
       errors.push(releaseError?.message || "GitHub Release 检查失败");
       return null;
@@ -1003,7 +1024,8 @@ export async function startPanelUpgradeTask(targetVersionInput?: string | null) 
     setUpgradeWaitingForAssets(targetVersion, reason);
     return { success: false, targetVersion, pendingReason: reason };
   }
-  const pendingReason = await getPanelAssetsPendingReason(targetVersion, "升级");
+  const panelAccelerator = await readPanelUpdateAccelerator();
+  const pendingReason = await getPanelAssetsPendingReason(targetVersion, "升级", panelAccelerator);
   if (pendingReason) {
     setUpgradeWaitingForAssets(targetVersion, pendingReason);
     return { success: false, targetVersion, pendingReason };
@@ -1025,7 +1047,7 @@ export async function startPanelUpgradeTask(targetVersionInput?: string | null) 
   };
 
   if (useDockerSelfUpgrade) {
-    const imageRef = dockerImageReferenceForVersion(targetVersion);
+    const imageRef = resolveDockerImageForVersion(targetVersion, panelAccelerator);
     void installDockerPanelOverlayFromRegistry({
       targetVersion,
       imageRef,

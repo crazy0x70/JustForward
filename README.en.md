@@ -24,6 +24,8 @@ curl -fsSLO https://raw.githubusercontent.com/crazy0x70/JustForward/main/docker-
 docker compose up -d
 ```
 
+> **Mainland China Mirror (CNB)**: Replace `image` in `docker-compose.yml` with `docker.cnb.cool/crazy0x70/justforward:latest` (or fetch `https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/docker-compose.yml`). Containers deployed from `docker.cnb.cool` automatically pull background panel hot-upgrade layers from `docker.cnb.cool`.
+
 Or create `docker-compose.yml` directly with the following contents and run `docker compose up -d`:
 
 ```yaml
@@ -76,7 +78,7 @@ docker exec -u justforward:justforward -it justforward-panel node dist/reset-adm
 docker compose down && rm -rf ./data docker-compose.yml
 ```
 
-> Panel images are published to `ghcr.io/crazy0x70/justforward` (`linux/amd64` and `linux/arm64`); Agent and hardened GOST runtime binaries are published on [GitHub Releases](https://github.com/crazy0x70/JustForward/releases), and online Agent self-upgrades download and SHA-256 verify binaries directly from GitHub Releases (respecting the panel GitHub accelerator and host `proxyUrl`).
+> Panel images are published to both `ghcr.io/crazy0x70/justforward` and the Mainland China CNB registry `docker.cnb.cool/crazy0x70/justforward` (`linux/amd64` and `linux/arm64`); Agent and hardened GOST runtime binaries are published on both [GitHub Releases](https://github.com/crazy0x70/JustForward/releases) and [CNB Releases](https://cnb.cool/crazy0x70/JustForward/-/releases). Setting `https://cnb.cool/crazy0x70/JustForward` in **Settings → GitHub Accelerator** switches generated host install commands, Agent self-upgrades, and panel update checks to CNB with automatic GitHub fallback.
 
 ## First Login & Agent Setup
 
@@ -97,6 +99,10 @@ Non-interactive CLI flags (or copy the host-specific install command from **Host
 # Direct install (add --version vX.Y.Z to pin a release)
 curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
   sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
+
+# Install via Mainland China CNB mirror (equivalent to --github-accelerator https://cnb.cool/crazy0x70/JustForward)
+curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | \
+  sh -s -- --cnb --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
 
 # Install via proxy
 curl --proxy 'socks5h://127.0.0.1:1080' -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \

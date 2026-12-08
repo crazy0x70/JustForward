@@ -8,8 +8,10 @@ import { isReleaseSemver } from "../shared/versions";
 import {
   applyGithubAccelerator,
   buildDockerComposePanelCommand,
+  cnbDockerImageFromAccelerator,
   effectiveGithubAccelerator,
   githubDownloadCandidates,
+  isCnbUrl,
   panelUpdateGithubAccelerator,
 } from "../shared/githubAccelerator";
 
@@ -154,8 +156,10 @@ function buildUpdateResolverRuntime(options: {
     isReleaseSemver,
     applyGithubAccelerator,
     buildDockerComposePanelCommand,
+    cnbDockerImageFromAccelerator,
     effectiveGithubAccelerator,
     githubDownloadCandidates,
+    isCnbUrl,
     panelUpdateGithubAccelerator,
     db: {
       getAllSettings: async () => options.settings ?? {},
@@ -401,4 +405,62 @@ test("/tags is NOT fetched when /releases/latest succeeds, and IS used only when
   assert.equal(tagInfo.source, "tag");
   assert.equal(fallbackUrls.some((url) => url.includes("/tags?per_page=50")), true);
   assert.equal(fallbackUrls.some((url) => url.includes("raw.githubusercontent.com")), false);
+});
+
+test("panel update check supports CNB mirror /-/releases JSON array with exact Accept: application/json and docker.cnb.cool", async () => {
+  const seen: Array<{ url: string; accept: string }> = [];
+  const runtime = buildUpdateResolverRuntime({
+    appVersion: "0.0.6",
+    agentVersion: "0.0.6",
+    settings: {
+      githubAcceleratorEnabled: "true",
+      githubAcceleratorUrl: "https://cnb.cool/crazy0x70/JustForward",
+      githubAcceleratorPanelUpdateEnabled: "true",
+    },
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      const headers = (init?.headers || {}) as Record<string, string>;
+      seen.push({ url, accept: headers.Accept || headers.accept || "" });
+      if (url.startsWith("https://cnb.cool/crazy0x70/JustForward/-/releases")) {
+        assert.equal(headers.Accept, "application/json", "CNB /-/releases requires exact Accept: application/json");
+        return new Response(
+          JSON.stringify([
+            {
+              tag_name: "v0.0.7",
+              draft: false,
+              prerelease: false,
+              published_at: "2026-12-08T09:00:00Z",
+              assets: [{ name: "justforward-agent-linux-amd64" }],
+            },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "https://docker.cnb.cool/v2/crazy0x70/justforward/manifests/v0.0.7") {
+        return new Response(
+          JSON.stringify({
+            config: { digest: "sha256:abc" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url === "https://docker.cnb.cool/v2/crazy0x70/justforward/blobs/sha256:abc") {
+        return new Response(
+          JSON.stringify({
+            config: { Labels: { "org.opencontainers.image.version": "0.0.7" } },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch during CNB update check: ${url}`);
+    },
+  });
+
+  const info = await runtime.fetchLatestUpdateInfo();
+  assert.equal(info.latestVersion, "v0.0.7");
+  assert.equal(info.hasUpdate, true);
+  assert.equal(info.latestAgentVersion, "0.0.7");
+  assert.equal(info.deployable, true);
+  assert.equal(seen.some((item) => item.url.startsWith("https://cnb.cool/crazy0x70/JustForward/-/releases")), true);
+  assert.equal(seen.some((item) => item.url.startsWith("https://docker.cnb.cool/v2/crazy0x70/justforward/manifests/v0.0.7")), true);
 });

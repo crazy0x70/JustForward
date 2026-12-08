@@ -158,6 +158,46 @@ func normalizeUpgradeGithubAccelerator(raw string) string {
 	return trimmed
 }
 
+func parseCnbUpgradeMirrorBase(normalizedAccel string) (string, string, bool) {
+	parsed, err := url.Parse(normalizedAccel)
+	if err != nil {
+		return "", "", false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host != "cnb.cool" && host != "cnb.build" {
+		return "", "", false
+	}
+	origin := parsed.Scheme + "://" + parsed.Host
+	rawPath := strings.Split(strings.Trim(parsed.Path, "/"), "/-/")[0]
+	var parts []string
+	for _, seg := range strings.Split(rawPath, "/") {
+		if seg != "" {
+			parts = append(parts, seg)
+		}
+	}
+	slug := ""
+	if len(parts) >= 2 {
+		repo := strings.TrimSuffix(parts[1], ".git")
+		if parts[0] != "" && repo != "" {
+			slug = parts[0] + "/" + repo
+		}
+	} else if len(parts) == 0 {
+		if repoParsed, err := url.Parse(strings.TrimRight(strings.TrimSpace(upgradeReleaseRepoURL), "/")); err == nil {
+			repoParts := strings.Split(strings.Trim(repoParsed.Path, "/"), "/")
+			if len(repoParts) >= 2 && repoParts[0] != "" && repoParts[1] != "" {
+				slug = repoParts[0] + "/" + strings.TrimSuffix(repoParts[1], ".git")
+			}
+		}
+		if slug == "" {
+			slug = "crazy0x70/JustForward"
+		}
+	}
+	if slug == "" {
+		return "", "", false
+	}
+	return origin + "/" + slug, strings.ToLower(slug), true
+}
+
 func applyUpgradeGithubAccelerator(targetURL, accel string) string {
 	target := strings.TrimSpace(targetURL)
 	normalizedAccel := normalizeUpgradeGithubAccelerator(accel)
@@ -168,6 +208,22 @@ func applyUpgradeGithubAccelerator(targetURL, accel string) string {
 		return target
 	}
 	repoBase := strings.TrimRight(strings.TrimSpace(upgradeReleaseRepoURL), "/")
+	if cnbBase, cnbSlugLower, ok := parseCnbUpgradeMirrorBase(normalizedAccel); ok {
+		if repoBase != "" && strings.HasPrefix(target, repoBase+"/releases/download/") {
+			return cnbBase + "/-/releases/download/" + strings.TrimPrefix(target, repoBase+"/releases/download/")
+		}
+		if parsed, err := url.Parse(target); err == nil &&
+			strings.EqualFold(parsed.Hostname(), "github.com") {
+			trimmedPath := strings.TrimPrefix(parsed.Path, "/")
+			if idx := strings.Index(trimmedPath, "/releases/download/"); idx > 0 {
+				slug := strings.ToLower(strings.TrimSuffix(trimmedPath[:idx], ".git"))
+				if slug == cnbSlugLower {
+					return cnbBase + "/-/releases/download/" + trimmedPath[idx+len("/releases/download/"):]
+				}
+			}
+		}
+		return target
+	}
 	matchesRepo := repoBase != "" && strings.HasPrefix(target, repoBase+"/")
 	matchesGithubHost := false
 	if !matchesRepo {

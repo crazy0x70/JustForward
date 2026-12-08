@@ -39,7 +39,7 @@ services:
 
 部署完成后访问 `http://服务器IP:54321`，使用默认账号密码 `JustForward` / `JustForward` 登录并按提示强制修改默认密码（账号名可改可不改）。界面语言自动跟随浏览器设置，右上角可随时在中英文之间切换。
 
-> 生产环境建议将 `image` 固定为已发布且构建完成的版本标签（例如 `ghcr.io/crazy0x70/justforward:v0.0.1`），并在宿主机启用 `systemd-timesyncd` 或 `chrony` 保持系统时钟同步（Docker 容器与宿主机共享时钟，不要为校时给容器加 `privileged` 或 `SYS_TIME`）。
+> 生产环境建议将 `image` 固定为已发布且构建完成的版本标签（例如 `ghcr.io/crazy0x70/justforward:v0.0.1`），中国大陆主机可将 `image` 替换为 CNB 国内镜像 `docker.cnb.cool/crazy0x70/justforward:latest`（同样支持 `linux/amd64` / `linux/arm64` 及后台免 `docker.sock` 热升级）；同时建议在宿主机启用 `systemd-timesyncd` 或 `chrony` 保持系统时钟同步（Docker 容器与宿主机共享时钟，不要为校时给容器加 `privileged` 或 `SYS_TIME`）。
 
 ## 双端口隔离与映射说明
 

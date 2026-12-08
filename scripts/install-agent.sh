@@ -128,11 +128,76 @@ trim_trailing_slashes() {
   printf '%s' "$_tts_val"
 }
 
+cnb_repo_base_for_accelerator() {
+  _crb_accel="$(trim_trailing_slashes "${1:-}")"
+  case "$_crb_accel" in
+    https://cnb.cool|http://cnb.cool|https://cnb.build|http://cnb.build)
+      printf '%s/%s' "$_crb_accel" "$(github_repo_slug)"
+      return 0
+      ;;
+    https://cnb.cool/*|http://cnb.cool/*|https://cnb.build/*|http://cnb.build/*)
+      _crb_proto="${_crb_accel%%://*}"
+      _crb_rest="${_crb_accel#*://}"
+      _crb_host="${_crb_rest%%/*}"
+      _crb_path="${_crb_rest#*/}"
+      _crb_path="${_crb_path%%/-/*}"
+      _crb_owner="${_crb_path%%/*}"
+      _crb_after_owner="${_crb_path#*/}"
+      [ "$_crb_after_owner" != "$_crb_path" ] || return 1
+      _crb_repo="${_crb_after_owner%%/*}"
+      _crb_repo="${_crb_repo%.git}"
+      [ -n "$_crb_owner" ] && [ -n "$_crb_repo" ] || return 1
+      printf '%s://%s/%s/%s' "$_crb_proto" "$_crb_host" "$_crb_owner" "$_crb_repo"
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 github_url() {
   _gu_raw="$1"
   if is_enabled_value "$GITHUB_ACCELERATOR_ENABLED" && [ -n "$GITHUB_ACCELERATOR_URL" ]; then
-    _gu_accel="$GITHUB_ACCELERATOR_URL"
-    while [ "${_gu_accel%/}" != "$_gu_accel" ]; do _gu_accel="${_gu_accel%/}"; done
+    _gu_accel="$(trim_trailing_slashes "$GITHUB_ACCELERATOR_URL")"
+    if _gu_cnb_base="$(cnb_repo_base_for_accelerator "$_gu_accel")"; then
+      _gu_cnb_rest="${_gu_cnb_base#*://}"
+      _gu_cnb_slug="${_gu_cnb_rest#*/}"
+      _gu_cnb_slug_lc="$(printf '%s' "$_gu_cnb_slug" | tr '[:upper:]' '[:lower:]')"
+      case "$_gu_raw" in
+        https://github.com/*/releases/download/*|http://github.com/*/releases/download/*)
+          _gu_path="${_gu_raw#*github.com/}"
+          _gu_slug="${_gu_path%%/releases/download/*}"
+          _gu_tail="${_gu_path#*/releases/download/}"
+          _gu_slug_lc="$(printf '%s' "$_gu_slug" | tr '[:upper:]' '[:lower:]')"
+          if [ "$_gu_slug_lc" = "$_gu_cnb_slug_lc" ]; then
+            printf '%s/-/releases/download/%s' "$_gu_cnb_base" "$_gu_tail"
+            return 0
+          fi
+          ;;
+        https://raw.githubusercontent.com/*|http://raw.githubusercontent.com/*)
+          _gu_path="${_gu_raw#*raw.githubusercontent.com/}"
+          _gu_owner="${_gu_path%%/*}"
+          _gu_after_owner="${_gu_path#*/}"
+          _gu_repo="${_gu_after_owner%%/*}"
+          _gu_tail="${_gu_after_owner#*/}"
+          _gu_slug_lc="$(printf '%s/%s' "$_gu_owner" "$_gu_repo" | tr '[:upper:]' '[:lower:]')"
+          if [ "$_gu_slug_lc" = "$_gu_cnb_slug_lc" ] && [ "$_gu_tail" != "$_gu_after_owner" ]; then
+            printf '%s/-/git/raw/%s' "$_gu_cnb_base" "$_gu_tail"
+            return 0
+          fi
+          ;;
+        https://api.github.com/repos/*/releases|https://api.github.com/repos/*/releases/latest|https://api.github.com/repos/*/releases\?*)
+          _gu_path="${_gu_raw#*api.github.com/repos/}"
+          _gu_slug="${_gu_path%%/releases*}"
+          _gu_slug_lc="$(printf '%s' "$_gu_slug" | tr '[:upper:]' '[:lower:]')"
+          if [ "$_gu_slug_lc" = "$_gu_cnb_slug_lc" ]; then
+            printf '%s/-/releases' "$_gu_cnb_base"
+            return 0
+          fi
+          ;;
+      esac
+      printf '%s' "$_gu_raw"
+      return 0
+    fi
     printf '%s/%s' "$_gu_accel" "$_gu_raw"
   else
     printf '%s' "$_gu_raw"
@@ -334,7 +399,13 @@ extract_release_tags_from_json() {
 release_tag_from_api_url() {
   _rtfa_url="$1"
   _rtfa_cand=""
-  http_get_stdout "$_rtfa_url" "application/vnd.github+json" \
+  _rtfa_accept="application/vnd.github+json"
+  case "$_rtfa_url" in
+    https://cnb.cool/*|http://cnb.cool/*|https://cnb.build/*|http://cnb.build/*)
+      _rtfa_accept="application/json"
+      ;;
+  esac
+  http_get_stdout "$_rtfa_url" "$_rtfa_accept" \
     | extract_release_tags_from_json \
     | while IFS= read -r _rtfa_cand; do
       if is_valid_release_version "$_rtfa_cand"; then
@@ -365,9 +436,22 @@ resolve_latest_release_version() {
   _rlrv_warned="false"
   _rlrv_tag=""
 
+  # 0. When using CNB mirror (which serves JSON at /-/releases rather than GitHub's
+  # /releases/latest redirect), query CNB first to avoid waiting on blocked GitHub hosts.
+  _rlrv_accel_api="$(github_url "$_rlrv_api")"
+  _rlrv_accel_latest="$(github_url "$_rlrv_latest")"
+  if [ "$_rlrv_accel_api" != "$_rlrv_api" ] && [ "$_rlrv_accel_latest" = "$_rlrv_latest" ]; then
+    _rlrv_tag="$(release_tag_from_api_url "$_rlrv_accel_api")"
+    if is_valid_release_version "$_rlrv_tag"; then
+      printf '%s' "${_rlrv_tag#[vV]}"
+      return 0
+    fi
+    echo "[警告] CNB 镜像通道获取最新版本失败，回退到直连 GitHub" >&2
+    _rlrv_warned="true"
+  fi
+
   # 1. Try /releases/latest HTTP redirect first when using default GitHub API URL (avoids 60/hr API rate limit).
   if [ -z "${JUSTFORWARD_GITHUB_API_URL:-}" ] || [ -n "${JUSTFORWARD_GITHUB_LATEST_URL:-}" ]; then
-    _rlrv_accel_latest="$(github_url "$_rlrv_latest")"
     if [ "$_rlrv_accel_latest" != "$_rlrv_latest" ]; then
       _rlrv_tag="$(release_tag_from_redirect_url "$_rlrv_accel_latest")"
       if is_valid_release_version "$_rlrv_tag"; then
@@ -385,17 +469,14 @@ resolve_latest_release_version() {
   fi
 
   # 2. Try GitHub REST API /releases/latest (respects JUSTFORWARD_GITHUB_API_URL for tests/mirrors).
-  _rlrv_accel_api="$(github_url "$_rlrv_api")"
-  if [ "$_rlrv_accel_api" != "$_rlrv_api" ]; then
+  if [ "$_rlrv_accel_api" != "$_rlrv_api" ] && [ "$_rlrv_warned" != "true" ]; then
     _rlrv_tag="$(release_tag_from_api_url "$_rlrv_accel_api")"
     if is_valid_release_version "$_rlrv_tag"; then
       printf '%s' "${_rlrv_tag#[vV]}"
       return 0
     fi
-    if [ "$_rlrv_warned" != "true" ]; then
-      echo "[警告] GitHub 加速通道获取最新版本失败，回退到直连 GitHub" >&2
-      _rlrv_warned="true"
-    fi
+    echo "[警告] GitHub 加速通道获取最新版本失败，回退到直连 GitHub" >&2
+    _rlrv_warned="true"
   fi
   _rlrv_tag="$(release_tag_from_api_url "$_rlrv_api")"
   if is_valid_release_version "$_rlrv_tag"; then
@@ -690,6 +771,7 @@ configure_options_and_proxy() {
       --version=*) RELEASE_VERSION="${1#*=}"; [ -n "$RELEASE_VERSION" ] || return 1; shift ;;
       --github-accelerator) [ "$#" -ge 2 ] && [ -n "$2" ] || return 1; GITHUB_ACCELERATOR_URL="$2"; GITHUB_ACCELERATOR_ENABLED="true"; shift 2 ;;
       --github-accelerator=*) GITHUB_ACCELERATOR_URL="${1#*=}"; GITHUB_ACCELERATOR_ENABLED="true"; shift ;;
+      --cnb) GITHUB_ACCELERATOR_URL="https://cnb.cool/crazy0x70/JustForward"; GITHUB_ACCELERATOR_ENABLED="true"; shift ;;
       --proxy) [ "$#" -ge 2 ] && [ -n "$2" ] || return 1; _cop_val="$2"; PROXY_EXPLICIT="true"; shift 2 ;;
       --proxy=*) _cop_val="${1#*=}"; PROXY_EXPLICIT="true"; shift ;;
       --no-proxy) _cop_val=""; PROXY_EXPLICIT="true"; shift ;;
@@ -779,7 +861,8 @@ show_help() {
   --panel URL               面板地址（支持同机接入多个不同面板，按规范化面板地址自动隔离实例）
   --token TOKEN             节点 Agent Token
   --version VERSION         指定安装的 Release 版本（默认自动解析最新 GitHub Release）
-  --github-accelerator URL  GitHub 下载加速地址
+  --github-accelerator URL  GitHub 下载加速地址（支持填写 https://cnb.cool/crazy0x70/JustForward）
+  --cnb                     使用 CNB 国内源加速下载（中国大陆主机推荐）
   --proxy URL               安装/运行/升级使用代理，例如 socks5h://127.0.0.1:1080
   --no-proxy                保存为直连；升级默认保留配置中的 proxyUrl
   --no-service              仅写入配置并注册，不创建或启动系统服务（适合容器前台模式）
