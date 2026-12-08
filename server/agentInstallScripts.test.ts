@@ -850,6 +850,16 @@ function isPidAlive(pid: number): boolean {
   } catch {
     return false;
   }
+  try {
+    const procStat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const closeParen = procStat.lastIndexOf(")");
+    if (closeParen !== -1) {
+      const state = procStat.slice(closeParen + 1).trimStart()[0];
+      return state !== "Z" && state !== "z" && state !== "X" && state !== "x";
+    }
+  } catch {
+    // Non-Linux hosts (e.g. macOS) do not expose /proc/<pid>/stat; fall back to ps.
+  }
   const stat = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 });
   if (stat.status === 0 && /^[Zz]/.test(stat.stdout.trim())) {
     return false;

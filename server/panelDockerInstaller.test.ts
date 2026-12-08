@@ -87,6 +87,13 @@ test("docker-entrypoint.sh repairs root-owned data volume ownership when uid=0 a
   try {
     // 1. Non-root (--user) invocation runs command directly and normalizes "/" HOME.
     const nonRootData = path.join(tmpDir, "nonroot-data");
+    const nonRootBinDir = path.join(tmpDir, "nonroot-mock-bin");
+    fs.mkdirSync(nonRootBinDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(nonRootBinDir, "id"),
+      "#!/bin/sh\nif [ \"$1\" = \"-u\" ]; then echo 10001; else /usr/bin/id \"$@\"; fi\n",
+      { mode: 0o755 },
+    );
     const nonRootRes = spawnSync(
       "/bin/sh",
       [entrypoint, process.execPath, "-e", "process.stdout.write(JSON.stringify({ home: process.env.HOME, arg: process.argv[1] }))", "ok-arg"],
@@ -94,6 +101,7 @@ test("docker-entrypoint.sh repairs root-owned data volume ownership when uid=0 a
         encoding: "utf8",
         env: {
           ...process.env,
+          PATH: `${nonRootBinDir}:${process.env.PATH || "/usr/bin:/bin"}`,
           HOME: "/",
           DATABASE_CONFIG_PATH: path.join(nonRootData, "database.json"),
           SQLITE_PATH: path.join(nonRootData, "panel.db"),

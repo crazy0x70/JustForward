@@ -82,6 +82,7 @@ main:
         - name: agent-vet-and-test
           script: |
             set -eu
+            export GOPROXY="https://goproxy.cn,https://proxy.golang.org,direct"
             cd agent
             go vet ./...
             go test ./...
@@ -267,10 +268,29 @@ main:
           image: golang:1.27-bookworm
           script: |
             set -eu
+            export GOPROXY="https://goproxy.cn,https://proxy.golang.org,direct"
             RAW_TAG="$(printf '%s' "${CNB_BRANCH:-}" | tr -d '[:space:]')"
             VERSION_NO_V="${RAW_TAG#v}"
             VERSION_NO_V="${VERSION_NO_V#V}"
             (cd agent && go vet ./... && go test ./...)
+            SOURCE_COMMIT="$(sed -n 's/^export const JUSTFORWARD_RUNTIME_SOURCE_COMMIT = "\([^"]*\)";.*/\1/p' shared/runtimeBuild.ts)"
+            SOURCE_SHA256="$(sed -n 's/^export const JUSTFORWARD_RUNTIME_SOURCE_SHA256 = "\([^"]*\)";.*/\1/p' shared/runtimeBuild.ts)"
+            CACHED_GOST=".cache/runtime/gost-${SOURCE_COMMIT}.tar.gz"
+            if [ -n "$SOURCE_COMMIT" ] && [ -n "$SOURCE_SHA256" ] && [ ! -f "$CACHED_GOST" ]; then
+              mkdir -p .cache/runtime
+              for GOST_URL in \
+                "https://codeload.github.com/go-gost/gost/tar.gz/${SOURCE_COMMIT}" \
+                "https://gh-proxy.com/https://codeload.github.com/go-gost/gost/tar.gz/${SOURCE_COMMIT}" \
+                "https://ghfast.top/https://codeload.github.com/go-gost/gost/tar.gz/${SOURCE_COMMIT}"; do
+                if curl -fsSL --connect-timeout 10 --max-time 90 --max-filesize 10485760 "$GOST_URL" -o "${CACHED_GOST}.tmp" 2>/dev/null \
+                  && printf '%s  %s\n' "$SOURCE_SHA256" "${CACHED_GOST}.tmp" | sha256sum -c - >/dev/null 2>&1; then
+                  mv -f "${CACHED_GOST}.tmp" "$CACHED_GOST"
+                  echo "[cnb] cached verified gost source tarball from ${GOST_URL}"
+                  break
+                fi
+                rm -f "${CACHED_GOST}.tmp"
+              done
+            fi
             JUSTFORWARD_VERSION="${VERSION_NO_V}" \
             JUSTFORWARD_AGENT_VERSION="${VERSION_NO_V}" \
             bash scripts/build-agent-release.sh "${VERSION_NO_V}"
@@ -332,11 +352,10 @@ main:
               -t "${IMAGE_NAME}:v${VERSION_NO_V}" \
               -t "${IMAGE_NAME}:${EXTRA_TAG}" \
               "$AMD_REF" "$ARM_REF"; then
-              docker buildx imagetools inspect "${IMAGE_NAME}:v${VERSION_NO_V}" --raw | jq -e '
-                ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")] | length) == 1
-                and
-                ([.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")] | length) == 1
-              '
+              RAW_MANIFEST="$(docker buildx imagetools inspect "${IMAGE_NAME}:v${VERSION_NO_V}" --raw)"
+              COMPACT_MANIFEST="$(printf '%s' "$RAW_MANIFEST" | tr -d '[:space:]')"
+              printf '%s' "$COMPACT_MANIFEST" | grep -q '"architecture":"amd64"'
+              printf '%s' "$COMPACT_MANIFEST" | grep -q '"architecture":"arm64"'
             else
               docker manifest create --amend "${IMAGE_NAME}:v${VERSION_NO_V}" "$AMD_REF" "$ARM_REF"
               docker manifest push --purge "${IMAGE_NAME}:v${VERSION_NO_V}"

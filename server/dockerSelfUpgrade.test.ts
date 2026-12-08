@@ -227,12 +227,21 @@ test("installDockerPanelOverlayFromRegistry verifies digests, installs overlay a
     assert.ok(logs.some((line) => /Container restarting/i.test(line)));
 
     // 3. docker-entrypoint.sh activates v0.0.2 overlay when baked image is older (0.0.1)
+    const mockBinDir = path.join(tmpDir, "mock-bin");
+    fs.mkdirSync(mockBinDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(mockBinDir, "id"),
+      "#!/bin/sh\nif [ \"$1\" = \"-u\" ]; then echo 10001; else /usr/bin/id \"$@\"; fi\n",
+      { mode: 0o755 },
+    );
+    const entrypointPath = `${mockBinDir}:${process.env.PATH || "/usr/bin:/bin"}`;
     const entrypoint = path.join(process.cwd(), "scripts/docker-entrypoint.sh");
     const activatedRes = spawnSync("/bin/sh", [entrypoint, "node", "dist/index.js"], {
       cwd: tmpDir,
       encoding: "utf8",
       env: {
         ...process.env,
+        PATH: entrypointPath,
         JUSTFORWARD_IMAGE_VERSION: "0.0.1",
         JUSTFORWARD_PANEL_RUNTIME_DIR: runtimeRoot,
         DATABASE_CONFIG_PATH: path.join(tmpDir, "data", "database.json"),
@@ -257,6 +266,7 @@ test("installDockerPanelOverlayFromRegistry verifies digests, installs overlay a
       encoding: "utf8",
       env: {
         ...process.env,
+        PATH: entrypointPath,
         JUSTFORWARD_IMAGE_VERSION: "0.0.3",
         JUSTFORWARD_PANEL_RUNTIME_DIR: runtimeRoot,
         DATABASE_CONFIG_PATH: path.join(tmpDir, "data", "database.json"),
@@ -286,6 +296,7 @@ test("installDockerPanelOverlayFromRegistry verifies digests, installs overlay a
       encoding: "utf8",
       env: {
         ...process.env,
+        PATH: entrypointPath,
         JUSTFORWARD_IMAGE_VERSION: "0.0.1",
         JUSTFORWARD_PANEL_RUNTIME_DIR: runtimeRoot,
         DATABASE_CONFIG_PATH: path.join(tmpDir, "data", "database.json"),

@@ -486,8 +486,13 @@ func TestEnsureProcSysFlagSkipsWriteWhenAlreadyEnabled(t *testing.T) {
 	if err := os.WriteFile(disabledPath, []byte("0\n"), 0444); err != nil {
 		t.Fatalf("seed read-only disabled flag: %v", err)
 	}
+	unwritableFlagPath := disabledPath
+	if os.Geteuid() == 0 {
+		// root with CAP_DAC_OVERRIDE can overwrite 0444 regular files; a child path under a regular file fails with ENOTDIR even as root.
+		unwritableFlagPath = filepath.Join(disabledPath, "readonly_child")
+	}
 	sysctlCalled = false
-	err = ensureProcSysFlag(disabledPath, "net.ipv4.ip_forward", func(arg string) error {
+	err = ensureProcSysFlag(unwritableFlagPath, "net.ipv4.ip_forward", func(arg string) error {
 		sysctlCalled = true
 		if arg != "net.ipv4.ip_forward=1" {
 			t.Fatalf("unexpected sysctl arg %q", arg)
