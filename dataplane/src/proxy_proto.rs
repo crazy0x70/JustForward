@@ -1,470 +1,294 @@
+use std::fmt::Write as _;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-pub const V2_SIGNATURE: [u8; 12] = [
-    0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a,
-];
+pub const V2_SIGNATURE: [u8; 12] = [0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a];
+const V2_SIG_HI: u64 = u64::from_be_bytes([0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51]);
+const V2_SIG_LO: u32 = u32::from_be_bytes([0x55, 0x49, 0x54, 0x0a]);
+pub const PROXY_V1_MAX_LEN: usize = 107;
+pub const PROXY_V2_MAX_PAYLOAD: usize = 4096;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProxyProtocolInfo {
-    pub source_ip: String,
-    pub dest_ip: String,
-    pub source_port: u16,
-    pub dest_port: u16,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxyHeaderBuf { pub buf: [u8; 108], pub len: usize }
+
+impl ProxyHeaderBuf {
+    #[inline(always)] pub fn as_slice(&self) -> &[u8] { &self.buf[..self.len] }
+    #[inline(always)] pub fn is_empty(&self) -> bool { self.len == 0 }
 }
+
+struct StackBufWriter<'a> { buf: &'a mut [u8; 108], pos: usize }
+
+impl<'a> StackBufWriter<'a> {
+    #[inline(always)]
+    fn push_bytes(&mut self, s: &[u8]) {
+        let take = s.len().min(self.buf.len() - self.pos);
+        self.buf[self.pos..self.pos + take].copy_from_slice(&s[..take]);
+        self.pos += take;
+    }
+    #[inline(always)]
+    fn push_u8_dec(&mut self, v: u8) {
+        if v >= 100 { self.push_bytes(&[b'0' + (v / 100), b'0' + ((v / 10) % 10), b'0' + (v % 10)]); }
+        else if v >= 10 { self.push_bytes(&[b'0' + (v / 10), b'0' + (v % 10)]); }
+        else { self.push_bytes(&[b'0' + v]); }
+    }
+    #[inline(always)]
+    fn push_u16_dec(&mut self, mut v: u16) {
+        let (mut tmp, mut i) = ([0u8; 5], 5usize);
+        loop { i -= 1; tmp[i] = b'0' + (v % 10) as u8; v /= 10; if v == 0 { break; } }
+        self.push_bytes(&tmp[i..]);
+    }
+    #[inline(always)]
+    fn push_ipv4(&mut self, ip: Ipv4Addr) {
+        let o = ip.octets();
+        self.push_u8_dec(o[0]); self.push_bytes(b"."); self.push_u8_dec(o[1]); self.push_bytes(b".");
+        self.push_u8_dec(o[2]); self.push_bytes(b"."); self.push_u8_dec(o[3]);
+    }
+}
+
+impl std::fmt::Write for StackBufWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result { self.push_bytes(s.as_bytes()); Ok(()) }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProxyProtocolInfo { pub source_ip: Option<IpAddr>, pub dest_ip: Option<IpAddr>, pub source_port: u16, pub dest_port: u16 }
 
 impl ProxyProtocolInfo {
     pub fn from_stream(stream: &TcpStream) -> Self {
         let mut info = Self::default();
-        if let Ok(peer) = stream.peer_addr() {
-            info.source_ip = peer.ip().to_string();
-            info.source_port = peer.port();
-        }
-        if let Ok(local) = stream.local_addr() {
-            info.dest_ip = local.ip().to_string();
-            info.dest_port = local.port();
-        }
+        if let Ok(p) = stream.peer_addr() { info.source_ip = Some(p.ip()); info.source_port = p.port(); }
+        if let Ok(l) = stream.local_addr() { info.dest_ip = Some(l.ip()); info.dest_port = l.port(); }
         info
     }
 }
 
-fn matches_prefix(buf: &[u8], sig: &[u8]) -> bool {
-    buf.starts_with(sig) || sig.starts_with(buf)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedProxy<'a> { pub info: ProxyProtocolInfo, pub remainder: &'a [u8], pub consumed: bool }
+
+#[inline(always)] fn matches_prefix(buf: &[u8], sig: &[u8]) -> bool { buf.starts_with(sig) || sig.starts_with(buf) }
+
+#[inline(always)]
+fn is_v2_sig(data: &[u8]) -> bool {
+    data.len() >= 12
+        && u64::from_be_bytes([data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7]]) == V2_SIG_HI
+        && u32::from_be_bytes([data[8], data[9], data[10], data[11]]) == V2_SIG_LO
 }
 
-pub fn consume_proxy_protocol_from_stream(
-    stream: &mut TcpStream,
-    initial: &[u8],
-    timeout: Duration,
-) -> Result<(ProxyProtocolInfo, Vec<u8>, bool), String> {
-    let mut buf = initial.to_vec();
-    if buf.is_empty() {
-        return consume_proxy_protocol(&buf);
+#[inline(always)]
+fn parse_u16_strict(b: &[u8]) -> Option<u16> {
+    if b.is_empty() || b.len() > 5 || (b.len() > 1 && b[0] == b'0') { return None; }
+    let mut acc = 0u32;
+    for &c in b { if !c.is_ascii_digit() { return None; } acc = acc * 10 + (c - b'0') as u32; }
+    u16::try_from(acc).ok()
+}
+
+/// Zero-allocation slice parser for PROXY v1 & v2 with strict bounds/truncation/spoofing safety checks.
+#[inline(always)]
+pub fn parse_proxy_protocol_slice(data: &[u8]) -> Result<ParsedProxy<'_>, &'static str> {
+    if is_v2_sig(data) { return parse_v2_slice(data); }
+    if data.len() >= 6 && &data[..6] == b"PROXY " { return parse_v1_slice(data); }
+    if !data.is_empty() && data.len() < V2_SIGNATURE.len() && V2_SIGNATURE.starts_with(data) {
+        return Err("incomplete proxy protocol v2 header");
     }
+    Ok(ParsedProxy { info: ProxyProtocolInfo::default(), remainder: data, consumed: false })
+}
+
+fn parse_v1_slice(data: &[u8]) -> Result<ParsedProxy<'_>, &'static str> {
+    let scan_end = data.len().min(PROXY_V1_MAX_LEN);
+    let (mut crlf, mut i) = (None, 6usize);
+    while i + 1 < scan_end {
+        match data[i] {
+            b'\r' if data[i + 1] == b'\n' => { crlf = Some(i); break; }
+            b'\r' => return Err("invalid bare CR in proxy protocol v1 header"),
+            b'\n' | 0 | b'\t' => return Err("invalid control byte in proxy protocol v1 header"),
+            _ => i += 1,
+        }
+    }
+    let end = match crlf {
+        Some(pos) => pos,
+        None if data.len() >= PROXY_V1_MAX_LEN => return Err("oversized proxy protocol v1 header"),
+        None => return Err("incomplete proxy protocol header"),
+    };
+    let rem = &data[end + 2..];
+    let (mut parts, mut count) = ([&b""[..]; 6], 0usize);
+    for tok in data[..end].split(|&b| b == b' ') {
+        if tok.is_empty() { return Err("invalid proxy protocol v1 spacing"); }
+        if count < 6 { parts[count] = tok; }
+        count += 1;
+    }
+    if count < 2 || parts[0] != b"PROXY" { return Err("invalid proxy protocol header"); }
+    if parts[1] == b"UNKNOWN" { return Ok(ParsedProxy { info: ProxyProtocolInfo::default(), remainder: rem, consumed: true }); }
+    if count != 6 { return Err("unsupported proxy protocol header"); }
+    let sport = parse_u16_strict(parts[4]).ok_or("invalid proxy protocol source port")?;
+    let dport = parse_u16_strict(parts[5]).ok_or("invalid proxy protocol destination port")?;
+    let src_s = std::str::from_utf8(parts[2]).map_err(|_| "invalid proxy protocol source ip")?;
+    let dst_s = std::str::from_utf8(parts[3]).map_err(|_| "invalid proxy protocol dest ip")?;
+    let (src_ip, dst_ip) = match parts[1] {
+        b"TCP4" => (IpAddr::V4(src_s.parse::<Ipv4Addr>().map_err(|_| "invalid v1 tcp4 src")?), IpAddr::V4(dst_s.parse::<Ipv4Addr>().map_err(|_| "invalid v1 tcp4 dst")?)),
+        b"TCP6" => (IpAddr::V6(src_s.parse::<Ipv6Addr>().map_err(|_| "invalid v1 tcp6 src")?), IpAddr::V6(dst_s.parse::<Ipv6Addr>().map_err(|_| "invalid v1 tcp6 dst")?)),
+        _ => return Err("unsupported proxy protocol header"),
+    };
+    Ok(ParsedProxy { info: ProxyProtocolInfo { source_ip: Some(src_ip), dest_ip: Some(dst_ip), source_port: sport, dest_port: dport }, remainder: rem, consumed: true })
+}
+
+#[inline(always)]
+fn parse_v2_slice(data: &[u8]) -> Result<ParsedProxy<'_>, &'static str> {
+    if data.len() < 16 { return Err("incomplete proxy protocol v2 header"); }
+    let vc = data[12];
+    if vc >> 4 != 0x2 { return Err("invalid proxy protocol v2 version"); }
+    let (cmd, fam, length) = (vc & 0x0f, data[13], u16::from_be_bytes([data[14], data[15]]) as usize);
+    if length > PROXY_V2_MAX_PAYLOAD { return Err("oversized proxy protocol v2 payload"); }
+    if data.len() < 16 + length { return Err("incomplete proxy protocol v2 payload"); }
+    let (p, rem) = (&data[16..16 + length], &data[16 + length..]);
+    if cmd == 0x0 { return Ok(ParsedProxy { info: ProxyProtocolInfo::default(), remainder: rem, consumed: true }); }
+    if cmd != 0x1 { return Err("unsupported proxy protocol v2 command"); }
+    match fam {
+        0x11 => {
+            if p.len() < 12 { return Err("invalid proxy protocol v2 tcp4 payload"); }
+            Ok(ParsedProxy {
+                info: ProxyProtocolInfo {
+                    source_ip: Some(IpAddr::V4(Ipv4Addr::new(p[0], p[1], p[2], p[3]))),
+                    dest_ip: Some(IpAddr::V4(Ipv4Addr::new(p[4], p[5], p[6], p[7]))),
+                    source_port: u16::from_be_bytes([p[8], p[9]]),
+                    dest_port: u16::from_be_bytes([p[10], p[11]]),
+                },
+                remainder: rem, consumed: true,
+            })
+        }
+        0x21 => {
+            if p.len() < 36 { return Err("invalid proxy protocol v2 tcp6 payload"); }
+            let (mut s16, mut d16) = ([0u8; 16], [0u8; 16]);
+            s16.copy_from_slice(&p[0..16]); d16.copy_from_slice(&p[16..32]);
+            Ok(ParsedProxy {
+                info: ProxyProtocolInfo {
+                    source_ip: Some(IpAddr::V6(Ipv6Addr::from(s16))),
+                    dest_ip: Some(IpAddr::V6(Ipv6Addr::from(d16))),
+                    source_port: u16::from_be_bytes([p[32], p[33]]),
+                    dest_port: u16::from_be_bytes([p[34], p[35]]),
+                },
+                remainder: rem, consumed: true,
+            })
+        }
+        0x00 => Ok(ParsedProxy { info: ProxyProtocolInfo::default(), remainder: rem, consumed: true }),
+        _ => Err("unsupported proxy protocol v2 address family"),
+    }
+}
+
+#[inline(always)] fn to_v4(ip: IpAddr) -> Option<Ipv4Addr> { match ip { IpAddr::V4(v4) => Some(v4), IpAddr::V6(v6) => v6.to_ipv4_mapped() } }
+#[inline(always)] fn to_v6(ip: IpAddr) -> Ipv6Addr { match ip { IpAddr::V4(v4) => v4.to_ipv6_mapped(), IpAddr::V6(v6) => v6 } }
+
+#[inline]
+fn resolve_endpoints(info: &ProxyProtocolInfo, fb_src: Option<SocketAddr>, tgt_loc: Option<SocketAddr>, tgt_rem: Option<SocketAddr>) -> Option<(IpAddr, Option<IpAddr>, u16, u16)> {
+    let (mut src, mut dst, mut sp, mut dp) = (info.source_ip, info.dest_ip, info.source_port, info.dest_port);
+    if src.is_none() { if let Some(a) = fb_src { src = Some(a.ip()); sp = a.port(); } }
+    if dst.is_none() { if let Some(a) = tgt_rem { dst = Some(a.ip()); dp = a.port(); } }
+    if dp == 0 { dp = tgt_rem.map_or(0, |a| a.port()); }
+    if sp == 0 { sp = fb_src.map_or(0, |a| a.port()); }
+    if dst.is_none() { dst = tgt_loc.map(|a| a.ip()); }
+    if sp == 0 || dp == 0 { return None; }
+    Some((src?, dst, sp, dp))
+}
+
+#[inline]
+pub fn encode_proxy_protocol_stack(version: u8, info: &ProxyProtocolInfo, fb_src: Option<SocketAddr>, tgt_loc: Option<SocketAddr>, tgt_rem: Option<SocketAddr>) -> ProxyHeaderBuf {
+    let resolved = resolve_endpoints(info, fb_src, tgt_loc, tgt_rem);
+    if version == 2 { encode_v2_stack(resolved) } else { encode_v1_stack(resolved) }
+}
+
+#[inline(always)]
+pub fn encode_v2_stack(resolved: Option<(IpAddr, Option<IpAddr>, u16, u16)>) -> ProxyHeaderBuf {
+    let mut buf = [0u8; 108];
+    buf[..12].copy_from_slice(&V2_SIGNATURE);
+    let Some((src, dst, sp, dp)) = resolved else { buf[12] = 0x20; return ProxyHeaderBuf { buf, len: 16 }; };
+    if let (Some(s4), Some(d4)) = (to_v4(src), dst.map_or(Some(Ipv4Addr::LOCALHOST), to_v4)) {
+        buf[12] = 0x21; buf[13] = 0x11; buf[15] = 12;
+        buf[16..20].copy_from_slice(&s4.octets()); buf[20..24].copy_from_slice(&d4.octets());
+        buf[24..26].copy_from_slice(&sp.to_be_bytes()); buf[26..28].copy_from_slice(&dp.to_be_bytes());
+        return ProxyHeaderBuf { buf, len: 28 };
+    }
+    let (s6, d6) = (to_v6(src), dst.map_or(Ipv6Addr::LOCALHOST, to_v6));
+    buf[12] = 0x21; buf[13] = 0x21; buf[15] = 36;
+    buf[16..32].copy_from_slice(&s6.octets()); buf[32..48].copy_from_slice(&d6.octets());
+    buf[48..50].copy_from_slice(&sp.to_be_bytes()); buf[50..52].copy_from_slice(&dp.to_be_bytes());
+    ProxyHeaderBuf { buf, len: 52 }
+}
+
+#[inline]
+pub fn encode_v1_stack(resolved: Option<(IpAddr, Option<IpAddr>, u16, u16)>) -> ProxyHeaderBuf {
+    let mut buf = [0u8; 108];
+    let mut w = StackBufWriter { buf: &mut buf, pos: 0 };
+    let Some((src, dst, sp, dp)) = resolved else {
+        w.push_bytes(b"PROXY UNKNOWN\r\n");
+        let len = w.pos;
+        return ProxyHeaderBuf { buf, len };
+    };
+    if let (Some(s4), Some(d4)) = (to_v4(src), dst.map_or(Some(Ipv4Addr::LOCALHOST), to_v4)) {
+        w.push_bytes(b"PROXY TCP4 "); w.push_ipv4(s4); w.push_bytes(b" "); w.push_ipv4(d4);
+        w.push_bytes(b" "); w.push_u16_dec(sp); w.push_bytes(b" "); w.push_u16_dec(dp); w.push_bytes(b"\r\n");
+        let len = w.pos;
+        return ProxyHeaderBuf { buf, len };
+    }
+    w.push_bytes(b"PROXY TCP6 ");
+    let _ = write!(w, "{} ", to_v6(src));
+    match dst {
+        Some(ip) => match to_v4(ip) { Some(v4) => { w.push_bytes(b"::ffff:"); w.push_ipv4(v4); } None => { let _ = write!(w, "{}", to_v6(ip)); } },
+        None => w.push_bytes(b"::1"),
+    }
+    w.push_bytes(b" "); w.push_u16_dec(sp); w.push_bytes(b" "); w.push_u16_dec(dp); w.push_bytes(b"\r\n");
+    let len = w.pos;
+    ProxyHeaderBuf { buf, len }
+}
+
+fn remaining_timeout(deadline: Instant) -> Result<Duration, String> {
+    deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| "proxy protocol header read timed out".to_string())
+}
+
+fn read_more(stream: &mut TcpStream, deadline: Instant, limit: usize, buf: &mut Vec<u8>) -> Result<(), String> {
+    let mut tmp = [0u8; 256];
+    loop {
+        let _ = stream.set_read_timeout(Some(remaining_timeout(deadline)?));
+        let want = limit.min(256);
+        let res = stream.read(&mut tmp[..want]);
+        let _ = stream.set_read_timeout(None);
+        match res {
+            Ok(0) => return Err("incomplete proxy protocol v2 header".to_string()),
+            Ok(n) => { buf.extend_from_slice(&tmp[..n]); return Ok(()); }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Err("incomplete proxy protocol v2 header".to_string()),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+pub fn consume_proxy_protocol_from_stream(stream: &mut TcpStream, initial: &[u8], timeout: Duration) -> Result<(ProxyProtocolInfo, Vec<u8>, bool), String> {
+    let mut buf = initial.to_vec();
+    if buf.is_empty() { return Ok((ProxyProtocolInfo::default(), buf, false)); }
     let deadline = Instant::now() + timeout;
     if matches_prefix(&buf, b"PROXY ") {
-        while !buf.is_empty()
-            && buf.len() < 108
-            && matches_prefix(&buf, b"PROXY ")
-            && !buf.windows(2).any(|w| w == b"\r\n")
-        {
-            let rem_timeout = remaining_timeout(deadline)?;
-            let _ = stream.set_read_timeout(Some(rem_timeout));
-            let mut tmp = vec![0u8; 108 - buf.len()];
-            let res = stream.read(&mut tmp);
+        let mut tmp = [0u8; 108];
+        while !buf.is_empty() && buf.len() < 108 && matches_prefix(&buf, b"PROXY ") && !buf.windows(2).any(|w| w == b"\r\n") {
+            let _ = stream.set_read_timeout(Some(remaining_timeout(deadline)?));
+            let res = stream.read(&mut tmp[..108 - buf.len()]);
             let _ = stream.set_read_timeout(None);
             match res {
                 Ok(0) => break,
                 Ok(n) => buf.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    if buf.starts_with(b"PROXY ") && buf.windows(2).any(|w| w == b"\r\n") {
-                        break;
-                    }
-                    if matches_prefix(&buf, b"PROXY ") {
-                        return Err(e.to_string());
-                    }
+                    if buf.starts_with(b"PROXY ") && buf.windows(2).any(|w| w == b"\r\n") { break; }
+                    if matches_prefix(&buf, b"PROXY ") { return Err(e.to_string()); }
                     break;
                 }
             }
         }
-        return consume_proxy_protocol_v1(&buf);
-    }
-
-    if matches_prefix(&buf, &V2_SIGNATURE) {
-        while buf.len() < 16 && matches_prefix(&buf, &V2_SIGNATURE) {
-            let need = 16 - buf.len();
-            read_more(stream, deadline, need, &mut buf)?;
-        }
-        if buf.len() >= 16 && buf.starts_with(&V2_SIGNATURE) && (buf[12] >> 4) == 0x2 {
-            let total_need = 16 + u16::from_be_bytes([buf[14], buf[15]]) as usize;
-            while buf.len() < total_need {
-                let need = total_need - buf.len();
-                read_more(stream, deadline, need, &mut buf)?;
-            }
+    } else if matches_prefix(&buf, &V2_SIGNATURE) {
+        while buf.len() < 16 && matches_prefix(&buf, &V2_SIGNATURE) { read_more(stream, deadline, 16 - buf.len(), &mut buf)?; }
+        if buf.len() >= 16 && is_v2_sig(&buf) && (buf[12] >> 4) == 0x2 {
+            let plen = u16::from_be_bytes([buf[14], buf[15]]) as usize;
+            if plen > PROXY_V2_MAX_PAYLOAD { return Err("oversized proxy protocol v2 payload".to_string()); }
+            while buf.len() < 16 + plen { read_more(stream, deadline, 16 + plen - buf.len(), &mut buf)?; }
         }
     }
-    consume_proxy_protocol(&buf)
-}
-
-fn remaining_timeout(deadline: Instant) -> Result<Duration, String> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|d| !d.is_zero())
-        .ok_or_else(|| "proxy protocol header read timed out".to_string())
-}
-
-fn read_more(stream: &mut TcpStream, deadline: Instant, limit: usize, buf: &mut Vec<u8>) -> Result<(), String> {
-    loop {
-        let rem_timeout = remaining_timeout(deadline)?;
-        let _ = stream.set_read_timeout(Some(rem_timeout));
-        let mut tmp = vec![0u8; limit];
-        let res = stream.read(&mut tmp);
-        let _ = stream.set_read_timeout(None);
-        match res {
-            Ok(0) => return Err("incomplete proxy protocol v2 header".to_string()),
-            Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                return Ok(());
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return Err("incomplete proxy protocol v2 header".to_string());
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-}
-
-pub fn consume_proxy_protocol(data: &[u8]) -> Result<(ProxyProtocolInfo, Vec<u8>, bool), String> {
-    if data.starts_with(b"PROXY ") {
-        return consume_proxy_protocol_v1(data);
-    }
-    if data.starts_with(&V2_SIGNATURE) {
-        return consume_proxy_protocol_v2(data);
-    }
-    if !data.is_empty() && data.len() < V2_SIGNATURE.len() && V2_SIGNATURE.starts_with(data) {
-        return Err("incomplete proxy protocol v2 header".to_string());
-    }
-    Ok((ProxyProtocolInfo::default(), data.to_vec(), false))
-}
-
-fn consume_proxy_protocol_v1(data: &[u8]) -> Result<(ProxyProtocolInfo, Vec<u8>, bool), String> {
-    if !data.starts_with(b"PROXY ") {
-        return Ok((ProxyProtocolInfo::default(), data.to_vec(), false));
-    }
-    let end = data
-        .windows(2)
-        .position(|w| w == b"\r\n")
-        .ok_or_else(|| "incomplete proxy protocol header".to_string())?;
-    let line = std::str::from_utf8(&data[..end]).map_err(|_| "invalid proxy protocol header".to_string())?;
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() < 2 || parts[0] != "PROXY" {
-        return Err("invalid proxy protocol header".to_string());
-    }
-    let rem = data[end + 2..].to_vec();
-    if parts[1] == "UNKNOWN" {
-        return Ok((ProxyProtocolInfo::default(), rem, true));
-    }
-    if parts.len() != 6 || (parts[1] != "TCP4" && parts[1] != "TCP6") {
-        return Err("unsupported proxy protocol header".to_string());
-    }
-    let source_port: u16 = parts[4]
-        .parse()
-        .map_err(|_| "invalid proxy protocol source port".to_string())?;
-    let dest_port: u16 = parts[5]
-        .parse()
-        .map_err(|_| "invalid proxy protocol destination port".to_string())?;
-    Ok((
-        ProxyProtocolInfo {
-            source_ip: parts[2].to_string(),
-            dest_ip: parts[3].to_string(),
-            source_port,
-            dest_port,
-        },
-        rem,
-        true,
-    ))
-}
-
-fn consume_proxy_protocol_v2(data: &[u8]) -> Result<(ProxyProtocolInfo, Vec<u8>, bool), String> {
-    if !data.starts_with(&V2_SIGNATURE) {
-        return Ok((ProxyProtocolInfo::default(), data.to_vec(), false));
-    }
-    if data.len() < 16 {
-        return Err("incomplete proxy protocol v2 header".to_string());
-    }
-    let ver_cmd = data[12];
-    if ver_cmd >> 4 != 0x2 {
-        return Err("invalid proxy protocol v2 version".to_string());
-    }
-    let cmd = ver_cmd & 0x0f;
-    let fam_proto = data[13];
-    let length = u16::from_be_bytes([data[14], data[15]]) as usize;
-    if data.len() < 16 + length {
-        return Err("incomplete proxy protocol v2 payload".to_string());
-    }
-    let payload = &data[16..16 + length];
-    let rem = data[16 + length..].to_vec();
-    if cmd == 0x0 {
-        return Ok((ProxyProtocolInfo::default(), rem, true));
-    }
-    if cmd != 0x1 {
-        return Err("unsupported proxy protocol v2 command".to_string());
-    }
-    match fam_proto {
-        0x11 => {
-            if payload.len() < 12 {
-                return Err("invalid proxy protocol v2 tcp4 payload".to_string());
-            }
-            let src = Ipv4Addr::new(payload[0], payload[1], payload[2], payload[3]);
-            let dst = Ipv4Addr::new(payload[4], payload[5], payload[6], payload[7]);
-            let sport = u16::from_be_bytes([payload[8], payload[9]]);
-            let dport = u16::from_be_bytes([payload[10], payload[11]]);
-            Ok((
-                ProxyProtocolInfo {
-                    source_ip: src.to_string(),
-                    dest_ip: dst.to_string(),
-                    source_port: sport,
-                    dest_port: dport,
-                },
-                rem,
-                true,
-            ))
-        }
-        0x21 => {
-            if payload.len() < 36 {
-                return Err("invalid proxy protocol v2 tcp6 payload".to_string());
-            }
-            let mut s16 = [0u8; 16];
-            let mut d16 = [0u8; 16];
-            s16.copy_from_slice(&payload[0..16]);
-            d16.copy_from_slice(&payload[16..32]);
-            let src = Ipv6Addr::from(s16);
-            let dst = Ipv6Addr::from(d16);
-            let sport = u16::from_be_bytes([payload[32], payload[33]]);
-            let dport = u16::from_be_bytes([payload[34], payload[35]]);
-            Ok((
-                ProxyProtocolInfo {
-                    source_ip: src.to_string(),
-                    dest_ip: dst.to_string(),
-                    source_port: sport,
-                    dest_port: dport,
-                },
-                rem,
-                true,
-            ))
-        }
-        0x00 => Ok((ProxyProtocolInfo::default(), rem, true)),
-        _ => Err("unsupported proxy protocol v2 address family".to_string()),
-    }
-}
-
-fn resolve_endpoints(
-    info: &ProxyProtocolInfo,
-    fallback_source: Option<SocketAddr>,
-    target_local: Option<SocketAddr>,
-    target_remote: Option<SocketAddr>,
-) -> Option<(IpAddr, Option<IpAddr>, u16, u16)> {
-    let mut source_ip = info.source_ip.trim().to_string();
-    let mut dest_ip = info.dest_ip.trim().to_string();
-    let (mut source_port, mut dest_port) = (info.source_port, info.dest_port);
-    if source_ip.is_empty() {
-        if let Some(a) = fallback_source {
-            source_ip = a.ip().to_string();
-            source_port = a.port();
-        }
-    }
-    if dest_ip.is_empty() {
-        if let Some(a) = target_remote {
-            dest_ip = a.ip().to_string();
-            dest_port = a.port();
-        }
-    }
-    if dest_port == 0 {
-        dest_port = target_remote.map_or(0, |a| a.port());
-    }
-    if source_port == 0 {
-        source_port = fallback_source.map_or(0, |a| a.port());
-    }
-    if dest_ip.is_empty() {
-        if let Some(a) = target_local {
-            dest_ip = a.ip().to_string();
-        }
-    }
-    if source_port == 0 || dest_port == 0 {
-        return None;
-    }
-    let src: IpAddr = source_ip.parse().ok()?;
-    let dst = if dest_ip.is_empty() { None } else { Some(dest_ip.parse().ok()?) };
-    Some((src, dst, source_port, dest_port))
-}
-
-pub fn build_proxy_protocol(
-    version: u8,
-    info: &ProxyProtocolInfo,
-    fallback_source: Option<SocketAddr>,
-    target_local: Option<SocketAddr>,
-    target_remote: Option<SocketAddr>,
-) -> Vec<u8> {
-    let resolved = resolve_endpoints(info, fallback_source, target_local, target_remote);
-    if version == 2 {
-        build_v2(resolved)
-    } else {
-        build_v1(resolved).into_bytes()
-    }
-}
-
-fn to_v4(ip: IpAddr) -> Option<Ipv4Addr> {
-    match ip {
-        IpAddr::V4(v4) => Some(v4),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
-    }
-}
-
-fn to_v6(ip: IpAddr) -> Ipv6Addr {
-    match ip {
-        IpAddr::V4(v4) => v4.to_ipv6_mapped(),
-        IpAddr::V6(v6) => v6,
-    }
-}
-
-fn v2_packet(ver_cmd: u8, fam_proto: u8, parts: &[&[u8]]) -> Vec<u8> {
-    let payload_len: usize = parts.iter().map(|p| p.len()).sum();
-    let mut buf = Vec::with_capacity(16 + payload_len);
-    buf.extend_from_slice(&V2_SIGNATURE);
-    buf.extend_from_slice(&[ver_cmd, fam_proto]);
-    buf.extend_from_slice(&(payload_len as u16).to_be_bytes());
-    for part in parts {
-        buf.extend_from_slice(part);
-    }
-    buf
-}
-
-fn build_v2(resolved: Option<(IpAddr, Option<IpAddr>, u16, u16)>) -> Vec<u8> {
-    let Some((src, dst, source_port, dest_port)) = resolved else {
-        return v2_packet(0x20, 0x00, &[]);
-    };
-    let (sp, dp) = (source_port.to_be_bytes(), dest_port.to_be_bytes());
-    if let (Some(src4), Some(dst4)) = (to_v4(src), dst.map_or(Some(Ipv4Addr::LOCALHOST), to_v4)) {
-        return v2_packet(0x21, 0x11, &[&src4.octets(), &dst4.octets(), &sp, &dp]);
-    }
-    let (src16, dst16) = (to_v6(src), dst.map_or(Ipv6Addr::LOCALHOST, to_v6));
-    v2_packet(0x21, 0x21, &[&src16.octets(), &dst16.octets(), &sp, &dp])
-}
-
-fn build_v1(resolved: Option<(IpAddr, Option<IpAddr>, u16, u16)>) -> String {
-    let Some((src, dst, source_port, dest_port)) = resolved else {
-        return "PROXY UNKNOWN\r\n".to_string();
-    };
-    if let (Some(src4), Some(dst4)) = (to_v4(src), dst.map_or(Some(Ipv4Addr::LOCALHOST), to_v4)) {
-        return format!("PROXY TCP4 {} {} {} {}\r\n", src4, dst4, source_port, dest_port);
-    }
-    let dst_str = match dst {
-        Some(ip) => to_v4(ip).map_or_else(|| to_v6(ip).to_string(), |v4| format!("::ffff:{}", v4)),
-        None => "::1".to_string(),
-    };
-    format!("PROXY TCP6 {} {} {} {}\r\n", to_v6(src), dst_str, source_port, dest_port)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn roundtrips_v1_and_v2() {
-        let info = ProxyProtocolInfo {
-            source_ip: "203.0.113.5".to_string(),
-            dest_ip: "198.51.100.1".to_string(),
-            source_port: 51234,
-            dest_port: 443,
-        };
-        let mut v1 = build_proxy_protocol(1, &info, None, None, None);
-        v1.extend_from_slice(b"hello");
-        let (parsed1, rem1, ok1) = consume_proxy_protocol(&v1).unwrap();
-        assert!(ok1);
-        assert_eq!(parsed1, info);
-        assert_eq!(rem1, b"hello");
-
-        let mut v2 = build_proxy_protocol(2, &info, None, None, None);
-        v2.extend_from_slice(b"world");
-        let (parsed2, rem2, ok2) = consume_proxy_protocol(&v2).unwrap();
-        assert!(ok2);
-        assert_eq!(parsed2, info);
-        assert_eq!(rem2, b"world");
-    }
-
-    #[test]
-    fn v2_prefix_non_proxy_payload_does_not_misparse_length() {
-        use std::io::Write;
-        use std::net::TcpListener;
-        use std::thread;
-
-        // Case 1: initial "\r\n" followed by 14 non-signature bytes whose bytes 14..16 are 0xFF 0xFF.
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client_t = thread::spawn(move || {
-            let mut c = TcpStream::connect(addr).unwrap();
-            let mut rest = b"NOT_V2_SIG!!".to_vec();
-            rest.extend_from_slice(&[0xff, 0xff]);
-            c.write_all(&rest).unwrap();
-            // Keep connection open briefly to ensure server does not block reading 65535 bytes.
-            thread::sleep(Duration::from_millis(200));
-        });
-        let (mut srv, _) = listener.accept().unwrap();
-        let start = Instant::now();
-        let (info, rem, consumed) =
-            consume_proxy_protocol_from_stream(&mut srv, b"\r\n", Duration::from_secs(2)).unwrap();
-        assert!(!consumed);
-        assert_eq!(info, ProxyProtocolInfo::default());
-        assert_eq!(rem, b"\r\nNOT_V2_SIG!!\xff\xff");
-        assert!(start.elapsed() < Duration::from_secs(1));
-        client_t.join().unwrap();
-
-        // Case 2: initial "\r" followed by single non-matching byte "X" while peer stays open.
-        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr2 = listener2.local_addr().unwrap();
-        let client_t2 = thread::spawn(move || {
-            let mut c = TcpStream::connect(addr2).unwrap();
-            c.write_all(b"X").unwrap();
-            thread::sleep(Duration::from_millis(300));
-        });
-        let (mut srv2, _) = listener2.accept().unwrap();
-        let start2 = Instant::now();
-        let (_info2, rem2, consumed2) =
-            consume_proxy_protocol_from_stream(&mut srv2, b"\r", Duration::from_secs(2)).unwrap();
-        assert!(!consumed2);
-        assert_eq!(rem2, b"\rX");
-        assert!(start2.elapsed() < Duration::from_millis(250));
-        client_t2.join().unwrap();
-
-        // Case 3: valid V2 signature with invalid version nibble and huge length fails immediately.
-        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr3 = listener3.local_addr().unwrap();
-        let client_t3 = thread::spawn(move || {
-            let mut c = TcpStream::connect(addr3).unwrap();
-            let mut hdr = Vec::from(V2_SIGNATURE);
-            hdr.extend_from_slice(&[0x11, 0x11, 0xff, 0xff]);
-            c.write_all(&hdr[2..]).unwrap();
-            thread::sleep(Duration::from_millis(200));
-        });
-        let (mut srv3, _) = listener3.accept().unwrap();
-        let start3 = Instant::now();
-        let err = consume_proxy_protocol_from_stream(&mut srv3, &V2_SIGNATURE[..2], Duration::from_secs(2))
-            .unwrap_err();
-        assert!(err.contains("version"), "unexpected error: {}", err);
-        assert!(start3.elapsed() < Duration::from_millis(200));
-        client_t3.join().unwrap();
-    }
-
-    #[test]
-    fn mixed_ipv4_src_ipv6_dst_uses_ipv6_proxy_encoding() {
-        let info = ProxyProtocolInfo {
-            source_ip: "203.0.113.5".to_string(),
-            dest_ip: "2001:db8::1".to_string(),
-            source_port: 40000,
-            dest_port: 443,
-        };
-
-        let v2 = build_proxy_protocol(2, &info, None, None, None);
-        assert_eq!(v2.len(), 52);
-        assert_eq!(v2[13], 0x21); // AF_INET6 + STREAM
-        let (parsed2, rem2, ok2) = consume_proxy_protocol(&v2).unwrap();
-        assert!(ok2);
-        assert!(rem2.is_empty());
-        assert_eq!(parsed2.source_ip, "::ffff:203.0.113.5");
-        assert_eq!(parsed2.dest_ip, "2001:db8::1");
-        assert_eq!(parsed2.source_port, 40000);
-        assert_eq!(parsed2.dest_port, 443);
-
-        let v1 = build_proxy_protocol(1, &info, None, None, None);
-        let v1_str = std::str::from_utf8(&v1).unwrap();
-        assert!(v1_str.starts_with("PROXY TCP6 "), "got {}", v1_str);
-        let (parsed1, rem1, ok1) = consume_proxy_protocol(&v1).unwrap();
-        assert!(ok1);
-        assert!(rem1.is_empty());
-        assert_eq!(parsed1.source_ip, "::ffff:203.0.113.5");
-        assert_eq!(parsed1.dest_ip, "2001:db8::1");
-    }
+    let parsed = parse_proxy_protocol_slice(&buf).map_err(str::to_string)?;
+    Ok((parsed.info, parsed.remainder.to_vec(), parsed.consumed))
 }

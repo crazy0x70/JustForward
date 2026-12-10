@@ -1,21 +1,16 @@
-export type HostAgentPanelUrl = {
-  agentPanelUrlEnabled?: boolean | number | string | null;
-  agentPanelUrl?: string | null;
-};
+export type HostAgentPanelUrl = { agentPanelUrlEnabled?: boolean | number | string | null; agentPanelUrl?: string | null };
 
-/** Agent-only origin/base URL. Never accept credentials or URL query secrets. */
 export function normalizeAgentPanelUrl(value: unknown): string {
   const raw = String(value || "").trim();
   if (!raw || raw.length > 2048 || /[\s\\"'`$?#]/.test(raw)) return "";
   try {
     const url = new URL(raw);
-    if (!["http:", "https:"].includes(url.protocol) || !url.hostname || url.username || url.password || url.search || url.hash) return "";
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname || url.username || url.password || url.search || url.hash) return "";
     return url.toString().replace(/\/+$/, "");
   } catch { return ""; }
 }
 
 export function hostAgentPanelUrlOverride(host?: HostAgentPanelUrl | null): string {
-  const enabled = host?.agentPanelUrlEnabled;
-  if (enabled !== true && enabled !== 1 && enabled !== "1" && enabled !== "true") return "";
-  return normalizeAgentPanelUrl(host?.agentPanelUrl);
+  const e = host?.agentPanelUrlEnabled;
+  return e === true || e === 1 || e === "1" || e === "true" ? normalizeAgentPanelUrl(host?.agentPanelUrl) : "";
 }

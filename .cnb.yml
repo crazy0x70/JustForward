@@ -40,40 +40,7 @@ main:
             export JUSTFORWARD_JWT_SECRET_PATH="${TMP_CI_DIR}/justforward-jwt.secret"
             export JUSTFORWARD_LOG_DIR="${TMP_CI_DIR}/justforward-logs"
             trap 'rm -rf "${TMP_CI_DIR}"' EXIT
-            pnpm test:memory
-            pnpm test:panel-update-cache
-            pnpm test:database-network
-            pnpm test:resource-traffic
-            pnpm test:security-boundaries
-            pnpm test:rule-batch
-            pnpm test:rule-tasks
-            pnpm test:list-settings
-            pnpm test:motion
-            pnpm test:auth-captcha
-            pnpm test:host-addresses
-            pnpm test:startup
-            pnpm test:login-ui
-            pnpm test:database-upgrade
-            pnpm test:user-selection
-            pnpm test:operations
-            pnpm test:nyanpass-import
-            pnpm test:port-entry
-            pnpm test:avatars
-            pnpm test:latency-history
-            pnpm test:agent-proxy
-            pnpm test:agent-connectivity
-            pnpm test:deployment-docs
-            pnpm test:ui
-            pnpm test:password-recovery
-            pnpm test:link-speed
-            pnpm test:network-speed
-            pnpm test:port-access-limits
-            pnpm test:host-deletion
-            pnpm test:performance
-            pnpm test:i18n
-            pnpm test:migration
-            pnpm test:selftest-dispatch
-            pnpm test:server
+            pnpm test
 
     - docker:
         image: golang:1.27-bookworm
@@ -155,40 +122,7 @@ main:
             export JUSTFORWARD_JWT_SECRET_PATH="${TMP_CI_DIR}/justforward-jwt.secret"
             export JUSTFORWARD_LOG_DIR="${TMP_CI_DIR}/justforward-logs"
             trap 'rm -rf "${TMP_CI_DIR}"' EXIT
-            pnpm test:memory
-            pnpm test:panel-update-cache
-            pnpm test:database-network
-            pnpm test:resource-traffic
-            pnpm test:security-boundaries
-            pnpm test:rule-batch
-            pnpm test:rule-tasks
-            pnpm test:list-settings
-            pnpm test:motion
-            pnpm test:auth-captcha
-            pnpm test:host-addresses
-            pnpm test:startup
-            pnpm test:login-ui
-            pnpm test:database-upgrade
-            pnpm test:user-selection
-            pnpm test:operations
-            pnpm test:nyanpass-import
-            pnpm test:port-entry
-            pnpm test:avatars
-            pnpm test:latency-history
-            pnpm test:agent-proxy
-            pnpm test:agent-connectivity
-            pnpm test:deployment-docs
-            pnpm test:ui
-            pnpm test:password-recovery
-            pnpm test:link-speed
-            pnpm test:network-speed
-            pnpm test:port-access-limits
-            pnpm test:host-deletion
-            pnpm test:performance
-            pnpm test:i18n
-            pnpm test:migration
-            pnpm test:selftest-dispatch
-            pnpm test:server
+            pnpm test
 
             git fetch --tags --unshallow 2>/dev/null || git fetch --tags 2>/dev/null || true
             IMAGE_NAME="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}" \

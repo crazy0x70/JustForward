@@ -1,443 +1,72 @@
 # 常见问题排查
 
-> 先核对面板与 Agent 实际运行版本。部署方式与配置位置见 [部署总览](./deploy-panel.md)、[目录与日志](./paths-logs.md)；数据库错误见 [数据库连接排查](./database.md)。
+> 先核对面板与 Agent 版本。部署见 [部署总览](./deploy-panel.md)、[目录与日志](./paths-logs.md)、[数据库配置](./database.md)。
 
----
-
-## 目录
-
-- [三分钟快速排查](#三分钟快速排查)
-- [日志位置速查](#日志位置速查)
-- [收集诊断信息](#收集诊断信息)
-- [面板问题](#面板问题)
-- [Agent 问题](#agent-问题)
-- [规则与转发问题](#规则与转发问题)
-- [隧道问题](#隧道问题)
-- [通用排查思路](#通用排查思路)
-
----
-
-## 三分钟快速排查
-
-遇到故障时，先记录**发生时间（含时区）、主机 ID、规则/隧道 ID、入口端口和协议**。不要立即重装 Agent、清空日志或刷新全部防火墙规则，否则会丢失现场信息。
-
-### 先判断故障在哪一层
+## 快速定位表
 
 | 现象 | 优先检查 |
-|------|----------|
-| 面板打不开 | 面板进程/容器、54321（Web）与 54322（Agent）监听、防火墙、反向代理、数据库日志 |
-| Agent 离线 | Agent 服务、面板公开地址、DNS/TLS、challenge-v2、Token |
-| 规则没有监听 | Agent 是否在线、规则是否下发、端口占用、对应运行时服务 |
-| 端口已监听但不通 | 入口防火墙、目标连通性、入口与出口抓包、协议是否一致 |
-| 转发正常但流量不增长 | 发起真实流量后检查 iptables/nftables 计数器与 Agent 日志 |
-| 延迟或链路测试失败 | 从链路图第一段失败的位置开始，逐跳测试下一跳地址和端口 |
-| CPU/内存突然升高 | 找到占用进程，再检查重启次数、连接重试、域名/TLS 和内核日志 |
+| --- | --- |
+| 面板打不开 | `docker ps`、`54321`/`54322` 监听、防火墙、反代、数据库日志 |
+| Agent 离线 | Agent 服务、面板公开地址、DNS/TLS、`challenge-v2`、Token |
+| 规则无监听 | Agent 在线状态、规则下发、端口冲突、运行时服务（内核 NAT 无用户态监听） |
+| 监听但不通 | 安全组/防火墙、目标连通性、`tcpdump` 入口/出口抓包、协议匹配 |
+| 通但流量不涨 | 发起真实流量后检查 `nft`/`iptables` 计数器与 Agent 日志 |
+| 延迟/测速失败 | 从链路图首个失败跳开始逐跳检测目标端口 |
+| CPU/内存异常 | 定位高占用进程、检查重启次数、DNS/TLS 重试与内核 `dmesg`/OOM |
 
-### 面板主机上
+## 常用排查命令
 
 ```bash
+# 面板宿主机
 docker ps --filter name=justforward-panel
-docker logs --since 30m --timestamps justforward-panel | tail -n 300
+docker logs --since 30m --timestamps justforward-panel | tail -n 200
 ss -lntp | grep -E ':(54321|54322)\b'
-```
 
-### Agent 主机上
-
-```bash
-# 仅旧版 v1 认证兼容排查时需要重点核对时间
-date -u
+# Agent 主机
 systemctl status justforward-agent --no-pager -l
-tail -n 300 /var/log/justforward-agent/agent-go.log
-journalctl -u justforward-agent -b --since '-30 min' -n 300 --no-pager -o short-iso
-systemctl show justforward-agent -p ActiveState -p SubState -p NRestarts -p ExecMainStartTimestamp
-ss -H -lntup
-```
-
-### 检查一条不通的规则
-
-将下列占位内容替换成实际值：
-
-```bash
-# 进程转发模式的入口是否监听（iptables/nftables 内核 NAT 不会显示用户态监听进程）
+tail -n 200 /var/log/justforward-agent/agent-go.log
+journalctl -u justforward-agent -u justforward-runtime -b -n 200 --no-pager
 ss -H -lntup | grep -E ':(入口端口)\b'
-
-# Agent 到最终目标是否可达；nc -vz 只适用于 TCP
 nc -vz -w 3 目标地址 目标端口
-nc -zvu -w 3 目标地址 目标端口   # UDP 结果只能作为参考
-
-# 是否有流量到达入口
 tcpdump -ni any 'tcp port 入口端口 or udp port 入口端口'
 ```
 
-如果入口没有数据包，优先检查客户端地址、DNS、安全组和入口防火墙；入口有包但目标侧没有，检查转发规则和运行时；目标侧有包但没有回包，检查目标服务及其回程路由。
+## 日志与关键路径
 
----
+| 组件 | 路径 / 命令 |
+| --- | --- |
+| 面板日志 | 系统设置 → 面板日志 / 容器 `/data/logs/panel.jsonl` / `docker logs justforward-panel` |
+| Agent 日志 | `/var/log/justforward-agent/agent-go.log` / `journalctl -u justforward-agent` |
+| 配置文件 | `/etc/justforward/agent/config.json`、`/etc/justforward/{runtime,realm}/`、`/var/lib/justforward-agent/` |
+| Docker 数据 | `docker-compose.yml` 同级 `./data/`（须 `bind` 挂载到 `/data`，见 [Docker 部署](./deploy-docker.md)） |
 
-## 日志位置速查
+> 面板与 Agent 日志每日轮转并保留 3 天。上报排障请附带时间、版本、主机/规则 ID 及脱敏日志，切勿泄露密码、Token 或私钥。
 
-| 组件 | 位置 | 查看命令 |
-|------|------|----------|
-| 面板网页日志 | 系统设置 → 面板日志（最近三天） | 可按等级筛选或导出 |
-| 面板持久日志（Docker） | 容器内 `/data/logs/panel.jsonl` | `docker exec justforward-panel tail -n 300 /data/logs/panel.jsonl` |
-| 面板自定义日志目录 | `$JUSTFORWARD_LOG_DIR/panel.jsonl` | `docker exec justforward-panel sh -c 'tail -n 300 "$JUSTFORWARD_LOG_DIR/panel.jsonl"'` |
-| 面板（Docker） | 容器标准输出 | `docker logs --since 30m --timestamps justforward-panel` |
-| Agent 主日志 | `/var/log/justforward-agent/agent-go.log` | `tail -n 300 /var/log/justforward-agent/agent-go.log` |
-| Agent（当前启动） | journald | `journalctl -u justforward-agent -b -n 300 --no-pager` |
-| Agent（上一次启动） | journald | `journalctl -u justforward-agent -b -1 -n 300 --no-pager` |
-| GOST/隧道运行时 | `justforward-runtime`、`justforward-tunnel-runtime` | `journalctl -u justforward-runtime -u justforward-tunnel-runtime -b -n 300 --no-pager` |
-| OpenRC/SysV 托管运行时 | `/var/log/justforward-agent/<服务名>.log` | `tail -n 300 /var/log/justforward-agent/<服务名>.log` |
+## 面板与 Docker 常见问题
 
-面板的日志目录先使用 `JUSTFORWARD_LOG_DIR`，否则非 Windows 且存在 `/data` 时用 `/data/logs`，其他情况用工作目录下的 `data/logs`，详见 [目录与日志](./paths-logs.md)。Docker 启动/数据库连接错误通常先出现在 `docker logs`，业务运行记录则可在网页日志或 `panel.jsonl` 中查看。面板主日志与 Agent 主日志每天轮转一次，保留今天及前两天；历史文件分别为 `panel.YYYY-MM-DD.jsonl`、`agent-go.YYYY-MM-DD.log`。
+- **面板升级后页面空白**：强制刷新浏览器缓存（`Ctrl+Shift+R`），检查控制台请求与面板日志。
+- **`./data` 未持久化或 `docker-compose.yml` 被还原**：核对挂载为 `- ./data:/data`，排查宿主机遗留 `systemd`/cron，且勿用环境变量覆盖 `./data/database.json`，修改后执行 `docker compose up -d --force-recreate`。
 
-### 相关配置和状态位置
+## Agent 离线 / 401 / 抖动
 
-| 用途 | 路径 |
-|------|------|
-| Agent 通讯配置 | `/etc/justforward/agent/config.json` |
-| GOST/隧道运行时配置 | `/etc/justforward/runtime/` |
-| Realm 配置 | `/etc/justforward/realm/` |
-| Agent 运行状态和计数基线 | `/var/lib/justforward-agent/` |
-| Docker 面板数据目录 | `docker-compose.yml` 同级目录下的 `./data/` |
-
-配置文件可能包含 Token、证书私钥或目标信息。排查时可以本机查看，但不要未经脱敏直接发给他人。
-
----
-
-## 收集诊断信息
-
-管理员可进入**系统设置 → 面板日志**：
-
-- 使用“导出日志”按当前筛选条件保存面板运行日志；如需节点侧诊断，请结合目标主机上的 Agent 日志（`journalctl -u justforward-agent` 或 `/var/log/justforward-agent/`）一并排查。
-
-提交故障信息时至少附带：
-
-1. 故障发生时间和时区，以及是否可稳定复现。
-2. 面板、Agent 版本，部署方式（Docker Compose）和数据库类型。
-3. 主机 ID、规则/隧道 ID、协议和端口，不要只提供页面截图。
-4. 故障前后的相关日志各 1 至 3 分钟，保留第一条错误及其前后文。
-5. 已执行的检查命令和结果，说明“入口未收到包”“目标无回包”等具体位置。
-
-不要发送管理员密码、Agent Token、Cookie、数据库密码、证书私钥或完整未脱敏配置。日志太多时先按时间和资源 ID 筛选，不要只截取最后一行错误。
-
----
-
-## 面板问题
-
-### 面板打不开
-
-**排查步骤：**
-
-1. 确认容器正在运行：
-
+1. 在 Agent 主机验证 `challenge-v2` 连通性（应返回 HTTP 200、JSON `"v":2` 与响应头 `X-JustForward-Agent-Auth: challenge-v2`）：
    ```bash
-   docker ps
-   docker logs -n 300 justforward-panel
+   curl -fsS -D - --connect-timeout 5 'https://panel.example.com/api/agent/auth-challenge?count=1'
    ```
-
-2. 确认端口已监听（面板默认端口 54321）：
-   ```bash
-   ss -tlnp | grep 54321
-   ```
-
-3. 确认防火墙已放行对应端口：
-   ```bash
-   # firewalld
-   firewall-cmd --list-ports
-   # iptables
-   iptables -L INPUT -n
-   ```
-
-4. 如使用反向代理，检查 Nginx/Caddy 配置是否正确代理到本地端口。
-
-**常见原因：**
-
-- 面板服务未启动或启动失败。
-- 端口（默认 54321）未在防火墙放行。
-- 反向代理配置错误，未完整转发 `/api/*`，或缓存、缓冲了 Agent 的 SSE 与认证请求。
-- 数据库连接失败（查看日志中的 connection refused / no such file）。
-- Docker 镜像拉取不完整，容器启动后立即退出。
-
----
-
-### 面板升级后页面空白或功能异常
-
-强制刷新浏览器缓存（Ctrl+Shift+R 或清除缓存后重试）。如仍有问题，查看浏览器控制台网络请求是否有 4xx/5xx 错误，再结合面板日志排查。
-
----
-
-### Docker `./data` 未持久化或 `docker-compose.yml` 被还原
-
-**排查步骤：**
-
-1. 核对容器实际挂载类型与目标目录（必须是 `bind` 挂载到 `/data`，不能是匿名/命名 Docker 卷或 `/app/data`）：
-
-   ```bash
-   docker inspect justforward-panel --format '{{range .Mounts}}{{println .Type .Source .Destination}}{{end}}'
-   ```
-
-2. 检查宿主机是否存在旧版遗留的 `systemd` 服务、路径监听、定时器或定时任务自动改写 `docker-compose.yml`：
-
-   ```bash
-   systemctl list-units --all '*justforward*'
-   systemctl list-timers --all '*justforward*'
-   crontab -l 2>/dev/null || true
-   ```
-
-3. 确认 `docker-compose.yml` 中仅挂载 `- ./data:/data`，且未通过 `environment:` 强制覆盖 `DATABASE_TYPE` / `MYSQL_*` / `POSTGRES_*`，随后执行 `docker compose pull && docker compose up -d --force-recreate` 重建容器。在后台切换 SQLite 路径时，文件也必须保持在 `/data/` 目录下。
-
----
-
-## Agent 问题
-
-### Agent 离线
-
-**排查步骤：**
-
-1. 查看 Agent 日志：
-   ```bash
-   tail -n 300 /var/log/justforward-agent/agent-go.log
-   journalctl -u justforward-agent -n 300 --no-pager
-   ```
-
-   `agent-go.log` 是正常运行时的主日志；journald 主要用于查看服务启动和标准错误。
-
-2. 确认 Agent 配置中的面板地址正确：
-   ```bash
-   cat /etc/justforward/agent/config.json
-   ```
-
-   旧版本路径为 `/etc/justforward-agent/config.json`，升级脚本会自动迁移到 `/etc/justforward/agent/config.json`。
-
-3. 在 Agent 主机上测试是否能访问面板：
-   ```bash
-   getent ahosts panel.example.com
-   curl -fsS -D - --connect-timeout 5 \
-     'https://panel.example.com/api/agent/auth-challenge?count=1'
-   ```
-
-   正常应返回 HTTP 200、JSON 中包含 `"v":2`，响应头包含 `X-JustForward-Agent-Auth: challenge-v2`。仅返回前端 HTML 不代表 Agent API 可用。
-
-4. 确认面板后台"系统设置 - 公开地址"填写正确，协议（HTTP/HTTPS）与实际访问方式一致。
-
-**常见原因：**
-
-- 面板公开地址填写错误（旧 IP、旧端口）。
-- Agent 配置中仍使用旧地址，手动改完后又被面板下发覆盖。
-  - 根本修复：先在面板后台修正公开地址，再重新执行 Agent 升级命令。
-- 反向代理未完整转发 `/api/*`，尤其是 `/api/stream`、`/api/sync` 和 `/api/agent/*`。
-- CDN 或反向代理缓存了一次性 challenge，或对 SSE 启用了响应缓冲和短读取超时。
-- HTTP/HTTPS 协议不一致（面板用 HTTPS，Agent 配置仍写 HTTP）。
-- Token 错误或已被删除。
-- Agent 主机网络不通，无法访问面板。
-
----
-
-### 注册提示 401 或时间超出窗口
-
-当前版本使用 challenge-v2 无时钟认证，正常注册不依赖 Agent 与面板的系统时间一致。遇到 401 或旧日志中的 `Request timestamp out of window (replay protection)` 时，按以下顺序检查：
-
-1. 面板和 Agent 是否都已升级到当前兼容版本。
-2. 在 Agent 主机执行 challenge 测试，确认返回 HTTP 200、JSON `"v":2` 和响应头 `X-JustForward-Agent-Auth: challenge-v2`。
-3. CDN/反向代理是否完整转发 `/api/*`，没有缓存一次性 challenge、剥离认证头或改写请求。
-4. Token 是否由当前面板实例生成，且未被删除或替换。
-
-只有旧版 v1 Agent，或 challenge-v2 确实不可用而回退旧认证时，才需要重点检查 Agent、面板宿主机和面板容器的 UTC 时间：
-
-```bash
-# Agent 和面板宿主机分别执行
-date -u
-timedatectl status
-
-# Docker 面板额外执行
-docker exec justforward-panel date -u
-```
-
-旧认证模式下两端时间应基本一致。可在支持 systemd-timesyncd 的系统上尝试：
-
-```bash
-timedatectl set-ntp true
-systemctl restart systemd-timesyncd 2>/dev/null || true
-timedatectl timesync-status 2>/dev/null || true
-```
-
-使用 chrony 的系统改为检查 `chronyc tracking`。Docker 容器共享宿主机内核时间，不能在容器内维护一套独立时钟；旧认证需要校时时应校准宿主机。不要用调整系统时间代替 challenge-v2、代理配置和 Token 检查。
-
----
-
-### Docker 升级后 Agent 全部离线
-
-此情况通常由面板地址变更引起，按以下顺序排查：
-
-1. 面板后台确认公开地址是否填写了正确域名（而非旧 IP）。
-2. 如果使用反向代理 HTTPS，公开地址是否也是 `https://`。
-3. 反向代理是否完整转发 `/api/*`；Agent 即时通道是 SSE，`/api/stream`、`/api/sync` 需要关闭 buffering/cache 并延长读取超时，一次性 challenge 也不能缓存。
-4. Agent 配置 `/etc/justforward/agent/config.json` 是否还在使用旧地址。
-
-修复步骤：先在面板后台修正公开地址，再对各 Agent 主机重新执行升级命令。
-
----
-
-### Agent 频繁上下线（抖动）
-
-1. 查看 Agent 日志中是否有反复连接、DNS、TLS 或超时记录。
-2. 检查面板日志是否有规则反复应用/移除或 Agent 重连记录。
-3. 确认面板和 Agent 版本兼容，必要时同步升级。
-4. 查看服务是否不断重启：
-
-   ```bash
-   systemctl show justforward-agent -p NRestarts -p ExecMainStartTimestamp
-   tail -n 300 /var/log/justforward-agent/agent-go.log
-   journalctl -u justforward-agent -b --since '-30 min' --no-pager | tail -n 300
-   ```
-
-5. 确认面板域名仍能解析、证书未过期，公开地址没有指向旧实例。
-
----
-
-### Agent 主机 CPU 或内存异常
-
-先找到实际占用进程，不要直接反复重启：
-
-```bash
-ps -eo pid,ppid,comm,%cpu,%mem,etime --sort=-%cpu | head -n 20
-free -h
-df -h
-systemctl show justforward-agent justforward-runtime justforward-tunnel-runtime \
-  -p Id -p ActiveState -p SubState -p NRestarts
-```
-
-如果占用进程是 Agent 或转发运行时，检查同一时间段是否持续出现域名解析失败、证书过期、连接超时、端口占用或服务重启。域名失效可能触发连接重试，具体频率应以日志为准：
-
-```bash
-getent ahosts 相关域名
-curl -vI --connect-timeout 5 https://相关域名/
-journalctl -u justforward-agent -b --since '-30 min' --no-pager \
-  | grep -Ei 'error|failed|timeout|refused|x509|certificate|resolve|dns|restart' \
-  | tail -n 200
-```
-
-再检查内核是否出现 OOM、连接跟踪表满或网络内存异常：
-
-```bash
-journalctl -k -b --since '-2 hours' --no-pager \
-  | grep -Ei 'out of memory|oom|killed process|nf_conntrack.*(full|drop)|TCP:.*memory' \
-  | tail -n 200
-```
-
-排查完成后关闭 `JUSTFORWARD_AGENT_VERBOSE_LOG` 等详细日志开关，避免长期记录会话明细。
-
----
-
-## 规则与转发问题
-
-### 转发不通
-
-**按顺序排查：**
-
-1. 规则是否已启用，界面是否显示“运行中”或“可用”；“等待探测”表示尚无探测结果，不等于转发失败。
-2. Realm、Socat、GOST 等进程转发模式检查入口端口是否监听，并确认没有被其他程序占用。iptables/nftables 是内核 NAT，本来就没有用户态监听进程：
-   ```bash
-   ss -H -lntup | grep -E ':(入口端口)\b'
-   systemctl list-units --type=service --all | grep -E 'justforward'
-   ```
-3. 入口端口是否在云安全组和 Agent 主机防火墙放行。
-4. 目标地址和目标端口是否填写正确。
-5. 目标服务本身是否可被 Agent 主机访问：
-   ```bash
-   nc -vz -w 3 目标地址 目标端口
-   ```
-6. 查看 Agent 日志是否有规则执行失败记录：
-   ```bash
-   tail -n 300 /var/log/justforward-agent/agent-go.log
-   journalctl -u justforward-agent -n 300 --no-pager
-   ```
-7. 面板链路测试页面查看哪一段失败，从第一段失败位置开始逐跳检查。
-
-**抓包确认流量是否到达：**
-
-```bash
-tcpdump -ni any 'port 入口端口'
-```
-
----
-
-### 规则状态异常或流量不增长
-
-先区分界面状态：“等待探测”表示尚无探测结果；“检测中”表示本轮探测尚未结束；“部分可用”表示部分入口或分支失败；“不可用”才表示最近一次检测失败；“停用”表示规则未启用。首次进入页面还未发起探测时显示“等待探测”不是故障。
-
-**排查步骤：**
-
-1. 查看 Agent 日志：
-   ```bash
-   journalctl -u justforward-agent -n 300 --no-pager
-   ```
-
-2. 先发起一段真实业务流量，再检查 nftables/iptables 规则和字节计数。间隔数秒执行两次，确认 `bytes` 是否增长：
-   ```bash
-   nft -a list table inet justforward
-   nft -a list table inet justforward_traffic
-   iptables -t mangle -nvxL | grep -E 'jf-stat-|JF_(IN|OUT)_'
-   ip6tables -t mangle -nvxL | grep -E 'jf-stat-|JF_(IN|OUT)_'
-   ```
-
-3. `justforward` 主要覆盖 nftables 原生转发，`justforward_traffic` 用于 Realm、Socat、GOST 等进程转发的 nft 计数。iptables 转发规则主要位于 `nat` 表，流量统计主要位于 `mangle` 表；只查看 `iptables -t nat -S` 不能判断统计计数是否正常。
-4. 如果转发能通但计数始终为零，在 Agent 日志中查找 `traffic diag missing counters`，并记录规则 ID、入口端口、IPv4/IPv6 和当前转发工具后再反馈。
-5. 不要为了排查直接执行 `iptables -F`、`nft flush ruleset` 或清空计数器，这会中断现有转发并破坏现场。
-
----
-
-### IPv6 转发问题
-
-**检查主机 IPv6 可用性：**
-
-```bash
-# 查看公网 IPv6 地址
-ip -6 addr show scope global
-
-# 查看 IPv6 路由
-ip -6 route
-
-# 测试 IPv6 出站
-ping -6 -c 4 2606:4700:4700::1111
-
-# 确认内核转发已开启
-sysctl net.ipv6.conf.all.forwarding
-```
-
-**抓包：**
-
-```bash
-tcpdump -ni any 'ip6 and port 入口端口'
-```
-
-如果服务器只有内网 IPv6 或 IPv6 不可出站，面板可能无法将该主机作为 IPv6 入口展示。
-
----
-
-## 隧道问题
-
-### GOST / Realm 隧道无法建立
-
-1. 查看 Agent 日志与运行时服务的启动和错误信息：
-   ```bash
-   tail -n 300 /var/log/justforward-agent/agent-go.log
-   journalctl -u justforward-agent -n 300 --no-pager
-   journalctl -u justforward-runtime -u justforward-tunnel-runtime -b -n 300 --no-pager
-   ```
-2. 确认隧道承载端口未被其他进程占用，且已在云安全组与系统防火墙放行：
-   ```bash
-   ss -lntup | grep 端口号
-   ```
-3. 确认两端已安装对应的运行时组件（`justforward-runtime` 或 `realm`）且版本匹配。
-4. 面板和 Agent 版本较旧时先同步升级，再重新下发隧道配置。
-
----
-
-## 通用排查思路
-
-1. **先看日志**：Agent 日志和面板日志覆盖了绝大多数问题的直接原因。
-2. **确认版本**：面板与 Agent 保持兼容版本，跨大版本升级前查阅更新日志。
-3. **网络连通性**：使用 `nc`、`curl`、`ping` 在故障节点上直接测试，排除网络层问题。
-4. **防火墙**：入口端口、面板端口、Agent 与面板通信端口均需放行。
-5. **协议一致性**：HTTP/HTTPS、端口、域名在面板配置、Agent 配置、反向代理三处保持一致。
-6. **保留现场**：先收集时间、ID、日志、监听和计数器，再进行重启、重装或规则重建。
+2. 核对「系统设置 → 公开地址 / 面板后端地址」协议（HTTP/HTTPS）与反代一致；反代必须完整转发 `/api/*`，关闭 `/api/stream`、`/api/sync` 缓冲与缓存并放宽读超时，切勿缓存一次性 challenge。
+3. Docker 升级后批量离线通常由公开地址变更引起：先修正面板公开地址，再重新执行 Agent 升级命令。
+4. 当前 `challenge-v2` 不依赖两端时钟同步；仅旧版 v1 回退时需在宿主机检查 `date -u` 与 `systemd-timesyncd`/`chrony`。
+
+## 转发、流量计数、IPv6 与隧道
+
+- **界面状态区分**：「等待探测」无历史结果、「检测中」进行中、「部分可用」部分分支失败、「不可用」最近检测失败、「停用」未启用。
+- **流量计数器检查**（勿直接 `iptables -F` 或 `nft flush ruleset`）：
+  ```bash
+  nft -a list table inet justforward
+  nft -a list table inet justforward_traffic
+  iptables -t mangle -nvxL | grep -E 'jf-stat-|JF_(IN|OUT)_'
+  ```
+  如转发正常但计数为零，在 Agent 日志检索 `traffic diag missing counters`。
+- **IPv6 检查**：`ip -6 addr show scope global`、`ip -6 route`、`sysctl net.ipv6.conf.all.forwarding`、`tcpdump -ni any 'ip6 and port 入口端口'`。
+- **GOST / Realm 隧道异常**：核对两端 Agent 在线、承载端口已放行、`justforward-runtime` / `realm` 已就绪并查看 `journalctl -u justforward-agent -u justforward-runtime`。
+- **高负载排查**：先 `ps -eo pid,comm,%cpu,%mem --sort=-%cpu | head -n 15` 与 `journalctl -k -b | grep -Ei 'oom|conntrack|TCP:.*memory'`，排障后关闭 `JUSTFORWARD_AGENT_VERBOSE_LOG`。

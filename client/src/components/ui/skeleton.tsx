@@ -1,7 +1,3 @@
-import { cn } from "@/lib/utils"
+import { slot } from "./overlay-root"
 
-function Skeleton({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn("pearl-skeleton animate-pulse rounded-md bg-kumo-tint motion-reduce:animate-none", className)} {...props} />
-}
-
-export { Skeleton }
+export const Skeleton = slot("div", "pearl-skeleton animate-pulse rounded-md bg-kumo-tint motion-reduce:animate-none")

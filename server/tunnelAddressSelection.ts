@@ -1,62 +1,23 @@
-const INVALID_PLACEHOLDER_ADDRESSES = new Set([
-  "",
-  "unknown",
-  "0.0.0.0",
-  "::",
-  "[::]",
-  "[::0]",
-  "::0",
-]);
+const INVALID_PLACEHOLDER_ADDRESSES = new Set(["", "unknown", "0.0.0.0", "::", "[::]", "[::0]", "::0"]);
 
 function normalizeAddress(value: unknown) {
   const trimmed = String(value ?? "").trim();
-  if (!trimmed) return "";
-  if (INVALID_PLACEHOLDER_ADDRESSES.has(trimmed.toLowerCase())) return "";
-  return trimmed;
+  return !trimmed || INVALID_PLACEHOLDER_ADDRESSES.has(trimmed.toLowerCase()) ? "" : trimmed;
 }
 
 export function defaultTunnelHostAddress(host: any) {
-  for (const candidate of [
-    host?.entryIp,
-    host?.preferredIpv4,
-    host?.ipv4,
-    host?.preferredIpv6,
-    host?.ipv6,
-    host?.ip,
-    host?.tunnelEntryIp,
-  ]) {
-    const normalized = normalizeAddress(candidate);
-    if (normalized) return normalized;
+  for (const c of [host?.entryIp, host?.preferredIpv4, host?.ipv4, host?.preferredIpv6, host?.ipv6, host?.ip, host?.tunnelEntryIp]) {
+    const n = normalizeAddress(c);
+    if (n) return n;
   }
   return "";
 }
 
-function privateTunnelHostAddress(host: any) {
-  return normalizeAddress(host?.tunnelEntryIp);
+function selectWithFallback(configuredVal: unknown, host: any, tunnel?: any) {
+  return normalizeAddress(configuredVal) || (String(tunnel?.networkType || "").toLowerCase() === "private" ? normalizeAddress(host?.tunnelEntryIp) : "") || defaultTunnelHostAddress(host);
 }
 
-export function selectTunnelDialAddress(tunnel: any, exitHost: any) {
-  const configured = normalizeAddress(tunnel?.connectHost);
-  if (configured) return configured;
-  if (String(tunnel?.networkType || "").toLowerCase() === "private") {
-    const privateAddress = privateTunnelHostAddress(exitHost);
-    if (privateAddress) return privateAddress;
-  }
-  return defaultTunnelHostAddress(exitHost);
-}
-
-export function selectTunnelHopDialAddress(hop: any, hopHost: any, tunnel?: any) {
-  const configured = normalizeAddress(hop?.connectHost);
-  if (configured) return configured;
-  if (String(tunnel?.networkType || "").toLowerCase() === "private") {
-    const privateAddress = privateTunnelHostAddress(hopHost);
-    if (privateAddress) return privateAddress;
-  }
-  return defaultTunnelHostAddress(hopHost);
-}
-
-export function selectEntryGroupTunnelTestAddress(tunnel: any, nextHop: any, nextHost: any) {
-  return nextHop
-    ? selectTunnelHopDialAddress(nextHop, nextHost, tunnel) || selectTunnelDialAddress(tunnel, nextHost)
-    : selectTunnelDialAddress(tunnel, nextHost);
-}
+export const selectTunnelDialAddress = (tunnel: any, exitHost: any) => selectWithFallback(tunnel?.connectHost, exitHost, tunnel);
+export const selectTunnelHopDialAddress = (hop: any, hopHost: any, tunnel?: any) => selectWithFallback(hop?.connectHost, hopHost, tunnel);
+export const selectEntryGroupTunnelTestAddress = (tunnel: any, nextHop: any, nextHost: any) =>
+  nextHop ? selectTunnelHopDialAddress(nextHop, nextHost, tunnel) || selectTunnelDialAddress(tunnel, nextHost) : selectTunnelDialAddress(tunnel, nextHost);

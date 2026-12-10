@@ -8,7 +8,7 @@ export default function OperationsRefreshSelect({ seconds, onChange }: { seconds
     <Label htmlFor="operations-refresh" className="shrink-0 text-sm text-muted-foreground">{t("自动刷新")}</Label>
     <Select value={String(seconds)} onValueChange={onChange}>
       <SelectTrigger id="operations-refresh" className="h-10 w-[110px]"><SelectValue>{seconds ? `${seconds}s` : t("不刷新")}</SelectValue></SelectTrigger>
-      <SelectContent>{OPERATIONS_REFRESH_SECONDS.map(value => <SelectItem key={value} value={String(value)}>{value ? `${value}s` : t("不刷新")}</SelectItem>)}</SelectContent>
+      <SelectContent>{OPERATIONS_REFRESH_SECONDS.map((v) => <SelectItem key={v} value={String(v)}>{v ? `${v}s` : t("不刷新")}</SelectItem>)}</SelectContent>
     </Select>
   </div>;
 }

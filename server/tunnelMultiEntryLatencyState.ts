@@ -1,240 +1,83 @@
 import { combineAgentProbeCounts, normalizeAgentProbeCounts, optionalAgentProbeCounts } from "../shared/agentDtos";
 import { setBoundedMapValue } from "./boundedCache";
 
-export type TunnelEntryLatencyDetail = {
-  hostId: number;
-  label: string;
-  latencyMs: number | null;
-  isTimeout: boolean;
-  probeCount?: number;
-  probeSuccesses?: number;
-};
+export type TunnelEntryLatencyDetail = { hostId: number; label: string; latencyMs: number | null; isTimeout: boolean; probeCount?: number; probeSuccesses?: number };
+export type TunnelMultiEntryHopDetail = { hopIndex: number; hopCount: number; fromHostId: number | null; toHostId: number | null; latencyMs: number | null; isTimeout: boolean; probeCount?: number; probeSuccesses?: number; recordedAt: number };
+export type TunnelMultiEntryLatencyAggregate = { success: boolean; partial: boolean; latencyMs: number | null; details: TunnelEntryLatencyDetail[]; probeCount?: number; probeSuccesses?: number };
+type ProbeResult = { latencyMs: number | null; isTimeout: boolean; label: string; fromHostId: number; toHostId: number | null; hopIndex: number; probeCount: number; probeSuccesses: number; recordedAt: number };
+type MultiEntryPathState = { generation: string; hopCount: number; expectedEntryHostIds: number[]; entryHops: Map<number, ProbeResult>; sharedHops: Map<number, ProbeResult>; createdAt: number; updatedAt: number };
+type MultiEntryLookupInput = { tunnelId: number; expectedEntryHostIds: number[]; hopCount: number; generation?: string | null; pathKey?: string | null };
 
-export type TunnelMultiEntryHopDetail = {
-  hopIndex: number;
-  hopCount: number;
-  fromHostId: number | null;
-  toHostId: number | null;
-  latencyMs: number | null;
-  isTimeout: boolean;
-  probeCount?: number;
-  probeSuccesses?: number;
-  recordedAt: number;
-};
-
-type ProbeResult = {
-  latencyMs: number | null;
-  isTimeout: boolean;
-  label: string;
-  fromHostId: number;
-  toHostId: number | null;
-  hopIndex: number;
-  probeCount: number;
-  probeSuccesses: number;
-  recordedAt: number;
-};
-
-type MultiEntryPathState = {
-  generation: string;
-  hopCount: number;
-  expectedEntryHostIds: number[];
-  entryHops: Map<number, ProbeResult>;
-  sharedHops: Map<number, ProbeResult>;
-  createdAt: number;
-  updatedAt: number;
-};
-
-export type TunnelMultiEntryLatencyAggregate = {
-  success: boolean;
-  partial: boolean;
-  latencyMs: number | null;
-  details: TunnelEntryLatencyDetail[];
-  probeCount?: number;
-  probeSuccesses?: number;
-};
-
-const states = new Map<string, MultiEntryPathState>();
-const MULTI_ENTRY_PROBE_TTL_MS = 6 * 60 * 1000;
-const MULTI_ENTRY_WARMUP_MS = 2 * 60 * 1000;
-const MULTI_ENTRY_MAX_STATES = 10_000;
-
-const normalizeHostIds = (values: number[]) =>
-  Array.from(new Set((values || []).map(Number).filter((v) => Number.isInteger(v) && v > 0))).sort((a, b) => a - b);
-const pathStateKey = (tunnelId: number, pathKey?: string | null) =>
-  `${tunnelId}:${String(pathKey || "default").trim().toLowerCase() || "default"}`;
-const expectedSignature = (hostIds: number[]) => hostIds.join(",");
-const resultSucceeded = (result: ProbeResult | undefined) => !!result && result.probeSuccesses > 0 && Number(result.latencyMs || 0) > 0;
-
-function pruneMapByTimestamp<K, V>(map: Map<K, V>, now: number, ts: (value: V) => number) {
-  for (const [key, value] of map.entries()) {
-    if (now - ts(value) > MULTI_ENTRY_PROBE_TTL_MS) map.delete(key);
-  }
-}
-
-const cleanExpiredResults = (state: MultiEntryPathState, now: number) => {
-  pruneMapByTimestamp(state.entryHops, now, (r) => r.recordedAt);
-  pruneMapByTimestamp(state.sharedHops, now, (r) => r.recordedAt);
-};
-const cleanExpiredStates = (now: number) => pruneMapByTimestamp(states, now, (s) => s.updatedAt);
+const states = new Map<string, MultiEntryPathState>(), TTL_MS = 6 * 60_000, WARMUP_MS = 2 * 60_000, MAX_STATES = 10_000;
+const normIds = (v: number[]) => Array.from(new Set((v || []).map(Number).filter((n) => Number.isInteger(n) && n > 0))).sort((a, b) => a - b);
+const stateKey = (tid: number, pk?: string | null) => `${tid}:${String(pk || "default").trim().toLowerCase() || "default"}`;
+const okRes = (r: ProbeResult | undefined) => !!r && r.probeSuccesses > 0 && Number(r.latencyMs || 0) > 0;
+const pruneMap = <K, V>(m: Map<K, V>, now: number, ts: (v: V) => number) => { for (const [k, v] of m) if (now - ts(v) > TTL_MS) m.delete(k); };
+const cleanResults = (s: MultiEntryPathState, now: number) => { pruneMap(s.entryHops, now, (r) => r.recordedAt); pruneMap(s.sharedHops, now, (r) => r.recordedAt); };
 
 export function clearTunnelMultiEntryLatencyState(tunnelId: number) {
   if (!Number.isInteger(Number(tunnelId)) || Number(tunnelId) <= 0) return;
-  const prefix = `${Number(tunnelId)}:`;
-  for (const key of states.keys()) if (key.startsWith(prefix)) states.delete(key);
+  const p = `${Number(tunnelId)}:`; for (const k of states.keys()) if (k.startsWith(p)) states.delete(k);
 }
-
-function representativeProbeCounts(details: Array<{ probeCount?: number; probeSuccesses?: number; isTimeout: boolean }>, fallback: ProbeResult[] = []) {
-  const successful = details
-    .map((detail) => normalizeAgentProbeCounts(detail, { legacyZeroAsSuccess: false }))
-    .filter((c) => c.probeSuccesses > 0)
-    .sort((a, b) => b.probeSuccesses / b.probeCount - a.probeSuccesses / a.probeCount);
-  return successful.length > 0 ? successful[0] : combineAgentProbeCounts(fallback);
+function repCounts(details: Array<{ probeCount?: number; probeSuccesses?: number; isTimeout: boolean }>, fb: ProbeResult[] = []) {
+  const ok = details.map((d) => normalizeAgentProbeCounts(d, { legacyZeroAsSuccess: false })).filter((c) => c.probeSuccesses > 0).sort((a, b) => b.probeSuccesses / b.probeCount - a.probeSuccesses / a.probeCount);
+  return ok.length ? ok[0] : combineAgentProbeCounts(fb);
 }
-
-function maybeAttachCounts<T extends { isTimeout: boolean }>(detail: T, counts: { probeCount: number; probeSuccesses: number }) {
-  const extra = optionalAgentProbeCounts(counts, !detail.isTimeout);
-  return Object.keys(extra).length > 0 ? { ...detail, ...extra } : detail;
-}
-
-function aggregateMultiEntryState(state: MultiEntryPathState, now: number): TunnelMultiEntryLatencyAggregate | null {
-  cleanExpiredResults(state, now);
-  const sharedResults: ProbeResult[] = [];
-  for (let i = 1; i < state.hopCount; i += 1) {
-    const shared = state.sharedHops.get(i);
-    if (!shared) return null;
-    sharedResults.push(shared);
-  }
-  const sharedFailed = sharedResults.some((shared) => !resultSucceeded(shared));
-  const sharedLatency = sharedResults.reduce((sum, shared) => sum + Number(shared.latencyMs || 0), 0);
-  const sharedCounts = combineAgentProbeCounts(sharedResults);
+function aggregateState(state: MultiEntryPathState, now: number): TunnelMultiEntryLatencyAggregate | null {
+  cleanResults(state, now);
+  const shared: ProbeResult[] = [];
+  for (let i = 1; i < state.hopCount; i += 1) { const s = state.sharedHops.get(i); if (!s) return null; shared.push(s); }
+  const sharedFailed = shared.some((s) => !okRes(s)), sharedLat = shared.reduce((sum, s) => sum + Number(s.latencyMs || 0), 0), sharedCounts = combineAgentProbeCounts(shared);
   const details: TunnelEntryLatencyDetail[] = state.expectedEntryHostIds.flatMap((hostId) => {
-    const entry = state.entryHops.get(hostId);
-    if (!entry && !sharedFailed) return [];
-    const success = !sharedFailed && resultSucceeded(entry);
-    const entryCounts = entry ? combineAgentProbeCounts([entry, ...sharedResults]) : { probeCount: sharedCounts.probeCount, probeSuccesses: 0 };
-    return [maybeAttachCounts({
-      hostId,
-      label: entry?.label || `入口 ${hostId}`,
-      latencyMs: success ? Number(entry?.latencyMs || 0) + sharedLatency : null,
-      isTimeout: !success,
-    }, entryCounts)];
+    const entry = state.entryHops.get(hostId); if (!entry && !sharedFailed) return [];
+    const success = !sharedFailed && okRes(entry), counts = entry ? combineAgentProbeCounts([entry, ...shared]) : { probeCount: sharedCounts.probeCount, probeSuccesses: 0 };
+    return [{ hostId, label: entry?.label || `入口 ${hostId}`, latencyMs: success ? Number(entry?.latencyMs || 0) + sharedLat : null, isTimeout: !success, ...optionalAgentProbeCounts(counts, success) }];
   });
-  const successful = details.filter((d) => !d.isTimeout && Number(d.latencyMs || 0) > 0);
-  if (successful.length > 0) {
-    return {
-      success: true,
-      partial: successful.length < state.expectedEntryHostIds.length,
-      latencyMs: Math.max(...successful.map((d) => Number(d.latencyMs))),
-      details,
-      ...optionalAgentProbeCounts(representativeProbeCounts(successful), true),
-    };
-  }
-  if (sharedFailed || details.length === state.expectedEntryHostIds.length) {
-    const failureCounts = representativeProbeCounts([], [...state.entryHops.values(), ...sharedResults]);
-    return { success: false, partial: false, latencyMs: null, details, ...optionalAgentProbeCounts(failureCounts, false) };
-  }
+  const ok = details.filter((d) => !d.isTimeout && Number(d.latencyMs || 0) > 0);
+  if (ok.length) return { success: true, partial: ok.length < state.expectedEntryHostIds.length, latencyMs: Math.max(...ok.map((d) => Number(d.latencyMs))), details, ...optionalAgentProbeCounts(repCounts(ok), true) };
+  if (sharedFailed || details.length === state.expectedEntryHostIds.length) return { success: false, partial: false, latencyMs: null, details, ...optionalAgentProbeCounts(repCounts([], [...state.entryHops.values(), ...shared]), false) };
   return null;
 }
 
-export function recordTunnelMultiEntryLatency(input: {
-  tunnelId: number;
-  sourceHostId: number;
-  sourceLabel?: string | null;
-  expectedEntryHostIds: number[];
-  hopIndex: number;
-  hopCount: number;
-  latencyMs: number | null;
-  isTimeout: boolean;
-  generation?: string | null;
-  pathKey?: string | null;
-  toHostId?: number | null;
-  probeCount?: number | null;
-  probeSuccesses?: number | null;
-}): TunnelMultiEntryLatencyAggregate | null {
-  const tunnelId = Number(input.tunnelId), sourceHostId = Number(input.sourceHostId);
-  const hopIndex = Number(input.hopIndex), hopCount = Number(input.hopCount);
-  const expectedEntryHostIds = normalizeHostIds(input.expectedEntryHostIds);
-  if (!Number.isInteger(tunnelId) || tunnelId <= 0 || !Number.isInteger(sourceHostId) || sourceHostId <= 0) return null;
-  if (!Number.isInteger(hopIndex) || hopIndex < 0 || !Number.isInteger(hopCount) || hopCount <= 0 || hopIndex >= hopCount) return null;
-  if (expectedEntryHostIds.length < 2 || (hopIndex === 0 && !expectedEntryHostIds.includes(sourceHostId))) return null;
-
-  const generation = String(input.generation || `legacy:${hopCount}`).slice(0, 1024);
-  const key = pathStateKey(tunnelId, input.pathKey);
-  const now = Date.now();
-  cleanExpiredStates(now);
+export function recordTunnelMultiEntryLatency(input: { tunnelId: number; sourceHostId: number; sourceLabel?: string | null; expectedEntryHostIds: number[]; hopIndex: number; hopCount: number; latencyMs: number | null; isTimeout: boolean; generation?: string | null; pathKey?: string | null; toHostId?: number | null; probeCount?: number | null; probeSuccesses?: number | null }): TunnelMultiEntryLatencyAggregate | null {
+  const tid = Number(input.tunnelId), sid = Number(input.sourceHostId), hi = Number(input.hopIndex), hc = Number(input.hopCount), expected = normIds(input.expectedEntryHostIds);
+  if (!Number.isInteger(tid) || tid <= 0 || !Number.isInteger(sid) || sid <= 0 || !Number.isInteger(hi) || hi < 0 || !Number.isInteger(hc) || hc <= 0 || hi >= hc || expected.length < 2 || (hi === 0 && !expected.includes(sid))) return null;
+  const gen = String(input.generation || `legacy:${hc}`).slice(0, 1024), key = stateKey(tid, input.pathKey), now = Date.now();
+  pruneMap(states, now, (s) => s.updatedAt);
   let state = states.get(key);
-  if (!state || state.generation !== generation || state.hopCount !== hopCount || expectedSignature(state.expectedEntryHostIds) !== expectedSignature(expectedEntryHostIds)) {
-    state = { generation, hopCount, expectedEntryHostIds, entryHops: new Map(), sharedHops: new Map(), createdAt: now, updatedAt: now };
-    setBoundedMapValue(states, key, state, MULTI_ENTRY_MAX_STATES);
+  if (!state || state.generation !== gen || state.hopCount !== hc || state.expectedEntryHostIds.join(",") !== expected.join(",")) {
+    state = { generation: gen, hopCount: hc, expectedEntryHostIds: expected, entryHops: new Map(), sharedHops: new Map(), createdAt: now, updatedAt: now };
+    setBoundedMapValue(states, key, state, MAX_STATES);
   }
-  cleanExpiredResults(state, now);
-  const latencyMs = typeof input.latencyMs === "number" && input.latencyMs > 0 ? input.latencyMs : null;
-  const isTimeout = !!input.isTimeout || latencyMs === null;
-  const toHostId = Number(input.toHostId);
-  const result: ProbeResult = {
-    latencyMs,
-    isTimeout,
-    label: String(input.sourceLabel || "").trim().slice(0, 96),
-    fromHostId: sourceHostId,
-    toHostId: Number.isInteger(toHostId) && toHostId > 0 ? toHostId : null,
-    hopIndex,
-    ...normalizeAgentProbeCounts({ ...input, isTimeout }, { legacyZeroAsSuccess: false }),
-    recordedAt: now,
-  };
-  if (hopIndex === 0) state.entryHops.set(sourceHostId, result);
-  else state.sharedHops.set(hopIndex, result);
+  cleanResults(state, now);
+  const latencyMs = typeof input.latencyMs === "number" && input.latencyMs > 0 ? input.latencyMs : null, isTimeout = !!input.isTimeout || latencyMs === null, toId = Number(input.toHostId);
+  const res: ProbeResult = { latencyMs, isTimeout, label: String(input.sourceLabel || "").trim().slice(0, 96), fromHostId: sid, toHostId: Number.isInteger(toId) && toId > 0 ? toId : null, hopIndex: hi, ...normalizeAgentProbeCounts({ ...input, isTimeout }, { legacyZeroAsSuccess: false }), recordedAt: now };
+  if (hi === 0) state.entryHops.set(sid, res); else state.sharedHops.set(hi, res);
   state.updatedAt = now;
-  return aggregateMultiEntryState(state, now);
+  return aggregateState(state, now);
 }
-
-type MultiEntryLookupInput = { tunnelId: number; expectedEntryHostIds: number[]; hopCount: number; generation?: string | null; pathKey?: string | null };
-
-function matchMultiEntryState(input: MultiEntryLookupInput, defaultToExistingGen = false) {
-  const tunnelId = Number(input.tunnelId), hopCount = Number(input.hopCount);
-  const expectedEntryHostIds = normalizeHostIds(input.expectedEntryHostIds);
-  if (!Number.isInteger(tunnelId) || tunnelId <= 0 || !Number.isInteger(hopCount) || hopCount <= 0 || expectedEntryHostIds.length < 2) return null;
-  const key = pathStateKey(tunnelId, input.pathKey);
-  const state = states.get(key);
-  if (!state) return null;
-  const generation = String(input.generation || (defaultToExistingGen ? state.generation : `legacy:${hopCount}`)).slice(0, 1024);
-  if (state.generation !== generation || state.hopCount !== hopCount || expectedSignature(state.expectedEntryHostIds) !== expectedSignature(expectedEntryHostIds)) return null;
-  return { key, now: Date.now(), state, expectedEntryHostIds, hopCount };
+function matchState(input: MultiEntryLookupInput, defaultExisting = false) {
+  const tid = Number(input.tunnelId), hc = Number(input.hopCount), expected = normIds(input.expectedEntryHostIds);
+  if (!Number.isInteger(tid) || tid <= 0 || !Number.isInteger(hc) || hc <= 0 || expected.length < 2) return null;
+  const key = stateKey(tid, input.pathKey), state = states.get(key); if (!state) return null;
+  const gen = String(input.generation || (defaultExisting ? state.generation : `legacy:${hc}`)).slice(0, 1024);
+  return state.generation !== gen || state.hopCount !== hc || state.expectedEntryHostIds.join(",") !== expected.join(",") ? null : { key, now: Date.now(), state, expected, hc };
 }
-
 export function getTunnelMultiEntryLatency(input: MultiEntryLookupInput): TunnelMultiEntryLatencyAggregate | null {
-  const matched = matchMultiEntryState(input);
-  if (!matched) return null;
-  if (matched.now - matched.state.updatedAt > MULTI_ENTRY_PROBE_TTL_MS) { states.delete(matched.key); return null; }
-  return aggregateMultiEntryState(matched.state, matched.now);
+  const m = matchState(input); if (!m) return null;
+  if (m.now - m.state.updatedAt > TTL_MS) { states.delete(m.key); return null; }
+  return aggregateState(m.state, m.now);
 }
-
-export function tunnelMultiEntryProbeWarmingUp(input: { tunnelId: number; pathKey?: string | null }) {
-  const state = states.get(pathStateKey(input.tunnelId, input.pathKey));
-  return !!state && Date.now() - state.createdAt < MULTI_ENTRY_WARMUP_MS;
-}
-
+export const tunnelMultiEntryProbeWarmingUp = (input: { tunnelId: number; pathKey?: string | null }) => { const s = states.get(stateKey(input.tunnelId, input.pathKey)); return !!s && Date.now() - s.createdAt < WARMUP_MS; };
 export function getTunnelMultiEntryHopDetails(input: MultiEntryLookupInput & { referenceAt?: number | Date | null; maxAgeMs?: number }) {
-  cleanExpiredStates(Date.now());
-  const matched = matchMultiEntryState(input, true);
-  if (!matched) return null;
-  const { now, state, expectedEntryHostIds, hopCount } = matched;
-  cleanExpiredResults(state, now);
-  const referenceAt = input.referenceAt instanceof Date ? input.referenceAt.getTime() : Number(input.referenceAt || 0);
-  const maxAgeMs = Math.max(1_000, Number(input.maxAgeMs || MULTI_ENTRY_PROBE_TTL_MS));
-  const isFresh = (recordedAt: number) => now - recordedAt <= maxAgeMs && (referenceAt <= 0 || Math.abs(recordedAt - referenceAt) <= maxAgeMs);
-  const toHopDetail = (hopIndex: number, fromHostId: number | null, toHostId: number | null, s: ProbeResult): TunnelMultiEntryHopDetail => ({
-    hopIndex, hopCount, fromHostId, toHostId, latencyMs: s.latencyMs, isTimeout: s.isTimeout, recordedAt: s.recordedAt,
-    ...(s.probeCount !== 1 || s.probeSuccesses !== (s.isTimeout ? 0 : 1) ? { probeCount: s.probeCount, probeSuccesses: s.probeSuccesses } : {}),
-  });
-  const sharedFirstSource = state.sharedHops.get(1)?.fromHostId || null;
-  const details: TunnelMultiEntryHopDetail[] = [];
-  for (const hostId of expectedEntryHostIds) {
-    const entry = state.entryHops.get(hostId);
-    if (entry && isFresh(entry.recordedAt)) details.push(toHopDetail(0, hostId, entry.toHostId || sharedFirstSource, entry));
-  }
-  for (let hopIndex = 1; hopIndex < hopCount; hopIndex += 1) {
-    const shared = state.sharedHops.get(hopIndex);
-    if (shared && isFresh(shared.recordedAt)) details.push(toHopDetail(hopIndex, shared.fromHostId || null, shared.toHostId || null, shared));
-  }
-  return details.length > 0 ? details : null;
+  pruneMap(states, Date.now(), (s) => s.updatedAt);
+  const m = matchState(input, true); if (!m) return null;
+  const { now, state, expected, hc } = m; cleanResults(state, now);
+  const refAt = input.referenceAt instanceof Date ? input.referenceAt.getTime() : Number(input.referenceAt || 0), maxAge = Math.max(1_000, Number(input.maxAgeMs || TTL_MS));
+  const fresh = (t: number) => now - t <= maxAge && (refAt <= 0 || Math.abs(t - refAt) <= maxAge);
+  const toHop = (hi: number, f: number | null, t: number | null, s: ProbeResult): TunnelMultiEntryHopDetail => ({ hopIndex: hi, hopCount: hc, fromHostId: f, toHostId: t, latencyMs: s.latencyMs, isTimeout: s.isTimeout, recordedAt: s.recordedAt, ...(s.probeCount !== 1 || s.probeSuccesses !== (s.isTimeout ? 0 : 1) ? { probeCount: s.probeCount, probeSuccesses: s.probeSuccesses } : {}) });
+  const sharedFirst = state.sharedHops.get(1)?.fromHostId || null, details: TunnelMultiEntryHopDetail[] = [];
+  for (const hid of expected) { const e = state.entryHops.get(hid); if (e && fresh(e.recordedAt)) details.push(toHop(0, hid, e.toHostId || sharedFirst, e)); }
+  for (let i = 1; i < hc; i += 1) { const s = state.sharedHops.get(i); if (s && fresh(s.recordedAt)) details.push(toHop(i, s.fromHostId || null, s.toHostId || null, s)); }
+  return details.length ? details : null;
 }

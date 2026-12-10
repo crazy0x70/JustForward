@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { TableColumn } from "./tableLayout";
+import { createTableLayoutSchema, normalizeTableLayout, selectTableColumns, type TableColumn } from "./tableLayout";
 
 export const HOST_TABLE_COLUMNS = [
   { id: "name", label: "设备名称", width: 216, min: 96, max: 1200, autoMax: 280, required: true },
@@ -16,38 +16,13 @@ export const HOST_TABLE_COLUMNS = [
 
 export type HostTableColumnId = typeof HOST_TABLE_COLUMNS[number]["id"];
 export type HostTableColumn = TableColumn<HostTableColumnId>;
-const columnId = z.enum(HOST_TABLE_COLUMNS.map(column => column.id) as [HostTableColumnId, ...HostTableColumnId[]]);
-export const hostTableLayoutSchema = z.object({
-  order: z.array(columnId).max(HOST_TABLE_COLUMNS.length),
-  hidden: z.array(columnId).max(HOST_TABLE_COLUMNS.length),
-  widths: z.record(columnId, z.number().int().min(48).max(1200)),
-}).strict();
+export const hostTableLayoutSchema = createTableLayoutSchema(HOST_TABLE_COLUMNS.map((c) => c.id) as [HostTableColumnId, ...HostTableColumnId[]]);
 export type HostTableLayout = z.infer<typeof hostTableLayoutSchema>;
 
-export function defaultHostTableLayout(): HostTableLayout {
-  return { order: HOST_TABLE_COLUMNS.map(column => column.id), hidden: ["uptime"], widths: {} };
-}
+export const defaultHostTableLayout = (): HostTableLayout => ({ order: HOST_TABLE_COLUMNS.map((c) => c.id), hidden: ["uptime"], widths: {} });
 
-export function normalizeHostTableLayout(input: unknown): HostTableLayout {
-  if (typeof input === "string") {
-    try { input = input.length <= 16_384 ? JSON.parse(input) : null; } catch { input = null; }
-  }
-  const parsed = hostTableLayoutSchema.safeParse(input);
-  if (!parsed.success) return defaultHostTableLayout();
-  const savedOrder = [...new Set(parsed.data.order)];
-  const order = [...new Set([...savedOrder, ...HOST_TABLE_COLUMNS.map(column => column.id)])];
-  const required = new Set<HostTableColumnId>(HOST_TABLE_COLUMNS.filter(column => "required" in column).map(column => column.id));
-  const widths: HostTableLayout["widths"] = {};
-  for (const column of HOST_TABLE_COLUMNS) {
-    const width = parsed.data.widths[column.id];
-    if (width !== undefined) widths[column.id] = Math.max(column.min, Math.min(column.max, width));
-  }
-  return { order, hidden: [...new Set(parsed.data.hidden)].filter(id => !required.has(id)), widths };
-}
+export const normalizeHostTableLayout = (input: unknown): HostTableLayout =>
+  normalizeTableLayout(input, HOST_TABLE_COLUMNS, hostTableLayoutSchema, defaultHostTableLayout);
 
-export function hostTableColumns(layout: HostTableLayout, includeHidden = false): HostTableColumn[] {
-  return layout.order.flatMap(id => {
-    const column: HostTableColumn | undefined = HOST_TABLE_COLUMNS.find(column => column.id === id);
-    return !column || !includeHidden && layout.hidden.includes(id) ? [] : [{ ...column, width: layout.widths[id] ?? column.width }];
-  });
-}
+export const hostTableColumns = (layout: HostTableLayout, includeHidden = false): HostTableColumn[] =>
+  selectTableColumns(HOST_TABLE_COLUMNS, layout, true, includeHidden);

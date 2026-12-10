@@ -1,163 +1,103 @@
 import { t as translateText } from "@/i18n";
-import { useState, useCallback, useEffect, useRef } from "react";
-import { Redirect } from "wouter";
 import { useAuth } from "@/_core/hooks/useAuth";
 import LanguageSelector from "@/components/LanguageSelector";
-import ThemeSwitcher from "@/components/ThemeSwitcher";
-import { useTheme } from "@/contexts/ThemeContext";
 import LocalCaptchaField, { type LocalCaptchaAnswer, type LocalCaptchaChallenge } from "@/components/LocalCaptchaField";
+import { LoginLayout } from "@/components/LoginLayout";
+import ThemeSwitcher from "@/components/ThemeSwitcher";
 import TurnstileWidget from "@/components/TurnstileWidget";
-import { normalizeAuthCaptchaMode, normalizeAuthCaptchaProvider } from "@shared/authCaptcha";
-import { APP_VERSION } from "@shared/versions";
-import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
+import { IconSwitch } from "@/components/ui/icon-switch";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { EyeIcon, EyeSlashIcon, SignInIcon, SpinnerGapIcon } from "@phosphor-icons/react";
-import { IconSwitch } from "@/components/ui/icon-switch";
+import { useTheme } from "@/contexts/ThemeContext";
 import { toast } from "@/lib/localizedToast";
-import { LoginLayout } from "@/components/LoginLayout";
+import { trpc } from "@/lib/trpc";
+import { EyeIcon, EyeSlashIcon, SignInIcon, SpinnerGapIcon } from "@phosphor-icons/react";
+import { normalizeAuthCaptchaMode, normalizeAuthCaptchaProvider } from "@shared/authCaptcha";
+import { APP_VERSION } from "@shared/versions";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Redirect } from "wouter";
 
-const LOGIN_WELCOME_TOAST_KEY = "justforward.loginWelcome";
-const LOGIN_NOTICE_TOAST_KEY = "justforward.loginNotice";
+const WELCOME_KEY = "justforward.loginWelcome", NOTICE_KEY = "justforward.loginNotice";
 
-function parseLocalChallenge(data: any): LocalCaptchaChallenge {
-  const captchaId = String(data?.captchaId || "");
-  const expiresAt = Date.now() + Number(data?.expiresInSeconds || 180) * 1000;
-  const width = Number(data?.width || 300), height = Number(data?.height || 156);
-  if (data?.kind === "slider") {
-    return { kind: "slider", captchaId, width, height, pieceWidth: Number(data.pieceWidth || 60), maxSlideX: Number(data.maxSlideX || 244), bgDataUrl: String(data.bgDataUrl || ""), pieceDataUrl: String(data.pieceDataUrl || ""), expiresAt };
-  }
-  if (data?.kind === "word_click") {
-    return { kind: "word_click", captchaId, width, height, promptChars: Array.isArray(data.promptChars) ? data.promptChars.map(String) : [], bgDataUrl: String(data.bgDataUrl || ""), expiresAt };
-  }
-  if (data?.kind === "rotate") {
-    return { kind: "rotate", captchaId, size: Number(data.size || 148), initialAngle: Number(data.initialAngle || 90), imageDataUrl: String(data.imageDataUrl || ""), expiresAt };
-  }
-  return { kind: "concat", captchaId, width, height, splitY: Number(data?.splitY || 78), maxSlideX: Number(data?.maxSlideX || 300), bgDataUrl: String(data?.bgDataUrl || ""), topDataUrl: String(data?.topDataUrl || ""), expiresAt };
+function parseChallenge(d: any): LocalCaptchaChallenge {
+  const captchaId = String(d?.captchaId || ""), expiresAt = Date.now() + Number(d?.expiresInSeconds || 180) * 1000, width = Number(d?.width || 300), height = Number(d?.height || 156);
+  if (d?.kind === "slider") return { kind: "slider", captchaId, width, height, pieceWidth: Number(d.pieceWidth || 60), maxSlideX: Number(d.maxSlideX || 244), bgDataUrl: String(d.bgDataUrl || ""), pieceDataUrl: String(d.pieceDataUrl || ""), expiresAt };
+  if (d?.kind === "word_click") return { kind: "word_click", captchaId, width, height, promptChars: Array.isArray(d.promptChars) ? d.promptChars.map(String) : [], bgDataUrl: String(d.bgDataUrl || ""), expiresAt };
+  if (d?.kind === "rotate") return { kind: "rotate", captchaId, size: Number(d.size || 148), initialAngle: Number(d.initialAngle || 90), imageDataUrl: String(d.imageDataUrl || ""), expiresAt };
+  return { kind: "concat", captchaId, width, height, splitY: Number(d?.splitY || 78), maxSlideX: Number(d?.maxSlideX || 300), bgDataUrl: String(d?.bgDataUrl || ""), topDataUrl: String(d?.topDataUrl || ""), expiresAt };
 }
 
 export default function Login() {
   const { user, loading: authLoading } = useAuth();
-  const [username, setUsername] = useState("");
-  const [password, setPassword] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
-  const [turnstileToken, setTurnstileToken] = useState("");
-  const [localChallenge, setLocalChallenge] = useState<LocalCaptchaChallenge | null>(null);
-  const [localAnswer, setLocalAnswer] = useState<LocalCaptchaAnswer | null>(null);
-  const [captchaResetKey, setCaptchaResetKey] = useState(0);
-  const [captchaCooldownUntil, setCaptchaCooldownUntil] = useState(0);
-
-  const captchaReqRef = useRef({ id: 0, pending: false, autoKey: null as string | null });
+  const [username, setUsername] = useState(""), [password, setPassword] = useState(""), [showPwd, setShowPwd] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState(""), [localChallenge, setLocalChallenge] = useState<LocalCaptchaChallenge | null>(null), [localAnswer, setLocalAnswer] = useState<LocalCaptchaAnswer | null>(null);
+  const [resetKey, setResetKey] = useState(0), [cooldownUntil, setCooldownUntil] = useState(0);
+  const reqRef = useRef({ id: 0, pending: false, autoKey: null as string | null });
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const message = window.sessionStorage.getItem(LOGIN_NOTICE_TOAST_KEY);
-    if (!message) return;
-    window.sessionStorage.removeItem(LOGIN_NOTICE_TOAST_KEY);
-    toast.error(message);
+    const msg = window.sessionStorage.getItem(NOTICE_KEY);
+    if (msg) { window.sessionStorage.removeItem(NOTICE_KEY); toast.error(msg); }
   }, []);
 
-  const { resolvedTheme } = useTheme();
-  const utils = trpc.useUtils();
+  const { resolvedTheme } = useTheme(), utils = trpc.useUtils();
   const { data: publicInfo } = trpc.system.publicInfo.useQuery(undefined, { retry: false, staleTime: 60_000, refetchOnWindowFocus: false });
-
   const siteTitle = String((publicInfo as any)?.siteName || (publicInfo as any)?.siteTitle || "").trim() || "JustForward";
   const authCaptcha = (publicInfo as any)?.authCaptcha;
-  const captchaEnabled = authCaptcha?.enabled !== false && Boolean(authCaptcha?.enabled);
-  const captchaMode = normalizeAuthCaptchaMode(authCaptcha?.mode);
-  const captchaProvider = normalizeAuthCaptchaProvider(authCaptcha?.provider);
-  const turnstileSiteKey = String(authCaptcha?.turnstileSiteKey || "").trim();
-  const isTurnstileMode = captchaEnabled && captchaMode === "turnstile" && Boolean(turnstileSiteKey);
-  const isLocalCaptchaMode = captchaEnabled && !isTurnstileMode;
+  const captchaOn = authCaptcha?.enabled !== false && Boolean(authCaptcha?.enabled);
+  const mode = normalizeAuthCaptchaMode(authCaptcha?.mode), provider = normalizeAuthCaptchaProvider(authCaptcha?.provider), siteKey = String(authCaptcha?.turnstileSiteKey || "").trim();
+  const isTurnstile = captchaOn && mode === "turnstile" && Boolean(siteKey), isLocal = captchaOn && !isTurnstile;
+  const refreshConfig = useCallback(() => { void utils.system.publicInfo.invalidate(); }, [utils]);
+  const resetAnswers = useCallback(() => { setTurnstileToken(""); setLocalAnswer(null); }, []);
 
-  const refreshCaptchaConfig = useCallback(() => { void utils.system.publicInfo.invalidate(); }, [utils]);
-  const resetCaptchaAnswers = useCallback(() => { setTurnstileToken(""); setLocalAnswer(null); }, []);
+  useEffect(() => { reqRef.current = { id: reqRef.current.id + 1, pending: false, autoKey: null }; setLocalChallenge(null); resetAnswers(); }, [captchaOn, mode, provider, resetAnswers]);
 
-  useEffect(() => {
-    captchaReqRef.current = { id: captchaReqRef.current.id + 1, pending: false, autoKey: null };
-    setLocalChallenge(null);
-    resetCaptchaAnswers();
-  }, [captchaEnabled, captchaMode, captchaProvider, resetCaptchaAnswers]);
-
-  const createCaptchaMutation = trpc.auth.createCaptcha.useMutation();
-  const createCaptchaMutateRef = useRef(createCaptchaMutation.mutate);
-  createCaptchaMutateRef.current = createCaptchaMutation.mutate;
-
-  const requestLocalCaptcha = useCallback(() => {
-    if (!isLocalCaptchaMode) { resetCaptchaAnswers(); return; }
-    if (Date.now() < captchaCooldownUntil || captchaReqRef.current.pending) return;
-    const requestId = ++captchaReqRef.current.id;
-    captchaReqRef.current.pending = true;
-    setLocalChallenge(null);
-    resetCaptchaAnswers();
-    createCaptchaMutateRef.current({ purpose: "login" }, {
-      onSuccess: (data: any) => {
-        if (requestId !== captchaReqRef.current.id) return;
-        captchaReqRef.current.pending = false;
-        setLocalChallenge(parseLocalChallenge(data));
-        setCaptchaCooldownUntil(0);
-      },
-      onError: (error) => {
-        if (requestId !== captchaReqRef.current.id) return;
-        captchaReqRef.current.pending = false;
-        if (error.message === "验证码方式已更改，请刷新页面") refreshCaptchaConfig();
-        const match = /^CAPTCHA_REFRESH_RATE_LIMITED:(\d+)$/.exec(error.message || "");
-        if (match) {
-          const retryAfter = Math.max(1, Number(match[1]));
-          setCaptchaCooldownUntil(Date.now() + retryAfter * 1000);
-          toast.error(translateText("验证码刷新过于频繁，请 {0} 秒后重试", [retryAfter]));
-          return;
-        }
-        toast.error(error.message || translateText("验证码加载失败"));
+  const createCaptcha = trpc.auth.createCaptcha.useMutation(), mutateRef = useRef(createCaptcha.mutate);
+  mutateRef.current = createCaptcha.mutate;
+  const requestCaptcha = useCallback(() => {
+    if (!isLocal) { resetAnswers(); return; }
+    if (Date.now() < cooldownUntil || reqRef.current.pending) return;
+    const rid = ++reqRef.current.id; reqRef.current.pending = true; setLocalChallenge(null); resetAnswers();
+    mutateRef.current({ purpose: "login" }, {
+      onSuccess: (d: any) => { if (rid === reqRef.current.id) { reqRef.current.pending = false; setLocalChallenge(parseChallenge(d)); setCooldownUntil(0); } },
+      onError: (e) => {
+        if (rid !== reqRef.current.id) return;
+        reqRef.current.pending = false;
+        if (e.message === "验证码方式已更改，请刷新页面") refreshConfig();
+        const m = /^CAPTCHA_REFRESH_RATE_LIMITED:(\d+)$/.exec(e.message || "");
+        if (m) { const s = Math.max(1, Number(m[1])); setCooldownUntil(Date.now() + s * 1000); toast.error(translateText("验证码刷新过于频繁，请 {0} 秒后重试", [s])); return; }
+        toast.error(e.message || translateText("验证码加载失败"));
       },
     });
-  }, [captchaCooldownUntil, isLocalCaptchaMode, refreshCaptchaConfig, resetCaptchaAnswers]);
+  }, [cooldownUntil, isLocal, refreshConfig, resetAnswers]);
 
   useEffect(() => {
-    if (!isLocalCaptchaMode) return;
-    const key = `${captchaProvider}:${captchaResetKey}`;
-    if ((localChallenge && localChallenge.expiresAt > Date.now()) || captchaReqRef.current.pending || Date.now() < captchaCooldownUntil || captchaReqRef.current.autoKey === key) return;
-    captchaReqRef.current.autoKey = key;
-    requestLocalCaptcha();
-  }, [localChallenge, captchaCooldownUntil, captchaProvider, isLocalCaptchaMode, captchaResetKey, requestLocalCaptcha]);
-
+    if (!isLocal) return;
+    const key = `${provider}:${resetKey}`;
+    if ((localChallenge && localChallenge.expiresAt > Date.now()) || reqRef.current.pending || Date.now() < cooldownUntil || reqRef.current.autoKey === key) return;
+    reqRef.current.autoKey = key; requestCaptcha();
+  }, [localChallenge, cooldownUntil, provider, isLocal, resetKey, requestCaptcha]);
   useEffect(() => {
-    if (!localChallenge || !isLocalCaptchaMode) return;
-    const timer = window.setTimeout(() => {
-      setLocalChallenge(null);
-      resetCaptchaAnswers();
-      setCaptchaResetKey((v) => v + 1);
-    }, Math.max(0, localChallenge.expiresAt - Date.now()));
-    return () => window.clearTimeout(timer);
-  }, [localChallenge, isLocalCaptchaMode, resetCaptchaAnswers]);
-
+    if (!localChallenge || !isLocal) return;
+    const t = window.setTimeout(() => { setLocalChallenge(null); resetAnswers(); setResetKey((v) => v + 1); }, Math.max(0, localChallenge.expiresAt - Date.now()));
+    return () => window.clearTimeout(t);
+  }, [localChallenge, isLocal, resetAnswers]);
   useEffect(() => {
-    if (captchaCooldownUntil <= Date.now()) return;
-    const timeout = window.setTimeout(() => setCaptchaCooldownUntil(0), captchaCooldownUntil - Date.now() + 50);
-    return () => window.clearTimeout(timeout);
-  }, [captchaCooldownUntil]);
+    if (cooldownUntil <= Date.now()) return;
+    const t = window.setTimeout(() => setCooldownUntil(0), cooldownUntil - Date.now() + 50);
+    return () => window.clearTimeout(t);
+  }, [cooldownUntil]);
 
-  const loginMutation = trpc.auth.login.useMutation({
-    onSuccess: (data: any) => {
-      if (typeof window !== "undefined") {
-        const name = String(data?.name || data?.username || translateText("用户")).trim() || translateText("用户");
-        window.sessionStorage.setItem(LOGIN_WELCOME_TOAST_KEY, name);
-      }
-      utils.auth.me.invalidate();
-      window.location.href = "/";
+  const loginMut = trpc.auth.login.useMutation({
+    onSuccess: (d: any) => {
+      if (typeof window !== "undefined") window.sessionStorage.setItem(WELCOME_KEY, String(d?.name || d?.username || translateText("用户")).trim() || translateText("用户"));
+      utils.auth.me.invalidate(); window.location.href = "/";
     },
-    onError: (error) => {
-      const msg = error.message || "";
-      setLocalChallenge(null);
-      resetCaptchaAnswers();
-      setCaptchaResetKey((v) => v + 1);
-      refreshCaptchaConfig();
-      toast.error(
-        msg === "CAPTCHA_REQUIRED" || msg === "CAPTCHA_REQUIRED_AFTER_FAIL" ? translateText("请先完成人机验证")
-          : msg === "CAPTCHA_INVALID" ? translateText("人机验证失败或已过期，请重试")
-            : msg || translateText("登录失败"),
-      );
+    onError: (e) => {
+      const msg = e.message || "";
+      setLocalChallenge(null); resetAnswers(); setResetKey((v) => v + 1); refreshConfig();
+      toast.error(msg === "CAPTCHA_REQUIRED" || msg === "CAPTCHA_REQUIRED_AFTER_FAIL" ? translateText("请先完成人机验证") : msg === "CAPTCHA_INVALID" ? translateText("人机验证失败或已过期，请重试") : msg || translateText("登录失败"));
     },
   });
 
@@ -165,79 +105,37 @@ export default function Login() {
     e.preventDefault();
     if (!username.trim() || !password.trim()) { toast.error(translateText("请输入用户名和密码")); return; }
     const payload: Record<string, unknown> = { username: username.trim(), password };
-    if (isTurnstileMode) {
-      if (!turnstileToken.trim()) { toast.error(translateText("请先完成人机验证")); return; }
-      payload.turnstileToken = turnstileToken.trim();
-    } else if (isLocalCaptchaMode) {
+    if (isTurnstile) { if (!turnstileToken.trim()) { toast.error(translateText("请先完成人机验证")); return; } payload.turnstileToken = turnstileToken.trim(); }
+    else if (isLocal) {
       if (!localChallenge || localChallenge.expiresAt <= Date.now() || !localAnswer) { toast.error(translateText("请先完成人机验证")); return; }
-      payload.captchaId = localAnswer.captchaId;
-      payload.captchaType = localAnswer.captchaType;
+      payload.captchaId = localAnswer.captchaId; payload.captchaType = localAnswer.captchaType;
       if (localAnswer.sliderValue !== undefined) payload.sliderValue = localAnswer.sliderValue;
       if (localAnswer.clickPoints) payload.clickPoints = localAnswer.clickPoints;
     }
-    loginMutation.mutate(payload as any);
+    loginMut.mutate(payload as any);
   };
 
-  const isPending = loginMutation.isPending;
-  const captchaCooldownSeconds = Math.max(0, Math.ceil((captchaCooldownUntil - Date.now()) / 1000));
-  const captchaRefreshTitle = captchaCooldownSeconds > 0 ? translateText("{0} 秒后可刷新", [captchaCooldownSeconds]) : translateText("刷新验证码");
-
+  const pending = loginMut.isPending, cdSec = Math.max(0, Math.ceil((cooldownUntil - Date.now()) / 1000));
   if (!authLoading && user) return <Redirect to="/" />;
-
   return (
-    <LoginLayout
-      siteTitle={siteTitle}
-      logo={publicInfo?.siteLogoDataUrl}
-      version={APP_VERSION}
-      mode="login"
-      subtitle={translateText("输入账号凭据以访问转发与隧道控制台")}
-      toolbar={<><LanguageSelector /><ThemeSwitcher /></>}
-    >
+    <LoginLayout siteTitle={siteTitle} logo={publicInfo?.siteLogoDataUrl} version={APP_VERSION} mode="login" subtitle={translateText("输入账号凭据以访问转发与隧道控制台")} toolbar={<><LanguageSelector /><ThemeSwitcher /></>}>
       <form onSubmit={handleLogin} className="space-y-4">
         <div className="space-y-2">
           <Label htmlFor="username">{translateText("用户名")}</Label>
-          <Input
-            id="username" type="text" placeholder={translateText("请输入用户名")} value={username}
-            onChange={(e) => setUsername(e.target.value)} autoComplete="username" autoCapitalize="none"
-            autoCorrect="off" spellCheck={false} autoFocus disabled={isPending}
-          />
+          <Input id="username" type="text" placeholder={translateText("请输入用户名")} value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} autoFocus disabled={pending} />
         </div>
         <div className="space-y-2">
           <Label htmlFor="password">{translateText("密码")}</Label>
           <div className="relative">
-            <Input
-              id="password" type={showPassword ? "text" : "password"} placeholder={translateText("请输入密码")}
-              value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password"
-              disabled={isPending} className="pr-10"
-            />
-            <button
-              type="button" onClick={() => setShowPassword(!showPassword)} className="auth-password-toggle"
-              aria-label={translateText(showPassword ? "隐藏密码" : "显示密码")} aria-pressed={showPassword} disabled={isPending}
-            >
-              <IconSwitch active={showPassword} activeIcon={<EyeSlashIcon className="h-4 w-4" />} inactiveIcon={<EyeIcon className="h-4 w-4" />} />
+            <Input id="password" type={showPwd ? "text" : "password"} placeholder={translateText("请输入密码")} value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" disabled={pending} className="pr-10" />
+            <button type="button" onClick={() => setShowPwd(!showPwd)} className="auth-password-toggle" aria-label={translateText(showPwd ? "隐藏密码" : "显示密码")} aria-pressed={showPwd} disabled={pending}>
+              <IconSwitch active={showPwd} activeIcon={<EyeSlashIcon className="h-4 w-4" />} inactiveIcon={<EyeIcon className="h-4 w-4" />} />
             </button>
           </div>
         </div>
-
-        {isTurnstileMode && (
-          <TurnstileWidget
-            siteKey={turnstileSiteKey} theme={resolvedTheme} disabled={isPending} resetKey={captchaResetKey}
-            onToken={setTurnstileToken} onError={() => toast.error(translateText("人机验证加载失败，请重试"))}
-          />
-        )}
-        {isLocalCaptchaMode && (
-          <LocalCaptchaField
-            challenge={localChallenge} answer={localAnswer} loading={createCaptchaMutation.isPending}
-            refreshDisabled={createCaptchaMutation.isPending || captchaCooldownSeconds > 0}
-            refreshTitle={captchaRefreshTitle} disabled={isPending} onChange={setLocalAnswer} onRefresh={requestLocalCaptcha}
-          />
-        )}
-
-        <Button type="submit" className="auth-login-submit w-full" size="lg" disabled={isPending}>
-          {isPending
-            ? <><SpinnerGapIcon className="h-4 w-4 animate-spin" />{translateText("登录中...")}</>
-            : <><SignInIcon className="h-4 w-4" />{translateText("登录")}</>}
-        </Button>
+        {isTurnstile && <TurnstileWidget siteKey={siteKey} theme={resolvedTheme} disabled={pending} resetKey={resetKey} onToken={setTurnstileToken} onError={() => toast.error(translateText("人机验证加载失败，请重试"))} />}
+        {isLocal && <LocalCaptchaField challenge={localChallenge} answer={localAnswer} loading={createCaptcha.isPending} refreshDisabled={createCaptcha.isPending || cdSec > 0} refreshTitle={cdSec > 0 ? translateText("{0} 秒后可刷新", [cdSec]) : translateText("刷新验证码")} disabled={pending} onChange={setLocalAnswer} onRefresh={requestCaptcha} />}
+        <Button type="submit" className="auth-login-submit w-full" size="lg" disabled={pending}>{pending ? <><SpinnerGapIcon className="h-4 w-4 animate-spin" />{translateText("登录中...")}</> : <><SignInIcon className="h-4 w-4" />{translateText("登录")}</>}</Button>
       </form>
     </LoginLayout>
   );

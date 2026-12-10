@@ -5,153 +5,65 @@ import { rememberSidebarScroll } from "@/lib/sidebarScroll";
 import { useMotionEnabled } from "./MotionPolicy";
 
 type Marker = { left: number; top: number; width: number; height: number; viewport: number; rail: number; mode: string };
-// The existing page architecture remounts the shell on navigation. Remember only
-// the last marker geometry (not a DOM node) to keep the sliding rail continuous.
 let lastMarker: Marker | null = null;
+const SCROLL_INPUT_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+const SCROLL_KEYS = ["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "];
 
 export default function PearlSidebarContent({ activeKey, scrollKey, className, children, ...props }: ComponentProps<typeof SidebarContent> & { activeKey: string; scrollKey: string }) {
-  const contentRef = useRef<HTMLDivElement>(null);
-  const markerRef = useRef<HTMLSpanElement>(null);
-  const { state, isMobile } = useSidebar();
-  const motionEnabled = useMotionEnabled();
+  const contentRef = useRef<HTMLDivElement>(null), markerRef = useRef<HTMLSpanElement>(null);
+  const { state, isMobile } = useSidebar(), motionEnabled = useMotionEnabled();
 
   useLayoutEffect(() => {
-    const content = contentRef.current;
-    const marker = markerRef.current;
+    const content = contentRef.current, marker = markerRef.current;
     if (!content || !marker) return;
     const scroll = rememberSidebarScroll(content, `${scrollKey}:${isMobile ? "mobile" : state}`);
-    const interruptScrollRestore = (event: Event) => {
-      if (event instanceof KeyboardEvent && !["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) return;
-      scroll.interrupt();
-    };
+    const interrupt = (e: Event) => { if (!(e instanceof KeyboardEvent) || SCROLL_KEYS.includes(e.key)) scroll.interrupt(); };
     content.addEventListener("scroll", scroll.save, { passive: true });
-    const scrollInputEvents = ["wheel", "touchstart", "pointerdown", "keydown"];
-    for (const name of scrollInputEvents) content.addEventListener(name, interruptScrollRestore, { passive: true });
-    let frame = 0;
-    let animation: Animation | undefined;
-    let first = true;
-    let measured: Marker | null = null;
-    let observer: ResizeObserver | null = null;
-    let observedActive: HTMLElement | null = null;
-    const heights = new WeakMap<Element, number>();
-    const container = content.closest('[data-sidebar="container"]');
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    for (const name of SCROLL_INPUT_EVENTS) content.addEventListener(name, interrupt, { passive: true });
+    let frame = 0, animation: Animation | undefined, first = true, measured: Marker | null = null, observer: ResizeObserver | null = null, observedActive: HTMLElement | null = null;
+    const heights = new WeakMap<Element, number>(), container = content.closest('[data-sidebar="container"]'), reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+
     const measure = () => {
-      // Restore before measuring the active marker and before the first paint.
-      // Mutation/resize observations retry if async menu items were missing.
       scroll.restore();
       const active = content.querySelector<HTMLElement>('[data-sidebar="menu-button"][data-active="true"]');
-      if (observedActive !== active) {
-        if (observedActive) observer?.unobserve(observedActive);
-        observedActive = active;
-        if (active) observer?.observe(active);
-      }
-      if (!active) {
-        marker.hidden = true;
-        delete content.dataset.indicatorReady;
-        lastMarker = null;
-        measured = null;
-        return;
-      }
-      const bounds = content.getBoundingClientRect();
-      const target = active.getBoundingClientRect();
-      const next: Marker = {
-        left: target.left - bounds.left + content.scrollLeft,
-        top: target.top - bounds.top + content.scrollTop,
-        width: target.width, height: target.height,
-        viewport: window.innerWidth, rail: bounds.width,
-        mode: isMobile ? "mobile" : state,
-      };
-      // ResizeObserver fires once on registration. Don't cancel a navigation
-      // animation (or touch styles on every data refresh) for identical bounds.
-      if (measured && Object.keys(next).every(key => next[key as keyof Marker] === measured![key as keyof Marker])) return;
-      measured = next;
-      marker.hidden = false;
-      // Let CSS track the rail's width. Re-measuring every menu item during
-      // the width transition used to force geometry reads/writes every frame.
-      const centered = !isMobile && state === "collapsed";
-      const buttonStyle = getComputedStyle(active);
-      Object.assign(marker.style, {
-        left: centered ? `calc(50% - ${next.width / 2}px)` : `${next.left}px`,
-        // Menus use symmetric gutters. Measuring the right gap while the rail
-        // is still narrow would capture the button's padding-clamped width.
-        right: centered ? `calc(50% - ${next.width / 2}px)` : `${next.left}px`,
-        minWidth: `${parseFloat(buttonStyle.paddingLeft) + parseFloat(buttonStyle.paddingRight)}px`,
-        top: `${next.top}px`, height: `${next.height}px`,
-      });
+      if (observedActive !== active) { if (observedActive) observer?.unobserve(observedActive); observedActive = active; if (active) observer?.observe(active); }
+      if (!active) { marker.hidden = true; delete content.dataset.indicatorReady; lastMarker = measured = null; return; }
+      const bounds = content.getBoundingClientRect(), target = active.getBoundingClientRect();
+      const next: Marker = { left: target.left - bounds.left + content.scrollLeft, top: target.top - bounds.top + content.scrollTop, width: target.width, height: target.height, viewport: window.innerWidth, rail: bounds.width, mode: isMobile ? "mobile" : state };
+      if (measured && Object.keys(next).every((k) => next[k as keyof Marker] === measured![k as keyof Marker])) return;
+      measured = next; marker.hidden = false;
+      const centered = !isMobile && state === "collapsed", cs = getComputedStyle(active), side = centered ? `calc(50% - ${next.width / 2}px)` : `${next.left}px`;
+      Object.assign(marker.style, { left: side, right: side, minWidth: `${parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight)}px`, top: `${next.top}px`, height: `${next.height}px` });
       content.dataset.indicatorReady = "true";
-      const previous = lastMarker;
-      animation?.cancel();
-      if (first && previous && previous.mode === next.mode && previous.viewport === next.viewport && previous.rail === next.rail
-        && (previous.left !== next.left || previous.top !== next.top || previous.height !== next.height)
-        && motionEnabled && !document.hidden && !reducedMotion.matches
-        && typeof marker.animate === "function") {
-        const scaleY = previous.height > 0 && next.height > 0 && previous.height !== next.height
-          ? Number((previous.height / next.height).toFixed(4))
-          : 1;
+      const prev = lastMarker; animation?.cancel();
+      if (first && prev && prev.mode === next.mode && prev.viewport === next.viewport && prev.rail === next.rail && (prev.left !== next.left || prev.top !== next.top || prev.height !== next.height) && motionEnabled && !document.hidden && !reducedMotion.matches && typeof marker.animate === "function") {
+        const scaleY = prev.height > 0 && next.height > 0 && prev.height !== next.height ? Number((prev.height / next.height).toFixed(4)) : 1;
         marker.style.transformOrigin = "50% 0";
-        animation = marker.animate([
-          {
-            transform: scaleY !== 1
-              ? `translate(${previous.left - next.left}px, ${previous.top - next.top}px) scaleY(${scaleY})`
-              : `translate(${previous.left - next.left}px, ${previous.top - next.top}px)`,
-          },
-          { transform: scaleY !== 1 ? "translate(0, 0) scaleY(1)" : "translate(0, 0)" },
-        ], { duration: 220, easing: "cubic-bezier(.22,1,.36,1)" });
+        animation = marker.animate([{ transform: scaleY !== 1 ? `translate(${prev.left - next.left}px, ${prev.top - next.top}px) scaleY(${scaleY})` : `translate(${prev.left - next.left}px, ${prev.top - next.top}px)` }, { transform: scaleY !== 1 ? "translate(0, 0) scaleY(1)" : "translate(0, 0)" }], { duration: 220, easing: "cubic-bezier(.22,1,.36,1)" });
       }
-      lastMarker = next;
-      first = false;
+      lastMarker = next; first = false;
     };
-    const schedule = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(measure);
-    };
-    observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(entries => {
-      // Width-only changes are handled by the marker's left/right anchors.
-      // Height changes (footer, active item) still need fresh vertical geometry.
-      let heightChanged = false;
-      for (const entry of entries) {
-        const height = entry.contentRect.height;
-        if (heights.get(entry.target) !== height) heightChanged = true;
-        heights.set(entry.target, height);
-      }
-      if (heightChanged) schedule();
+    const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(measure); };
+    observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver((entries) => {
+      let changed = false;
+      for (const entry of entries) { const h = entry.contentRect.height; if (heights.get(entry.target) !== h) changed = true; heights.set(entry.target, h); }
+      if (changed) schedule();
     }) : null;
-    observer?.observe(content);
-    measure();
-    // Refresh the saved geometry once at the end, including interrupted/rapid
-    // toggles, so subsequent page navigation starts at the actual final rail.
-    const finishResize = (event: Event) => {
-      if (event.target === container && (event as TransitionEvent).propertyName === "width") schedule();
-    };
-    container?.addEventListener("transitionend", finishResize);
-    container?.addEventListener("transitioncancel", finishResize);
-    window.addEventListener("resize", schedule);
-    // Navigation can be populated asynchronously (plugins/custom pages).
-    // Only watch child lists; watching our own style attributes would loop.
-    const mutations = new MutationObserver(schedule);
-    mutations.observe(content, { childList: true, subtree: true });
+    observer?.observe(content); measure();
+    const finishResize = (e: Event) => { if (e.target === container && (e as TransitionEvent).propertyName === "width") schedule(); };
     const settle = () => { if (document.hidden || reducedMotion.matches) animation?.cancel(); };
-    document.addEventListener("visibilitychange", settle);
-    reducedMotion.addEventListener("change", settle);
+    container?.addEventListener("transitionend", finishResize); container?.addEventListener("transitioncancel", finishResize);
+    window.addEventListener("resize", schedule);
+    const mutations = new MutationObserver(schedule); mutations.observe(content, { childList: true, subtree: true });
+    document.addEventListener("visibilitychange", settle); reducedMotion.addEventListener("change", settle);
     return () => {
-      scroll.save();
-      content.removeEventListener("scroll", scroll.save);
-      for (const name of scrollInputEvents) content.removeEventListener(name, interruptScrollRestore);
-      cancelAnimationFrame(frame);
-      animation?.cancel();
-      observer?.disconnect();
-      mutations.disconnect();
-      container?.removeEventListener("transitionend", finishResize);
-      container?.removeEventListener("transitioncancel", finishResize);
-      window.removeEventListener("resize", schedule);
-      document.removeEventListener("visibilitychange", settle);
-      reducedMotion.removeEventListener("change", settle);
+      scroll.save(); content.removeEventListener("scroll", scroll.save);
+      for (const name of SCROLL_INPUT_EVENTS) content.removeEventListener(name, interrupt);
+      cancelAnimationFrame(frame); animation?.cancel(); observer?.disconnect(); mutations.disconnect();
+      container?.removeEventListener("transitionend", finishResize); container?.removeEventListener("transitioncancel", finishResize);
+      window.removeEventListener("resize", schedule); document.removeEventListener("visibilitychange", settle); reducedMotion.removeEventListener("change", settle);
     };
   }, [activeKey, scrollKey, state, isMobile, motionEnabled]);
 
-  return <SidebarContent ref={contentRef} className={cn("pearl-nav-content", className)} {...props}>
-    <span ref={markerRef} className="pearl-nav-indicator" aria-hidden="true" hidden />
-    {children}
-  </SidebarContent>;
+  return <SidebarContent ref={contentRef} className={cn("pearl-nav-content", className)} {...props}><span ref={markerRef} className="pearl-nav-indicator" aria-hidden="true" hidden />{children}</SidebarContent>;
 }

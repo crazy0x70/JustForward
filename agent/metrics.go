@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"cmp"
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -11,14 +14,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
+	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,84 +31,52 @@ import (
 	"time"
 
 	"golang.org/x/net/icmp"
+	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 )
 
-var agentStateDir = "/var/lib/justforward-agent"
-
 const (
-	tcpingRuleBatchSize                    = 24
-	tcpingProbeBatchSize                   = 12
-	tcpingMaxConcurrency                   = 16
-	tcpingProbeTimeout                     = 2 * time.Second
-	tcpingTCPProbeCount                    = 3
-	tcpingPingProbeCount                   = 5
-	systemPingConcurrency                  = 8
-	networkTargetDNSTTL                    = 30 * time.Second
-	networkTargetDNSFailureTTL             = 5 * time.Second
-	networkTargetDNSCacheMaxEntries        = 1024
-	activeTrafficReportEvery               = 10 * time.Second
-	steadyTrafficReportEvery               = 30 * time.Second
-	idleHostTrafficReportEvery             = 5 * time.Minute
-	pendingTrafficReportFile               = "traffic_report.pending"
-	trafficReportIdentityFile              = "traffic_report.identity"
-	connectDefaultPort                     = 22
-	trafficConnectionSourceConntrack       = "conntrack-snapshot-v1"
-	trafficConnectionSourceProcessNFT      = "process-nft-v1"
-	trafficConnectionSourceProcessIptables = "process-iptables-v1"
+	tcpingRuleBatchSize, tcpingMaxConcurrency, tcpingTCPProbeCount, tcpingPingProbeCount = 24, 16, 3, 5
+	tcpingProbeTimeout, networkTargetDNSTTL, networkTargetDNSFailureTTL                  = 2 * time.Second, 30 * time.Second, 5 * time.Second
+	networkTargetDNSCacheMaxEntries, tcpingCounterCapacity, tcpingCounterMax             = 1024, 32768, 1_000_000_000
+	activeTrafficReportEvery, steadyTrafficReportEvery, idleHostTrafficReportEvery       = 10 * time.Second, 30 * time.Second, 5 * time.Minute
+	pendingTrafficReportFile, trafficReportIdentityFile                                  = "traffic_report.pending", "traffic_report.identity"
+	trafficConnectionSourceConntrack, trafficConnectionSourceProcessNFT                  = "conntrack-snapshot-v1", "process-nft-v1"
+	trafficConnectionSourceProcessIptables, trafficSourceGostNative                      = "process-iptables-v1", "gost-native-v1"
+	trafficSourceGuardNative                                                             = "guard-native-v1"
+	tcpingSteadyReportEvery, tcpingTunnelReportEvery, tcpingHealthReportEvery            = 5 * time.Minute, time.Minute, time.Minute
+	tcpingReportStateTTL, forwardGroupHealthDecisionTTL                                  = 30 * time.Minute, 30 * time.Minute
 )
 
 var (
-	tcpingCursorMu              sync.Mutex
-	tcpingRuleCursor            int
-	tcpingTunnelCursor          int
-	tcpingForwardGroupCursor    int
-	tcpingCollectRunning        int32
-	tcpingProbeRunning          atomic.Bool
-	trafficLocalSnapshotRunning atomic.Bool
-	systemPingSlots             = make(chan struct{}, systemPingConcurrency)
-	networkTargetDNSMu          sync.Mutex
-	networkTargetDNSCache       = map[string]networkTargetDNSCacheEntry{}
-	networkTargetDNSCalls       = map[string]*networkTargetDNSCall{}
-	lookupNetworkTargetIPs      = net.DefaultResolver.LookupIPAddr
-	dialNetworkTimeout          = net.DialTimeout
-	trafficPrevMu               sync.Mutex
-	trafficPrevCache            = map[string]trafficPrevState{}
-	conntrackFlowMu             sync.Mutex
-	conntrackFlowsByPort        = map[string]map[string]struct{}{}
-	conntrackTotalsByPort       = map[string]uint64{}
-	freshProcessConnMu          sync.Mutex
-	freshProcessConnRule        = map[string]int{}
-	trafficStateDir             = agentStateDir
-	lastRuleTrafficReportAt     time.Time
-	lastHostTrafficReportAt     time.Time
-	activeTrafficReportNanos    atomic.Int64
-	trafficReportSequence       atomic.Uint64
+	agentStateDir, trafficStateDir                                          = "/var/lib/justforward-agent", "/var/lib/justforward-agent"
+	tcpingCursorMu, networkTargetDNSMu, trafficPrevMu, conntrackFlowMu      sync.Mutex
+	freshProcessConnMu, trafficStateDurabilityMu                            sync.Mutex
+	tcpingRuleCursor, tcpingTunnelCursor, tcpingForwardGroupCursor          int
+	tcpingCollectRunning                                                    int32
+	tcpingProbeRunning, trafficLocalSnapshotRunning, sourceAnalyticsEnabled atomic.Bool
+	trafficStateDirectoryDirty                                              atomic.Bool
+	systemPingSlots                                                         = make(chan struct{}, 8)
+	networkTargetDNSCache, networkTargetDNSCalls                            = map[string]networkTargetDNSCacheEntry{}, map[string]*networkTargetDNSCall{}
+	lookupNetworkTargetIPs, dialNetworkTimeout                              = net.DefaultResolver.LookupIPAddr, net.DialTimeout
+	trafficPrevCache                                                        = map[string]trafficPrevState{}
+	conntrackFlowsByPort, conntrackTotalsByPort                             = map[uint16]map[conntrackTupleKey]struct{}{}, map[uint16]uint64{}
+	freshProcessConnRule                                                    = map[string]int{}
+	lastRuleTrafficReportAt, lastHostTrafficReportAt                        time.Time
+	activeTrafficReportNanos                                                atomic.Int64
+	trafficReportSequence                                                   atomic.Uint64
+	kernelTrafficUnavailable, trafficStateDirectorySync                     = detectKernelTrafficUnavailable, syncTrafficStateDirectory
+	sourceSampler                                                           = sourceAnalyticsSampler{}
+	agentTCPingReportGate                                                   = newTCPingReportGate()
+	agentForwardGroupHealthDecisions                                        = &forwardGroupHealthDecisionGate{states: map[string]forwardGroupHealthDecisionState{}}
+	trafficStateDirectoryMutationSeq                                        uint64
 )
 
-func markFreshProcessConnectionCounter(port, ruleID int) {
-	if port <= 0 || ruleID <= 0 {
-		return
-	}
-	freshProcessConnMu.Lock()
-	freshProcessConnRule[strconv.Itoa(port)] = ruleID
-	freshProcessConnMu.Unlock()
+type conntrackTupleKey struct {
+	proto        uint8
+	src, dst     netip.Addr
+	sport, dport uint16
 }
-
-func freshProcessConnectionCounter(port string, ruleID int) bool {
-	freshProcessConnMu.Lock()
-	defer freshProcessConnMu.Unlock()
-	return ruleID > 0 && freshProcessConnRule[port] == ruleID
-}
-
-func clearFreshProcessConnectionCounter(port string, ruleID int) {
-	freshProcessConnMu.Lock()
-	if ruleID <= 0 || freshProcessConnRule[port] == ruleID {
-		delete(freshProcessConnRule, port)
-	}
-	freshProcessConnMu.Unlock()
-}
-
 type networkTargetDNSCacheEntry struct {
 	addresses []string
 	expiresAt time.Time
@@ -117,9 +89,7 @@ type localRuleState struct {
 	Port, ForwardType, TargetIP, Protocol string
 	RuleID, TunnelID, TargetPort          int
 }
-type trafficCounters struct {
-	In, Out, Connections uint64
-}
+type trafficCounters struct{ In, Out, Connections uint64 }
 type trafficCounterFamily uint8
 
 const (
@@ -129,252 +99,6 @@ const (
 	trafficCounterFamilyProcess
 )
 
-func validTrafficConnectionSource(source string) bool {
-	switch source {
-	case "", trafficConnectionSourceConntrack, trafficConnectionSourceProcessNFT, trafficConnectionSourceProcessIptables, trafficSourceGostNative, trafficSourceGuardNative:
-		return true
-	default:
-		return false
-	}
-}
-
-func normalizeTrafficConnectionSource(source string) string {
-	if validTrafficConnectionSource(source) && source != "" {
-		return source
-	}
-	return trafficConnectionSourceConntrack
-}
-
-func isPersistentProcessConnectionSource(source string) bool {
-	return source == trafficConnectionSourceProcessNFT || source == trafficConnectionSourceProcessIptables
-}
-
-func shouldCollectRuleTraffic(state localRuleState) bool {
-	return state.RuleID > 0 && parseStatePort(state.Port) > 0 && trafficCounterFamilyForForwardType(state.ForwardType) != trafficCounterFamilyNone
-}
-
-func trafficCounterFamilyForForwardType(forwardType string) trafficCounterFamily {
-	n := strings.ToLower(strings.TrimSpace(forwardType))
-	switch {
-	case n == "justforward" || strings.HasPrefix(n, "justforward-") || n == "gost-tunnel" || strings.HasPrefix(n, "gost-tunnel-"):
-		return trafficCounterFamilyNone
-	case n == "nftables":
-		return trafficCounterFamilyNativeNFT
-	case n == "iptables":
-		return trafficCounterFamilyIptables
-	default:
-		return trafficCounterFamilyProcess
-	}
-}
-
-func collectableRuleTrafficStates(states []localRuleState) []localRuleState {
-	filtered := make([]localRuleState, 0, len(states))
-	for _, s := range states {
-		if shouldCollectRuleTraffic(s) {
-			filtered = append(filtered, s)
-		}
-	}
-	return filtered
-}
-
-func collectableRuleTrafficPorts(states []localRuleState) map[string]bool {
-	ports := map[string]bool{}
-	for _, s := range states {
-		if shouldCollectRuleTraffic(s) && s.Port != "" {
-			ports[s.Port] = true
-		}
-	}
-	return ports
-}
-
-func collectableRuleTrafficProtocols(states []localRuleState) map[string]map[string]bool {
-	byPort := map[string]map[string]bool{}
-	for _, s := range states {
-		if !shouldCollectRuleTraffic(s) || s.Port == "" {
-			continue
-		}
-		if byPort[s.Port] == nil {
-			byPort[s.Port] = map[string]bool{}
-		}
-		for _, p := range runtimeProtocols(s.Protocol) {
-			byPort[s.Port][p] = true
-		}
-	}
-	return byPort
-}
-
-type trafficSnapshotRequirements struct {
-	iptables, nativeNFT, processNFT bool
-}
-
-func trafficSnapshotRequirementsForStates(states []localRuleState) (req trafficSnapshotRequirements) {
-	for _, s := range states {
-		if !shouldCollectRuleTraffic(s) {
-			continue
-		}
-		switch trafficCounterFamilyForForwardType(s.ForwardType) {
-		case trafficCounterFamilyIptables:
-			req.iptables = true
-		case trafficCounterFamilyNativeNFT:
-			req.nativeNFT = true
-		case trafficCounterFamilyProcess:
-			req.processNFT = true
-		}
-	}
-	return req
-}
-
-func processTrafficNeedsIptablesFallback(states []localRuleState, nftProcessMarkers map[string]bool) bool {
-	for _, state := range states {
-		if shouldCollectRuleTraffic(state) && trafficCounterFamilyForForwardType(state.ForwardType) == trafficCounterFamilyProcess && !hasCompleteNftProcessLayout(state, nftProcessMarkers) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasCompleteProcessLayout(state localRuleState, markers map[string]bool, suffixes ...string) bool {
-	if state.Port == "" {
-		return false
-	}
-	for _, protocol := range runtimeProtocols(state.Protocol) {
-		for _, suffix := range suffixes {
-			if !markers[state.Port+":"+protocol+":"+suffix] {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func hasCompleteNftProcessLayout(state localRuleState, markers map[string]bool) bool {
-	return hasCompleteProcessLayout(state, markers, "in", "out")
-}
-
-func processConnectionCounterSource(state localRuleState, d trafficDiagnosticsSnapshot) string {
-	if trafficCounterFamilyForForwardType(state.ForwardType) != trafficCounterFamilyProcess {
-		return ""
-	}
-	if hasCompleteProcessLayout(state, d.nftProcessMarkers, "in", "out") {
-		if hasCompleteProcessLayout(state, d.nftProcessMarkers, "conn") {
-			return trafficConnectionSourceProcessNFT
-		}
-		return ""
-	}
-	if hasCompleteProcessLayout(state, d.iptablesMarkers, "in", "out", "conn") || hasCompleteProcessLayout(state, d.ip6tablesMarkers, "in", "out", "conn") {
-		return trafficConnectionSourceProcessIptables
-	}
-	return ""
-}
-
-func conntrackFallbackTrafficStates(states []localRuleState, d trafficDiagnosticsSnapshot) []localRuleState {
-	fallback := make([]localRuleState, 0, len(states))
-	for _, s := range states {
-		if processConnectionCounterSource(s, d) == "" {
-			fallback = append(fallback, s)
-		}
-	}
-	return fallback
-}
-
-func connectionCounterForTrafficState(state localRuleState, counters trafficCounters, conntrackTotal uint64, d trafficDiagnosticsSnapshot) (uint64, string) {
-	if source := processConnectionCounterSource(state, d); source != "" {
-		return counters.Connections, source
-	}
-	return conntrackTotal, trafficConnectionSourceConntrack
-}
-
-func connectionTotalForTrafficState(state localRuleState, counters trafficCounters, conntrackTotal uint64, d trafficDiagnosticsSnapshot) uint64 {
-	total, _ := connectionCounterForTrafficState(state, counters, conntrackTotal, d)
-	return total
-}
-
-func prepareConnectionCounterBaseline(state localRuleState, prev trafficPrevState, total uint64, source string) (uint64, string, uint64) {
-	if prev.ruleID == state.RuleID && isNativeTrafficSource(prev.connSource) && prev.connSource != source {
-		return total, source, total
-	}
-	prevTotal := prev.conns
-	freshEpoch := isPersistentProcessConnectionSource(source) && freshProcessConnectionCounter(state.Port, state.RuleID)
-	if freshEpoch {
-		prevTotal = 0
-	}
-	if trafficCounterFamilyForForwardType(state.ForwardType) == trafficCounterFamilyProcess && isPersistentProcessConnectionSource(prev.connSource) && source == trafficConnectionSourceConntrack {
-		return prev.conns, prev.connSource, prev.conns
-	}
-	if prev.ruleID > 0 && prev.ruleID == state.RuleID && prev.connSource != "" && prev.connSource != source && !freshEpoch {
-		if prev.connSource == trafficConnectionSourceConntrack && isPersistentProcessConnectionSource(source) {
-			prevTotal = 0
-		} else {
-			prevTotal = total
-		}
-	}
-	return total, source, prevTotal
-}
-
-func shouldCountFreshInitialConnections(initial bool, state localRuleState, source string) bool {
-	return initial && isPersistentProcessConnectionSource(source) && freshProcessConnectionCounter(state.Port, state.RuleID)
-}
-
-func countersForRuleTrafficState(state localRuleState, iptablesCounters map[string]trafficCounters, nftCounters map[int]trafficCounters, nftProcessCounters map[string]trafficCounters, nftProcessMarkers map[string]bool) trafficCounters {
-	switch trafficCounterFamilyForForwardType(state.ForwardType) {
-	case trafficCounterFamilyIptables:
-		return iptablesCounters[state.Port]
-	case trafficCounterFamilyNativeNFT:
-		return nftCounters[state.RuleID]
-	case trafficCounterFamilyProcess:
-		if hasCompleteNftProcessLayout(state, nftProcessMarkers) {
-			return nftProcessCounters[state.Port]
-		}
-		return iptablesCounters[state.Port]
-	default:
-		return trafficCounters{}
-	}
-}
-
-func countingLayoutPresentForTrafficState(state localRuleState, d trafficDiagnosticsSnapshot) bool {
-	switch trafficCounterFamilyForForwardType(state.ForwardType) {
-	case trafficCounterFamilyIptables:
-		target := strings.Trim(strings.TrimSpace(state.TargetIP), "[]")
-		if net.ParseIP(target) == nil || state.TargetPort <= 0 {
-			return true
-		}
-		if strings.Contains(target, ":") {
-			return d.ip6tablesMarkers[state.Port]
-		}
-		return d.iptablesMarkers[state.Port]
-	case trafficCounterFamilyProcess:
-		return hasCompleteProcessLayout(state, d.nftProcessMarkers, "in", "out") || hasCompleteProcessLayout(state, d.iptablesMarkers, "in", "out") || hasCompleteProcessLayout(state, d.ip6tablesMarkers, "in", "out")
-	default:
-		return true
-	}
-}
-
-func repairMissingCountingLayouts(states []localRuleState, d trafficDiagnosticsSnapshot) map[string]bool {
-	missing := map[string]bool{}
-	for _, state := range states {
-		if state.Port == "" {
-			continue
-		}
-		layoutPresent := countingLayoutPresentForTrafficState(state, d)
-		connMissing := trafficCounterFamilyForForwardType(state.ForwardType) == trafficCounterFamilyProcess && layoutPresent && processConnectionCounterSource(state, d) == ""
-		if layoutPresent && !connMissing {
-			continue
-		}
-		if !layoutPresent {
-			missing[state.Port] = true
-		}
-		port, err := strconv.Atoi(state.Port)
-		if err != nil || port <= 0 || !invalidateCountingChainState(state.Port) {
-			continue
-		}
-		if connMissing {
-			markFreshProcessConnectionCounter(port, state.RuleID)
-		}
-		ensureCountingChainsIfNeeded(runningRule{RuleID: state.RuleID, SourcePort: port, TargetIP: state.TargetIP, TargetPort: state.TargetPort, Protocol: state.Protocol, ForwardType: state.ForwardType})
-	}
-	return missing
-}
-
 type trafficDiagnosticsSnapshot struct {
 	iptablesMarkers, ip6tablesMarkers, nftProcessMarkers map[string]bool
 	nftMarkers                                           map[int]bool
@@ -383,10 +107,6 @@ type trafficPrevState struct {
 	ruleID                            int
 	in, out, conns                    uint64
 	connSource, byteSource, byteEpoch string
-}
-type trafficBaselineUpdate struct {
-	port  string
-	state trafficPrevState
 }
 type persistedTrafficBaseline struct {
 	Port       string `json:"port"`
@@ -406,363 +126,439 @@ type pendingTrafficReport struct {
 	HasHostTraffic bool                       `json:"hasHostTraffic"`
 	StatCount      int                        `json:"statCount"`
 }
-type tcpingTask struct {
-	Kind, ProbeType, Method, TargetIP, SeriesKey, SeriesLabel, ProbeKey, TopologyKey string
-	RuleID, TunnelID, GroupID, MemberID, TargetPort, HopIndex, HopCount              int
-	FailoverSeconds, RecoverSeconds, SourcePort                                      int
-	GroupHealth                                                                      *forwardGroupHealthSpec
-	shared                                                                           *probeRoundCache
+type nativeTrafficSample struct {
+	counters      trafficCounters
+	epoch, source string
 }
-type probeRoundCache struct {
-	mu      sync.Mutex
-	entries map[string]*probeRoundEntry
-}
-type probeRoundEntry struct {
-	once        sync.Once
-	measurement probeMeasurement
-}
-type tcpingTaskResult struct {
-	Kind    string
-	Payload map[string]any
-}
-type probeMeasurement struct {
-	LatencyMs, ProbeCount, ProbeSuccesses int
-	Reachable                             bool
-	Detail                                string
-}
+type agentStateLock struct{ file *os.File }
 
-func newProbeRoundCache() *probeRoundCache {
-	return &probeRoundCache{entries: map[string]*probeRoundEntry{}}
-}
-
-func (c *probeRoundCache) measure(key string, probe func() probeMeasurement) probeMeasurement {
-	if c == nil || key == "" {
-		return probe()
+// Shared command & conntrack helpers.
+func runCmdWithInput(timeout time.Duration, bin, input string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	doIf(input != "", func() { cmd.Stdin = strings.NewReader(input) })
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return out, errors.New(compactShellFailureOutput(out, err, ctx.Err() != nil))
 	}
-	c.mu.Lock()
-	entry := c.entries[key]
-	if entry == nil {
-		entry = &probeRoundEntry{}
-		c.entries[key] = entry
+	return out, nil
+}
+func withConntrackReader(fn func(io.Reader) error) error {
+	for _, p := range []string{"/proc/net/nf_conntrack", "/proc/net/ip_conntrack"} {
+		if f, err := os.Open(p); err == nil {
+			defer f.Close()
+			return fn(f)
+		}
 	}
-	c.mu.Unlock()
-	entry.once.Do(func() { entry.measurement = probe() })
-	return entry.measurement
+	bin, ok := resolveConntrackExecutable()
+	if !ok {
+		return errors.New("conntrack unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "-L", "-o", "extended")
+	pipe, err := cmd.StdoutPipe()
+	if err != nil || cmd.Start() != nil {
+		return errors.New("conntrack start failed")
+	}
+	scanErr := fn(pipe)
+	doIf(scanErr != nil && cmd.Process != nil, func() { _ = cmd.Process.Kill() })
+	return mapBool(scanErr != nil, scanErr, cmd.Wait())
 }
 
-func probeRoundKey(method, host string, port int) string {
-	if target := strings.ToLower(strings.TrimSpace(host)); target != "" {
-		return method + "|" + target + "|" + strconv.Itoa(port)
+// Traffic state durability & exclusive lock.
+func flushTrafficStateDir(dir string, markDirty bool) error {
+	var seq uint64
+	var skip bool
+	withLock(&trafficStateDurabilityMu, func() {
+		if markDirty {
+			trafficStateDirectoryMutationSeq++
+			trafficStateDirectoryDirty.Store(true)
+		} else if !trafficStateDirectoryDirty.Load() {
+			skip = true
+		}
+		seq = trafficStateDirectoryMutationSeq
+	})
+	if skip {
+		return nil
+	}
+	if err := trafficStateDirectorySync(dir); err != nil {
+		return err
+	}
+	withLock(&trafficStateDurabilityMu, func() {
+		doIf(trafficStateDirectoryMutationSeq == seq, func() { trafficStateDirectoryDirty.Store(false) })
+	})
+	return nil
+}
+func syncTrafficStateDirectoryAfterMutation(dir string) error { return flushTrafficStateDir(dir, true) }
+func ensureTrafficStateDirectoryDurable(dir string) error     { return flushTrafficStateDir(dir, false) }
+
+func acquireAgentStateLock(stateDir string) (*agentStateLock, error) {
+	if stateDir = strings.TrimSpace(stateDir); stateDir == "" {
+		return nil, errors.New("Agent state directory is empty")
+	}
+	if err := os.MkdirAll(stateDir, 0755); err != nil {
+		return nil, fmt.Errorf("create Agent state directory: %w", err)
+	}
+	path := filepath.Join(stateDir, "justforward-agent.lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open Agent state lock: %w", err)
+	}
+	if err := lockAgentStateFile(file); err != nil {
+		raw, _ := os.ReadFile(path)
+		_ = file.Close()
+		owner := strings.TrimSpace(string(raw))
+		return nil, fmt.Errorf("another JustForward Agent is already using %s%s: %w", stateDir, mapBool(owner != "", " (pid "+owner+")", ""), err)
+	}
+	lock := &agentStateLock{file: file}
+	if err := writeAgentLockPID(file, os.Getpid()); err != nil {
+		_ = lock.Close()
+		return nil, fmt.Errorf("record Agent state lock owner: %w", err)
+	}
+	return lock, nil
+}
+func (l *agentStateLock) Close() error {
+	if l == nil || l.file == nil {
+		return nil
+	}
+	f := l.file
+	l.file = nil
+	uErr, cErr := unlockAgentStateFile(f), f.Close()
+	return mapBool(uErr != nil, uErr, cErr)
+}
+
+// Traffic source & counter accounting helpers.
+func isNativeTrafficSource(s string) bool {
+	return s == trafficSourceGostNative || s == trafficSourceGuardNative
+}
+func isPersistentProcessConnectionSource(s string) bool {
+	return s == trafficConnectionSourceProcessNFT || s == trafficConnectionSourceProcessIptables
+}
+func validTrafficConnectionSource(s string) bool {
+	return s == "" || s == trafficConnectionSourceConntrack || isPersistentProcessConnectionSource(s) || isNativeTrafficSource(s)
+}
+func normalizeTrafficConnectionSource(s string) string {
+	return mapBool(validTrafficConnectionSource(s) && s != "", s, trafficConnectionSourceConntrack)
+}
+func validTrafficByteIdentity(src, epoch string) bool {
+	if isNativeTrafficSource(src) {
+		d, err := hex.DecodeString(epoch)
+		return err == nil && len(d) == sha256.Size
+	}
+	return (src == "" || src == "native-nft-v1" || src == "iptables-v1" || isPersistentProcessConnectionSource(src)) && epoch == ""
+}
+func detectKernelTrafficUnavailable() bool {
+	data, err := os.ReadFile("/proc/self/status")
+	if runtime.GOOS != "linux" || err != nil {
+		return false
+	}
+	return anyLine(string(data), func(l string) bool {
+		if v, ok := strings.CutPrefix(l, "CapBnd:"); ok {
+			mask, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+			return err == nil && mask&(1<<12) == 0
+		}
+		return false
+	})
+}
+func markFreshProcessConnectionCounter(port, ruleID int) {
+	doIf(port > 0 && ruleID > 0, func() { withLock(&freshProcessConnMu, func() { freshProcessConnRule[strconv.Itoa(port)] = ruleID }) })
+}
+func freshProcessConnectionCounter(port string, ruleID int) (ok bool) {
+	withLock(&freshProcessConnMu, func() { ok = ruleID > 0 && freshProcessConnRule[port] == ruleID })
+	return ok
+}
+func clearFreshProcessConnectionCounter(port string, ruleID int) {
+	withLock(&freshProcessConnMu, func() {
+		doIf(ruleID <= 0 || freshProcessConnRule[port] == ruleID, func() { delete(freshProcessConnRule, port) })
+	})
+}
+func trafficCounterFamilyForForwardType(ft string) trafficCounterFamily {
+	n := strings.ToLower(strings.TrimSpace(ft))
+	switch {
+	case n == "justforward" || strings.HasPrefix(n, "justforward-") || n == "gost-tunnel" || strings.HasPrefix(n, "gost-tunnel-"):
+		return trafficCounterFamilyNone
+	case n == "nftables":
+		return trafficCounterFamilyNativeNFT
+	case n == "iptables":
+		return trafficCounterFamilyIptables
+	}
+	return trafficCounterFamilyProcess
+}
+func shouldCollectRuleTraffic(s localRuleState) bool {
+	return s.RuleID > 0 && parseStatePort(s.Port) > 0 && trafficCounterFamilyForForwardType(s.ForwardType) != trafficCounterFamilyNone
+}
+func hasCompleteProcessLayout(s localRuleState, markers map[string]bool, suffixes ...string) bool {
+	return s.Port != "" && !slices.ContainsFunc(runtimeProtocols(s.Protocol), func(p string) bool {
+		return slices.ContainsFunc(suffixes, func(suf string) bool { return !markers[s.Port+":"+p+":"+suf] })
+	})
+}
+func processConnectionCounterSource(s localRuleState, d trafficDiagnosticsSnapshot) string {
+	if trafficCounterFamilyForForwardType(s.ForwardType) != trafficCounterFamilyProcess {
+		return ""
+	}
+	if hasCompleteProcessLayout(s, d.nftProcessMarkers, "in", "out") {
+		return mapBool(hasCompleteProcessLayout(s, d.nftProcessMarkers, "conn"), trafficConnectionSourceProcessNFT, "")
+	}
+	return mapBool(hasCompleteProcessLayout(s, d.iptablesMarkers, "in", "out", "conn") || hasCompleteProcessLayout(s, d.ip6tablesMarkers, "in", "out", "conn"), trafficConnectionSourceProcessIptables, "")
+}
+func kernelTrafficByteSource(s localRuleState, d trafficDiagnosticsSnapshot) string {
+	switch trafficCounterFamilyForForwardType(s.ForwardType) {
+	case trafficCounterFamilyNativeNFT:
+		return "native-nft-v1"
+	case trafficCounterFamilyIptables:
+		return "iptables-v1"
+	case trafficCounterFamilyProcess:
+		return mapBool(hasCompleteProcessLayout(s, d.nftProcessMarkers, "in", "out"), trafficConnectionSourceProcessNFT, trafficConnectionSourceProcessIptables)
 	}
 	return ""
 }
-
-func newTrafficReportID() string {
-	nonce := make([]byte, 16)
-	if _, err := rand.Read(nonce); err == nil {
-		return "agent-" + hex.EncodeToString(nonce)
+func delta(cur, prev uint64) uint64 { return mapBool(cur >= prev, cur-prev, cur) }
+func trafficByteDeltas(prev trafficPrevState, ruleID int, c trafficCounters, src, epoch string) (uint64, uint64, bool) {
+	if prev.ruleID <= 0 || prev.ruleID != ruleID ||
+		(prev.byteSource != src && (prev.byteSource != "" || isNativeTrafficSource(src))) ||
+		(isNativeTrafficSource(src) && (prev.byteEpoch != epoch || c.In < prev.in || c.Out < prev.out)) {
+		return 0, 0, true
 	}
-	return fmt.Sprintf("agent-%x-%x", time.Now().UnixNano(), trafficReportSequence.Add(1))
+	return delta(c.In, prev.in), delta(c.Out, prev.out), false
+}
+func prepareConnectionCounterBaseline(s localRuleState, prev trafficPrevState, total uint64, src string) (uint64, string, uint64) {
+	if prev.ruleID == s.RuleID && isNativeTrafficSource(prev.connSource) && prev.connSource != src {
+		return total, src, total
+	}
+	if trafficCounterFamilyForForwardType(s.ForwardType) == trafficCounterFamilyProcess && isPersistentProcessConnectionSource(prev.connSource) && src == trafficConnectionSourceConntrack {
+		return prev.conns, prev.connSource, prev.conns
+	}
+	fresh := isPersistentProcessConnectionSource(src) && freshProcessConnectionCounter(s.Port, s.RuleID)
+	prevTotal := mapBool(fresh, uint64(0), prev.conns)
+	if prev.ruleID > 0 && prev.ruleID == s.RuleID && prev.connSource != "" && prev.connSource != src && !fresh {
+		prevTotal = mapBool(prev.connSource == trafficConnectionSourceConntrack && isPersistentProcessConnectionSource(src), uint64(0), total)
+	}
+	return total, src, prevTotal
 }
 
-func trafficReportProducerID(identity string) string { return "agent-" + strings.TrimSpace(identity) }
-func pendingTrafficReportPath() string               { return trafficStateDir + "/" + pendingTrafficReportFile }
-func trafficReportIdentity(cfg Config) string {
-	return trafficReportIdentityForPanel(cfg, currentPanelURL(cfg))
-}
-func trafficReportIdentityForPanel(cfg Config, panelURL string) string {
-	hash := sha256.Sum256([]byte(strings.TrimRight(strings.TrimSpace(panelURL), "/") + "\x00" + cfg.Token))
-	return hex.EncodeToString(hash[:])
-}
-
-func writeTrafficStateFile(path string, data []byte, mode os.FileMode) (err error) {
-	if err = ensureTrafficStateDirectoryDurable(trafficStateDir); err != nil {
-		return err
+// Native GOST & Guard traffic snapshots.
+func parseGostTrafficSnapshot(data []byte, states []localRuleState, runtimeEpoch string) (map[string]nativeTrafficSample, error) {
+	var cfg struct {
+		Services []struct {
+			Name, Addr string
+			Metadata   struct {
+				EnableStats  bool `json:"enableStats"`
+				ResetTraffic bool `json:"observer.resetTraffic"`
+			} `json:"metadata"`
+			Listener struct{ Type string } `json:"listener"`
+			Status   *struct {
+				CreateTime int64                                                 `json:"createTime"`
+				State      string                                                `json:"state"`
+				Stats      *struct{ InputBytes, OutputBytes, TotalConns uint64 } `json:"stats"`
+			} `json:"status"`
+		} `json:"services"`
 	}
-	if err = os.MkdirAll(trafficStateDir, 0755); err != nil {
-		return err
+	if json.Unmarshal(data, &cfg) != nil {
+		return nil, errors.New("invalid GOST traffic snapshot")
 	}
-	file, err := os.CreateTemp(trafficStateDir, ".traffic-state-*")
-	if err != nil {
-		return err
+	svcs, dups := make(map[string]int, len(cfg.Services)), map[string]bool{}
+	for i, s := range cfg.Services {
+		_, dups[s.Name] = svcs[s.Name]
+		svcs[s.Name] = i
 	}
-	tmp, closed := file.Name(), false
-	defer func() {
-		if err != nil {
-			if !closed {
-				_ = file.Close()
-			}
-			_ = os.Remove(tmp)
+	out := map[string]nativeTrafficSample{}
+	for _, st := range states {
+		if strings.ToLower(strings.TrimSpace(st.ForwardType)) != "gost" || !shouldCollectRuleTraffic(st) {
+			continue
 		}
-	}()
-	if err = file.Chmod(mode); err != nil {
-		return err
+		sample, epoch, complete := nativeTrafficSample{source: trafficSourceGostNative}, runtimeEpoch, true
+		for _, proto := range runtimeProtocols(st.Protocol) {
+			name := fmt.Sprintf("jf-%d-%s", st.RuleID, proto)
+			idx, ok := svcs[name]
+			if !ok || dups[name] {
+				complete = false
+				break
+			}
+			svc := cfg.Services[idx]
+			_, port, err := net.SplitHostPort(svc.Addr)
+			if err != nil || port != st.Port || svc.Listener.Type != proto || !svc.Metadata.EnableStats || svc.Metadata.ResetTraffic ||
+				svc.Status == nil || svc.Status.Stats == nil || svc.Status.CreateTime <= 0 || (svc.Status.State != "running" && svc.Status.State != "ready") {
+				complete = false
+				break
+			}
+			s2 := svc.Status.Stats
+			if ^uint64(0)-sample.counters.In < s2.InputBytes || ^uint64(0)-sample.counters.Out < s2.OutputBytes || ^uint64(0)-sample.counters.Connections < s2.TotalConns {
+				complete = false
+				break
+			}
+			sample.counters.In, sample.counters.Out, sample.counters.Connections = sample.counters.In+s2.InputBytes, sample.counters.Out+s2.OutputBytes, sample.counters.Connections+s2.TotalConns
+			epoch += ":" + name + ":" + strconv.FormatInt(svc.Status.CreateTime, 10)
+		}
+		doIf(complete, func() { sample.epoch = sha256Hex([]byte(epoch)); out[st.Port] = sample })
 	}
-	if _, err = file.Write(data); err != nil {
-		return err
-	}
-	if err = file.Sync(); err != nil {
-		return err
-	}
-	closed = true
-	if err = file.Close(); err != nil {
-		return err
-	}
-	return replaceTrafficStateFile(tmp, path, trafficStateDir)
+	return out, nil
 }
-
-func ensureTrafficReportIdentity(identity string) error {
-	if strings.TrimSpace(identity) == "" {
-		return fmt.Errorf("traffic report identity is empty")
-	}
-	if err := ensureTrafficStateDirectoryDurable(trafficStateDir); err != nil {
-		return err
-	}
-	path := trafficStateDir + "/" + trafficReportIdentityFile
-	raw, err := os.ReadFile(path)
-	if err == nil && strings.TrimSpace(string(raw)) == identity {
+func gostNativeTrafficSnapshot(states []localRuleState) map[string]nativeTrafficSample {
+	if !slices.ContainsFunc(states, func(s localRuleState) bool { return strings.ToLower(strings.TrimSpace(s.ForwardType)) == "gost" }) {
 		return nil
 	}
-	if err != nil && !os.IsNotExist(err) {
-		return err
+	sock := gostAPIDir + "/" + runtimeServiceName + ".sock"
+	info, err := os.Stat(sock)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return nil
 	}
-	if err := clearTrafficBaselinesForIdentityChange(); err != nil {
-		return err
-	}
-	return writeTrafficStateFile(path, []byte(identity+"\n"), 0600)
-}
-
-func trafficReportString(payload map[string]any, field string) (string, bool) {
-	v, ok := payload[field].(string)
-	return v, ok && v != "" && v == strings.TrimSpace(v)
-}
-
-func toAnySlice[T any](items []T) ([]any, bool) {
-	out := make([]any, len(items))
-	for i := range items {
-		out[i] = items[i]
-	}
-	return out, true
-}
-
-func trafficReportSlice(value any) ([]any, bool) {
-	switch typed := value.(type) {
-	case []any:
-		return typed, true
-	case [][]any:
-		return toAnySlice(typed)
-	case []map[string]any:
-		return toAnySlice(typed)
-	default:
-		return nil, false
-	}
-}
-
-func trafficReportInteger(value any) (int, bool) {
-	u, ok := trafficReportUint(value)
-	if !ok || u == 0 || u > uint64(^uint(0)>>1) {
-		return 0, false
-	}
-	return int(u), true
-}
-
-func trafficReportUint(value any) (uint64, bool) {
-	switch v := value.(type) {
-	case uint64:
-		return v, true
-	case uint:
-		return uint64(v), true
-	case uint32:
-		return uint64(v), true
-	case int:
-		return uint64(v), v >= 0
-	case int32:
-		return uint64(v), v >= 0
-	case int64:
-		return uint64(v), v >= 0
-	case float64:
-		if v < 0 || v != math.Trunc(v) {
-			return 0, false
-		}
-		parsed, err := strconv.ParseUint(strconv.FormatFloat(v, 'f', -1, 64), 10, 64)
-		return parsed, err == nil
-	case json.Number:
-		parsed, err := strconv.ParseUint(v.String(), 10, 64)
-		return parsed, err == nil
-	default:
-		return 0, false
-	}
-}
-
-func validateTrafficReportNumbers(values ...any) bool {
-	for _, value := range values {
-		if _, ok := trafficReportUint(value); !ok {
-			return false
-		}
-	}
-	return true
-}
-
-func pendingTrafficPayloadSummary(payload map[string]any) ([]int, bool, error) {
-	objectStats, hasObject := payload["stats"]
-	compactStats, hasCompact := payload["s"]
-	if hasObject == hasCompact {
-		return nil, false, fmt.Errorf("traffic report must contain exactly one stats representation")
-	}
-	rawStats, hostKey, forbiddenHostKey := compactStats, "h", "hostTraffic"
-	if hasObject {
-		rawStats, hostKey, forbiddenHostKey = objectStats, "hostTraffic", "h"
-	}
-	rows, ok := trafficReportSlice(rawStats)
-	if !ok {
-		return nil, false, fmt.Errorf("traffic report stats is not an array")
-	}
-	ruleIDs := make([]int, 0, len(rows))
-	for _, rawRow := range rows {
-		var rid any
-		var counters []any
-		if hasObject {
-			row, ok := rawRow.(map[string]any)
-			if !ok {
-				return nil, false, fmt.Errorf("traffic report stats contains an invalid row")
-			}
-			rid, counters = row["ruleId"], []any{row["bytesIn"], row["bytesOut"], row["connections"]}
-		} else {
-			row, ok := trafficReportSlice(rawRow)
-			if !ok || len(row) != 4 {
-				return nil, false, fmt.Errorf("traffic report compact stats contains an invalid row")
-			}
-			rid, counters = row[0], row[1:]
-		}
-		ruleID, ok := trafficReportInteger(rid)
-		if !ok || !validateTrafficReportNumbers(counters...) {
-			return nil, false, fmt.Errorf("traffic report stats contains invalid counters")
-		}
-		ruleIDs = append(ruleIDs, ruleID)
-	}
-	if _, mixed := payload[forbiddenHostKey]; mixed {
-		return nil, false, fmt.Errorf("traffic report mixes compact and object host traffic")
-	}
-	host, hasHost := payload[hostKey]
-	if hasHost {
-		if hasObject {
-			vals, ok := host.(map[string]any)
-			if !ok || !validateTrafficReportNumbers(vals["bytesIn"], vals["bytesOut"]) {
-				return nil, false, fmt.Errorf("traffic report host traffic is invalid")
-			}
-		} else if vals, ok := trafficReportSlice(host); !ok || len(vals) != 2 || !validateTrafficReportNumbers(vals...) {
-			return nil, false, fmt.Errorf("traffic report compact host traffic is invalid")
-		}
-	}
-	return ruleIDs, hasHost, nil
-}
-
-func validatePendingTrafficReport(report pendingTrafficReport) error {
-	identity := report.Identity
-	if decoded, err := hex.DecodeString(identity); err != nil || len(decoded) != sha256.Size || identity != strings.ToLower(identity) {
-		return fmt.Errorf("traffic report identity is invalid")
-	}
-	if reportID, ok := trafficReportString(report.Payload, "reportId"); !ok || len(reportID) > 128 {
-		return fmt.Errorf("traffic report id is invalid")
-	}
-	if producerID, ok := trafficReportString(report.Payload, "reportProducerId"); !ok || len(producerID) > 128 || producerID != trafficReportProducerID(identity) {
-		return fmt.Errorf("traffic report producer id is invalid")
-	}
-	ruleIDs, hasHostTraffic, err := pendingTrafficPayloadSummary(report.Payload)
-	if err != nil {
-		return err
-	}
-	if report.StatCount != len(ruleIDs) || report.StatCount != len(report.Baselines) {
-		return fmt.Errorf("traffic report stats and baselines do not match")
-	}
-	if report.HasRuleTraffic != (report.StatCount > 0) || report.HasHostTraffic != hasHostTraffic {
-		return fmt.Errorf("traffic report content flags do not match payload")
-	}
-	if report.StatCount == 0 && !report.HasHostTraffic {
-		return fmt.Errorf("traffic report has no traffic payload")
-	}
-	ruleCounts := make(map[int]int, len(ruleIDs))
-	for _, id := range ruleIDs {
-		ruleCounts[id]++
-	}
-	ports := make(map[string]struct{}, len(report.Baselines))
-	for _, b := range report.Baselines {
-		portText := strings.TrimSpace(b.Port)
-		if port, err := strconv.Atoi(portText); err != nil || !validActionPort(port) || strconv.Itoa(port) != portText {
-			return fmt.Errorf("traffic report baseline port is invalid")
-		}
-		if _, dup := ports[portText]; dup {
-			return fmt.Errorf("traffic report contains duplicate baseline port %s", portText)
-		}
-		ports[portText] = struct{}{}
-		if !validTrafficConnectionSource(b.ConnSource) {
-			return fmt.Errorf("traffic report baseline connection source is invalid")
-		}
-		if !validTrafficByteIdentity(b.ByteSource, b.ByteEpoch) {
-			return fmt.Errorf("traffic report baseline byte source is invalid")
-		}
-		if b.RuleID <= 0 || ruleCounts[b.RuleID] <= 0 {
-			return fmt.Errorf("traffic report baseline rule does not match payload")
-		}
-		ruleCounts[b.RuleID]--
-	}
-	for _, rem := range ruleCounts {
-		if rem != 0 {
-			return fmt.Errorf("traffic report baseline rules do not match payload")
-		}
+	api, closeIdle := localGostAPI(sock)
+	defer closeIdle()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if data, err := api.request(ctx, "GET", "", nil); err == nil {
+		samples, _ := parseGostTrafficSnapshot(data, states, strconv.FormatInt(info.ModTime().UnixNano(), 10))
+		return samples
 	}
 	return nil
 }
-
-func persistedTrafficBaselines(updates []trafficBaselineUpdate) []persistedTrafficBaseline {
-	out := make([]persistedTrafficBaseline, 0, len(updates))
-	for _, u := range updates {
-		out = append(out, persistedTrafficBaseline{
-			Port: u.port, RuleID: u.state.ruleID, In: u.state.in, Out: u.state.out, Conns: u.state.conns,
-			ConnSource: u.state.connSource, ByteSource: u.state.byteSource, ByteEpoch: u.state.byteEpoch,
-		})
-	}
-	return out
-}
-
-func pendingTrafficBaselineUpdates(baselines []persistedTrafficBaseline) []trafficBaselineUpdate {
-	out := make([]trafficBaselineUpdate, 0, len(baselines))
-	for _, b := range baselines {
-		if strings.TrimSpace(b.Port) != "" && b.RuleID > 0 {
-			out = append(out, trafficBaselineUpdate{
-				port: b.Port,
-				state: trafficPrevState{
-					ruleID: b.RuleID, in: b.In, out: b.Out, conns: b.Conns,
-					connSource: normalizeTrafficConnectionSource(b.ConnSource), byteSource: b.ByteSource, byteEpoch: b.ByteEpoch,
-				},
-			})
+func guardNativeTrafficSnapshot(states []localRuleState) map[string]nativeTrafficSample {
+	out := rustDataplane.trafficSnapshot(states)
+	doIf(out == nil, func() { out = map[string]nativeTrafficSample{} })
+	withLock(&protocolGuardMu, func() {
+		for _, st := range states {
+			if strings.ToLower(strings.TrimSpace(st.ForwardType)) == "guard" {
+				if srv := protocolGuards[guardID(guardRule{RuleID: st.RuleID, ListenPort: parseStatePort(st.Port)})]; srv != nil && !isChannelClosed(srv.done) && srv.trafficEpoch != "" && normalizeRuntimeProtocol(srv.rule.Protocol) == normalizeRuntimeProtocol(st.Protocol) {
+					out[st.Port] = nativeTrafficSample{trafficCounters{srv.trafficIn.Load(), srv.trafficOut.Load(), srv.trafficConns.Load()}, srv.trafficEpoch, trafficSourceGuardNative}
+				}
+			}
 		}
-	}
+	})
 	return out
 }
 
-func savePendingTrafficReport(report pendingTrafficReport) error {
-	if err := validatePendingTrafficReport(report); err != nil {
-		return fmt.Errorf("validate pending traffic report: %w", err)
+// Durable traffic persistence.
+func newTrafficReportID() string {
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err == nil {
+		return "agent-" + hex.EncodeToString(nonce[:])
 	}
-	raw, err := json.Marshal(report)
-	if err != nil {
-		return err
-	}
-	return writeTrafficStateFile(pendingTrafficReportPath(), raw, 0600)
+	return fmt.Sprintf("agent-%x-%x", time.Now().UnixNano(), trafficReportSequence.Add(1))
 }
-
+func trafficReportProducerID(id string) string { return "agent-" + strings.TrimSpace(id) }
+func pendingTrafficReportPath() string         { return trafficStateDir + "/" + pendingTrafficReportFile }
+func trafficReportIdentityForPanel(cfg Config, panelURL string) string {
+	return sha256Hex([]byte(strings.TrimRight(strings.TrimSpace(panelURL), "/") + "\x00" + cfg.Token))
+}
+func writeTrafficStateFile(path string, data []byte, mode os.FileMode) error {
+	return runErr(
+		func() error { return ensureTrafficStateDirectoryDurable(trafficStateDir) },
+		func() error {
+			tmp, err := writeTempFile(trafficStateDir, ".traffic-state-*", data, 0755, mode, true)
+			if err != nil {
+				return err
+			}
+			if err = replaceTrafficStateFile(tmp, path, trafficStateDir); err != nil {
+				_ = os.Remove(tmp)
+			}
+			return err
+		},
+	)
+}
+func ensureTrafficReportIdentity(identity string) error {
+	path := trafficStateDir + "/" + trafficReportIdentityFile
+	return runErr(
+		func() error { return errIf(strings.TrimSpace(identity) == "", "traffic report identity is empty") },
+		func() error { return ensureTrafficStateDirectoryDurable(trafficStateDir) },
+		func() error {
+			if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) == identity {
+				return nil
+			} else if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			return runErr(clearTrafficBaselinesForIdentityChange, func() error { return writeTrafficStateFile(path, []byte(identity+"\n"), 0600) })
+		},
+	)
+}
 func clearTrafficBaselinesForIdentityChange() error {
 	if err := ensureTrafficStateDirectoryDurable(trafficStateDir); err != nil {
 		return err
 	}
-	files, err := os.ReadDir(trafficStateDir)
-	if err != nil && !os.IsNotExist(err) {
+	if files, err := os.ReadDir(trafficStateDir); err == nil {
+		for _, f := range files {
+			if n := f.Name(); strings.HasPrefix(n, "traffic_") && strings.HasSuffix(n, ".prev") {
+				if err := removeTrafficStateFile(trafficStateDir+"/"+n, trafficStateDir); err != nil {
+					return err
+				}
+			}
+		}
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	for _, f := range files {
-		if name := f.Name(); strings.HasPrefix(name, "traffic_") && strings.HasSuffix(name, ".prev") {
-			if err := removeTrafficStateFile(trafficStateDir+"/"+name, trafficStateDir); err != nil {
+	if err := removeTrafficStateFile(pendingTrafficReportPath(), trafficStateDir); err != nil {
+		return err
+	}
+	withLock(&trafficPrevMu, func() { clear(trafficPrevCache) })
+	withLock(&conntrackFlowMu, func() { clear(conntrackFlowsByPort); clear(conntrackTotalsByPort) })
+	withLock(&freshProcessConnMu, func() { clear(freshProcessConnRule) })
+	lastRuleTrafficReportAt, lastHostTrafficReportAt = time.Time{}, time.Time{}
+	return nil
+}
+func validatePendingTrafficReport(r pendingTrafficReport) error {
+	if d, err := hex.DecodeString(r.Identity); err != nil || len(d) != sha256.Size || r.Identity != strings.ToLower(r.Identity) {
+		return errors.New("traffic report identity is invalid")
+	}
+	rid, ok1 := r.Payload["reportId"].(string)
+	pid, ok2 := r.Payload["reportProducerId"].(string)
+	if !ok1 || rid == "" || len(rid) > 128 || !ok2 || pid != trafficReportProducerID(r.Identity) ||
+		r.StatCount != len(r.Baselines) || r.HasRuleTraffic != (r.StatCount > 0) || (r.StatCount == 0 && !r.HasHostTraffic) {
+		return errors.New("traffic report metadata invalid")
+	}
+	ports := map[string]bool{}
+	for _, b := range r.Baselines {
+		if p, err := strconv.Atoi(b.Port); err != nil || !validActionPort(p) || strconv.Itoa(p) != b.Port || ports[b.Port] || b.RuleID <= 0 || !validTrafficConnectionSource(b.ConnSource) || !validTrafficByteIdentity(b.ByteSource, b.ByteEpoch) {
+			return fmt.Errorf("traffic report baseline invalid port=%s", b.Port)
+		}
+		ports[b.Port] = true
+	}
+	return nil
+}
+func savePendingTrafficReport(r pendingTrafficReport) error {
+	var raw []byte
+	return runErr(
+		func() error { return validatePendingTrafficReport(r) },
+		func() (err error) { raw, err = json.Marshal(r); return err },
+		func() error { return writeTrafficStateFile(pendingTrafficReportPath(), raw, 0600) },
+	)
+}
+func loadPendingTrafficReport(expectedID string) (r pendingTrafficReport, ok bool, err error) {
+	if err = ensureTrafficStateDirectoryDurable(trafficStateDir); err != nil {
+		return
+	}
+	raw, rerr := os.ReadFile(pendingTrafficReportPath())
+	if rerr != nil {
+		return r, false, mapBool(os.IsNotExist(rerr), error(nil), rerr)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err = runErr(func() error { return dec.Decode(&r) }, func() error { return validatePendingTrafficReport(r) }); err != nil {
+		return pendingTrafficReport{}, false, err
+	}
+	if expectedID != "" && r.Identity != expectedID {
+		return pendingTrafficReport{}, false, clearTrafficBaselinesForIdentityChange()
+	}
+	return r, true, nil
+}
+func completePendingTrafficReport(r pendingTrafficReport) error {
+	if err := runErr(func() error { return ensureTrafficStateDirectoryDurable(trafficStateDir) }, func() error { return validatePendingTrafficReport(r) }); err != nil {
+		return err
+	}
+	for _, b := range r.Baselines {
+		raw, err := os.ReadFile(trafficStateDir + "/port_" + b.Port + ".rule")
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		curRID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil || curRID <= 0 {
+			return fmt.Errorf("invalid current rule id for port %s", b.Port)
+		}
+		if curRID == b.RuleID {
+			if err := writePrevState(b.Port, trafficPrevState{b.RuleID, b.In, b.Out, b.Conns, normalizeTrafficConnectionSource(b.ConnSource), b.ByteSource, b.ByteEpoch}); err != nil {
 				return err
 			}
 		}
@@ -770,737 +566,562 @@ func clearTrafficBaselinesForIdentityChange() error {
 	if err := removeTrafficStateFile(pendingTrafficReportPath(), trafficStateDir); err != nil {
 		return err
 	}
-	trafficPrevMu.Lock()
-	trafficPrevCache = map[string]trafficPrevState{}
-	trafficPrevMu.Unlock()
-	conntrackFlowMu.Lock()
-	conntrackFlowsByPort, conntrackTotalsByPort = map[string]map[string]struct{}{}, map[string]uint64{}
-	conntrackFlowMu.Unlock()
-	freshProcessConnMu.Lock()
-	freshProcessConnRule = map[string]int{}
-	freshProcessConnMu.Unlock()
-	lastRuleTrafficReportAt, lastHostTrafficReportAt = time.Time{}, time.Time{}
+	now := time.Now()
+	doIf(r.HasRuleTraffic, func() { lastRuleTrafficReportAt = now })
+	doIf(r.HasHostTraffic, func() { lastHostTrafficReportAt = now })
 	return nil
 }
-
-func loadPendingTrafficReport(expectedIdentity string) (pendingTrafficReport, bool, error) {
-	if err := ensureTrafficStateDirectoryDurable(trafficStateDir); err != nil {
-		return pendingTrafficReport{}, false, err
+func readPrevState(port string) trafficPrevState {
+	var st trafficPrevState
+	var cached bool
+	withLock(&trafficPrevMu, func() { st, cached = trafficPrevCache[port] })
+	if cached {
+		return st
 	}
-	raw, err := os.ReadFile(pendingTrafficReportPath())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return pendingTrafficReport{}, false, nil
+	if raw, err := os.ReadFile(trafficStateDir + "/traffic_" + port + ".prev"); err == nil {
+		ls := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		get := func(i int) string { return mapBool(i < len(ls), strings.TrimSpace(ls[min(i, len(ls)-1)]), "") }
+		u := func(i int) uint64 { v, _ := strconv.ParseUint(get(i), 10, 64); return v }
+		if len(ls) >= 3 {
+			rid, _ := strconv.Atoi(get(0))
+			cs := get(4)
+			st = trafficPrevState{rid, u(1), u(2), u(3), mapBool(validTrafficConnectionSource(cs), normalizeTrafficConnectionSource(cs), trafficConnectionSourceConntrack), get(5), get(6)}
+		} else if len(ls) == 2 {
+			st = trafficPrevState{in: u(0), out: u(1), connSource: trafficConnectionSourceConntrack}
 		}
-		return pendingTrafficReport{}, false, err
 	}
-	var report pendingTrafficReport
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&report); err != nil {
-		return pendingTrafficReport{}, false, fmt.Errorf("decode pending traffic report: %w", err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		if err == nil {
-			return pendingTrafficReport{}, false, fmt.Errorf("decode pending traffic report: multiple JSON values")
-		}
-		return pendingTrafficReport{}, false, fmt.Errorf("decode pending traffic report trailing data: %w", err)
-	}
-	if err := validatePendingTrafficReport(report); err != nil {
-		return pendingTrafficReport{}, false, fmt.Errorf("validate pending traffic report: %w", err)
-	}
-	if expectedIdentity != "" && report.Identity != expectedIdentity {
-		return pendingTrafficReport{}, false, clearTrafficBaselinesForIdentityChange()
-	}
-	return report, true, nil
+	withLock(&trafficPrevMu, func() { trafficPrevCache[port] = st })
+	return st
 }
-
-func completePendingTrafficReport(report pendingTrafficReport) error {
-	if err := ensureTrafficStateDirectoryDurable(trafficStateDir); err != nil {
-		return err
-	}
-	if err := validatePendingTrafficReport(report); err != nil {
-		return fmt.Errorf("validate pending traffic report: %w", err)
-	}
-	updates := pendingTrafficBaselineUpdates(report.Baselines)
-	currentUpdates := updates[:0]
-	for _, u := range updates {
-		rawRuleID, err := os.ReadFile(trafficStateDir + "/port_" + u.port + ".rule")
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return fmt.Errorf("read current traffic rule port %s: %w", u.port, err)
+func writePrevState(port string, next trafficPrevState) error {
+	next.connSource = normalizeTrafficConnectionSource(next.connSource)
+	var prev trafficPrevState
+	var ok bool
+	withLock(&trafficPrevMu, func() { prev, ok = trafficPrevCache[port] })
+	if !ok || prev != next {
+		data := []byte(fmt.Sprintf("%d\n%d\n%d\n%d\n%s\n%s\n%s\n", next.ruleID, next.in, next.out, next.conns, next.connSource, next.byteSource, next.byteEpoch))
+		if err := writeTrafficStateFile(trafficStateDir+"/traffic_"+port+".prev", data, 0644); err != nil {
+			return err
 		}
-		currentRuleID, err := strconv.Atoi(strings.TrimSpace(string(rawRuleID)))
-		if err != nil || currentRuleID <= 0 {
-			return fmt.Errorf("read current traffic rule port %s: invalid rule id", u.port)
-		}
-		if currentRuleID == u.state.ruleID {
-			currentUpdates = append(currentUpdates, u)
-		}
+		withLock(&trafficPrevMu, func() { trafficPrevCache[port] = next })
 	}
-	if err := commitTrafficBaselines(true, currentUpdates); err != nil {
-		return err
-	}
-	if err := removeTrafficStateFile(pendingTrafficReportPath(), trafficStateDir); err != nil {
-		return err
-	}
-	if report.HasRuleTraffic {
-		lastRuleTrafficReportAt = time.Now()
-	}
-	if report.HasHostTraffic {
-		lastHostTrafficReportAt = time.Now()
-	}
+	doIf(isPersistentProcessConnectionSource(next.connSource), func() { clearFreshProcessConnectionCounter(port, next.ruleID) })
 	return nil
 }
+func invalidateTrafficPrev(port string) {
+	withLock(&trafficPrevMu, func() { delete(trafficPrevCache, port) })
+}
 
-func shouldReportRuleTraffic(statCount int, now time.Time) bool {
-	return statCount > 0 && (lastRuleTrafficReportAt.IsZero() || now.Sub(lastRuleTrafficReportAt) >= currentActiveTrafficReportInterval())
-}
-func currentActiveTrafficReportInterval() time.Duration {
-	return agentPeriodicInterval(configuredActiveTrafficReportInterval(), "traffic")
-}
+// Traffic collection scheduling, kernel/conntrack snapshots, and source analytics.
 func configuredActiveTrafficReportInterval() time.Duration {
-	if d := time.Duration(activeTrafficReportNanos.Load()); d >= activeTrafficReportEvery && d <= steadyTrafficReportEvery {
-		return d
-	}
-	return activeTrafficReportEvery
+	d := time.Duration(activeTrafficReportNanos.Load())
+	return mapBool(d >= activeTrafficReportEvery && d <= steadyTrafficReportEvery, d, activeTrafficReportEvery)
 }
-
 func setActiveTrafficReportIntervalSeconds(seconds int) {
-	if seconds <= 0 {
-		return
-	}
-	interval := min(max(time.Duration(seconds)*time.Second, activeTrafficReportEvery), steadyTrafficReportEvery)
-	prev := configuredActiveTrafficReportInterval()
-	activeTrafficReportNanos.Store(int64(interval))
-	if interval < prev {
-		trafficCollectMu.Lock()
-		nextTrafficCollectInterval = min(nextTrafficCollectInterval, interval)
-		trafficCollectMu.Unlock()
-		wakeAgentMetricsScheduler()
-	}
-}
-
-func shouldIncludeHostTraffic(reportingRuleTraffic bool, now time.Time) bool {
-	return reportingRuleTraffic || lastHostTrafficReportAt.IsZero() || now.Sub(lastHostTrafficReportAt) >= idleHostTrafficReportEvery
-}
-
-func postAndCompleteTrafficReport(cfg Config, reportPanelURL string, pending pendingTrafficReport, errKey, errLabel string, onComplete func()) {
-	response := map[string]any{}
-	if err := postToPanelURL(cfg, reportPanelURL, "/api/agent/traffic", pending.Payload, &response); err != nil {
-		if isTransientAgentCommError(err) {
-			logAgentCommError(errKey, err)
-		} else {
-			logRateLimited(errKey+"-failed", agentReportLogInterval, "%s failed stats=%d: %v", errLabel, pending.StatCount, err)
-		}
-		return
-	}
-	updateSourceAnalyticsPolicy(response)
-	if seconds, ok := response["trafficReportInterval"].(float64); ok {
-		setActiveTrafficReportIntervalSeconds(int(seconds))
-	}
-	if err := completePendingTrafficReport(pending); err != nil {
-		logRateLimited("traffic-report-complete-failed", agentReportLogInterval, "traffic report baseline commit failed stats=%d: %v", pending.StatCount, err)
-		return
-	}
-	if onComplete != nil {
-		onComplete()
-	}
-}
-
-func scheduleTrafficCollection(cfg Config) bool {
-	now := time.Now()
-	trafficCollectMu.Lock()
-	if trafficCollectRunning || (!lastTrafficCollectAt.IsZero() && now.Sub(lastTrafficCollectAt) < nextTrafficCollectInterval) || atomic.LoadInt64(&actionPendingCount) > 0 {
-		trafficCollectMu.Unlock()
-		return false
-	}
-	trafficCollectRunning, lastTrafficCollectAt = true, now
-	trafficCollectMu.Unlock()
-	go func() {
-		next := collectTraffic(cfg)
-		trafficCollectMu.Lock()
-		nextTrafficCollectInterval, lastTrafficCollectAt, trafficCollectRunning = next, time.Now(), false
-		trafficCollectMu.Unlock()
-	}()
-	return true
-}
-
-func prioritizeTrafficCollectionForRules(ruleCount int) {
-	if ruleCount <= 0 {
-		return
-	}
-	trafficCollectMu.Lock()
-	if nextTrafficCollectInterval >= idleHostTrafficReportEvery {
-		lastTrafficCollectAt, nextTrafficCollectInterval = time.Time{}, trafficCollectInterval
-	}
-	trafficCollectMu.Unlock()
-}
-
-func collectTraffic(cfg Config) time.Duration {
-	started := time.Now()
-	var quietWait time.Duration
-	activeElapsed := func() time.Duration { return max(time.Since(started)-quietWait, 0) }
-	discoveredStates := readLocalRuleStates()
-	states := collectableRuleTrafficStates(discoveredStates)
-	nextInterval := trafficCollectionIntervalForRuleCount(len(states))
-	defer func() {
-		if elapsed := activeElapsed(); elapsed >= nextInterval/2 {
-			logRateLimited("traffic-collect-slow", 5*time.Minute, "traffic collect slow rules=%d discovered=%d duration=%s nextInterval=%s", len(states), len(discoveredStates), elapsed.Truncate(time.Millisecond), trafficCollectBackoffInterval(nextInterval, elapsed))
-		}
-	}()
-	stats, pendingBaselines, watched := []map[string]any{}, make([]trafficBaselineUpdate, 0, len(states)), len(states)
-	reportPanelURL := currentPanelURL(cfg)
-	reportIdentity := trafficReportIdentityForPanel(cfg, reportPanelURL)
-	if err := ensureTrafficReportIdentity(reportIdentity); err != nil {
-		logRateLimited("traffic-report-identity-failed", agentReportLogInterval, "traffic report identity state failed: %v", err)
-		return trafficCollectBackoffInterval(nextInterval, time.Since(started))
-	}
-	pending, hasPending, err := loadPendingTrafficReport(reportIdentity)
-	if err != nil {
-		logRateLimited("traffic-report-pending-load-failed", agentReportLogInterval, "traffic report pending state load failed: %v", err)
-		return trafficCollectBackoffInterval(nextInterval, time.Since(started))
-	}
-	if hasPending {
-		postAndCompleteTrafficReport(cfg, reportPanelURL, pending, "traffic-report-retry", "traffic report retry", func() {
-			logRateLimited("traffic-report-ok", 5*time.Minute, "traffic report retry ok stats=%d hostTraffic=%v", pending.StatCount, pending.HasHostTraffic)
+	doIf(seconds > 0, func() {
+		iv, prev := min(max(time.Duration(seconds)*time.Second, activeTrafficReportEvery), steadyTrafficReportEvery), configuredActiveTrafficReportInterval()
+		activeTrafficReportNanos.Store(int64(iv))
+		doIf(iv < prev, func() {
+			withLock(&trafficCollectMu, func() { nextTrafficCollectInterval = min(nextTrafficCollectInterval, iv) })
+			wakeAgentMetricsScheduler()
 		})
-		return trafficCollectBackoffInterval(trafficCollectionIntervalForRuleCount(len(states)), time.Since(started))
-	}
-	if len(states) > 0 {
-		quietWait = waitForTCPingProbeQuiet(1500*time.Millisecond, 20*time.Millisecond)
-	}
-	trafficLocalSnapshotRunning.Store(true)
-	defer trafficLocalSnapshotRunning.Store(false)
-	if len(states) > 0 {
-		kernelUnavailable := kernelTrafficUnavailable()
-		req := trafficSnapshotRequirementsForStates(states)
-		iptablesCounters, nftCounters, nftProcessCounters := map[string]trafficCounters{}, map[int]trafficCounters{}, map[string]trafficCounters{}
-		diag := trafficDiagnosticsSnapshot{iptablesMarkers: map[string]bool{}, ip6tablesMarkers: map[string]bool{}, nftMarkers: map[int]bool{}, nftProcessMarkers: map[string]bool{}}
-		if req.nativeNFT && !kernelUnavailable {
-			nftCounters, diag.nftMarkers = nftablesCounterSnapshotWithDiagnostics()
-		}
-		if req.processNFT && !kernelUnavailable {
-			nftProcessCounters, diag.nftProcessMarkers = nftProcessCounterSnapshotWithDiagnostics()
-		}
-		if !kernelUnavailable && (req.iptables || processTrafficNeedsIptablesFallback(states, diag.nftProcessMarkers)) {
-			var iptDiag trafficDiagnosticsSnapshot
-			iptablesCounters, iptDiag = iptablesCounterSnapshotWithDiagnostics()
-			diag.iptablesMarkers, diag.ip6tablesMarkers = iptDiag.iptablesMarkers, iptDiag.ip6tablesMarkers
-		}
-		var fallbackStates, kernelStates []localRuleState
-		for _, s := range states {
-			if kernelUnavailable || !countingLayoutPresentForTrafficState(s, diag) {
-				fallbackStates = append(fallbackStates, s)
-			}
-		}
-		nativeSamples := gostNativeTrafficSnapshot(states)
-		if nativeSamples == nil {
-			nativeSamples = map[string]nativeTrafficSample{}
-		}
-		for port, sample := range guardNativeTrafficSnapshot(fallbackStates) {
-			nativeSamples[port] = sample
-		}
-		for _, s := range states {
-			if _, native := nativeSamples[s.Port]; !native {
-				kernelStates = append(kernelStates, s)
-			}
-		}
-		connCounts, connTotals := map[string]uint64{}, map[string]uint64{}
-		if !kernelUnavailable {
-			connCounts, connTotals = conntrackConnectionsSnapshot(conntrackFallbackTrafficStates(kernelStates, diag))
-		}
-		missingLayouts := repairMissingCountingLayouts(kernelStates, diag)
-		if len(fallbackStates) > 0 && shouldLogAgentReport("traffic-counter-compatibility", 5*time.Minute) {
-			unavailable := 0
-			for _, s := range fallbackStates {
-				if _, native := nativeSamples[s.Port]; !native {
-					unavailable++
-				}
-			}
-			logf("traffic compatibility nativeRules=%d unavailable=%d; native=listener-payload-bytes; unavailable rules require NET_ADMIN/kernel tools or a native-statistics engine (GOST/JustForward)", len(nativeSamples), unavailable)
-		}
-		for _, s := range states {
-			nativeSample, native := nativeSamples[s.Port]
-			if missingLayouts[s.Port] || (kernelUnavailable && !native) {
-				continue
-			}
-			counters := countersForRuleTrafficState(s, iptablesCounters, nftCounters, nftProcessCounters, diag.nftProcessMarkers)
-			byteSource, byteEpoch := kernelTrafficByteSource(s, diag), ""
-			if native {
-				counters, byteSource, byteEpoch = nativeSample.counters, nativeSample.source, nativeSample.epoch
-			}
-			prev := readPrevState(s.Port)
-			prevConns, initialBaseline := prev.conns, prev.ruleID <= 0 || prev.ruleID != s.RuleID
-			din, dout, newByteBaseline := trafficByteDeltas(prev, s.RuleID, counters, byteSource, byteEpoch)
-			connTotal, connSource := connectionCounterForTrafficState(s, counters, connTotals[s.Port], diag)
-			if native {
-				connTotal, connSource = counters.Connections, nativeSample.source
-				if newByteBaseline || prev.connSource != connSource || connTotal < prevConns {
-					prevConns = connTotal
-				}
-			} else {
-				connTotal, connSource, prevConns = prepareConnectionCounterBaseline(s, prev, connTotal, connSource)
-			}
-			dconns := delta(connTotal, prevConns)
-			if initialBaseline && !shouldCountFreshInitialConnections(initialBaseline, s, connSource) {
-				dconns = 0
-			}
-			nextBaseline := trafficPrevState{ruleID: s.RuleID, in: counters.In, out: counters.Out, conns: connTotal, connSource: connSource, byteSource: byteSource, byteEpoch: byteEpoch}
-			if din > 0 || dout > 0 || dconns > 0 {
-				stats = append(stats, map[string]any{"ruleId": s.RuleID, "bytesIn": din, "bytesOut": dout, "connections": dconns})
-				pendingBaselines = append(pendingBaselines, trafficBaselineUpdate{port: s.Port, state: nextBaseline})
-			} else if err := writePrevState(s.Port, nextBaseline); err != nil {
-				logRateLimited("traffic-baseline-write-failed", agentReportLogInterval, "traffic baseline write failed port=%s rule=%d: %v", s.Port, s.RuleID, err)
-			}
-			if !native {
-				logTrafficCounterDiagnostic(s, counters, din, dout, connCounts[s.Port], nftCounters, diag)
-			}
-		}
-	}
-	now := time.Now()
-	reportRuleTraffic := shouldReportRuleTraffic(len(stats), now)
-	var hostTraffic map[string]any
-	if shouldIncludeHostTraffic(reportRuleTraffic, now) {
-		hostTraffic = map[string]any{"bytesIn": netBytes(0), "bytesOut": netBytes(1)}
-	}
-	var reportBytesIn, reportBytesOut uint64
-	for _, stat := range stats {
-		if v, ok := trafficReportUint(stat["bytesIn"]); ok {
-			reportBytesIn += v
-		}
-		if v, ok := trafficReportUint(stat["bytesOut"]); ok {
-			reportBytesOut += v
-		}
-	}
-	payload := map[string]any{"stats": stats}
-	if hostTraffic != nil {
-		payload["hostTraffic"] = hostTraffic
-	}
-	if compactAgentReports.Load() {
-		compactStats := make([][]any, 0, len(stats))
-		for _, stat := range stats {
-			compactStats = append(compactStats, []any{stat["ruleId"], stat["bytesIn"], stat["bytesOut"], stat["connections"]})
-		}
-		payload = map[string]any{"s": compactStats}
-		if hostTraffic != nil {
-			payload["h"] = []any{hostTraffic["bytesIn"], hostTraffic["bytesOut"]}
-		}
-	}
-	if reportRuleTraffic || hostTraffic != nil {
-		sourceRows, sourceStatus := collectSourceAnalytics(discoveredStates)
-		trafficLocalSnapshotRunning.Store(false)
-		if sourceAnalyticsEnabled.Load() {
-			payload["sourceSamples"], payload["sourceStatus"], payload["sourceSampledAt"] = sourceRows, sourceStatus, time.Now().Unix()
-		}
-		payload["reportId"], payload["reportProducerId"] = newTrafficReportID(), trafficReportProducerID(reportIdentity)
-		pending := pendingTrafficReport{
-			Payload: payload, Baselines: persistedTrafficBaselines(pendingBaselines),
-			Identity: reportIdentity, HasRuleTraffic: len(stats) > 0, HasHostTraffic: hostTraffic != nil, StatCount: len(stats),
-		}
-		if err := savePendingTrafficReport(pending); err != nil {
-			logRateLimited("traffic-report-persist-failed", agentReportLogInterval, "traffic report pending state failed stats=%d: %v", len(stats), err)
-			return trafficCollectBackoffInterval(trafficCollectionIntervalForRuleCount(len(states)), activeElapsed())
-		}
-		postAndCompleteTrafficReport(cfg, reportPanelURL, pending, "traffic-report", fmt.Sprintf("traffic report watched=%d", watched), func() {
-			logRateLimited("traffic-report-ok", 5*time.Minute, "traffic report ok watched=%d collectable=%d stats=%d bytes=%d/%d hostTraffic=%v", watched, len(states), len(stats), reportBytesIn, reportBytesOut, hostTraffic != nil)
-		})
-	} else {
-		trafficLocalSnapshotRunning.Store(false)
-	}
-	if len(states) > 0 && len(stats) == 0 && hostTraffic == nil {
-		logRateLimited("traffic-collect-empty", 5*time.Minute, "traffic collect no deltas watched=%d collectable=%d discovered=%d", watched, len(states), len(discoveredStates))
-	}
-	return trafficCollectBackoffInterval(trafficCollectionIntervalForRuleCount(len(states)), activeElapsed())
+	})
 }
-
-func trafficCollectionIntervalForRuleCount(count int) time.Duration {
-	interval := trafficCollectIntervalForRuleCount(count)
-	if count > 0 {
-		interval = max(interval, currentActiveTrafficReportInterval())
-	}
-	return interval
-}
-
-func trafficCollectIntervalForRuleCount(count int) time.Duration {
-	switch {
-	case count <= 0:
+func trafficCollectionIntervalForRuleCount(n int) time.Duration {
+	if n <= 0 {
 		return idleHostTrafficReportEvery
-	case count >= 500:
-		return 15 * time.Second
-	case count >= 300:
-		return 12 * time.Second
-	case count >= 150:
-		return 8 * time.Second
-	case count >= 50:
-		return 5 * time.Second
-	default:
-		return trafficCollectInterval
 	}
+	base := trafficCollectInterval
+	for _, t := range [][2]int{{500, 15}, {300, 12}, {150, 8}, {50, 5}} {
+		if n >= t[0] {
+			base = time.Duration(t[1]) * time.Second
+			break
+		}
+	}
+	return max(base, agentPeriodicInterval(configuredActiveTrafficReportInterval(), "traffic"))
 }
-
 func trafficCollectBackoffInterval(base, elapsed time.Duration) time.Duration {
 	if base >= idleHostTrafficReportEvery {
 		return base
 	}
-	next := base
-	if elapsed >= 5*time.Second {
-		next = base * 3
-	} else if elapsed >= 2*time.Second {
-		next = base * 2
-	}
+	next := base * time.Duration(mapBool(elapsed >= 5*time.Second, 3, mapBool(elapsed >= 2*time.Second, 2, 1)))
 	return min(max(next, trafficCollectInterval), trafficCollectMaxInterval)
 }
-
-func waitForFlagQuiet(check func() bool, maxWait, step time.Duration) time.Duration {
-	if maxWait <= 0 || !check() {
-		return 0
-	}
-	if step <= 0 {
-		step = 20 * time.Millisecond
-	}
-	started := time.Now()
-	for deadline := started.Add(maxWait); check(); {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return time.Since(started)
+func scheduleTrafficCollection(cfg Config) bool {
+	now, started := time.Now(), false
+	withLock(&trafficCollectMu, func() {
+		if !trafficCollectRunning && (lastTrafficCollectAt.IsZero() || now.Sub(lastTrafficCollectAt) >= nextTrafficCollectInterval) && atomic.LoadInt64(&actionPendingCount) == 0 {
+			trafficCollectRunning, lastTrafficCollectAt, started = true, now, true
 		}
-		time.Sleep(min(step, remaining))
+	})
+	doIf(started, func() {
+		go func() {
+			next := collectTraffic(cfg)
+			withLock(&trafficCollectMu, func() {
+				nextTrafficCollectInterval, lastTrafficCollectAt, trafficCollectRunning = next, time.Now(), false
+			})
+		}()
+	})
+	return started
+}
+func prioritizeTrafficCollectionForRules(n int) {
+	doIf(n > 0, func() {
+		withLock(&trafficCollectMu, func() {
+			doIf(nextTrafficCollectInterval >= idleHostTrafficReportEvery, func() { lastTrafficCollectAt, nextTrafficCollectInterval = time.Time{}, trafficCollectInterval })
+		})
+	})
+}
+func postAndCompleteTrafficReport(cfg Config, panelURL string, pending pendingTrafficReport) {
+	resp := map[string]any{}
+	if err := postToPanelURL(cfg, panelURL, "/api/agent/traffic", pending.Payload, &resp); err != nil {
+		logAgentCommError("traffic-report", err)
+		return
 	}
-	return time.Since(started)
+	if en, ok := resp["sourceAnalyticsEnabled"].(bool); ok {
+		sourceAnalyticsEnabled.Store(en)
+	}
+	if sec, ok := resp["trafficReportInterval"].(float64); ok {
+		setActiveTrafficReportIntervalSeconds(int(sec))
+	}
+	if err := completePendingTrafficReport(pending); err != nil {
+		logRateLimited("traffic-report-complete-failed", agentReportLogInterval, "traffic report baseline commit failed: %v", err)
+	}
 }
 
-func waitForTrafficCollectionQuiet(maxWait, step time.Duration) {
-	waitForFlagQuiet(trafficLocalSnapshotRunning.Load, maxWait, step)
-}
-func waitForTCPingProbeQuiet(maxWait, step time.Duration) time.Duration {
-	return waitForFlagQuiet(tcpingProbeRunning.Load, maxWait, step)
-}
-
-func collectTCPing(cfg Config, ruleProbes []ruleLatencyProbe, probes []tunnelProbe, groupProbes []forwardGroupProbe, force bool, startActionEpoch uint64, startedWithActionsPending bool) {
-	defer tcpingProbeRunning.Store(false)
-	waitForTrafficCollectionQuiet(1500*time.Millisecond, 20*time.Millisecond)
-	directProbeByRuleID := map[int]ruleLatencyProbe{}
-	for _, p := range ruleProbes {
-		if p.RuleID > 0 && p.TunnelID <= 0 {
-			directProbeByRuleID[p.RuleID] = p
-		}
+func collectTraffic(cfg Config) time.Duration {
+	started, discovered := time.Now(), readLocalRuleStates()
+	states := slices.DeleteFunc(slices.Clone(discovered), func(s localRuleState) bool { return !shouldCollectRuleTraffic(s) })
+	baseIv, panelURL := trafficCollectionIntervalForRuleCount(len(states)), currentPanelURL(cfg)
+	identity := trafficReportIdentityForPanel(cfg, panelURL)
+	if err := ensureTrafficReportIdentity(identity); err != nil {
+		return trafficCollectBackoffInterval(baseIv, time.Since(started))
 	}
-	seenDirectRuleIDs := map[int]bool{}
-	var ruleTasks []tcpingTask
-	for _, state := range readLocalRuleStates() {
-		if task, ok := buildRuleLatencyProbeTaskWithOverride(state, directProbeByRuleID); ok {
-			seenDirectRuleIDs[task.RuleID] = true
-			ruleTasks = append(ruleTasks, task)
-		}
+	if pending, has, err := loadPendingTrafficReport(identity); err != nil || has {
+		doIf(has, func() { postAndCompleteTrafficReport(cfg, panelURL, pending) })
+		return trafficCollectBackoffInterval(baseIv, time.Since(started))
 	}
-	for _, p := range ruleProbes {
-		if p.TunnelID <= 0 {
-			if !seenDirectRuleIDs[p.RuleID] {
-				if task, ok := buildExplicitDirectRuleLatencyProbeTask(p); ok {
-					seenDirectRuleIDs[task.RuleID] = true
-					ruleTasks = append(ruleTasks, task)
-				}
+	quietWait := mapBool(len(states) > 0, waitForFlagQuiet(tcpingProbeRunning.Load, 1500*time.Millisecond, 20*time.Millisecond), time.Duration(0))
+	trafficLocalSnapshotRunning.Store(true)
+	defer trafficLocalSnapshotRunning.Store(false)
+	stats, baselines := []map[string]any{}, make([]persistedTrafficBaseline, 0, len(states))
+	if len(states) > 0 {
+		kernelUnavail, need := kernelTrafficUnavailable(), [4]bool{}
+		each(states, func(s localRuleState) { need[trafficCounterFamilyForForwardType(s.ForwardType)] = true })
+		iptCnt, nftCnt, nftProcCnt := map[string]trafficCounters{}, map[int]trafficCounters{}, map[string]trafficCounters{}
+		diag := trafficDiagnosticsSnapshot{map[string]bool{}, map[string]bool{}, map[string]bool{}, map[int]bool{}}
+		if !kernelUnavail {
+			doIf(need[trafficCounterFamilyNativeNFT], func() { nftCnt, diag.nftMarkers = nftablesCounterSnapshotWithDiagnostics() })
+			doIf(need[trafficCounterFamilyProcess], func() { nftProcCnt, diag.nftProcessMarkers = nftProcessCounterSnapshotWithDiagnostics() })
+			doIf(need[trafficCounterFamilyIptables] || slices.ContainsFunc(states, func(s localRuleState) bool {
+				return trafficCounterFamilyForForwardType(s.ForwardType) == trafficCounterFamilyProcess && !hasCompleteProcessLayout(s, diag.nftProcessMarkers, "in", "out")
+			}), func() {
+				var id trafficDiagnosticsSnapshot
+				iptCnt, id = iptablesCounterSnapshotWithDiagnostics()
+				diag.iptablesMarkers, diag.ip6tablesMarkers = id.iptablesMarkers, id.ip6tablesMarkers
+			})
+		}
+		var fbStates, kernelStates, ctStates []localRuleState
+		each(states, func(s localRuleState) {
+			fbStates = appendIf(fbStates, kernelUnavail || !countingLayoutPresentForTrafficState(s, diag), s)
+		})
+		nativeSamples := gostNativeTrafficSnapshot(states)
+		doIf(nativeSamples == nil, func() { nativeSamples = map[string]nativeTrafficSample{} })
+		maps.Copy(nativeSamples, guardNativeTrafficSnapshot(fbStates))
+		for _, s := range states {
+			if _, ok := nativeSamples[s.Port]; !ok {
+				kernelStates = append(kernelStates, s)
+				ctStates = appendIf(ctStates, !kernelUnavail && processConnectionCounterSource(s, diag) == "", s)
 			}
-		} else if task, ok := buildExplicitRuleLatencyProbeTask(p); ok {
-			ruleTasks = append(ruleTasks, task)
+		}
+		connTotals := mapBool(!kernelUnavail, conntrackConnectionsSnapshot(ctStates), map[uint16]uint64{})
+		missing := repairMissingCountingLayouts(kernelStates, diag)
+		for _, s := range states {
+			ns, native := nativeSamples[s.Port]
+			if missing[s.Port] || (kernelUnavail && !native) {
+				continue
+			}
+			f := trafficCounterFamilyForForwardType(s.ForwardType)
+			counters := mapBool(f == trafficCounterFamilyIptables, iptCnt[s.Port], mapBool(f == trafficCounterFamilyNativeNFT, nftCnt[s.RuleID],
+				mapBool(f == trafficCounterFamilyProcess, mapBool(hasCompleteProcessLayout(s, diag.nftProcessMarkers, "in", "out"), nftProcCnt[s.Port], iptCnt[s.Port]), trafficCounters{})))
+			byteSrc, byteEpoch := kernelTrafficByteSource(s, diag), ""
+			doIf(native, func() { counters, byteSrc, byteEpoch = ns.counters, ns.source, ns.epoch })
+			prev := readPrevState(s.Port)
+			prevConns, initial := prev.conns, prev.ruleID <= 0 || prev.ruleID != s.RuleID
+			din, dout, newBase := trafficByteDeltas(prev, s.RuleID, counters, byteSrc, byteEpoch)
+			connTotal, connSrc := counters.Connections, processConnectionCounterSource(s, diag)
+			doIf(connSrc == "", func() {
+				connTotal, connSrc = connTotals[uint16(parseStatePort(s.Port))], trafficConnectionSourceConntrack
+			})
+			if native {
+				connTotal, connSrc = counters.Connections, ns.source
+				doIf(newBase || prev.connSource != connSrc || connTotal < prevConns, func() { prevConns = connTotal })
+			} else {
+				connTotal, connSrc, prevConns = prepareConnectionCounterBaseline(s, prev, connTotal, connSrc)
+			}
+			dconns := delta(connTotal, prevConns)
+			doIf(initial && !(isPersistentProcessConnectionSource(connSrc) && freshProcessConnectionCounter(s.Port, s.RuleID)), func() { dconns = 0 })
+			next := trafficPrevState{s.RuleID, counters.In, counters.Out, connTotal, connSrc, byteSrc, byteEpoch}
+			if din > 0 || dout > 0 || dconns > 0 {
+				stats = append(stats, map[string]any{"ruleId": s.RuleID, "bytesIn": din, "bytesOut": dout, "connections": dconns})
+				baselines = append(baselines, persistedTrafficBaseline{s.Port, next.ruleID, next.in, next.out, next.conns, next.connSource, next.byteSource, next.byteEpoch})
+			} else {
+				_ = writePrevState(s.Port, next)
+			}
 		}
 	}
-	tunnelTasks := buildTunnelProbeTasks(probes)
-	var forwardGroupTasks []tcpingTask
-	for _, p := range groupProbes {
-		method, targetIP := normalizeForwardGroupProbeMethod(p.Method, p.TargetPort), strings.TrimSpace(p.TargetIP)
-		if p.GroupID <= 0 || p.HopCount <= 0 || (method != "self" && targetIP == "") || (method == "tcp" && p.TargetPort <= 0) {
-			continue
+	now := time.Now()
+	repRule := len(stats) > 0 && (lastRuleTrafficReportAt.IsZero() || now.Sub(lastRuleTrafficReportAt) >= agentPeriodicInterval(configuredActiveTrafficReportInterval(), "traffic"))
+	var hostTraffic map[string]any
+	doIf(repRule || lastHostTrafficReportAt.IsZero() || now.Sub(lastHostTrafficReportAt) >= idleHostTrafficReportEvery, func() {
+		hostTraffic = map[string]any{"bytesIn": netBytes(0), "bytesOut": netBytes(1)}
+	})
+	if repRule || hostTraffic != nil {
+		payload := map[string]any{"stats": stats}
+		if compactAgentReports.Load() {
+			cs := make([][]any, len(stats))
+			for i, st := range stats {
+				cs[i] = []any{st["ruleId"], st["bytesIn"], st["bytesOut"], st["connections"]}
+			}
+			payload = map[string]any{"s": cs}
+			doIf(hostTraffic != nil, func() { payload["h"] = []any{hostTraffic["bytesIn"], hostTraffic["bytesOut"]} })
+		} else {
+			doIf(hostTraffic != nil, func() { payload["hostTraffic"] = hostTraffic })
 		}
-		forwardGroupTasks = append(forwardGroupTasks, tcpingTask{
-			Kind: "forwardGroup", GroupID: p.GroupID, MemberID: p.MemberID, ProbeType: p.ProbeType,
-			Method: method, TargetIP: targetIP, TargetPort: p.TargetPort, HopIndex: p.HopIndex, HopCount: p.HopCount,
-			FailoverSeconds: p.FailoverSeconds, RecoverSeconds: p.RecoverSeconds, ProbeKey: p.ProbeKey, TopologyKey: p.TopologyKey,
+		srcRows, srcStatus := collectSourceAnalytics(discovered)
+		trafficLocalSnapshotRunning.Store(false)
+		doIf(sourceAnalyticsEnabled.Load(), func() {
+			payload["sourceSamples"], payload["sourceStatus"], payload["sourceSampledAt"] = srcRows, srcStatus, time.Now().Unix()
 		})
+		payload["reportId"], payload["reportProducerId"] = newTrafficReportID(), trafficReportProducerID(identity)
+		pending := pendingTrafficReport{payload, baselines, identity, len(stats) > 0, hostTraffic != nil, len(stats)}
+		doIf(savePendingTrafficReport(pending) == nil, func() { postAndCompleteTrafficReport(cfg, panelURL, pending) })
 	}
-	var healthRuleTasks, ordinaryRuleTasks []tcpingTask
-	for _, t := range ruleTasks {
-		if t.GroupHealth != nil {
-			healthRuleTasks = append(healthRuleTasks, t)
-		} else {
-			ordinaryRuleTasks = append(ordinaryRuleTasks, t)
-		}
-	}
-	cycleInterval := tcpingDueInterval(len(ruleTasks), len(tunnelTasks)+len(forwardGroupTasks))
-	ruleLimit := tcpingDynamicBatchLimit(len(ordinaryRuleTasks), tcpingRuleBatchSize, tcpingRoundsForWindow(cycleInterval, 3*time.Minute), 256)
-	if force {
-		ruleLimit = len(ordinaryRuleTasks)
-	}
-	tcpingCursorMu.Lock()
-	selected := append(slices.Clone(healthRuleTasks), rotateTCPingTasks(ordinaryRuleTasks, &tcpingRuleCursor, ruleLimit)...)
-	selected = append(selected, rotateTCPingTasks(tunnelTasks, &tcpingTunnelCursor, len(tunnelTasks))...)
-	selected = append(selected, rotateTCPingTasks(forwardGroupTasks, &tcpingForwardGroupCursor, len(forwardGroupTasks))...)
-	tcpingCursorMu.Unlock()
-	if len(selected) == 0 {
-		return
-	}
-	results, tunnels, forwardGroups := runTCPingTasks(selected)
-	tcpingProbeRunning.Store(false)
-	results, tunnels, forwardGroups = filterRuntimeProbeResultsAfterActions(startActionEpoch, startedWithActionsPending, force, results, tunnels, forwardGroups)
-	plan := agentTCPingReportGate.plan(results, tunnels, forwardGroups, force, time.Now())
-	results, tunnels, forwardGroups = plan.results, plan.tunnels, plan.forwardGroups
-	if len(results) == 0 && len(tunnels) == 0 && len(forwardGroups) == 0 {
-		return
-	}
-	payload := map[string]any{"results": results, "tunnels": tunnels, "forwardGroups": forwardGroups, "force": force}
-	if err := post(cfg, "/api/agent/tcping", payload, &map[string]any{}); err != nil {
-		if isTransientAgentCommError(err) {
-			logAgentCommError("tcping-report", err)
-		} else {
-			logRateLimited("tcping-report-failed", agentReportLogInterval, "tcping report failed rules=%d tunnels=%d groups=%d: %v", len(results), len(tunnels), len(forwardGroups), err)
-		}
-		return
-	}
-	agentTCPingReportGate.commit(plan)
-	if agentVerboseLogs && (len(tunnels) > 0 || len(forwardGroups) > 0) && shouldLogAgentReport("tcping-report-ok", agentReportLogInterval) {
-		total, timeouts, avgLatency := summarizeTCPingReport(results, tunnels, forwardGroups)
-		logf("tcping report ok rules=%d tunnels=%d groups=%d timeouts=%d/%d avg=%s", len(results), len(tunnels), len(forwardGroups), timeouts, total, avgLatency)
-	}
+	return trafficCollectBackoffInterval(baseIv, max(time.Since(started)-quietWait, 0))
 }
 
-func filterRuntimeProbeResultsAfterActions(startActionEpoch uint64, startedWithActionsPending, force bool, results, tunnels, forwardGroups []map[string]any) ([]map[string]any, []map[string]any, []map[string]any) {
-	endEpoch, pending := runtimeActionEpoch.Load(), atomic.LoadInt64(&actionPendingCount)
-	if !startedWithActionsPending && pending == 0 && endEpoch == startActionEpoch {
-		return results, tunnels, forwardGroups
-	}
-	if len(results) > 0 || len(tunnels) > 0 || len(forwardGroups) > 0 {
-		logVerbosef("tcping runtime results discarded after action change epoch=%d->%d pending=%d rules=%d tunnels=%d groups=%d",
-			startActionEpoch, endEpoch, pending, len(results), len(tunnels), len(forwardGroups))
-		if force {
-			retainForcedTCPingRequest()
+func countingLayoutPresentForTrafficState(s localRuleState, d trafficDiagnosticsSnapshot) bool {
+	switch trafficCounterFamilyForForwardType(s.ForwardType) {
+	case trafficCounterFamilyIptables:
+		t := strings.Trim(strings.TrimSpace(s.TargetIP), "[]")
+		if net.ParseIP(t) == nil || s.TargetPort <= 0 {
+			return true
 		}
+		return mapBool(strings.Contains(t, ":"), d.ip6tablesMarkers[s.Port], d.iptablesMarkers[s.Port])
+	case trafficCounterFamilyProcess:
+		return hasCompleteProcessLayout(s, d.nftProcessMarkers, "in", "out") || hasCompleteProcessLayout(s, d.iptablesMarkers, "in", "out") || hasCompleteProcessLayout(s, d.ip6tablesMarkers, "in", "out")
 	}
-	return nil, nil, nil
-}
-
-func normalizeTunnelProbeMethod(method, protocol string) string {
-	m := strings.ToLower(strings.TrimSpace(method))
-	if m == "" {
-		m = strings.ToLower(strings.TrimSpace(protocol))
-	}
-	switch m {
-	case "ping":
-		return "ping"
-	case "connect", "udp":
-		return "connect"
-	default:
-		return "tcp"
-	}
-}
-
-func normalizeRuleLatencyProbeMethod(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "ping":
-		return "ping"
-	case "connect", "udp":
-		return "connect"
-	default:
-		return "tcping"
-	}
-}
-
-func normalizeForwardGroupProbeMethod(raw string, targetPort int) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "self", "ping":
-		return strings.ToLower(strings.TrimSpace(raw))
-	case "connect", "udp":
-		return "connect"
-	case "tcp", "tcping":
-		return "tcp"
-	default:
-		if targetPort > 0 {
-			return "tcp"
-		}
-		return "connect"
-	}
-}
-
-func buildTunnelProbeTasks(probes []tunnelProbe) []tcpingTask {
-	tasks := make([]tcpingTask, 0, len(probes))
-	for _, p := range probes {
-		method, targetIP := normalizeTunnelProbeMethod(p.Method, p.Protocol), strings.TrimSpace(p.TargetIP)
-		if p.TunnelID <= 0 || targetIP == "" || (method == "tcp" && p.TargetPort <= 0) {
-			continue
-		}
-		tasks = append(tasks, tcpingTask{
-			Kind: "tunnel", TunnelID: p.TunnelID, TargetIP: targetIP, TargetPort: p.TargetPort, Method: method,
-			HopIndex: p.HopIndex, HopCount: p.HopCount, SeriesKey: p.SeriesKey, SeriesLabel: p.SeriesLabel, ProbeKey: p.ProbeKey, TopologyKey: p.TopologyKey,
-		})
-	}
-	return tasks
-}
-
-func buildRuleLatencyProbeTask(state localRuleState) (tcpingTask, bool) {
-	return buildRuleLatencyProbeTaskWithOverride(state, nil)
-}
-
-func buildRuleLatencyProbeTaskWithOverride(state localRuleState, directOverrides map[int]ruleLatencyProbe) (tcpingTask, bool) {
-	port := parseStatePort(state.Port)
-	var groupHealth *forwardGroupHealthSpec
-	if desired, ok := desiredRunningRuleForStatePort(state.RuleID, port); ok {
-		state.TunnelID, state.ForwardType, state.TargetIP, state.TargetPort, state.Protocol, groupHealth =
-			desired.TunnelID, desired.ForwardType, desired.TargetIP, desired.TargetPort, desired.Protocol, desired.GroupHealth
-	}
-	if state.TunnelID > 0 {
-		return tcpingTask{}, false
-	}
-	method, probeKey, topologyKey := "tcping", "", ""
-	if normalizeRuntimeProtocol(state.Protocol) == "udp" {
-		method = "connect"
-	}
-	if ov, ok := directOverrides[state.RuleID]; ok {
-		if strings.TrimSpace(ov.Method) != "" {
-			method = normalizeRuleLatencyProbeMethod(ov.Method)
-		}
-		if s := strings.TrimSpace(ov.TargetIP); s != "" {
-			state.TargetIP = s
-		}
-		if ov.TargetPort > 0 {
-			state.TargetPort = ov.TargetPort
-		}
-		if s := strings.TrimSpace(ov.ProbeKey); s != "" {
-			probeKey = s
-		}
-		if s := strings.TrimSpace(ov.TopologyKey); s != "" {
-			topologyKey = s
-		}
-		if ov.GroupHealth != nil {
-			groupHealth = ov.GroupHealth
-		}
-	}
-	if normalizeRuntimeProtocol(state.Protocol) == "udp" && method == "tcping" {
-		method = "connect"
-	}
-	targetIP := strings.TrimSpace(state.TargetIP)
-	if state.RuleID <= 0 || port <= 0 || targetIP == "" || (method == "tcping" && state.TargetPort <= 0) {
-		return tcpingTask{}, false
-	}
-	if probeKey == "" {
-		probeKey = fmt.Sprintf("rule:%d:%s:%d:%s", state.RuleID, strings.ToLower(targetIP), state.TargetPort, method)
-	}
-	return tcpingTask{
-		Kind: "rule", RuleID: state.RuleID, Method: method, TargetIP: targetIP, TargetPort: state.TargetPort,
-		SourcePort: port, ProbeKey: probeKey, TopologyKey: topologyKey, GroupHealth: groupHealth,
-	}, true
-}
-
-func buildExplicitRuleProbeTask(p ruleLatencyProbe, wantTunnel bool) (tcpingTask, bool) {
-	method, targetIP := normalizeRuleLatencyProbeMethod(p.Method), strings.TrimSpace(p.TargetIP)
-	if p.RuleID <= 0 || (p.TunnelID > 0) != wantTunnel || targetIP == "" || (method == "tcping" && p.TargetPort <= 0) {
-		return tcpingTask{}, false
-	}
-	probeKey := strings.TrimSpace(p.ProbeKey)
-	if probeKey == "" {
-		if wantTunnel {
-			probeKey = fmt.Sprintf("rule:%d:tunnel:%d:%s:%d:%s", p.RuleID, p.TunnelID, strings.ToLower(targetIP), p.TargetPort, method)
-		} else {
-			probeKey = fmt.Sprintf("rule:%d:%s:%d:%s", p.RuleID, strings.ToLower(targetIP), p.TargetPort, method)
-		}
-	}
-	return tcpingTask{
-		Kind: "rule", RuleID: p.RuleID, TunnelID: p.TunnelID, Method: method, TargetIP: targetIP, TargetPort: p.TargetPort,
-		ProbeKey: probeKey, TopologyKey: strings.TrimSpace(p.TopologyKey), GroupHealth: p.GroupHealth,
-	}, true
-}
-
-func buildExplicitDirectRuleLatencyProbeTask(p ruleLatencyProbe) (tcpingTask, bool) {
-	return buildExplicitRuleProbeTask(p, false)
-}
-func buildExplicitRuleLatencyProbeTask(p ruleLatencyProbe) (tcpingTask, bool) {
-	return buildExplicitRuleProbeTask(p, true)
-}
-
-func scheduleTCPingCollection(cfg Config, ruleProbes []ruleLatencyProbe, probes []tunnelProbe, groupProbes []forwardGroupProbe, force bool) bool {
-	startEpoch, pendingActions := runtimeActionEpoch.Load(), atomic.LoadInt64(&actionPendingCount) > 0
-	if pendingActions && (len(ruleProbes) > 0 || len(probes) > 0 || len(groupProbes) > 0) {
-		logVerbosef("tcping collect deferred while runtime actions are pending=%d", atomic.LoadInt64(&actionPendingCount))
-		return false
-	}
-	if !atomic.CompareAndSwapInt32(&tcpingCollectRunning, 0, 1) {
-		logVerbosef("tcping collect skip because previous run is still active")
-		return false
-	}
-	tcpingProbeRunning.Store(true)
-	rpCopy, pCopy, gpCopy := slices.Clone(ruleProbes), slices.Clone(probes), slices.Clone(groupProbes)
-	go func() {
-		started := time.Now()
-		defer finishTCPingCollection()
-		collectTCPing(cfg, rpCopy, pCopy, gpCopy, force, startEpoch, pendingActions)
-		if elapsed := time.Since(started); elapsed >= 5*time.Second {
-			logRateLimited("tcping-collect-slow-async", 5*time.Minute, "tcping collect slow duration=%s ruleProbes=%d tunnels=%d groups=%d force=%v", elapsed.Round(time.Millisecond), len(rpCopy), len(pCopy), len(gpCopy), force)
-		}
-	}()
 	return true
 }
-
-func finishTCPingCollection() {
-	tcpingProbeRunning.Store(false)
-	atomic.StoreInt32(&tcpingCollectRunning, 0)
-	if agentMetricsForceTCPing.Load() {
-		wakeAgentMetricsScheduler()
+func repairMissingCountingLayouts(states []localRuleState, d trafficDiagnosticsSnapshot) map[string]bool {
+	missing := map[string]bool{}
+	for _, s := range states {
+		if s.Port == "" {
+			continue
+		}
+		present := countingLayoutPresentForTrafficState(s, d)
+		connMiss := trafficCounterFamilyForForwardType(s.ForwardType) == trafficCounterFamilyProcess && present && processConnectionCounterSource(s, d) == ""
+		if present && !connMiss {
+			continue
+		}
+		doIf(!present, func() { missing[s.Port] = true })
+		if port := parseStatePort(s.Port); port > 0 && invalidateCountingChainState(s.Port) {
+			doIf(connMiss, func() { markFreshProcessConnectionCounter(port, s.RuleID) })
+			ensureCountingChainsIfNeeded(runningRule{RuleID: s.RuleID, SourcePort: port, TargetIP: s.TargetIP, TargetPort: s.TargetPort, Protocol: s.Protocol, ForwardType: s.ForwardType})
+		}
 	}
+	return missing
 }
 
-func tcpingDynamicBatchLimit(total, minimum, targetRounds, maximum int) int {
-	if total <= 0 {
-		return 0
-	}
-	limit := max((total+max(targetRounds, 1)-1)/max(targetRounds, 1), minimum)
-	if maximum > 0 {
-		limit = min(limit, maximum)
-	}
-	return min(limit, total)
-}
-
-func tcpingRoundsForWindow(interval, window time.Duration) int {
-	if interval <= 0 || window <= interval {
-		return 1
-	}
-	return int((window + interval - 1) / interval)
-}
-
-func summarizeTCPingReport(results, tunnels, forwardGroups []map[string]any) (int, int, string) {
-	total, timeouts, latencyTotal, latencyCount := 0, 0, 0, 0
-	for _, group := range [][]map[string]any{results, tunnels, forwardGroups} {
-		for _, item := range group {
-			total++
-			if timeout, _ := item["isTimeout"].(bool); timeout {
-				timeouts++
+func iptablesCounterSnapshotWithDiagnostics() (map[string]trafficCounters, trafficDiagnosticsSnapshot) {
+	byKey, diag := map[string]map[string]uint64{}, trafficDiagnosticsSnapshot{map[string]bool{}, map[string]bool{}, map[string]bool{}, map[int]bool{}}
+	scan := func(ipv6 bool, markers map[string]bool) {
+		bin, ok := resolveIptablesExecutable(ipv6)
+		if !ok {
+			return
+		}
+		raw, err := commandOutputWithTimeout(5*time.Second, bin, "-w", "5", "-t", "mangle", "-nvxL")
+		if err != nil {
+			return
+		}
+		pat, chain := jfStatDirectionRegex(), ""
+		anyLine(string(raw), func(l string) bool {
+			if f := strings.Fields(l); strings.HasPrefix(l, "Chain ") && len(f) >= 2 {
+				chain = f[1]
+			} else if m := pat.FindStringSubmatch(l); len(m) >= 3 && chain != "" {
+				port, dir := m[1], m[2]
+				markers[port] = true
+				if p := nftProcessCounterProtocol(l); p != "" {
+					markers[port+":"+p+":"+dir] = true
+				}
+				if len(f) >= 2 {
+					if v, err := strconv.ParseUint(f[mapBool(dir == "conn", 0, 1)], 10, 64); err == nil {
+						k := port + ":" + dir
+						doIf(byKey[k] == nil, func() { byKey[k] = map[string]uint64{} })
+						byKey[k][chain] += v
+					}
+				}
 			}
-			switch v := item["latencyMs"].(type) {
-			case int:
-				if v > 0 {
-					latencyTotal += v
-					latencyCount++
-				}
-			case int64:
-				if v > 0 {
-					latencyTotal += int(v)
-					latencyCount++
-				}
-			case float64:
-				if v > 0 && !math.IsInf(v, 0) {
-					latencyTotal += int(v)
-					latencyCount++
+			return false
+		})
+	}
+	scan(false, diag.iptablesMarkers)
+	scan(true, diag.ip6tablesMarkers)
+	out := map[string]trafficCounters{}
+	for k, byChain := range byKey {
+		port, dir, _ := strings.Cut(k, ":")
+		var mx uint64
+		for _, v := range byChain {
+			mx = max(mx, v)
+		}
+		c := out[port]
+		doIf(dir == "in", func() { c.In = mx })
+		doIf(dir == "out", func() { c.Out = mx })
+		doIf(dir != "in" && dir != "out", func() { c.Connections = mx })
+		out[port] = c
+	}
+	return out, diag
+}
+func listNftTableLines(table string) []string {
+	if bin, ok := resolveNftExecutable(); ok {
+		if raw, err := commandOutputWithTimeout(5*time.Second, bin, "-a", "list", "table", "inet", table); err == nil {
+			return strings.Split(string(raw), "\n")
+		}
+	}
+	return nil
+}
+func nftablesCounterSnapshotWithDiagnostics() (map[int]trafficCounters, map[int]bool) {
+	out, markers, pat := map[int]trafficCounters{}, map[int]bool{}, jfRuleDirectionRegex()
+	for _, l := range listNftTableLines(nftForwardTableName) {
+		if m := pat.FindStringSubmatch(strings.TrimSpace(l)); len(m) >= 3 {
+			if rid, _ := strconv.Atoi(m[1]); rid > 0 {
+				markers[rid] = true
+				if v, ok := nftCounterValue(l, "bytes"); ok {
+					c := out[rid]
+					doIf(m[2] == "in", func() { c.In += v })
+					doIf(m[2] != "in", func() { c.Out += v })
+					out[rid] = c
 				}
 			}
 		}
 	}
-	if latencyCount == 0 {
-		return total, timeouts, "-"
+	return out, markers
+}
+func nftProcessCounterSnapshotWithDiagnostics() (map[string]trafficCounters, map[string]bool) {
+	out, markers, dirs, pat, chain := map[string]trafficCounters{}, map[string]bool{}, map[string]uint8{}, jfStatDirectionRegex(), ""
+	for _, l := range listNftTableLines(nftProcessTrafficTable) {
+		if l = strings.TrimSpace(l); strings.HasPrefix(l, "chain ") {
+			f := strings.Fields(l)
+			chain = mapBool(len(f) >= 2, f[min(1, len(f)-1)], "")
+			continue
+		}
+		m := pat.FindStringSubmatch(l)
+		if len(m) < 3 {
+			continue
+		}
+		port, dir, proto := m[1], m[2], nftProcessCounterProtocol(l)
+		if proto == "" || ((dir == "in" || dir == "conn") && chain != "input") || (dir == "out" && chain != "output") ||
+			(dir == "conn" && (!strings.Contains(l, "ct state new") || !strings.Contains(l, "ct status != confirmed"))) {
+			continue
+		}
+		markers[port+":"+proto+":"+dir] = true
+		c := out[port]
+		if v, ok := nftCounterValue(l, mapBool(dir == "conn", "packets", "bytes")); ok {
+			doIf(dir == "in", func() { c.In += v })
+			doIf(dir == "out", func() { c.Out += v })
+			doIf(dir == "conn", func() { c.Connections += v })
+		}
+		dirs[port], out[port] = dirs[port]|mapBool(dir == "in", uint8(1), mapBool(dir == "out", uint8(2), uint8(4))), c
 	}
-	return total, timeouts, fmt.Sprintf("%dms", latencyTotal/latencyCount)
+	for p, mask := range dirs {
+		markers[p] = mask == 7
+	}
+	return out, markers
+}
+func nftProcessCounterProtocol(line string) string {
+	if i := slices.IndexFunc(strings.Fields(line), func(f string) bool { return f == "tcp" || f == "udp" }); i >= 0 {
+		return strings.Fields(line)[i]
+	}
+	return ""
+}
+func nftCounterValue(line, name string) (uint64, bool) {
+	for f, i := strings.Fields(line), 0; i+1 < len(f); i++ {
+		if f[i] == name {
+			if v, err := strconv.ParseUint(f[i+1], 10, 64); err == nil {
+				return v, true
+			}
+		}
+	}
+	return 0, false
 }
 
+// Zero-alloc conntrack connection counting snapshot & source analytics.
+func conntrackConnectionsSnapshot(states []localRuleState) map[uint16]uint64 {
+	protoMask := map[uint16]uint8{}
+	for _, s := range states {
+		if p := parseStatePort(s.Port); shouldCollectRuleTraffic(s) && p > 0 {
+			for _, pr := range runtimeProtocols(s.Protocol) {
+				protoMask[uint16(p)] |= mapBool(pr == "udp", uint8(2), uint8(1))
+			}
+		}
+	}
+	totals := map[uint16]uint64{}
+	if len(protoMask) == 0 {
+		withLock(&conntrackFlowMu, func() { clear(conntrackFlowsByPort); clear(conntrackTotalsByPort) })
+		return totals
+	}
+	raw, err := os.ReadFile("/proc/net/nf_conntrack")
+	if err != nil {
+		raw, err = os.ReadFile("/proc/net/ip_conntrack")
+	}
+	baselines := make(map[uint16]uint64, len(protoMask))
+	for p := range protoMask {
+		baselines[p] = readPrevState(strconv.Itoa(int(p))).conns
+	}
+	if err != nil {
+		withLock(&conntrackFlowMu, func() {
+			for p := range protoMask {
+				t, ok := conntrackTotalsByPort[p]
+				doIf(!ok, func() { t = baselines[p]; conntrackTotalsByPort[p] = t })
+				totals[p] = t
+			}
+		})
+		return totals
+	}
+	cur := make(map[uint16]map[conntrackTupleKey]struct{}, len(protoMask))
+	for sc := (procLineScanner{data: raw}); ; {
+		line, ok := sc.nextLine()
+		if !ok {
+			break
+		}
+		if f, ok := scanConntrackLineBytes(line); ok && protoMask[f.dport]&mapBool(f.proto == 17, uint8(2), uint8(1)) != 0 {
+			if cur[f.dport] == nil {
+				cur[f.dport] = map[conntrackTupleKey]struct{}{}
+			}
+			cur[f.dport][conntrackTupleKey{f.proto, f.src, f.dst, f.sport, f.dport}] = struct{}{}
+		}
+	}
+	withLock(&conntrackFlowMu, func() {
+		for p := range protoMask {
+			t, ok := conntrackTotalsByPort[p]
+			doIf(!ok, func() { t = baselines[p] })
+			if prev := conntrackFlowsByPort[p]; prev != nil {
+				for k := range cur[p] {
+					if _, ex := prev[k]; !ex {
+						t++
+					}
+				}
+			}
+			totals[p] = t
+		}
+		conntrackFlowsByPort, conntrackTotalsByPort = cur, totals
+	})
+	return totals
+}
+
+type sourceFlowCounter struct {
+	in, out    uint64
+	accounting bool
+}
+type sourceAnalyticsSampler struct {
+	previous map[conntrackTupleKey]sourceFlowCounter
+	seen     map[string]bool
+	day      string
+}
+
+func normalizedSourceIP(raw string) string {
+	if a, err := netip.ParseAddr(strings.TrimSpace(raw)); err == nil {
+		return a.Unmap().String()
+	}
+	return ""
+}
+func localAnalyticsAddrSet() map[netip.Addr]struct{} {
+	out := map[netip.Addr]struct{}{}
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if pfx, err := netip.ParsePrefix(a.String()); err == nil {
+			out[pfx.Addr().Unmap()] = struct{}{}
+		} else if addr, err := netip.ParseAddr(a.String()); err == nil {
+			out[addr.Unmap()] = struct{}{}
+		}
+	}
+	return out
+}
+func (s *sourceAnalyticsSampler) scan(r io.Reader, states []localRuleState, local map[netip.Addr]struct{}, now time.Time) ([]map[string]any, string) {
+	if day := now.UTC().Add(8 * time.Hour).Format("2006-01-02"); s.day != day {
+		s.day, s.seen = day, map[string]bool{}
+	}
+	byPort, protoMask := map[uint16]localRuleState{}, map[uint16]uint8{}
+	for _, st := range states {
+		if p := parseStatePort(st.Port); shouldCollectRuleTraffic(st) && p > 0 {
+			byPort[uint16(p)] = st
+			each(runtimeProtocols(st.Protocol), func(pr string) { protoMask[uint16(p)] |= mapBool(pr == "udp", uint8(2), uint8(1)) })
+		}
+	}
+	cur, rows, limited := map[conntrackTupleKey]sourceFlowCounter{}, map[string]map[string]any{}, false
+	bounded := &io.LimitedReader{R: r, N: 8 * 1024 * 1024}
+	sc := bufio.NewScanner(bounded)
+	sc.Buffer(make([]byte, 4096), 65536)
+	for lines := 0; sc.Scan(); {
+		if lines++; lines > 100000 || len(cur) >= 20000 {
+			limited = true
+			break
+		}
+		f, ok := scanConntrackLineBytes(sc.Bytes())
+		st, found := byPort[f.dport]
+		_, dstLocal := local[f.dst]
+		_, srcLocal := local[f.src]
+		if !ok || !found || protoMask[f.dport]&mapBool(f.proto == 17, uint8(2), uint8(1)) == 0 || f.src.IsLoopback() || f.src.IsUnspecified() || f.src.IsMulticast() || !dstLocal || srcLocal {
+			continue
+		}
+		tk := conntrackTupleKey{f.proto, f.src, f.dst, f.sport, f.dport}
+		if _, dup := cur[tk]; dup {
+			continue
+		}
+		cnt := sourceFlowCounter{f.inBytes, f.outBytes, f.accounting}
+		cur[tk] = cnt
+		srcStr := f.src.String()
+		key := strconv.Itoa(st.RuleID) + "|" + srcStr
+		if (!s.seen[key] && len(s.seen) >= 5000) || (rows[key] == nil && len(rows) >= 1000) {
+			limited = true
+			continue
+		}
+		s.seen[key] = true
+		row := rows[key]
+		if row == nil {
+			row = map[string]any{"ruleId": st.RuleID, "ip": srcStr, "bytesIn": uint64(0), "bytesOut": uint64(0), "accounting": cnt.accounting}
+			rows[key] = row
+		}
+		row["accounting"] = row["accounting"].(bool) && cnt.accounting
+		if prev, ex := s.previous[tk]; ex && prev.accounting && cnt.accounting {
+			if cnt.in >= prev.in {
+				row["bytesIn"] = row["bytesIn"].(uint64) + cnt.in - prev.in
+			}
+			if cnt.out >= prev.out {
+				row["bytesOut"] = row["bytesOut"].(uint64) + cnt.out - prev.out
+			}
+		}
+	}
+	s.previous = cur
+	return slices.Collect(maps.Values(rows)), mapBool(limited || sc.Err() != nil || bounded.N == 0, "limited", "sampled")
+}
+func collectSourceAnalytics(states []localRuleState) ([]map[string]any, string) {
+	if !sourceAnalyticsEnabled.Load() || !slices.ContainsFunc(states, shouldCollectRuleTraffic) {
+		sourceSampler = sourceAnalyticsSampler{}
+		return nil, mapBool(!sourceAnalyticsEnabled.Load(), "disabled", "no_rules")
+	}
+	local, errLimited := localAnalyticsAddrSet(), errors.New("limited")
+	var rows []map[string]any
+	var status string
+	if err := withConntrackReader(func(r io.Reader) error {
+		rows, status = sourceSampler.scan(r, states, local, time.Now())
+		return mapBool(status == "limited", errLimited, error(nil))
+	}); err != nil && !errors.Is(err, errLimited) {
+		return nil, "unavailable"
+	}
+	return rows, status
+}
+
+// Local rule states & probing (TCPing, Connect, Native ICMP, System Ping, DNS cache).
 func readLocalRuleStates() []localRuleState {
 	files, err := os.ReadDir(agentStateDir)
 	if err != nil {
@@ -1508,399 +1129,317 @@ func readLocalRuleStates() []localRuleState {
 	}
 	states := make([]localRuleState, 0, len(files))
 	for _, f := range files {
-		name := f.Name()
-		if !strings.HasPrefix(name, "port_") || !strings.HasSuffix(name, ".rule") {
-			continue
+		if port, ok := cutAffix(f.Name(), "port_", ".rule"); ok {
+			if b, err := os.ReadFile(agentStateDir + "/" + f.Name()); err == nil {
+				rid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+				if d, ok := desiredRunningRuleForStatePort(rid, parseStatePort(port)); ok {
+					states = append(states, localRuleState{port, d.ForwardType, d.TargetIP, d.Protocol, rid, d.TunnelID, d.TargetPort})
+				} else {
+					tip, tport, proto, _ := readTargetInfo(port)
+					states = append(states, localRuleState{port, readForwardTypeByPort(port), tip, proto, rid, readRuleTunnelIDByPort(port), tport})
+				}
+			}
 		}
-		port := strings.TrimSuffix(strings.TrimPrefix(name, "port_"), ".rule")
-		ridBytes, err := os.ReadFile(agentStateDir + "/" + name)
-		if err != nil {
-			continue
-		}
-		ruleID, _ := strconv.Atoi(strings.TrimSpace(string(ridBytes)))
-		if desired, ok := desiredRunningRuleForStatePort(ruleID, parseStatePort(port)); ok {
-			states = append(states, localRuleState{
-				Port: port, RuleID: ruleID, TunnelID: desired.TunnelID, ForwardType: desired.ForwardType,
-				TargetIP: desired.TargetIP, TargetPort: desired.TargetPort, Protocol: desired.Protocol,
-			})
-			continue
-		}
-		targetIP, targetPort, protocol, _ := readTargetInfo(port)
-		states = append(states, localRuleState{
-			Port: port, RuleID: ruleID, TunnelID: readRuleTunnelIDByPort(port), ForwardType: readForwardTypeByPort(port),
-			TargetIP: targetIP, TargetPort: targetPort, Protocol: protocol,
-		})
 	}
-	sort.Slice(states, func(i, j int) bool {
-		if states[i].RuleID != states[j].RuleID {
-			return states[i].RuleID < states[j].RuleID
-		}
-		return states[i].Port < states[j].Port
+	slices.SortFunc(states, func(a, b localRuleState) int {
+		return cmp.Or(cmp.Compare(a.RuleID, b.RuleID), cmp.Compare(a.Port, b.Port))
 	})
 	return states
 }
-
-func parseStatePort(value string) int {
-	port, _ := strconv.Atoi(strings.TrimSpace(value))
-	return port
+func parseStatePort(v string) int { p, _ := strconv.Atoi(strings.TrimSpace(v)); return p }
+func readTargetInfo(port string) (string, int, string, bool) {
+	b, err := os.ReadFile(agentStateDir + "/target_" + port + ".info")
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	if err != nil || len(lines) < 2 {
+		return "", 0, "tcp", false
+	}
+	tip, proto := strings.TrimSpace(lines[0]), "tcp"
+	tport, _ := strconv.Atoi(strings.TrimSpace(lines[1]))
+	doIf(len(lines) >= 3, func() { proto = normalizeRuntimeProtocol(lines[2]) })
+	return tip, tport, proto, tip != "" && tport > 0
 }
 
-func rotateTCPingTasks(tasks []tcpingTask, cursor *int, limit int) []tcpingTask {
-	if len(tasks) == 0 || limit <= 0 {
-		return nil
-	}
-	if limit >= len(tasks) {
-		*cursor = 0
-		return slices.Clone(tasks)
-	}
-	start := max(*cursor%len(tasks), 0)
-	selected := make([]tcpingTask, limit)
-	for i := range limit {
-		selected[i] = tasks[(start+i)%len(tasks)]
-	}
-	*cursor = (start + limit) % len(tasks)
-	return selected
+type tcpingTask struct {
+	Kind, ProbeType, Method, TargetIP, SeriesKey, SeriesLabel, ProbeKey, TopologyKey string
+	RuleID, TunnelID, GroupID, MemberID, TargetPort, HopIndex, HopCount              int
+	FailoverSeconds, RecoverSeconds, SourcePort                                      int
+	GroupHealth                                                                      *forwardGroupHealthSpec
+	shared                                                                           *probeRoundCache
+}
+type probeCacheEntry struct {
+	once sync.Once
+	m    probeMeasurement
+}
+type probeRoundCache struct {
+	mu      sync.Mutex
+	entries map[string]*probeCacheEntry
+}
+type probeMeasurement struct {
+	LatencyMs, ProbeCount, ProbeSuccesses int
+	Reachable                             bool
+	Detail                                string
 }
 
-func runTCPingTasks(tasks []tcpingTask) ([]map[string]any, []map[string]any, []map[string]any) {
-	workers := tcpingTaskConcurrency(len(tasks))
-	out, shared, jobs := make(chan tcpingTaskResult, len(tasks)), newProbeRoundCache(), make(chan tcpingTask, workers)
+func (c *probeRoundCache) measure(key string, fn func() probeMeasurement) probeMeasurement {
+	if c == nil || key == "" {
+		return fn()
+	}
+	var e *probeCacheEntry
+	withLock(&c.mu, func() {
+		if e = c.entries[key]; e == nil {
+			e = &probeCacheEntry{}
+			c.entries[key] = e
+		}
+	})
+	e.once.Do(func() { e.m = fn() })
+	return e.m
+}
+func waitForFlagQuiet(check func() bool, maxWait, step time.Duration) time.Duration {
+	if maxWait <= 0 || !check() {
+		return 0
+	}
+	step, start := max(step, 20*time.Millisecond), time.Now()
+	for dl := start.Add(maxWait); check() && time.Until(dl) > 0; {
+		time.Sleep(min(step, time.Until(dl)))
+	}
+	return time.Since(start)
+}
+func scheduleTCPingCollection(cfg Config, ruleProbes []ruleLatencyProbe, probes []tunnelProbe, groupProbes []forwardGroupProbe, force bool) bool {
+	startEpoch, pending := runtimeActionEpoch.Load(), atomic.LoadInt64(&actionPendingCount) > 0
+	if (pending && len(ruleProbes)+len(probes)+len(groupProbes) > 0) || !atomic.CompareAndSwapInt32(&tcpingCollectRunning, 0, 1) {
+		return false
+	}
+	tcpingProbeRunning.Store(true)
+	rp, tp, gp := slices.Clone(ruleProbes), slices.Clone(probes), slices.Clone(groupProbes)
+	go func() {
+		defer func() {
+			tcpingProbeRunning.Store(false)
+			atomic.StoreInt32(&tcpingCollectRunning, 0)
+			doIf(agentMetricsForceTCPing.Load(), wakeAgentMetricsScheduler)
+		}()
+		collectTCPing(cfg, rp, tp, gp, force, startEpoch, pending)
+	}()
+	return true
+}
+func normalizeProbeMethod(kind, raw, proto string, port int) string {
+	m := strings.ToLower(strings.TrimSpace(raw))
+	doIf(m == "" && kind == "tunnel", func() { m = strings.ToLower(strings.TrimSpace(proto)) })
+	switch m {
+	case "self":
+		if kind == "forwardGroup" {
+			return "self"
+		}
+	case "ping":
+		return "ping"
+	case "connect", "udp":
+		return "connect"
+	case "tcp", "tcping":
+		return mapBool(kind == "rule", "tcping", "tcp")
+	}
+	return mapBool(kind == "rule", "tcping", mapBool(kind == "forwardGroup" && port <= 0, "connect", "tcp"))
+}
+
+func collectTCPing(cfg Config, ruleProbes []ruleLatencyProbe, probes []tunnelProbe, groupProbes []forwardGroupProbe, force bool, startEpoch uint64, startedPending bool) {
+	defer tcpingProbeRunning.Store(false)
+	waitForFlagQuiet(trafficLocalSnapshotRunning.Load, 1500*time.Millisecond, 20*time.Millisecond)
+	directOv, seenDirect := map[int]ruleLatencyProbe{}, map[int]bool{}
+	each(ruleProbes, func(p ruleLatencyProbe) { doIf(p.RuleID > 0 && p.TunnelID <= 0, func() { directOv[p.RuleID] = p }) })
+	var ruleTasks, tunnelTasks, fgTasks []tcpingTask
+	for _, st := range readLocalRuleStates() {
+		port := parseStatePort(st.Port)
+		var gh *forwardGroupHealthSpec
+		if d, ok := desiredRunningRuleForStatePort(st.RuleID, port); ok {
+			st.TunnelID, st.ForwardType, st.TargetIP, st.TargetPort, st.Protocol, gh = d.TunnelID, d.ForwardType, d.TargetIP, d.TargetPort, d.Protocol, d.GroupHealth
+		}
+		if st.TunnelID > 0 {
+			continue
+		}
+		m, pk, tk := mapBool(normalizeRuntimeProtocol(st.Protocol) == "udp", "connect", "tcping"), "", ""
+		if ov, ok := directOv[st.RuleID]; ok {
+			doIf(strings.TrimSpace(ov.Method) != "", func() { m = normalizeProbeMethod("rule", ov.Method, "", ov.TargetPort) })
+			doIf(strings.TrimSpace(ov.TargetIP) != "", func() { st.TargetIP = strings.TrimSpace(ov.TargetIP) })
+			doIf(ov.TargetPort > 0, func() { st.TargetPort = ov.TargetPort })
+			pk, tk = strings.TrimSpace(ov.ProbeKey), strings.TrimSpace(ov.TopologyKey)
+			doIf(ov.GroupHealth != nil, func() { gh = ov.GroupHealth })
+		}
+		doIf(normalizeRuntimeProtocol(st.Protocol) == "udp" && m == "tcping", func() { m = "connect" })
+		tip := strings.TrimSpace(st.TargetIP)
+		if st.RuleID <= 0 || port <= 0 || tip == "" || (m == "tcping" && st.TargetPort <= 0) {
+			continue
+		}
+		doIf(pk == "", func() { pk = fmt.Sprintf("rule:%d:%s:%d:%s", st.RuleID, strings.ToLower(tip), st.TargetPort, m) })
+		seenDirect[st.RuleID] = true
+		ruleTasks = append(ruleTasks, tcpingTask{Kind: "rule", RuleID: st.RuleID, Method: m, TargetIP: tip, TargetPort: st.TargetPort, SourcePort: port, ProbeKey: pk, TopologyKey: tk, GroupHealth: gh})
+	}
+	for _, p := range ruleProbes {
+		m, tip := normalizeProbeMethod("rule", p.Method, "", p.TargetPort), strings.TrimSpace(p.TargetIP)
+		if (p.TunnelID <= 0 && seenDirect[p.RuleID]) || p.RuleID <= 0 || tip == "" || (m == "tcping" && p.TargetPort <= 0) {
+			continue
+		}
+		pk := strings.TrimSpace(p.ProbeKey)
+		doIf(pk == "", func() {
+			pk = mapBool(p.TunnelID > 0, fmt.Sprintf("rule:%d:tunnel:%d:%s:%d:%s", p.RuleID, p.TunnelID, strings.ToLower(tip), p.TargetPort, m), fmt.Sprintf("rule:%d:%s:%d:%s", p.RuleID, strings.ToLower(tip), p.TargetPort, m))
+		})
+		ruleTasks = append(ruleTasks, tcpingTask{Kind: "rule", RuleID: p.RuleID, TunnelID: p.TunnelID, Method: m, TargetIP: tip, TargetPort: p.TargetPort, ProbeKey: pk, TopologyKey: strings.TrimSpace(p.TopologyKey), GroupHealth: p.GroupHealth})
+	}
+	for _, p := range probes {
+		if m, tip := normalizeProbeMethod("tunnel", p.Method, p.Protocol, p.TargetPort), strings.TrimSpace(p.TargetIP); p.TunnelID > 0 && tip != "" && (m != "tcp" || p.TargetPort > 0) {
+			tunnelTasks = append(tunnelTasks, tcpingTask{Kind: "tunnel", TunnelID: p.TunnelID, TargetIP: tip, TargetPort: p.TargetPort, Method: m, HopIndex: p.HopIndex, HopCount: p.HopCount, SeriesKey: p.SeriesKey, SeriesLabel: p.SeriesLabel, ProbeKey: p.ProbeKey, TopologyKey: p.TopologyKey})
+		}
+	}
+	for _, p := range groupProbes {
+		if m, tip := normalizeProbeMethod("forwardGroup", p.Method, "", p.TargetPort), strings.TrimSpace(p.TargetIP); p.GroupID > 0 && p.HopCount > 0 && (m == "self" || tip != "") && (m != "tcp" || p.TargetPort > 0) {
+			fgTasks = append(fgTasks, tcpingTask{Kind: "forwardGroup", GroupID: p.GroupID, MemberID: p.MemberID, ProbeType: p.ProbeType, Method: m, TargetIP: tip, TargetPort: p.TargetPort, HopIndex: p.HopIndex, HopCount: p.HopCount, FailoverSeconds: p.FailoverSeconds, RecoverSeconds: p.RecoverSeconds, ProbeKey: p.ProbeKey, TopologyKey: p.TopologyKey})
+		}
+	}
+	var healthRT, ordRT []tcpingTask
+	each(ruleTasks, func(t tcpingTask) {
+		healthRT, ordRT = appendIf(healthRT, t.GroupHealth != nil, t), appendIf(ordRT, t.GroupHealth == nil, t)
+	})
+	iv := tcpingDueInterval(len(ruleTasks), len(tunnelTasks)+len(fgTasks))
+	rounds := max(int((3*time.Minute+iv-1)/max(iv, time.Second)), 1)
+	rLim := mapBool(force, len(ordRT), min(max((len(ordRT)+rounds-1)/rounds, tcpingRuleBatchSize), 256))
+	rotate := func(tasks []tcpingTask, cur *int, lim int) []tcpingTask {
+		if len(tasks) == 0 || lim <= 0 {
+			return nil
+		}
+		if lim >= len(tasks) {
+			*cur = 0
+			return slices.Clone(tasks)
+		}
+		start, out := max(*cur%len(tasks), 0), make([]tcpingTask, lim)
+		for i := range lim {
+			out[i] = tasks[(start+i)%len(tasks)]
+		}
+		*cur = (start + lim) % len(tasks)
+		return out
+	}
+	var selected []tcpingTask
+	withLock(&tcpingCursorMu, func() {
+		selected = slices.Concat(healthRT, rotate(ordRT, &tcpingRuleCursor, rLim), rotate(tunnelTasks, &tcpingTunnelCursor, len(tunnelTasks)), rotate(fgTasks, &tcpingForwardGroupCursor, len(fgTasks)))
+	})
+	if len(selected) == 0 {
+		return
+	}
+	workers := min(min(max(runtime.NumCPU()*4, 8), tcpingMaxConcurrency), len(selected))
+	doIf(atomic.LoadInt64(&actionPendingCount) > 0, func() { workers = min(workers, 4) })
+	outCh, jobs, shared := make(chan struct {
+		kind string
+		pl   map[string]any
+	}, len(selected)), make(chan tcpingTask, workers), &probeRoundCache{entries: map[string]*probeCacheEntry{}}
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for task := range jobs {
-				out <- executeTCPingTaskWithProbes(task, pingLatencyDetailed)
+			for t := range jobs {
+				outCh <- struct {
+					kind string
+					pl   map[string]any
+				}{t.Kind, executeTCPingTask(t)}
 			}
 		}()
 	}
-	for _, task := range tasks {
-		task.shared = shared
-		jobs <- task
-	}
+	each(selected, func(t tcpingTask) { t.shared = shared; jobs <- t })
 	close(jobs)
 	wg.Wait()
-	close(out)
-	results, tunnels, forwardGroups := []map[string]any{}, []map[string]any{}, []map[string]any{}
-	for r := range out {
-		if r.Payload == nil {
-			continue
-		}
-		switch r.Kind {
-		case "rule":
-			results = append(results, r.Payload)
-		case "tunnel":
-			tunnels = append(tunnels, r.Payload)
-		case "forwardGroup":
-			forwardGroups = append(forwardGroups, r.Payload)
-		}
+	close(outCh)
+	tcpingProbeRunning.Store(false)
+	buckets := map[string][]map[string]any{"rule": {}, "tunnel": {}, "forwardGroup": {}}
+	for o := range outCh {
+		doIf(o.pl != nil, func() { buckets[o.kind] = append(buckets[o.kind], o.pl) })
 	}
-	return results, tunnels, forwardGroups
+	if startedPending || atomic.LoadInt64(&actionPendingCount) > 0 || runtimeActionEpoch.Load() != startEpoch {
+		doIf(force && len(buckets["rule"])+len(buckets["tunnel"])+len(buckets["forwardGroup"]) > 0, retainForcedTCPingRequest)
+		return
+	}
+	plan := agentTCPingReportGate.plan(buckets["rule"], buckets["tunnel"], buckets["forwardGroup"], force, time.Now())
+	if len(plan.results)+len(plan.tunnels)+len(plan.forwardGroups) == 0 {
+		return
+	}
+	if err := post(cfg, "/api/agent/tcping", map[string]any{"results": plan.results, "tunnels": plan.tunnels, "forwardGroups": plan.forwardGroups, "force": force}, &map[string]any{}); err != nil {
+		logAgentCommError("tcping-report", err)
+		return
+	}
+	agentTCPingReportGate.commit(plan)
 }
-
-func tcpingTaskConcurrency(taskCount int) int {
-	if taskCount <= 0 {
-		return 0
-	}
-	limit := min(max(runtime.NumCPU()*4, 8), tcpingMaxConcurrency)
-	if atomic.LoadInt64(&actionPendingCount) > 0 {
-		limit = min(limit, 4)
-	}
-	return min(limit, taskCount)
-}
-
-func executeTCPingTaskWithProbes(task tcpingTask, pingProbe func(string, time.Duration, int) probeMeasurement) tcpingTaskResult {
-	m := probeMeasurement{ProbeCount: 1}
+func executeTCPingTask(t tcpingTask) map[string]any {
+	m, h := probeMeasurement{ProbeCount: 1}, strings.ToLower(strings.TrimSpace(t.TargetIP))
+	rk := func(method string, port int) string { return mapBool(h != "", method+"|"+h+"|"+strconv.Itoa(port), "") }
 	switch {
-	case task.Kind == "forwardGroup" && task.Method == "self":
+	case t.Kind == "forwardGroup" && t.Method == "self":
 		m.Reachable, m.ProbeSuccesses = true, 1
-	case task.Method == "ping":
-		if pingProbe != nil {
-			m = task.shared.measure(probeRoundKey("ping", task.TargetIP, 0), func() probeMeasurement {
-				return pingProbe(task.TargetIP, tcpingProbeTimeout, tcpingPingProbeCount)
-			})
-		}
-		if !m.Reachable {
-			logRateLimited("icmp-probe-failed", time.Minute, "latency probe failed kind=%s rule=%d method=icmp target=%s replies=%d/%d detail=%q", task.Kind, task.RuleID, task.TargetIP, m.ProbeSuccesses, m.ProbeCount, m.Detail)
-		}
-	case task.Method == "connect":
-		m = task.shared.measure(probeRoundKey("connect", task.TargetIP, task.TargetPort), func() probeMeasurement {
-			return connectLatencyWithProbes(task.TargetIP, task.TargetPort, tcpingProbeTimeout, tcpingTCPProbeCount)
+	case t.Method == "ping":
+		m = t.shared.measure(rk("ping", 0), func() probeMeasurement {
+			return pingLatencyDetailed(t.TargetIP, tcpingProbeTimeout, tcpingPingProbeCount)
+		})
+	case t.Method == "connect":
+		m = t.shared.measure(rk("connect", t.TargetPort), func() probeMeasurement {
+			r, _ := connectLatencyDetailed(t.TargetIP, t.TargetPort, tcpingProbeTimeout, tcpingTCPProbeCount)
+			return r
 		})
 	default:
-		m = task.shared.measure(probeRoundKey("tcp", task.TargetIP, task.TargetPort), func() probeMeasurement {
-			return tcpLatencyWithProbes(task.TargetIP, task.TargetPort, tcpingProbeTimeout, tcpingTCPProbeCount)
+		m = t.shared.measure(rk("tcp", t.TargetPort), func() probeMeasurement {
+			return tcpLatencyWithProbes(t.TargetIP, t.TargetPort, tcpingProbeTimeout, tcpingTCPProbeCount)
 		})
 	}
-	m.ProbeCount = max(m.ProbeCount, 1)
-	m.ProbeSuccesses = min(max(m.ProbeSuccesses, 0), m.ProbeCount)
-	if m.ProbeSuccesses == 0 {
-		m.Reachable = false
-	}
-	payload := map[string]any{}
-	setNonEmpty := func(k, v string) {
-		if v != "" {
-			payload[k] = v
-		}
-	}
-	switch task.Kind {
+	m.ProbeCount, m.ProbeSuccesses = max(m.ProbeCount, 1), min(max(m.ProbeSuccesses, 0), max(m.ProbeCount, 1))
+	m.Reachable = m.Reachable && m.ProbeSuccesses > 0
+	pl := map[string]any{"probeCount": m.ProbeCount, "probeSuccesses": m.ProbeSuccesses, "latencyMs": mapBool(m.Reachable, m.LatencyMs, 0), "isTimeout": !m.Reachable}
+	setNE := func(k, v string) { doIf(v != "", func() { pl[k] = v }) }
+	switch t.Kind {
 	case "rule":
-		payload["ruleId"], payload["tunnelId"], payload["sourcePort"] = task.RuleID, task.TunnelID, task.SourcePort
+		pl["ruleId"], pl["tunnelId"], pl["sourcePort"] = t.RuleID, t.TunnelID, t.SourcePort
 	case "tunnel":
-		payload["tunnelId"] = task.TunnelID
-		if task.HopCount > 0 {
-			payload["hopIndex"], payload["hopCount"] = task.HopIndex, task.HopCount
-		}
-		setNonEmpty("seriesKey", task.SeriesKey)
-		setNonEmpty("seriesLabel", task.SeriesLabel)
+		pl["tunnelId"] = t.TunnelID
+		doIf(t.HopCount > 0, func() { pl["hopIndex"], pl["hopCount"] = t.HopIndex, t.HopCount })
+		setNE("seriesKey", t.SeriesKey)
+		setNE("seriesLabel", t.SeriesLabel)
 	case "forwardGroup":
-		payload["groupId"], payload["method"], payload["hopIndex"], payload["hopCount"] = task.GroupID, task.Method, task.HopIndex, task.HopCount
-		if task.MemberID > 0 {
-			payload["memberId"] = task.MemberID
-		}
-		setNonEmpty("probeType", task.ProbeType)
+		pl["groupId"], pl["method"], pl["hopIndex"], pl["hopCount"] = t.GroupID, t.Method, t.HopIndex, t.HopCount
+		doIf(t.MemberID > 0, func() { pl["memberId"] = t.MemberID })
+		setNE("probeType", t.ProbeType)
 	default:
-		return tcpingTaskResult{}
+		return nil
 	}
-	setNonEmpty("targetIp", task.TargetIP)
-	if task.TargetPort > 0 {
-		payload["targetPort"] = task.TargetPort
+	for _, kv := range [][2]string{{"targetIp", t.TargetIP}, {"method", t.Method}, {"probeKey", t.ProbeKey}, {"topologyKey", t.TopologyKey}} {
+		setNE(kv[0], kv[1])
 	}
-	setNonEmpty("method", task.Method)
-	setNonEmpty("probeKey", task.ProbeKey)
-	setNonEmpty("topologyKey", task.TopologyKey)
-	payload["probeCount"], payload["probeSuccesses"] = m.ProbeCount, m.ProbeSuccesses
-	if m.Reachable {
-		payload["latencyMs"], payload["isTimeout"] = m.LatencyMs, false
-	} else {
-		payload["latencyMs"], payload["isTimeout"] = 0, true
-	}
-	applyForwardGroupHealthDecision(task, m.Reachable, payload, time.Now())
-	return tcpingTaskResult{Kind: task.Kind, Payload: payload}
+	doIf(t.TargetPort > 0, func() { pl["targetPort"] = t.TargetPort })
+	applyForwardGroupHealthDecision(t, m.Reachable, pl, time.Now())
+	return pl
 }
 
 func aggregateTCPProbeSamples(samples []int) int {
 	if len(samples) == 0 {
 		return 0
 	}
-	sorted := slices.Clone(samples)
-	sort.Ints(sorted)
-	switch len(sorted) {
-	case 1:
-		return sorted[0]
-	case 2:
-		if sorted[1] >= sorted[0]*3 && sorted[1]-sorted[0] >= 80 {
-			return sorted[0]
-		}
-		return (sorted[0] + sorted[1]) / 2
-	default:
-		return sorted[len(sorted)/2]
+	s := slices.Clone(samples)
+	slices.Sort(s)
+	if len(s) == 2 {
+		return mapBool(s[1] >= s[0]*3 && s[1]-s[0] >= 80, s[0], (s[0]+s[1])/2)
 	}
+	return s[len(s)/2]
 }
-
-func tcpLatencyWithProbes(host string, port int, timeout time.Duration, count int) probeMeasurement {
-	count = min(max(count, 1), tcpingTCPProbeCount)
-	if timeout <= 0 {
-		timeout = tcpingProbeTimeout
-	}
-	deadline, samples := time.Now().Add(timeout), make([]int, 0, count)
-	for i := range count {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			break
-		}
-		fairSlice := remaining / time.Duration(count-i)
-		attemptTimeout := fairSlice
-		if len(samples) == 0 && count-i > 1 {
-			attemptTimeout = min(remaining, max(fairSlice, timeout*3/4))
-		} else if attemptTimeout < 650*time.Millisecond && remaining > attemptTimeout {
-			attemptTimeout = min(remaining, 650*time.Millisecond)
-		}
-		if latency, reachable, _ := tcpLatencyResolved(host, port, attemptTimeout); reachable {
-			samples = append(samples, max(latency, 1))
-		}
-	}
-	m := probeMeasurement{ProbeCount: count, ProbeSuccesses: len(samples), Reachable: len(samples) > 0}
-	if len(samples) > 0 {
-		m.LatencyMs = max(aggregateTCPProbeSamples(samples), 1)
-	}
-	return m
-}
-
-func readTargetInfo(port string) (string, int, string, bool) {
-	b, err := os.ReadFile(agentStateDir + "/target_" + port + ".info")
-	if err != nil {
-		return "", 0, "tcp", false
-	}
-	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-	if len(lines) < 2 {
-		return "", 0, "tcp", false
-	}
-	targetIP, protocol := strings.TrimSpace(lines[0]), "tcp"
-	targetPort, _ := strconv.Atoi(strings.TrimSpace(lines[1]))
-	if len(lines) >= 3 {
-		protocol = normalizeRuntimeProtocol(lines[2])
-	}
-	return targetIP, targetPort, protocol, targetIP != "" && targetPort > 0
-}
-
-func resolveProbeTargets(target string, timeout time.Duration) []string {
-	if net.ParseIP(target) != nil {
-		return []string{target}
-	}
-	return resolveNetworkTargetIPs(target, timeout)
-}
-
-func tcpLatency(ip string, port int, timeout time.Duration) (int, bool) {
-	latency, ok, _ := tcpLatencyResolved(ip, port, timeout)
-	return latency, ok
-}
-
-func tcpLatencyResolved(host string, port int, timeout time.Duration) (int, bool, string) {
-	target := normalizeNetworkTargetHost(host)
-	if target == "" || port <= 0 {
-		return 0, false, ""
-	}
-	if timeout <= 0 {
-		timeout = 3 * time.Second
-	}
-	deadline := time.Now().Add(timeout)
-	targets := resolveProbeTargets(target, time.Until(deadline))
-	portText := strconv.Itoa(port)
-	for _, dialHost := range targets {
-		if remaining := time.Until(deadline); remaining <= 0 {
-			break
-		} else if latency, ok, _ := dialProbeAttempt("tcp", net.JoinHostPort(dialHost, portText), remaining, false); ok {
-			return latency, true, dialHost
-		}
-	}
-	return 0, false, ""
-}
-
-func isConnRefusedError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.Errno(10061)) {
-		return true
-	}
-	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "connection refused") || strings.Contains(lower, "actively refused")
-}
-
-func isUnroutableNetworkError(err error) bool {
-	if err == nil {
-		return false
-	}
-	for _, target := range []error{syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EADDRNOTAVAIL, syscall.Errno(10051), syscall.Errno(10065), syscall.Errno(10049)} {
-		if errors.Is(err, target) {
-			return true
-		}
-	}
-	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "network is unreachable") || strings.Contains(lower, "no route to host") || strings.Contains(lower, "host is unreachable") || strings.Contains(lower, "cannot assign requested address")
-}
-
-func connectLatencyResolved(host string, port int, timeout time.Duration) (int, bool, string) {
-	if m, resolved := connectLatencyDetailed(host, port, timeout, 1); m.Reachable {
-		return m.LatencyMs, true, resolved
-	}
-	return 0, false, ""
-}
-
-func connectLatencyWithProbes(host string, port int, timeout time.Duration, count int) probeMeasurement {
-	m, _ := connectLatencyDetailed(host, port, timeout, count)
-	return m
-}
-
 func clampLatencyMs(d time.Duration) int { return max(int(d.Milliseconds()), 1) }
-
-func dialProbeAttempt(network, addr string, timeout time.Duration, acceptRefused bool) (int, bool, error) {
-	start := time.Now()
-	conn, err := dialNetworkTimeout(network, addr, timeout)
-	elapsed := time.Since(start)
-	if conn != nil {
-		_ = conn.Close()
+func normalizeNetworkTargetHost(host string) string {
+	t := strings.TrimSpace(strings.ReplaceAll(host, "：", ":"))
+	for _, pfx := range []string{"tcp://", "udp://"} {
+		if strings.HasPrefix(strings.ToLower(t), pfx) {
+			t = strings.TrimSpace(t[len(pfx):])
+			break
+		}
 	}
-	if err == nil || (acceptRefused && isConnRefusedError(err)) {
-		return clampLatencyMs(elapsed), true, nil
+	if h, _, err := net.SplitHostPort(t); err == nil {
+		return strings.TrimSpace(h)
 	}
-	return 0, false, err
+	if strings.HasPrefix(t, "[") {
+		if end := strings.IndexByte(t, ']'); end > 0 {
+			return strings.TrimSpace(t[1:end])
+		}
+	}
+	return t
 }
-
-func connectLatencyDetailed(host string, port int, timeout time.Duration, count int) (probeMeasurement, string) {
-	fail := probeMeasurement{ProbeCount: 1}
-	target := normalizeNetworkTargetHost(host)
-	if target == "" {
-		return fail, ""
-	}
-	if port <= 0 {
-		port = connectDefaultPort
-	}
-	count = min(max(count, 1), tcpingTCPProbeCount)
-	if timeout <= 0 {
-		timeout = tcpingProbeTimeout
-	}
-	deadline := time.Now().Add(timeout)
-	targets := resolveProbeTargets(target, time.Until(deadline))
-	if len(targets) == 0 {
-		return fail, ""
-	}
-	portText, samples, resolvedHost, unroutable := strconv.Itoa(port), make([]int, 0, count), "", make(map[string]bool, len(targets))
-	for _, dialHost := range targets {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			break
-		}
-		tcpBudget := remaining - min(250*time.Millisecond, remaining/4)
-		if count > 1 && timeout*3/4 > 0 {
-			tcpBudget = min(tcpBudget, timeout*3/4)
-		}
-		if tcpBudget <= 0 {
-			tcpBudget = remaining
-		}
-		if latency, ok, err := dialProbeAttempt("tcp", net.JoinHostPort(dialHost, portText), tcpBudget, true); ok {
-			samples, resolvedHost = append(samples, latency), dialHost
-			break
-		} else if isUnroutableNetworkError(err) {
-			unroutable[dialHost] = true
-			continue
-		}
-		break
-	}
-	if len(samples) > 0 {
-		for i := 1; i < count; i++ {
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				break
-			}
-			attemptTimeout := remaining / time.Duration(count-i)
-			if attemptTimeout < 650*time.Millisecond && remaining > attemptTimeout {
-				attemptTimeout = min(remaining, 650*time.Millisecond)
-			}
-			if latency, ok, _ := dialProbeAttempt("tcp", net.JoinHostPort(resolvedHost, portText), attemptTimeout, true); ok {
-				samples = append(samples, latency)
-			}
-		}
-		return probeMeasurement{LatencyMs: max(aggregateTCPProbeSamples(samples), 1), Reachable: true, ProbeCount: count, ProbeSuccesses: len(samples)}, resolvedHost
-	}
-	if len(unroutable) == len(targets) {
-		return fail, ""
-	}
-	for _, dialHost := range targets {
-		if unroutable[dialHost] {
-			continue
-		}
-		if remaining := time.Until(deadline); remaining <= 0 {
-			break
-		} else if latency, ok, _ := dialProbeAttempt("udp", net.JoinHostPort(dialHost, portText), remaining, false); ok {
-			return probeMeasurement{LatencyMs: latency, Reachable: true, ProbeCount: 1, ProbeSuccesses: 1}, dialHost
-		}
-	}
-	return fail, ""
-}
-
 func resolveNetworkTargetIPs(host string, timeout time.Duration) []string {
 	if host = strings.ToLower(strings.TrimSpace(host)); host == "" {
 		return nil
@@ -1909,10 +1448,10 @@ func resolveNetworkTargetIPs(host string, timeout time.Duration) []string {
 	defer cancel()
 	now := time.Now()
 	networkTargetDNSMu.Lock()
-	if cached, ok := networkTargetDNSCache[host]; ok && now.Before(cached.expiresAt) {
-		addresses := slices.Clone(cached.addresses)
+	if c, ok := networkTargetDNSCache[host]; ok && now.Before(c.expiresAt) {
+		out := slices.Clone(c.addresses)
 		networkTargetDNSMu.Unlock()
-		return addresses
+		return out
 	}
 	delete(networkTargetDNSCache, host)
 	if call := networkTargetDNSCalls[host]; call != nil {
@@ -1928,113 +1467,176 @@ func resolveNetworkTargetIPs(host string, timeout time.Duration) []string {
 	call := &networkTargetDNSCall{done: make(chan struct{})}
 	networkTargetDNSCalls[host] = call
 	networkTargetDNSMu.Unlock()
-
-	addrs, err := lookupNetworkTargetIPs(ctx, host)
-	if err != nil {
-		addrs = nil
-	}
+	addrs, _ := lookupNetworkTargetIPs(ctx, host)
 	seen, v4, v6 := map[string]bool{}, make([]string, 0, len(addrs)), make([]string, 0, len(addrs))
-	for _, addr := range addrs {
-		value := strings.TrimSpace(addr.String())
-		if value == "" || seen[value] {
-			continue
-		}
-		seen[value] = true
-		if addr.IP != nil && addr.IP.To4() != nil {
-			v4 = append(v4, value)
-		} else {
-			v6 = append(v6, value)
+	for _, a := range addrs {
+		if v := strings.TrimSpace(a.String()); v != "" && !seen[v] {
+			seen[v] = true
+			v4, v6 = appendIf(v4, a.IP != nil && a.IP.To4() != nil, v), appendIf(v6, a.IP == nil || a.IP.To4() == nil, v)
 		}
 	}
 	targets := append(v4, v6...)
-	ttl := networkTargetDNSTTL
-	if len(targets) == 0 {
-		ttl = networkTargetDNSFailureTTL
-	}
-	networkTargetDNSMu.Lock()
-	call.addresses = slices.Clone(targets)
-	networkTargetDNSCache[host] = networkTargetDNSCacheEntry{addresses: slices.Clone(targets), expiresAt: time.Now().Add(ttl)}
-	pruneNetworkTargetDNSCacheLocked(time.Now(), host)
-	delete(networkTargetDNSCalls, host)
-	close(call.done)
-	networkTargetDNSMu.Unlock()
+	ttl := mapBool(len(targets) == 0, networkTargetDNSFailureTTL, networkTargetDNSTTL)
+	withLock(&networkTargetDNSMu, func() {
+		call.addresses, now = slices.Clone(targets), time.Now()
+		networkTargetDNSCache[host] = networkTargetDNSCacheEntry{slices.Clone(targets), now.Add(ttl)}
+		for k, e := range networkTargetDNSCache {
+			doIf(k != host && (!e.expiresAt.After(now) || len(networkTargetDNSCache) > networkTargetDNSCacheMaxEntries), func() { delete(networkTargetDNSCache, k) })
+		}
+		delete(networkTargetDNSCalls, host)
+		close(call.done)
+	})
 	return targets
 }
-
-func pruneNetworkTargetDNSCacheLocked(now time.Time, protectedKeys ...string) {
-	for key, entry := range networkTargetDNSCache {
-		if !entry.expiresAt.After(now) && !slices.Contains(protectedKeys, key) {
-			delete(networkTargetDNSCache, key)
-		}
+func resolveProbeTargets(target string, timeout time.Duration) []string {
+	if net.ParseIP(target) != nil {
+		return []string{target}
 	}
-	for key := range networkTargetDNSCache {
-		if len(networkTargetDNSCache) <= networkTargetDNSCacheMaxEntries {
-			break
-		}
-		if !slices.Contains(protectedKeys, key) {
-			delete(networkTargetDNSCache, key)
-		}
-	}
+	return resolveNetworkTargetIPs(target, timeout)
 }
-
+func isConnRefusedError(err error) bool {
+	return err != nil && (errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.Errno(10061)) ||
+		strings.Contains(strings.ToLower(err.Error()), "connection refused") || strings.Contains(strings.ToLower(err.Error()), "actively refused"))
+}
+func isUnroutableNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	l := strings.ToLower(err.Error())
+	return slices.ContainsFunc([]error{syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.EADDRNOTAVAIL, syscall.Errno(10051), syscall.Errno(10065), syscall.Errno(10049)}, func(e error) bool { return errors.Is(err, e) }) ||
+		slices.ContainsFunc([]string{"network is unreachable", "no route to host", "host is unreachable", "cannot assign requested address"}, func(s string) bool { return strings.Contains(l, s) })
+}
+func dialProbeAttempt(network, addr string, timeout time.Duration, acceptRefused bool) (int, bool, error) {
+	start := time.Now()
+	c, err := dialNetworkTimeout(network, addr, timeout)
+	el := time.Since(start)
+	doIf(c != nil, func() { _ = c.Close() })
+	if err == nil || (acceptRefused && isConnRefusedError(err)) {
+		return clampLatencyMs(el), true, nil
+	}
+	return 0, false, err
+}
+func tcpLatency(ip string, port int, timeout time.Duration) (int, bool) {
+	lat, ok, _ := tcpLatencyResolved(ip, port, timeout)
+	return lat, ok
+}
+func connectLatencyResolved(host string, port int, timeout time.Duration) (int, bool, string) {
+	m, res := connectLatencyDetailed(host, port, timeout, 1)
+	return mapBool(m.Reachable, m.LatencyMs, 0), m.Reachable, mapBool(m.Reachable, res, "")
+}
 func pingLatency(host string, timeout time.Duration) (int, bool, string) {
-	return pingLatencyWithCount(host, timeout, 1)
-}
-func pingLatencyWithCount(host string, timeout time.Duration, count int) (int, bool, string) {
-	r := pingLatencyDetailed(host, timeout, count)
+	r := pingLatencyDetailed(host, timeout, 1)
 	return r.LatencyMs, r.Reachable, r.Detail
 }
-
-func normalizeNetworkTargetHost(host string) string {
-	target := strings.TrimSpace(strings.ReplaceAll(host, "：", ":"))
-	if target == "" {
-		return ""
+func tcpLatencyResolved(host string, port int, timeout time.Duration) (int, bool, string) {
+	m, res := probeTCPConnect(host, port, mapBool(timeout > 0, timeout, 3*time.Second), 1, false, false)
+	return mapBool(m.Reachable, m.LatencyMs, 0), m.Reachable, mapBool(m.Reachable, res, "")
+}
+func tcpLatencyWithProbes(host string, port int, timeout time.Duration, count int) probeMeasurement {
+	m, _ := probeTCPConnect(host, port, timeout, count, false, false)
+	return m
+}
+func connectLatencyDetailed(host string, port int, timeout time.Duration, count int) (probeMeasurement, string) {
+	return probeTCPConnect(host, mapBool(port > 0, port, 22), timeout, count, true, true)
+}
+func probeTCPConnect(host string, port int, timeout time.Duration, count int, acceptRefused, udpFallback bool) (probeMeasurement, string) {
+	count, t := min(max(count, 1), tcpingTCPProbeCount), normalizeNetworkTargetHost(host)
+	fail := probeMeasurement{ProbeCount: mapBool(acceptRefused, 1, count)}
+	if t == "" || port <= 0 {
+		return fail, ""
 	}
-	lower := strings.ToLower(target)
-	for _, prefix := range []string{"tcp://", "udp://"} {
-		if strings.HasPrefix(lower, prefix) {
-			target = strings.TrimSpace(target[len(prefix):])
+	timeout = mapBool(timeout > 0, timeout, tcpingProbeTimeout)
+	dl := time.Now().Add(timeout)
+	targets := resolveProbeTargets(t, time.Until(dl))
+	if len(targets) == 0 {
+		return fail, ""
+	}
+	ps, samples, resolved, unroutable := strconv.Itoa(port), make([]int, 0, count), "", map[string]bool{}
+	for _, dh := range targets {
+		rem := time.Until(dl)
+		if rem <= 0 {
+			break
+		}
+		b := mapBool(acceptRefused, max(rem-min(250*time.Millisecond, rem/4), time.Millisecond), rem)
+		doIf(count > 1, func() { b = min(b, timeout*3/4) })
+		if lat, ok, err := dialProbeAttempt("tcp", net.JoinHostPort(dh, ps), b, acceptRefused); ok {
+			samples, resolved = append(samples, max(lat, 1)), dh
+			break
+		} else if isUnroutableNetworkError(err) {
+			unroutable[dh] = true
+		} else if acceptRefused {
 			break
 		}
 	}
-	if parsedHost, _, err := net.SplitHostPort(target); err == nil {
-		return strings.TrimSpace(parsedHost)
+	if len(samples) > 0 {
+		for i := 1; i < count && time.Until(dl) > 0; i++ {
+			rem := time.Until(dl)
+			if lat, ok, _ := dialProbeAttempt("tcp", net.JoinHostPort(resolved, ps), min(rem, max(rem/time.Duration(count-i), 650*time.Millisecond)), acceptRefused); ok {
+				samples = append(samples, max(lat, 1))
+			}
+		}
+		return probeMeasurement{max(aggregateTCPProbeSamples(samples), 1), count, len(samples), true, ""}, resolved
 	}
-	if strings.HasPrefix(target, "[") {
-		if end := strings.Index(target, "]"); end > 0 {
-			return strings.TrimSpace(target[1:end])
+	if udpFallback {
+		for _, dh := range targets {
+			if rem := time.Until(dl); rem <= 0 {
+				break
+			} else if !unroutable[dh] {
+				if lat, ok, _ := dialProbeAttempt("udp", net.JoinHostPort(dh, ps), rem, false); ok {
+					return probeMeasurement{lat, 1, 1, true, ""}, dh
+				}
+			}
 		}
 	}
-	return target
+	return fail, ""
 }
 
-func pingFamilyArg(host string) string {
-	ip := net.ParseIP(normalizeNetworkTargetHost(host))
-	if ip == nil {
-		return ""
+// Native ICMP + system ping fallback.
+var (
+	pingSummaryPats = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)(?:rtt|round-trip)[^=]*=\s*[0-9]+(?:\.[0-9]+)?/([0-9]+(?:\.[0-9]+)?)`),
+		regexp.MustCompile(`(?i)Average\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*ms`),
+		regexp.MustCompile(`(?:平均|平均值)[^=：:]*[=：:]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:毫秒|ms)`),
+		regexp.MustCompile(`(?i)avg[/=]\s*([0-9]+(?:\.[0-9]+)?)`),
 	}
-	if ip.To4() != nil {
-		return "-4"
+	pingSubMsPat  = regexp.MustCompile(`(?i)(?:time|时间)\s*<\s*1\s*(?:ms|毫秒)`)
+	pingTimePat   = regexp.MustCompile(`(?i)(?:time|时间)[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:ms|毫秒)`)
+	pingCountPats = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)(\d+)\s+packets?\s+transmitted,\s*(\d+)\s+(?:packets?\s+)?received`),
+		regexp.MustCompile(`(?i)packets?\s*[:：]\s*sent\s*[=:：]\s*(\d+)\s*[,，]\s*received\s*[=:：]\s*(\d+)`),
+		regexp.MustCompile(`(?:数据包|数据包数)\s*[:：]?\s*(?:已发送|发送)\s*[=:：]\s*(\d+).*?(?:已接收|接收)\s*[=:：]\s*(\d+)`),
 	}
-	return "-6"
-}
+)
 
 func pingLatencyDetailed(host string, timeout time.Duration, count int) probeMeasurement {
-	target := normalizeNetworkTargetHost(host)
-	if target == "" || strings.HasPrefix(target, "-") {
-		return probeMeasurement{ProbeCount: maxProbeCount(count), Detail: "目标无效"}
+	t, count := normalizeNetworkTargetHost(host), min(max(count, 1), 1024)
+	if t == "" || strings.HasPrefix(t, "-") {
+		return probeMeasurement{ProbeCount: count, Detail: "目标无效"}
 	}
-	count = max(count, 1)
-	if latency, ok, detail, sent, successes, err := nativePingLatencyDetailed(target, timeout, count); err == nil {
-		return probeMeasurement{LatencyMs: latency, Reachable: ok, Detail: detail, ProbeCount: normalizeProbeCount(sent, count), ProbeSuccesses: clampProbeSuccesses(successes, sent, ok)}
-	} else {
-		logRateLimited("native-ping-fallback", 5*time.Minute, "native ping unavailable target=%s: %v; falling back to system ping", target, err)
+	timeout = mapBool(timeout > 0, timeout, tcpingProbeTimeout)
+	if runtime.GOOS != "windows" {
+		dl, targets, seen, lastErr := time.Now().Add(timeout), resolveProbeTargets(t, timeout), map[string]bool{}, error(nil)
+		if len(targets) == 0 {
+			return probeMeasurement{ProbeCount: count, Detail: "resolve failed"}
+		}
+		for _, s := range targets {
+			if ip := net.ParseIP(s); ip != nil && !seen[ip.String()] && len(seen) < 8 {
+				seen[ip.String()] = true
+				if rem := time.Until(dl); rem <= 0 {
+					break
+				} else if lat, ok, err, sent, succ := nativePingIP(ip, rem, count); err != nil {
+					lastErr = err
+				} else {
+					return probeMeasurement{lat, max(sent, 1), mapBool(ok, min(max(succ, 1), max(sent, 1)), succ), ok, ip.String()}
+				}
+			}
+		}
+		if lastErr == nil {
+			return probeMeasurement{ProbeCount: count, Detail: "timeout"}
+		}
 	}
-	start, ctxTimeout := time.Now(), timeout+time.Second
-	if count > 1 {
-		ctxTimeout = timeout*time.Duration(count) + 2*time.Second
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
+	start, ctxT := time.Now(), mapBool(count > 1, timeout*time.Duration(count)+2*time.Second, timeout+time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), ctxT)
 	defer cancel()
 	select {
 	case systemPingSlots <- struct{}{}:
@@ -2043,783 +1645,317 @@ func pingLatencyDetailed(host string, timeout time.Duration, count int) probeMea
 		return probeMeasurement{ProbeCount: count, Detail: "system ping queue timeout"}
 	}
 	var args []string
-	if familyArg := pingFamilyArg(target); familyArg != "" {
-		args = append(args, familyArg)
+	if ip := net.ParseIP(t); ip != nil {
+		args = append(args, mapBool(ip.To4() != nil, "-4", "-6"))
 	}
-	if runtime.GOOS == "windows" {
-		args = append(args, "-n", strconv.Itoa(count), "-w", strconv.Itoa(int(timeout.Milliseconds())), target)
-	} else {
-		args = append(args, "-c", strconv.Itoa(count), "-W", strconv.Itoa(max(int(timeout.Seconds()), 1)), target)
-	}
+	args = append(args, mapBool(runtime.GOOS == "windows", []string{"-n", strconv.Itoa(count), "-w", strconv.Itoa(int(timeout.Milliseconds())), t}, []string{"-c", strconv.Itoa(count), "-W", strconv.Itoa(max(int(timeout.Seconds()), 1)), t})...)
 	cmd := exec.CommandContext(ctx, "ping", args...)
-	if runtime.GOOS != "windows" {
-		env := os.Environ()
-		filtered := make([]string, 0, len(env)+3)
-		for _, entry := range env {
-			if name, _, _ := strings.Cut(entry, "="); name != "LC_ALL" && name != "LANG" && name != "LANGUAGE" {
-				filtered = append(filtered, entry)
-			}
-		}
-		cmd.Env = append(filtered, "LC_ALL=C", "LANG=C", "LANGUAGE=C")
+	doIf(runtime.GOOS != "windows", func() { cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C", "LANGUAGE=C") })
+	out, err := cmd.CombinedOutput()
+	el, text := clampLatencyMs(time.Since(start)), string(out)
+	sent, recv := parsePingProbeCounts(text, count)
+	if lat := parsePingLatencyMs(text); lat > 0 {
+		return probeMeasurement{lat, sent, min(max(recv, 1), sent), true, ""}
 	}
-	output, err := cmd.CombinedOutput()
-	elapsed, text := clampLatencyMs(time.Since(start)), string(output)
-	sent, successes := parsePingProbeCounts(text, count)
-	probeCount := normalizeProbeCount(sent, count)
-	if parsed := parsePingLatencyMs(text); parsed > 0 {
-		return probeMeasurement{LatencyMs: parsed, Reachable: true, ProbeCount: probeCount, ProbeSuccesses: clampProbeSuccesses(max(successes, 1), sent, true)}
-	}
-	if ctx.Err() == context.DeadlineExceeded || err != nil {
-		detail, partialLatency := "timeout", 0
-		if successes > 0 {
-			partialLatency = elapsed
-		}
-		if ctx.Err() != context.DeadlineExceeded {
-			if detail = strings.TrimSpace(text); detail == "" {
-				detail = err.Error()
-			}
-		}
-		return probeMeasurement{LatencyMs: partialLatency, Reachable: successes > 0, ProbeCount: probeCount, ProbeSuccesses: clampProbeSuccesses(successes, sent, false), Detail: detail}
-	}
-	if successes <= 0 {
-		return probeMeasurement{ProbeCount: probeCount, Detail: "no ping replies"}
-	}
-	return probeMeasurement{LatencyMs: elapsed, Reachable: true, ProbeCount: probeCount, ProbeSuccesses: clampProbeSuccesses(successes, sent, true)}
+	det := mapBool(ctx.Err() == context.DeadlineExceeded, "timeout", strings.TrimSpace(text))
+	doIf(det == "" && err != nil, func() { det = err.Error() })
+	doIf(det == "" && recv == 0, func() { det = "no ping replies" })
+	return probeMeasurement{mapBool(recv > 0, el, 0), sent, min(recv, sent), recv > 0, mapBool(recv > 0 && err == nil && ctx.Err() == nil, "", det)}
 }
-
-func maxProbeCount(value int) int { return min(max(value, 1), 1024) }
-func normalizeProbeCount(sent, fb int) int {
-	if sent <= 0 {
-		sent = fb
+func nativePingIP(ip net.IP, timeout time.Duration, count int) (int, bool, error, int, int) {
+	v4 := ip.To4()
+	network, bind, proto, reqT, repT := "ip6:ipv6-icmp", "::", 58, icmp.Type(ipv6.ICMPTypeEchoRequest), icmp.Type(ipv6.ICMPTypeEchoReply)
+	if v4 != nil {
+		network, bind, proto, reqT, repT, ip = "ip4:icmp", "0.0.0.0", 1, ipv4.ICMPTypeEcho, ipv4.ICMPTypeEchoReply, v4
 	}
-	return maxProbeCount(sent)
-}
-func clampProbeSuccesses(s, c int, ok bool) int {
-	if s <= 0 && ok {
-		s = 1
-	}
-	return min(max(s, 0), max(c, 1))
-}
-
-func nativePingLatencyDetailed(target string, timeout time.Duration, count int) (int, bool, string, int, int, error) {
-	count = max(count, 1)
-	if runtime.GOOS == "windows" {
-		return 0, false, "", count, 0, fmt.Errorf("native ping unsupported on windows")
-	}
-	if timeout <= 0 {
-		timeout = tcpingProbeTimeout
-	}
-	deadline := time.Now().Add(timeout)
-	targets := resolveProbeTargets(target, timeout)
-	if len(targets) == 0 {
-		return 0, false, "resolve failed", count, 0, nil
-	}
-	return nativePingTargetsDetailed(targets, deadline, count, nativePingIPDetailed)
-}
-
-func nativePingTargetsDetailed(targets []string, deadline time.Time, count int, probe func(net.IP, time.Duration, int) (int, bool, error, int, int)) (int, bool, string, int, int, error) {
-	var v4, v6, ips []net.IP
-	seen := map[string]bool{}
-	for _, target := range targets {
-		ip := net.ParseIP(target)
-		if ip == nil || seen[ip.String()] {
-			continue
-		}
-		seen[ip.String()] = true
-		if ip.To4() != nil {
-			v4 = append(v4, ip)
-		} else {
-			v6 = append(v6, ip)
-		}
-	}
-	for len(ips) < 8 && (len(v4) > 0 || len(v6) > 0) {
-		if len(v4) > 0 {
-			ips, v4 = append(ips, v4[0]), v4[1:]
-		}
-		if len(v6) > 0 && len(ips) < 8 {
-			ips, v6 = append(ips, v6[0]), v6[1:]
-		}
-	}
-	type result struct {
-		latency, sent, successes int
-		ok                       bool
-		err                      error
-	}
-	results := make([]result, len(ips))
-	var workers sync.WaitGroup
-	for i, ip := range ips {
-		workers.Add(1)
-		go func(i int, ip net.IP) {
-			defer workers.Done()
-			if remaining := time.Until(deadline); remaining > 0 {
-				r := &results[i]
-				r.latency, r.ok, r.err, r.sent, r.successes = probe(ip, remaining, count)
-			}
-		}(i, ip)
-	}
-	workers.Wait()
-	var lastErr error
-	partialLatency, partialSent, partialSuccesses, partialDetail := 0, 0, 0, ""
-	for i, r := range results {
-		if r.err != nil {
-			lastErr = r.err
-			continue
-		}
-		if r.ok {
-			return r.latency, true, ips[i].String(), r.sent, r.successes, nil
-		}
-		if r.sent > 0 && (r.successes > partialSuccesses || (r.successes == partialSuccesses && r.sent > partialSent)) {
-			partialLatency, partialSent, partialSuccesses, partialDetail = r.latency, r.sent, r.successes, ips[i].String()
-		}
-	}
-	if partialSent > 0 {
-		return partialLatency, false, partialDetail, partialSent, partialSuccesses, nil
-	}
-	if lastErr != nil {
-		return 0, false, "", count, 0, lastErr
-	}
-	return 0, false, "timeout", count, 0, nil
-}
-
-func nativePingIPDetailed(ip net.IP, timeout time.Duration, count int) (int, bool, error, int, int) {
-	return nativePingIPWithPacketConn(ip, timeout, count, net.ListenPacket)
-}
-
-func nativePingIPWithPacketConn(ip net.IP, timeout time.Duration, count int, listen func(string, string) (net.PacketConn, error)) (int, bool, error, int, int) {
-	if ip == nil {
-		return 0, false, fmt.Errorf("invalid ping address"), 0, 0
-	}
-	ipv4 := ip.To4()
-	network, bind, replyType := "ip4:icmp", "0.0.0.0", byte(0)
-	if ipv4 == nil {
-		network, bind, replyType = "ip6:ipv6-icmp", "::", 129
-	} else {
-		ip = ipv4
-	}
-	conn, err := listen(network, bind)
+	c, err := net.ListenPacket(network, bind)
 	if err != nil {
 		return 0, false, err, 0, 0
 	}
-	defer conn.Close()
-	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+	defer c.Close()
+	if err := c.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return 0, false, err, 0, 0
 	}
-	id, baseSeq := os.Getpid()&0xffff, int(time.Now().UnixNano())&0xffff
-	sentAt, packets := map[int]time.Time{}, map[int][]byte{}
+	id, baseSeq, sentAt, payloads := os.Getpid()&0xffff, int(time.Now().UnixNano())&0xffff, map[int]time.Time{}, map[int][]byte{}
 	for i := range count {
-		seq := (baseSeq + i) & 0xffff
-		packet := buildICMPEchoRequest(8, id, seq)
-		if ipv4 == nil {
-			packet, err = (&icmp.Message{Type: ipv6.ICMPTypeEchoRequest, Body: &icmp.Echo{ID: id, Seq: seq, Data: packet[8:]}}).Marshal(nil)
-			if err != nil {
-				return 0, false, err, len(sentAt), 0
-			}
+		seq, data := (baseSeq+i)&0xffff, make([]byte, 19)
+		binary.BigEndian.PutUint64(data[:8], uint64(time.Now().UnixNano()))
+		copy(data[8:], "justforward")
+		pkt, err := (&icmp.Message{Type: reqT, Body: &icmp.Echo{ID: id, Seq: seq, Data: data}}).Marshal(nil)
+		if err != nil {
+			return 0, false, err, len(sentAt), 0
 		}
-		sentAt[seq], packets[seq] = time.Now(), packet
-		if _, err := conn.WriteTo(packet, &net.IPAddr{IP: ip}); err != nil {
+		sentAt[seq], payloads[seq] = time.Now(), data
+		if _, err := c.WriteTo(pkt, &net.IPAddr{IP: ip}); err != nil {
 			return 0, false, err, len(sentAt), 0
 		}
 	}
-	buf, totalLatency, successes := make([]byte, 1500), 0, 0
-	for successes < count {
-		n, addr, err := conn.ReadFrom(buf)
+	buf, totLat, succ := make([]byte, 1500), 0, 0
+	for succ < count {
+		n, addr, err := c.ReadFrom(buf)
 		if err != nil {
 			break
 		}
-		if ipAddr, ok := addr.(*net.IPAddr); ok && !ipAddr.IP.Equal(ip) {
+		if ia, ok := addr.(*net.IPAddr); ok && !ia.IP.Equal(ip) {
 			continue
 		}
-		msg := buf[:n]
-		if ipv4 != nil {
-			msg = stripIPv4Header(msg)
-		}
-		if len(msg) < 8 || msg[0] != replyType || msg[1] != 0 || int(binary.BigEndian.Uint16(msg[4:6])) != id {
-			continue
-		}
-		seq := int(binary.BigEndian.Uint16(msg[6:8]))
-		started, ok := sentAt[seq]
-		if !ok || !bytes.Equal(msg[8:], packets[seq][8:]) {
-			continue
-		}
-		delete(sentAt, seq)
-		totalLatency += clampLatencyMs(time.Since(started))
-		successes++
-	}
-	if successes == 0 {
-		return 0, false, nil, count, 0
-	}
-	return max(totalLatency/successes, 1), true, nil, count, successes
-}
-
-func buildICMPEchoRequest(typ byte, id, seq int) []byte {
-	payload := make([]byte, 24)
-	payload[0] = typ
-	binary.BigEndian.PutUint16(payload[4:6], uint16(id))
-	binary.BigEndian.PutUint16(payload[6:8], uint16(seq))
-	binary.BigEndian.PutUint64(payload[8:16], uint64(time.Now().UnixNano()))
-	copy(payload[16:], "justforward")
-	binary.BigEndian.PutUint16(payload[2:4], icmpChecksum(payload))
-	return payload
-}
-
-func stripIPv4Header(packet []byte) []byte {
-	if len(packet) < 20 || packet[0]>>4 != 4 {
-		return packet
-	}
-	if hLen := int(packet[0]&0x0f) * 4; hLen >= 20 && len(packet) >= hLen+8 {
-		return packet[hLen:]
-	}
-	return packet
-}
-
-func icmpChecksum(data []byte) uint16 {
-	var sum uint32
-	for i := 0; i+1 < len(data); i += 2 {
-		sum += uint32(binary.BigEndian.Uint16(data[i : i+2]))
-	}
-	if len(data)%2 == 1 {
-		sum += uint32(data[len(data)-1]) << 8
-	}
-	for sum>>16 != 0 {
-		sum = (sum & 0xffff) + (sum >> 16)
-	}
-	return ^uint16(sum)
-}
-
-var (
-	pingSummaryPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)(?:rtt|round-trip)[^=]*=\s*[0-9]+(?:\.[0-9]+)?/([0-9]+(?:\.[0-9]+)?)`),
-		regexp.MustCompile(`(?i)Average\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*ms`),
-		regexp.MustCompile(`(?:平均|平均值)[^=：:]*[=：:]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:毫秒|ms)`),
-		regexp.MustCompile(`(?i)avg[/=]\s*([0-9]+(?:\.[0-9]+)?)`),
-	}
-	pingSubMsPattern  = regexp.MustCompile(`(?i)(?:time|时间)\s*<\s*1\s*(?:ms|毫秒)`)
-	pingTimePattern   = regexp.MustCompile(`(?i)(?:time|时间)[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*(?:ms|毫秒)`)
-	pingCountPatterns = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)(\d+)\s+packets?\s+transmitted,\s*(\d+)\s+(?:packets?\s+)?received`),
-		regexp.MustCompile(`(?i)packets?:\s*sent\s*=\s*(\d+),\s*received\s*=\s*(\d+)`),
-		regexp.MustCompile(`(?i)packets?\s*[:：]\s*sent\s*[=:：]\s*(\d+)\s*[,，]\s*received\s*[=:：]\s*(\d+)`),
-		regexp.MustCompile(`(?:数据包|数据包数)\s*[:：]?\s*(?:已发送|发送)\s*[=:：]\s*(\d+).*?(?:已接收|接收)\s*[=:：]\s*(\d+)`),
-		regexp.MustCompile(`(?i)(\d+)\s*(?:个)?(?:数据包|packets?).*?(\d+)\s*(?:个)?(?:已接收|received)`),
-	}
-	pingReplyLinePattern = regexp.MustCompile(`(?im)(?:\btime|时间)\s*(?:[=<]\s*[0-9]+(?:\.[0-9]+)?|<\s*1)\s*(?:ms|毫秒)`)
-	nftLegacyChainRe     = regexp.MustCompile(`^chain\s+(in|out)_([0-9]+)\s+\{`)
-)
-
-func parsePingLatencyMs(output string) int {
-	for _, p := range pingSummaryPatterns {
-		if m := p.FindStringSubmatch(output); len(m) >= 2 {
-			if latency := roundPositiveLatency(m[1]); latency > 0 {
-				return latency
+		raw := buf[:n]
+		if v4 != nil && len(raw) >= 20 && raw[0]>>4 == 4 {
+			if hl := int(raw[0]&0x0f) * 4; hl >= 20 && len(raw) >= hl+8 {
+				raw = raw[hl:]
 			}
 		}
-	}
-	if pingSubMsPattern.MatchString(output) {
-		return 1
-	}
-	total, count := 0, 0
-	for _, m := range pingTimePattern.FindAllStringSubmatch(output, -1) {
-		if len(m) >= 2 {
-			if latency := roundPositiveLatency(m[1]); latency > 0 {
-				total += latency
-				count++
-			}
-		}
-	}
-	if count > 0 {
-		return total / count
-	}
-	return 0
-}
-
-func parsePingProbeCounts(output string, fallback int) (int, int) {
-	count, text := maxProbeCount(fallback), strings.TrimSpace(output)
-	for _, p := range pingCountPatterns {
-		if m := p.FindStringSubmatch(text); len(m) >= 3 {
-			sent, e1 := strconv.Atoi(m[1])
-			recv, e2 := strconv.Atoi(m[2])
-			if e1 == nil && e2 == nil && sent >= 1 && recv >= 0 {
-				return maxProbeCount(sent), min(recv, sent)
-			}
-		}
-	}
-	if replyLines := pingReplyLinePattern.FindAllStringIndex(text, -1); len(replyLines) > 0 {
-		return count, min(len(replyLines), count)
-	}
-	return count, 0
-}
-
-func roundPositiveLatency(value string) int {
-	if v, err := strconv.ParseFloat(value, 64); err == nil && v > 0 {
-		return max(int(v+0.5), 1)
-	}
-	return 0
-}
-
-func iptablesCounterSnapshotWithDiagnostics() (map[string]trafficCounters, trafficDiagnosticsSnapshot) {
-	chainCounters := map[string]map[string]uint64{}
-	diag := trafficDiagnosticsSnapshot{iptablesMarkers: map[string]bool{}, ip6tablesMarkers: map[string]bool{}, nftMarkers: map[int]bool{}}
-	parseIptablesCounterSnapshot("iptables", chainCounters, diag.iptablesMarkers)
-	parseIptablesCounterSnapshot("ip6tables", chainCounters, diag.ip6tablesMarkers)
-	out := map[string]trafficCounters{}
-	for marker, byChain := range chainCounters {
-		port, dir, ok := strings.Cut(marker, ":")
-		if !ok {
-			continue
-		}
-		var maxBytes uint64
-		for _, v := range byChain {
-			maxBytes = max(maxBytes, v)
-		}
-		c := out[port]
-		switch dir {
-		case "in":
-			c.In = maxBytes
-		case "out":
-			c.Out = maxBytes
-		default:
-			c.Connections = maxBytes
-		}
-		out[port] = c
-	}
-	return out, diag
-}
-
-func parseIptablesCounterSnapshot(binary string, chainCounters map[string]map[string]uint64, markers map[string]bool) {
-	resolved, ok := resolveIptablesExecutable(binary == "ip6tables")
-	if !ok {
-		return
-	}
-	raw, err := commandOutputWithTimeout(5*time.Second, resolved, "-w", "5", "-t", "mangle", "-nvxL")
-	if err != nil {
-		return
-	}
-	pattern, currentChain := jfStatDirectionRegex(), ""
-	for _, line := range strings.Split(string(raw), "\n") {
-		if line = strings.TrimSpace(line); line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "Chain ") {
-			if fields := strings.Fields(line); len(fields) >= 2 {
-				currentChain = fields[1]
-			}
-			continue
-		}
-		match := pattern.FindStringSubmatch(line)
-		if len(match) < 3 || currentChain == "" {
-			continue
-		}
-		port, dir := match[1], match[2]
-		markers[port] = true
-		if proto := nftProcessCounterProtocol(line); proto != "" {
-			markers[port+":"+proto+":"+dir] = true
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		idx := 1
-		if dir == "conn" {
-			idx = 0
-		}
-		if v, err := strconv.ParseUint(fields[idx], 10, 64); err == nil {
-			key := port + ":" + dir
-			if chainCounters[key] == nil {
-				chainCounters[key] = map[string]uint64{}
-			}
-			chainCounters[key][currentChain] += v
-		}
-	}
-}
-
-func nftablesCounterSnapshotWithDiagnostics() (map[int]trafficCounters, map[int]bool) {
-	out, markers := map[int]trafficCounters{}, map[int]bool{}
-	nftBin, ok := resolveNftExecutable()
-	if !ok {
-		return out, markers
-	}
-	raw, err := commandOutputWithTimeout(5*time.Second, nftBin, "-a", "list", "table", "inet", nftForwardTableName)
-	if err != nil {
-		return out, markers
-	}
-	pattern, legacyDir, legacyRuleID := jfRuleDirectionRegex(), "", 0
-	for _, line := range strings.Split(string(raw), "\n") {
-		if line = strings.TrimSpace(line); line == "" {
-			continue
-		}
-		if m := nftLegacyChainRe.FindStringSubmatch(line); len(m) >= 3 {
-			legacyDir = m[1]
-			if legacyRuleID, _ = strconv.Atoi(m[2]); legacyRuleID > 0 {
-				markers[legacyRuleID] = true
-			}
-			continue
-		}
-		if strings.HasPrefix(line, "chain ") {
-			legacyDir, legacyRuleID = "", 0
-		}
-		cm := pattern.FindStringSubmatch(line)
-		ruleID, dir := legacyRuleID, legacyDir
-		if len(cm) >= 3 {
-			ruleID, _ = strconv.Atoi(cm[1])
-			dir = cm[2]
-			if ruleID > 0 {
-				markers[ruleID] = true
-			}
-		}
-		bytesVal, ok := nftCounterBytes(line)
-		if !ok || (len(cm) < 3 && (ruleID <= 0 || dir == "")) {
-			continue
-		}
-		c := out[ruleID]
-		if dir == "in" {
-			c.In += bytesVal
-		} else {
-			c.Out += bytesVal
-		}
-		out[ruleID] = c
-	}
-	return out, markers
-}
-
-func nftProcessCounterSnapshotWithDiagnostics() (map[string]trafficCounters, map[string]bool) {
-	nftBin, ok := resolveNftExecutable()
-	if !ok {
-		return map[string]trafficCounters{}, map[string]bool{}
-	}
-	raw, err := commandOutputWithTimeout(5*time.Second, nftBin, "-a", "list", "table", "inet", nftProcessTrafficTable)
-	if err != nil {
-		return map[string]trafficCounters{}, map[string]bool{}
-	}
-	return parseNftProcessCounterSnapshot(string(raw))
-}
-
-func parseNftProcessCounterSnapshot(raw string) (map[string]trafficCounters, map[string]bool) {
-	out, markers, markerDirs := map[string]trafficCounters{}, map[string]bool{}, map[string]uint8{}
-	pattern, currentChain := jfStatDirectionRegex(), ""
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "chain ") {
-			currentChain = ""
-			if fields := strings.Fields(line); len(fields) >= 2 {
-				currentChain = fields[1]
-			}
-			continue
-		}
-		match := pattern.FindStringSubmatch(line)
-		if len(match) < 3 {
-			continue
-		}
-		port, dir := match[1], match[2]
-		if ((dir == "in" || dir == "conn") && currentChain != "input") || (dir == "out" && currentChain != "output") {
-			continue
-		}
-		if dir == "conn" && (!strings.Contains(line, "ct state new") || !strings.Contains(line, "ct status != confirmed")) {
-			continue
-		}
-		proto := nftProcessCounterProtocol(line)
-		if proto == "" {
-			continue
-		}
-		markers[port+":"+proto+":"+dir] = true
-		c := out[port]
-		switch dir {
-		case "in":
-			markerDirs[port] |= 1
-			if v, ok := nftCounterBytes(line); ok {
-				c.In += v
-				out[port] = c
-			}
-		case "out":
-			markerDirs[port] |= 2
-			if v, ok := nftCounterBytes(line); ok {
-				c.Out += v
-				out[port] = c
-			}
-		case "conn":
-			markerDirs[port] |= 4
-			if v, ok := nftCounterValue(line, "packets"); ok {
-				c.Connections += v
-				out[port] = c
-			}
-		}
-	}
-	for port, dirs := range markerDirs {
-		markers[port] = dirs == 7
-	}
-	return out, markers
-}
-
-func nftProcessCounterProtocol(line string) string {
-	for _, f := range strings.Fields(line) {
-		if f == "tcp" || f == "udp" {
-			return f
-		}
-	}
-	return ""
-}
-
-func nftCounterBytes(line string) (uint64, bool) { return nftCounterValue(line, "bytes") }
-
-func nftCounterValue(line, name string) (uint64, bool) {
-	fields := strings.Fields(line)
-	for i := 0; i+1 < len(fields); i++ {
-		if fields[i] == name {
-			if v, err := strconv.ParseUint(fields[i+1], 10, 64); err == nil {
-				return v, true
-			}
-		}
-	}
-	return 0, false
-}
-
-func logTrafficCounterDiagnostic(state localRuleState, counters trafficCounters, din, dout, connections uint64, nftCounters map[int]trafficCounters, d trafficDiagnosticsSnapshot) {
-	if state.RuleID <= 0 || state.Port == "" || !shouldLogAgentReport("traffic-diag:"+strconv.Itoa(state.RuleID)+":"+state.Port, 5*time.Minute) {
-		return
-	}
-	target := strings.Trim(strings.TrimSpace(state.TargetIP), "[]")
-	targetIPv6 := strings.Contains(target, ":")
-	ft := strings.ToLower(strings.TrimSpace(state.ForwardType))
-	nftMarker := ft == "nftables" && d.nftMarkers[state.RuleID]
-	_, nftCounter := nftCounters[state.RuleID]
-	missing := counters.In == 0 && counters.Out == 0 && connections > 0
-	if !missing && !(agentVerboseLogs && (counters.In == 0 && counters.Out == 0 && connections == 0 || din > 0 || dout > 0 || connections > 0 || targetIPv6 || ft == "nftables" || ft == "iptables")) {
-		return
-	}
-	prefix, suffix := "traffic diag", ""
-	if missing {
-		prefix, suffix = "traffic diag missing counters", " hint=traffic-is-flowing-but-counter-rule-did-not-match"
-	}
-	logf("%s rule=%d port=%s type=%s target=%s:%d targetIPv6=%v counters=%d/%d delta=%d/%d conns=%d iptablesMarker=%v ip6tablesMarker=%v nftMarker=%v nftProcessMarker=%v nftCounter=%v%s",
-		prefix, state.RuleID, state.Port, state.ForwardType, target, state.TargetPort, targetIPv6,
-		counters.In, counters.Out, din, dout, connections, d.iptablesMarkers[state.Port], d.ip6tablesMarkers[state.Port], nftMarker, d.nftProcessMarkers[state.Port], nftCounter, suffix)
-}
-
-func conntrackConnectionsSnapshot(states []localRuleState) (map[string]uint64, map[string]uint64) {
-	active, totals, protocolsByPort := map[string]uint64{}, map[string]uint64{}, collectableRuleTrafficProtocols(states)
-	if len(protocolsByPort) == 0 {
-		conntrackFlowMu.Lock()
-		conntrackFlowsByPort, conntrackTotalsByPort = map[string]map[string]struct{}{}, map[string]uint64{}
-		conntrackFlowMu.Unlock()
-		return active, totals
-	}
-	baselines := make(map[string]uint64, len(protocolsByPort))
-	for port := range protocolsByPort {
-		_, _, _, baselines[port] = readPrev(port)
-	}
-	raw, err := os.ReadFile("/proc/net/nf_conntrack")
-	if err != nil {
-		raw, err = os.ReadFile("/proc/net/ip_conntrack")
-	}
-	if err != nil {
-		conntrackFlowMu.Lock()
-		for port := range protocolsByPort {
-			total, ok := conntrackTotalsByPort[port]
-			if !ok {
-				total = baselines[port]
-				conntrackTotalsByPort[port] = total
-			}
-			totals[port] = total
-		}
-		pruneConntrackState(protocolsByPort)
-		conntrackFlowMu.Unlock()
-		return active, totals
-	}
-	current := parseConntrackFlowSnapshot(string(raw), protocolsByPort)
-	conntrackFlowMu.Lock()
-	active, totals = updateConntrackConnectionTotals(conntrackFlowsByPort, current, conntrackTotalsByPort, baselines, protocolsByPort)
-	conntrackFlowsByPort, conntrackTotalsByPort = current, totals
-	conntrackFlowMu.Unlock()
-	return active, totals
-}
-
-func updateConntrackConnectionTotals(previous, current map[string]map[string]struct{}, existingTotals, baselines map[string]uint64, protocolsByPort map[string]map[string]bool) (map[string]uint64, map[string]uint64) {
-	active, totals := make(map[string]uint64, len(protocolsByPort)), make(map[string]uint64, len(protocolsByPort))
-	for port := range protocolsByPort {
-		flows := current[port]
-		active[port] = uint64(len(flows))
-		total, ok := existingTotals[port]
-		if !ok {
-			total = baselines[port]
-		}
-		if prevFlows, ok := previous[port]; ok {
-			for flow := range flows {
-				if _, existed := prevFlows[flow]; !existed {
-					total++
+		if msg, err := icmp.ParseMessage(proto, raw); err == nil && msg.Type == repT {
+			if echo, ok := msg.Body.(*icmp.Echo); ok && echo.ID == id {
+				if st, ex := sentAt[echo.Seq]; ex && bytes.Equal(echo.Data, payloads[echo.Seq]) {
+					delete(sentAt, echo.Seq)
+					totLat, succ = totLat+clampLatencyMs(time.Since(st)), succ+1
 				}
 			}
 		}
-		totals[port] = total
 	}
-	return active, totals
+	return mapBool(succ > 0, max(totLat/max(succ, 1), 1), 0), succ > 0, nil, count, succ
 }
-
-func pruneConntrackState(protocolsByPort map[string]map[string]bool) {
-	for port := range conntrackFlowsByPort {
-		if _, keep := protocolsByPort[port]; !keep {
-			delete(conntrackFlowsByPort, port)
+func parsePingLatencyMs(out string) int {
+	round := func(s string) int {
+		v, e := strconv.ParseFloat(s, 64)
+		return mapBool(e == nil && v > 0, max(int(v+0.5), 1), 0)
+	}
+	for _, p := range pingSummaryPats {
+		if m := p.FindStringSubmatch(out); len(m) >= 2 && round(m[1]) > 0 {
+			return round(m[1])
 		}
 	}
-	for port := range conntrackTotalsByPort {
-		if _, keep := protocolsByPort[port]; !keep {
-			delete(conntrackTotalsByPort, port)
+	if pingSubMsPat.MatchString(out) {
+		return 1
+	}
+	tot, n := 0, 0
+	for _, m := range pingTimePat.FindAllStringSubmatch(out, -1) {
+		if len(m) >= 2 && round(m[1]) > 0 {
+			tot, n = tot+round(m[1]), n+1
 		}
 	}
+	return mapBool(n > 0, tot/max(n, 1), 0)
+}
+func parsePingProbeCounts(out string, fb int) (int, int) {
+	c := min(max(fb, 1), 1024)
+	for _, p := range pingCountPats {
+		if m := p.FindStringSubmatch(out); len(m) >= 3 {
+			s, e1 := strconv.Atoi(m[1])
+			r, e2 := strconv.Atoi(m[2])
+			if e1 == nil && e2 == nil && s >= 1 && r >= 0 {
+				return min(max(s, 1), 1024), min(r, s)
+			}
+		}
+	}
+	if ms := pingTimePat.FindAllStringIndex(out, -1); len(ms) > 0 {
+		return c, min(len(ms), c)
+	}
+	return c, 0
 }
 
-func parseConntrackFlowSnapshot(raw string, protocolsByPort map[string]map[string]bool) map[string]map[string]struct{} {
-	out := make(map[string]map[string]struct{}, len(protocolsByPort))
-	for port := range protocolsByPort {
-		out[port] = map[string]struct{}{}
+// Forward group health hysteresis gate.
+type forwardGroupHealthDecisionState struct {
+	stable, pending       string
+	pendingAt, lastSeenAt time.Time
+}
+type forwardGroupHealthDecisionGate struct {
+	mu     sync.Mutex
+	states map[string]forwardGroupHealthDecisionState
+}
+
+func (g *forwardGroupHealthDecisionGate) observe(key string, timedOut bool, failoverSec, recoverSec int, now time.Time) (string, bool) {
+	if key = strings.TrimSpace(key); key == "" {
+		return "unknown", true
 	}
-	for _, line := range strings.Split(raw, "\n") {
-		if proto, srcIP, dstIP, srcPort, dstPort, ok := conntrackOriginalTuple(line); ok && protocolsByPort[dstPort][proto] {
-			out[dstPort][proto+"|"+srcIP+"|"+dstIP+"|"+srcPort+"|"+dstPort] = struct{}{}
+	desired := mapBool(timedOut, "unhealthy", "healthy")
+	win := time.Duration(mapBool(timedOut, mapBool(failoverSec < 10, 60, failoverSec), mapBool(recoverSec < 10, 120, recoverSec))) * time.Second
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	maps.DeleteFunc(g.states, func(_ string, st forwardGroupHealthDecisionState) bool {
+		return now.Sub(st.lastSeenAt) > forwardGroupHealthDecisionTTL
+	})
+	st, ok := g.states[key]
+	if !ok {
+		st = forwardGroupHealthDecisionState{stable: mapBool(desired == "healthy", "healthy", "unknown"), lastSeenAt: now}
+		doIf(desired != "healthy", func() { st.pending, st.pendingAt = desired, now })
+		g.states[key] = st
+		return st.stable, desired != "healthy"
+	}
+	st.lastSeenAt = now
+	if st.stable == desired || (st.stable == "unknown" && desired == "healthy") || (st.pending == desired && !st.pendingAt.IsZero() && now.Sub(st.pendingAt) >= win) {
+		st.stable, st.pending, st.pendingAt = desired, "", time.Time{}
+		g.states[key] = st
+		return st.stable, false
+	}
+	doIf(st.pending != desired || st.pendingAt.IsZero(), func() { st.pending, st.pendingAt = desired, now })
+	g.states[key] = st
+	return st.stable, true
+}
+func applyForwardGroupHealthDecision(t tcpingTask, reachable bool, pl map[string]any, now time.Time) {
+	pt := strings.ToLower(strings.TrimSpace(t.ProbeType))
+	isFG := t.Kind == "forwardGroup" && t.MemberID > 0 && (pt == "china" || pt == "entry")
+	isMR := t.Kind == "rule" && t.GroupHealth != nil && t.GroupHealth.GroupID > 0 && t.GroupHealth.MemberID > 0
+	if !isFG && !isMR {
+		return
+	}
+	fSec, rSec, key := t.FailoverSeconds, t.RecoverSeconds, strings.TrimSpace(t.TopologyKey)
+	if isMR {
+		fSec, rSec, key = t.GroupHealth.FailoverSeconds, t.GroupHealth.RecoverSeconds, fmt.Sprintf("forward-group:%d:member:%d:rule:%d:%s", t.GroupHealth.GroupID, t.GroupHealth.MemberID, t.RuleID, strings.TrimSpace(t.ProbeKey))
+	} else if key == "" {
+		key = fmt.Sprintf("forward-group:%d:member:%d:%s", t.GroupID, t.MemberID, pt)
+	}
+	pl["healthStatus"], pl["healthPending"] = agentForwardGroupHealthDecisions.observe(key, !reachable, fSec, rSec, now)
+}
+
+// TCPing report gate.
+type tcpingProbeCounter struct {
+	key, epoch       string
+	count, successes int
+	seenAt           time.Time
+}
+type tcpingReportGateState struct {
+	signature              string
+	latencyMs              int
+	reportedAt, lastSeenAt time.Time
+}
+type tcpingReportGate struct {
+	mu           sync.Mutex
+	states       map[string]tcpingReportGateState
+	counters     map[string]*list.Element
+	counterOrder *list.List
+}
+type tcpingReportGatePlan struct {
+	results, tunnels, forwardGroups []map[string]any
+	updates                         map[string]tcpingReportGateState
+}
+
+func newTCPingReportGate() *tcpingReportGate {
+	return &tcpingReportGate{states: map[string]tcpingReportGateState{}, counters: map[string]*list.Element{}, counterOrder: list.New()}
+}
+func tcpingFieldStr(m map[string]any, k string) string {
+	return mapBool(m[k] != nil, strings.TrimSpace(fmt.Sprint(m[k])), "")
+}
+func tcpingFieldInt(m map[string]any, k string) int {
+	switch v := m[k].(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	}
+	return atoi(tcpingFieldStr(m, k))
+}
+func tcpingProbeKey(kind string, m map[string]any) string {
+	if pk := tcpingFieldStr(m, "probeKey"); pk != "" {
+		return pk
+	}
+	return strings.Join([]string{kind, tcpingFieldStr(m, "ruleId"), tcpingFieldStr(m, "tunnelId"), tcpingFieldStr(m, "groupId"), tcpingFieldStr(m, "memberId"), tcpingFieldStr(m, "targetIp"), tcpingFieldStr(m, "targetPort"), tcpingFieldStr(m, "method"), tcpingFieldStr(m, "hopIndex"), tcpingFieldStr(m, "hopCount"), tcpingFieldStr(m, "seriesKey")}, ":")
+}
+func tcpingUnitKey(kind string, m map[string]any) string {
+	if kind == "tunnel" || kind == "forwardGroup" {
+		return fmt.Sprintf("%s:%d:%s", mapBool(kind == "tunnel", "tunnel", "forward-group"), tcpingFieldInt(m, mapBool(kind == "tunnel", "tunnelId", "groupId")), tcpingFieldStr(m, "topologyKey"))
+	}
+	return kind + ":" + tcpingProbeKey(kind, m)
+}
+func (g *tcpingReportGate) evictOldestCounterLocked() {
+	if old := g.counterOrder.Front(); old != nil {
+		delete(g.counters, old.Value.(*tcpingProbeCounter).key)
+		g.counterOrder.Remove(old)
+	}
+}
+func (g *tcpingReportGate) countReports(kind string, reports []map[string]any, now time.Time) []map[string]any {
+	out := make([]map[string]any, 0, len(reports))
+	for _, r := range reports {
+		if r == nil || tcpingFieldStr(r, "method") == "self" {
+			out = appendIf(out, r != nil, r)
+			continue
+		}
+		idRaw, _ := json.Marshal([]string{kind, tcpingFieldStr(r, "ruleId"), tcpingFieldStr(r, "tunnelId"), tcpingFieldStr(r, "groupId"), tcpingFieldStr(r, "memberId"), tcpingProbeKey(kind, r), tcpingFieldStr(r, "topologyKey"), tcpingFieldStr(r, "targetIp"), tcpingFieldStr(r, "targetPort"), tcpingFieldStr(r, "sourcePort"), tcpingFieldStr(r, "method"), tcpingFieldStr(r, "hopIndex"), tcpingFieldStr(r, "hopCount"), tcpingFieldStr(r, "seriesKey"), tcpingFieldStr(r, "probeType")})
+		key, cnt := sha256Hex(idRaw), tcpingFieldInt(r, "probeCount")
+		cnt = mapBool(cnt >= 1 && cnt <= 1024, cnt, 1)
+		to, _ := r["isTimeout"].(bool)
+		_, hasSucc := r["probeSuccesses"]
+		succ := min(max(mapBool(hasSucc, tcpingFieldInt(r, "probeSuccesses"), mapBool(to, 0, cnt)), 0), cnt)
+		el := g.counters[key]
+		if el != nil && el.Value.(*tcpingProbeCounter).count > tcpingCounterMax-cnt {
+			g.counterOrder.Remove(el)
+			delete(g.counters, key)
+			el = nil
+		}
+		if el == nil {
+			var rnd [16]byte
+			if _, err := rand.Read(rnd[:]); err != nil {
+				out = append(out, r)
+				continue
+			}
+			el = g.counterOrder.PushBack(&tcpingProbeCounter{key: key, epoch: hex.EncodeToString(rnd[:])})
+			g.counters[key] = el
+		}
+		c := el.Value.(*tcpingProbeCounter)
+		c.count, c.successes, c.seenAt = c.count+cnt, c.successes+succ, now
+		g.counterOrder.MoveToBack(el)
+		cl := maps.Clone(r)
+		cl["probeCounterEpoch"], cl["probeTotalCount"], cl["probeTotalSuccesses"] = c.epoch, c.count, c.successes
+		out = append(out, cl)
+		for g.counterOrder.Len() > tcpingCounterCapacity {
+			g.evictOldestCounterLocked()
 		}
 	}
 	return out
 }
-
-func conntrackOriginalTuple(line string) (protocol, sourceIP, targetIP, sourcePort, targetPort string, ok bool) {
-	for _, field := range strings.Fields(line) {
-		switch {
-		case protocol == "" && (field == "tcp" || field == "udp"):
-			protocol = field
-		case sourceIP == "" && strings.HasPrefix(field, "src="):
-			sourceIP = strings.TrimPrefix(field, "src=")
-		case sourceIP != "" && targetIP == "" && strings.HasPrefix(field, "dst="):
-			targetIP = strings.TrimPrefix(field, "dst=")
-		case targetIP != "" && sourcePort == "" && strings.HasPrefix(field, "sport="):
-			sourcePort = strings.TrimPrefix(field, "sport=")
-		case sourcePort != "" && strings.HasPrefix(field, "dport="):
-			targetPort = strings.TrimPrefix(field, "dport=")
-			return protocol, sourceIP, targetIP, sourcePort, targetPort, protocol != "" && sourceIP != "" && targetIP != "" && sourcePort != "" && targetPort != ""
-		}
-	}
-	return "", "", "", "", "", false
-}
-
-func iptablesLegacyBytes(chain string) uint64 {
-	byChain := map[string]uint64{}
-	for _, ipv6 := range []bool{false, true} {
-		binary, ok := resolveIptablesExecutable(ipv6)
-		if !ok || binary == "" {
-			continue
-		}
-		for _, parent := range []string{"PREROUTING", "INPUT", "FORWARD", "OUTPUT", "POSTROUTING"} {
-			raw, err := commandOutputWithTimeout(5*time.Second, binary, "-w", "5", "-t", "mangle", "-nvxL", parent)
-			if err != nil {
+func (g *tcpingReportGate) plan(results, tunnels, forwardGroups []map[string]any, force bool, now time.Time) tcpingReportGatePlan {
+	groups, lats, tunnelUnits, healthUnits := map[string][]string{}, map[string][2]int{}, map[string]bool{}, map[string]bool{}
+	add := func(kind string, reps []map[string]any, bypassTunnel bool) {
+		for _, r := range reps {
+			if r == nil {
 				continue
 			}
-			for _, line := range strings.Split(string(raw), "\n") {
-				if strings.Contains(line, chain) {
-					if fields := strings.Fields(line); len(fields) >= 2 {
-						if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
-							byChain[parent] += v
-						}
-					}
-				}
+			uk := tcpingUnitKey(kind, r)
+			doIf(kind == "tunnel", func() { tunnelUnits[uk] = true })
+			doIf((kind == "rule" || kind == "forwardGroup") && tcpingFieldStr(r, "healthStatus") != "", func() { healthUnits[uk] = true })
+			if bypassTunnel && tcpingFieldInt(r, "tunnelId") > 0 {
+				continue
 			}
+			to, _ := r["isTimeout"].(bool)
+			groups[uk] = append(groups[uk], fmt.Sprintf("%s=%t:%s:%d/%d", tcpingProbeKey(kind, r), to, tcpingFieldStr(r, "healthStatus"), tcpingFieldInt(r, "probeCount"), tcpingFieldInt(r, "probeSuccesses")))
+			u := lats[uk]
+			doIf(to, func() { u[1] = 1 })
+			doIf(!to, func() { u[0] = max(u[0], tcpingFieldInt(r, "latencyMs")) })
+			lats[uk] = u
 		}
 	}
-	var maxBytes uint64
-	for _, v := range byChain {
-		maxBytes = max(maxBytes, v)
-	}
-	return maxBytes
-}
-
-func readPrevState(port string) trafficPrevState {
-	trafficPrevMu.Lock()
-	if cached, ok := trafficPrevCache[port]; ok {
-		trafficPrevMu.Unlock()
-		return cached
-	}
-	trafficPrevMu.Unlock()
-	var state trafficPrevState
-	if raw, err := os.ReadFile(trafficStateDir + "/traffic_" + port + ".prev"); err == nil {
-		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-		parseU := func(i int) uint64 { v, _ := strconv.ParseUint(strings.TrimSpace(lines[i]), 10, 64); return v }
-		if len(lines) >= 3 {
-			rid, _ := strconv.Atoi(strings.TrimSpace(lines[0]))
-			state = trafficPrevState{ruleID: rid, in: parseU(1), out: parseU(2), connSource: trafficConnectionSourceConntrack}
-			if len(lines) >= 4 {
-				state.conns = parseU(3)
-			}
-			if len(lines) >= 5 && validTrafficConnectionSource(strings.TrimSpace(lines[4])) {
-				state.connSource = normalizeTrafficConnectionSource(strings.TrimSpace(lines[4]))
-			}
-			if len(lines) >= 6 {
-				state.byteSource = strings.TrimSpace(lines[5])
-			}
-			if len(lines) >= 7 {
-				state.byteEpoch = strings.TrimSpace(lines[6])
-			}
-		} else if len(lines) == 2 {
-			state = trafficPrevState{in: parseU(0), out: parseU(1), connSource: trafficConnectionSourceConntrack}
+	add("rule", results, true)
+	add("tunnel", tunnels, false)
+	add("forwardGroup", forwardGroups, false)
+	sel, upd := make(map[string]bool, len(groups)), make(map[string]tcpingReportGateState, len(groups))
+	withLock(&g.mu, func() {
+		for old := g.counterOrder.Front(); old != nil && now.Sub(old.Value.(*tcpingProbeCounter).seenAt) > tcpingReportStateTTL; old = g.counterOrder.Front() {
+			g.evictOldestCounterLocked()
 		}
-	}
-	cacheTrafficPrev(port, state)
-	return state
-}
-
-func readPrev(port string) (int, uint64, uint64, uint64) {
-	s := readPrevState(port)
-	return s.ruleID, s.in, s.out, s.conns
-}
-
-func writePrev(port string, ruleID int, in, out, conns uint64) {
-	_ = writePrevState(port, trafficPrevState{ruleID: ruleID, in: in, out: out, conns: conns, connSource: trafficConnectionSourceConntrack})
-}
-
-func writePrevState(port string, next trafficPrevState) error {
-	next.connSource = normalizeTrafficConnectionSource(next.connSource)
-	trafficPrevMu.Lock()
-	previous, exists := trafficPrevCache[port]
-	trafficPrevMu.Unlock()
-	if exists && previous == next {
-		if isPersistentProcessConnectionSource(next.connSource) {
-			clearFreshProcessConnectionCounter(port, next.ruleID)
+		results, tunnels, forwardGroups = g.countReports("rule", results, now), g.countReports("tunnel", tunnels, now), g.countReports("forwardGroup", forwardGroups, now)
+		maps.DeleteFunc(g.states, func(_ string, st tcpingReportGateState) bool { return now.Sub(st.lastSeenAt) > tcpingReportStateTTL })
+		for uk, vals := range groups {
+			slices.Sort(vals)
+			sig, ul := strings.Join(vals, "|"), lats[uk]
+			st, ex := g.states[uk]
+			doIf(ex, func() { st.lastSeenAt = now; g.states[uk] = st })
+			every := mapBool(healthUnits[uk], tcpingHealthReportEvery, mapBool(tunnelUnits[uk], tcpingTunnelReportEvery, tcpingSteadyReportEvery))
+			drop := st.latencyMs - ul[0]
+			latRec := ex && ul[1] == 0 && ul[0] > 0 && st.latencyMs > ul[0] && ((st.latencyMs >= 50 && ul[0] <= st.latencyMs/2 && drop >= 35) || (st.latencyMs >= 100 && ul[0] < 100 && drop >= 40))
+			doIf(force || !ex || st.signature != sig || latRec || now.Sub(st.reportedAt) >= every, func() {
+				sel[uk], upd[uk] = true, tcpingReportGateState{sig, ul[0], now, now}
+			})
 		}
-		return nil
+	})
+	filter := func(reps []map[string]any, kind string, bypassTunnel bool) []map[string]any {
+		return slices.DeleteFunc(slices.Clone(reps), func(r map[string]any) bool {
+			return !((bypassTunnel && tcpingFieldInt(r, "tunnelId") > 0) || sel[tcpingUnitKey(kind, r)])
+		})
 	}
-	data := []byte(fmt.Sprintf("%d\n%d\n%d\n%d\n%s\n%s\n%s\n", next.ruleID, next.in, next.out, next.conns, next.connSource, next.byteSource, next.byteEpoch))
-	if err := writeTrafficStateFile(trafficStateDir+"/traffic_"+port+".prev", data, 0644); err != nil {
-		return err
-	}
-	cacheTrafficPrev(port, next)
-	if isPersistentProcessConnectionSource(next.connSource) {
-		clearFreshProcessConnectionCounter(port, next.ruleID)
-	}
-	return nil
+	return tcpingReportGatePlan{filter(results, "rule", true), filter(tunnels, "tunnel", false), filter(forwardGroups, "forwardGroup", false), upd}
 }
-
-func commitTrafficBaselines(reportSucceeded bool, updates []trafficBaselineUpdate) error {
-	if !reportSucceeded {
-		return nil
-	}
-	for _, u := range updates {
-		if err := writePrevState(u.port, u.state); err != nil {
-			return fmt.Errorf("persist traffic baseline port %s: %w", u.port, err)
-		}
-	}
-	return nil
-}
-
-func cacheTrafficPrev(port string, state trafficPrevState) {
-	trafficPrevMu.Lock()
-	trafficPrevCache[port] = state
-	trafficPrevMu.Unlock()
-}
-
-func invalidateTrafficPrev(port string) {
-	trafficPrevMu.Lock()
-	delete(trafficPrevCache, port)
-	trafficPrevMu.Unlock()
-}
-
-func delta(cur, prev uint64) uint64 {
-	if cur >= prev {
-		return cur - prev
-	}
-	return cur
+func (g *tcpingReportGate) commit(p tcpingReportGatePlan) {
+	withLock(&g.mu, func() { maps.Copy(g.states, p.updates) })
 }

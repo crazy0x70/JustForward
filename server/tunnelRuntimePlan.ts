@@ -8,120 +8,49 @@ export type GostTunnelProbeListener = { tunnelId: number; mode: string; listenPo
 export type SharedRuntimeReconcileInput = { configChanged: boolean; serviceUnhealthy: boolean; bootstrap: boolean; desiredRelevant: boolean; reportedHasWork: boolean };
 export type ManualTunnelTestRefreshMode = "none" | "coordinated" | "endpoint";
 export type JustForwardV3CapabilityPlan = { supported: boolean; requiredHostIds: number[]; unsupportedHostIds: number[] };
+type ProbeInput = { id?: unknown; mode?: unknown; isEnabled?: unknown; protocolEnabled?: unknown; exitHostId?: unknown; listenPort?: unknown; loadBalanceEnabled?: unknown; loadBalanceStrategy?: unknown };
+type ProbeExitInput = { id?: unknown; seq?: unknown; hostId?: unknown; listenPort?: unknown; isEnabled?: unknown };
 
-type GostTunnelProbeInput = {
-  id?: unknown; mode?: unknown; isEnabled?: unknown; protocolEnabled?: unknown;
-  exitHostId?: unknown; listenPort?: unknown; loadBalanceEnabled?: unknown; loadBalanceStrategy?: unknown;
-};
-type GostTunnelProbeExitInput = { id?: unknown; seq?: unknown; hostId?: unknown; listenPort?: unknown; isEnabled?: unknown };
+const GOST_MODES: ReadonlySet<string> = new Set<GostTunnelTransportType>(["tls", "wss", "tcp", "mtls", "mwss", "mtcp"]);
+const REALM_MODES: ReadonlySet<string> = new Set(["realm_tls", "realm_wss", "realm_ws", "realm_tcp"]);
+const EXIT_FT: Record<TunnelRuntimeFamily, TunnelRuntimeForwardType> = { justforward: "justforward-tunnel", nginx: "nginx-tunnel-exit", realm: "realm-tunnel", gost: "gost-tunnel" };
+const RULE_FT: Record<TunnelRuntimeFamily, TunnelRuleRuntimeForwardType> = { justforward: "justforward", nginx: "nginx-tunnel", realm: "realm", gost: "gost" };
 
-const GOST_TUNNEL_MODES: ReadonlySet<string> = new Set<GostTunnelTransportType>(["tls", "wss", "tcp", "mtls", "mwss", "mtcp"]);
-const REALM_TUNNEL_MODES: ReadonlySet<string> = new Set(["realm_tls", "realm_wss", "realm_ws", "realm_tcp"]);
-const EXIT_FORWARD_TYPE: Record<TunnelRuntimeFamily, TunnelRuntimeForwardType> = {
-  justforward: "justforward-tunnel", nginx: "nginx-tunnel-exit", realm: "realm-tunnel", gost: "gost-tunnel",
-};
-const RULE_FORWARD_TYPE: Record<TunnelRuntimeFamily, TunnelRuleRuntimeForwardType> = {
-  justforward: "justforward", nginx: "nginx-tunnel", realm: "realm", gost: "gost",
-};
+export const isPassiveJustForwardFirstHopMarker = (i: { isFirstHop?: unknown; tunnelId?: unknown; port?: unknown; local?: { tunnelId?: unknown; port?: unknown; forwardType?: unknown; transportVersion?: unknown; ready?: unknown } | null }) =>
+  !!i.isFirstHop && Number(i.tunnelId || 0) > 0 && Number(i.port || 0) > 0 && !!i.local && Number(i.local.tunnelId || 0) === Number(i.tunnelId || 0) && Number(i.local.port || 0) === Number(i.port || 0) && String(i.local.forwardType || "").trim().toLowerCase() === "justforward-tunnel" && i.local.ready === false && String(i.local.transportVersion || "").trim().toLowerCase() === "";
+export const gostTunnelTransportType = (mode: unknown): GostTunnelTransportType => { const m = String(mode || "").trim().toLowerCase(); return GOST_MODES.has(m) ? m as GostTunnelTransportType : "tls"; };
+export const tunnelRuntimeFamily = (t: any): TunnelRuntimeFamily | null => { const m = String(t?.mode || "").trim().toLowerCase(); return m === "justforward" ? "justforward" : m === "nginx_stream" ? "nginx" : REALM_MODES.has(m) ? "realm" : GOST_MODES.has(m) ? "gost" : null; };
+export const tunnelExitRuntimeForwardType = (t: any): TunnelRuntimeForwardType | null => { const f = tunnelRuntimeFamily(t); return f ? EXIT_FT[f] : null; };
+export const tunnelHopRuntimeForwardType = (t: any): Exclude<TunnelRuntimeForwardType, "nginx-tunnel-exit"> | null => { const f = tunnelRuntimeFamily(t); return !f || f === "nginx" ? null : EXIT_FT[f] as Exclude<TunnelRuntimeForwardType, "nginx-tunnel-exit">; };
+export const tunnelRuleRuntimeForwardType = (t: any): TunnelRuleRuntimeForwardType | null => { const f = tunnelRuntimeFamily(t); return f ? RULE_FT[f] : null; };
 
-export function isPassiveJustForwardFirstHopMarker(input: {
-  isFirstHop?: unknown; tunnelId?: unknown; port?: unknown;
-  local?: { tunnelId?: unknown; port?: unknown; forwardType?: unknown; transportVersion?: unknown; ready?: unknown } | null;
-}) {
-  const { local } = input;
-  const tunnelId = Number(input.tunnelId || 0), port = Number(input.port || 0);
-  return !!input.isFirstHop && tunnelId > 0 && port > 0 && !!local
-    && Number(local.tunnelId || 0) === tunnelId && Number(local.port || 0) === port
-    && String(local.forwardType || "").trim().toLowerCase() === "justforward-tunnel"
-    && local.ready === false && String(local.transportVersion || "").trim().toLowerCase() === "";
-}
-
-export function gostTunnelTransportType(mode: unknown): GostTunnelTransportType {
-  const normalized = String(mode || "").trim().toLowerCase();
-  return GOST_TUNNEL_MODES.has(normalized) ? normalized as GostTunnelTransportType : "tls";
-}
-
-export function tunnelRuntimeFamily(tunnel: any): TunnelRuntimeFamily | null {
-  const mode = String(tunnel?.mode || "").trim().toLowerCase();
-  if (mode === "justforward") return "justforward";
-  if (mode === "nginx_stream") return "nginx";
-  if (REALM_TUNNEL_MODES.has(mode)) return "realm";
-  return GOST_TUNNEL_MODES.has(mode) ? "gost" : null;
-}
-
-export const tunnelExitRuntimeForwardType = (tunnel: any): TunnelRuntimeForwardType | null => {
-  const family = tunnelRuntimeFamily(tunnel);
-  return family ? EXIT_FORWARD_TYPE[family] : null;
-};
-
-export const tunnelHopRuntimeForwardType = (tunnel: any): Exclude<TunnelRuntimeForwardType, "nginx-tunnel-exit"> | null => {
-  const family = tunnelRuntimeFamily(tunnel);
-  return !family || family === "nginx" ? null : EXIT_FORWARD_TYPE[family] as Exclude<TunnelRuntimeForwardType, "nginx-tunnel-exit">;
-};
-
-export const tunnelRuleRuntimeForwardType = (tunnel: any): TunnelRuleRuntimeForwardType | null => {
-  const family = tunnelRuntimeFamily(tunnel);
-  return family ? RULE_FORWARD_TYPE[family] : null;
-};
-
-export function planGostTunnelProbeListeners(
-  hostIdValue: unknown,
-  tunnels: readonly GostTunnelProbeInput[],
-  exitNodesByTunnelId: ReadonlyMap<number, readonly GostTunnelProbeExitInput[]>,
-  businessListenKeys: ReadonlySet<string>,
-): GostTunnelProbeListener[] {
-  const hostId = Number(hostIdValue);
-  if (!Number.isFinite(hostId) || hostId <= 0) return [];
-  const listeners: GostTunnelProbeListener[] = [];
-  const plannedKeys = new Set<string>();
-  const addListener = (tunnel: GostTunnelProbeInput, listenPortValue: unknown, name: string) => {
-    const tunnelId = Number(tunnel.id), listenPort = Number(listenPortValue);
-    if (!Number.isFinite(tunnelId) || tunnelId <= 0 || !Number.isInteger(listenPort) || listenPort <= 0 || listenPort > 65535) return;
-    const key = `${hostId}:${listenPort}`;
-    if (businessListenKeys.has(key) || plannedKeys.has(key)) return;
-    plannedKeys.add(key);
-    listeners.push({ tunnelId, mode: String(tunnel.mode || "tls").trim().toLowerCase() || "tls", listenPort, name });
+export function planGostTunnelProbeListeners(hostIdVal: unknown, tunnels: readonly ProbeInput[], exitsByTunnel: ReadonlyMap<number, readonly ProbeExitInput[]>, businessKeys: ReadonlySet<string>): GostTunnelProbeListener[] {
+  const hostId = Number(hostIdVal); if (!Number.isFinite(hostId) || hostId <= 0) return [];
+  const out: GostTunnelProbeListener[] = [], planned = new Set<string>(), isOn = (v: unknown) => v === true || Number(v) === 1;
+  const add = (t: ProbeInput, pVal: unknown, name: string) => {
+    const tid = Number(t.id), port = Number(pVal), k = `${hostId}:${port}`;
+    if (!Number.isFinite(tid) || tid <= 0 || !Number.isInteger(port) || port <= 0 || port > 65535 || businessKeys.has(k) || planned.has(k)) return;
+    planned.add(k); out.push({ tunnelId: tid, mode: String(t.mode || "tls").trim().toLowerCase() || "tls", listenPort: port, name });
   };
-
-  for (const tunnel of tunnels || []) {
-    const enabled = (v: unknown) => v === true || Number(v) === 1;
-    const tunnelId = Number(tunnel?.id);
-    if (!tunnel || !enabled(tunnel.isEnabled) || !enabled(tunnel.protocolEnabled) || tunnelRuntimeFamily(tunnel) !== "gost" || !Number.isFinite(tunnelId) || tunnelId <= 0) continue;
-    if (Number(tunnel.exitHostId) === hostId) addListener(tunnel, tunnel.listenPort, `jf-tunnel-probe-${tunnelId}`);
-    if (!enabled(tunnel.loadBalanceEnabled) || !exitGroupUsesMultipleExits(tunnel.loadBalanceStrategy)) continue;
-    for (const exitNode of exitNodesByTunnelId.get(tunnelId) || []) {
-      if (!exitNode || exitNode.isEnabled === false || Number(exitNode.isEnabled) === 0 || Number(exitNode.hostId) !== hostId) continue;
-      const listenPort = Number(exitNode.listenPort);
-      addListener(tunnel, listenPort, `jf-tunnel-probe-${tunnelId}-exit-${Number(exitNode.id) || Number(exitNode.seq) || listenPort}`);
-    }
+  for (const t of tunnels || []) {
+    const tid = Number(t?.id); if (!t || !isOn(t.isEnabled) || !isOn(t.protocolEnabled) || tunnelRuntimeFamily(t) !== "gost" || !Number.isFinite(tid) || tid <= 0) continue;
+    if (Number(t.exitHostId) === hostId) add(t, t.listenPort, `jf-tunnel-probe-${tid}`);
+    if (!isOn(t.loadBalanceEnabled) || !exitGroupUsesMultipleExits(t.loadBalanceStrategy)) continue;
+    for (const ex of exitsByTunnel.get(tid) || []) if (ex && ex.isEnabled !== false && Number(ex.isEnabled) !== 0 && Number(ex.hostId) === hostId) add(t, ex.listenPort, `jf-tunnel-probe-${tid}-exit-${Number(ex.id) || Number(ex.seq) || Number(ex.listenPort)}`);
   }
-  return listeners;
+  return out;
 }
-
-export function planManualTunnelTestRefresh(input: { isRunning?: unknown; hopHostCount?: unknown; loadBalanceEnabled?: unknown; extraExitCount?: unknown }): ManualTunnelTestRefreshMode {
-  if (input.isRunning === true || Number(input.isRunning) === 1) return "none";
-  const hopHostCount = Math.max(0, Math.floor(Number(input.hopHostCount) || 0));
-  const extraExitCount = Math.max(0, Math.floor(Number(input.extraExitCount) || 0));
-  const loadBalanceEnabled = input.loadBalanceEnabled === true || Number(input.loadBalanceEnabled) === 1;
-  return hopHostCount >= 3 || (loadBalanceEnabled && extraExitCount > 0) ? "coordinated" : "endpoint";
+export function planManualTunnelTestRefresh(i: { isRunning?: unknown; hopHostCount?: unknown; loadBalanceEnabled?: unknown; extraExitCount?: unknown }): ManualTunnelTestRefreshMode {
+  if (i.isRunning === true || Number(i.isRunning) === 1) return "none";
+  return Math.max(0, Math.floor(Number(i.hopHostCount) || 0)) >= 3 || ((i.loadBalanceEnabled === true || Number(i.loadBalanceEnabled) === 1) && Math.max(0, Math.floor(Number(i.extraExitCount) || 0)) > 0) ? "coordinated" : "endpoint";
 }
-
-const shouldReconcileSharedRuntime = (i: SharedRuntimeReconcileInput) =>
-  i.configChanged || i.serviceUnhealthy || i.bootstrap || i.desiredRelevant || i.reportedHasWork;
+const shouldReconcileSharedRuntime = (i: SharedRuntimeReconcileInput) => i.configChanged || i.serviceUnhealthy || i.bootstrap || i.desiredRelevant || i.reportedHasWork;
 export const shouldReconcileNginxRuntime = shouldReconcileSharedRuntime;
 export const shouldReconcileGostRuntime = shouldReconcileSharedRuntime;
-
 export const JUSTFORWARD_V3_RUNTIME_CAPABILITY = "justforward.v3";
-
-export function hostSupportsJustForwardV3Runtime(capabilities: Iterable<unknown> | null | undefined) {
-  for (const capability of capabilities || []) {
-    if (String(capability || "").trim().toLowerCase() === JUSTFORWARD_V3_RUNTIME_CAPABILITY) return true;
-  }
-  return false;
-}
-
-export function planJustForwardV3Capability(input: { requiredHostIds: readonly unknown[]; hostCapabilitiesById: ReadonlyMap<number, readonly string[]> }): JustForwardV3CapabilityPlan {
-  const requiredHostIds = Array.from(new Set(input.requiredHostIds.map((id) => Math.floor(Number(id))).filter((id) => Number.isInteger(id) && id > 0))).sort((a, b) => a - b);
-  const unsupportedHostIds = requiredHostIds.filter((id) => !hostSupportsJustForwardV3Runtime(input.hostCapabilitiesById.get(id)));
+export function hostSupportsJustForwardV3Runtime(caps: Iterable<unknown> | null | undefined) { for (const c of caps || []) if (String(c || "").trim().toLowerCase() === JUSTFORWARD_V3_RUNTIME_CAPABILITY) return true; return false; }
+export function planJustForwardV3Capability(i: { requiredHostIds: readonly unknown[]; hostCapabilitiesById: ReadonlyMap<number, readonly string[]> }): JustForwardV3CapabilityPlan {
+  const requiredHostIds = Array.from(new Set(i.requiredHostIds.map((id) => Math.floor(Number(id))).filter((id) => Number.isInteger(id) && id > 0))).sort((a, b) => a - b);
+  const unsupportedHostIds = requiredHostIds.filter((id) => !hostSupportsJustForwardV3Runtime(i.hostCapabilitiesById.get(id)));
   return { supported: requiredHostIds.length > 0 && unsupportedHostIds.length === 0, requiredHostIds, unsupportedHostIds };
 }

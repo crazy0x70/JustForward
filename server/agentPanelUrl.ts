@@ -3,105 +3,57 @@ import * as db from "./db";
 import { ENV } from "./env";
 import { getPublicBackendPort, getPublicWebPort } from "./backendListener";
 
-function firstHeaderValue(value: unknown) {
-  const raw = Array.isArray(value) ? value[0] : value;
-  return String(raw || "").split(",")[0].trim();
-}
+const firstHdr = (v: unknown) => String((Array.isArray(v) ? v[0] : v) || "").split(",")[0].trim();
 
 export function normalizePanelUrl(value: string) {
   const raw = String(value || "").trim();
   if (!raw) return "";
   try {
-    const url = new URL(raw);
-    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password || url.search || url.hash) return "";
-    url.pathname = url.pathname.replace(/\/+$/, "") || "/";
-    return url.toString().replace(/\/$/, "");
-  } catch {
-    return "";
-  }
+    const u = new URL(raw);
+    if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password || u.search || u.hash) return "";
+    u.pathname = u.pathname.replace(/\/+$/, "") || "/";
+    return u.toString().replace(/\/$/, "");
+  } catch { return ""; }
 }
 
 export async function getConfiguredPanelUrl(): Promise<string> {
-  const configured = normalizePanelUrl((await db.getSetting("panelPublicUrl")) || "");
-  return configured && /^https?:\/\//i.test(configured) ? configured : "";
+  const c = normalizePanelUrl((await db.getSetting("panelPublicUrl")) || "");
+  return c && /^https?:\/\//i.test(c) ? c : "";
 }
 
-function forwardedProto(req: Request) {
-  const proto = firstHeaderValue(req.headers["x-forwarded-proto"]).toLowerCase();
-  if (proto === "http" || proto === "https") return proto;
-  return req.protocol === "https" ? "https" : "http";
-}
-
-function forwardedHost(req: Request) {
-  const host = firstHeaderValue(req.headers["x-forwarded-host"]) || req.get("host") || "";
-  if (!host || /[\s/?#\\@]/.test(host)) return "";
-  return host;
-}
-
-function forwardedPrefix(req: Request) {
-  const prefix = firstHeaderValue(req.headers["x-forwarded-prefix"]);
-  if (!prefix || prefix === "/") return "";
-  if (!prefix.startsWith("/") || /[?#\\\s]/.test(prefix)) return "";
-  try {
-    const segments = decodeURIComponent(prefix).split("/");
-    if (segments.some((segment) => segment === "." || segment === "..")) return "";
-  } catch {
-    return "";
-  }
-  return prefix.replace(/\/+$/, "");
+const fwdProto = (req: Request) => { const p = firstHdr(req.headers["x-forwarded-proto"]).toLowerCase(); return p === "http" || p === "https" ? p : req.protocol === "https" ? "https" : "http"; };
+const fwdHost = (req: Request) => { const h = firstHdr(req.headers["x-forwarded-host"]) || req.get("host") || ""; return !h || /[\s/?#\\@]/.test(h) ? "" : h; };
+function fwdPrefix(req: Request) {
+  const p = firstHdr(req.headers["x-forwarded-prefix"]);
+  if (!p || p === "/" || !p.startsWith("/") || /[?#\\\s]/.test(p)) return "";
+  try { if (decodeURIComponent(p).split("/").some((s) => s === "." || s === "..")) return ""; } catch { return ""; }
+  return p.replace(/\/+$/, "");
 }
 
 export function resolveRequestPanelUrl(req: Request, configuredPanelUrl = "", backendPortOverride = 0): string {
-  const configured = normalizePanelUrl(configuredPanelUrl);
-  if (configured) return configured;
-
-  const proto = forwardedProto(req);
-  const host = forwardedHost(req);
+  const cfg = normalizePanelUrl(configuredPanelUrl);
+  if (cfg) return cfg;
+  const proto = fwdProto(req), host = fwdHost(req);
   if (!host) return "";
-
-  const forwardedPort = firstHeaderValue(req.headers["x-forwarded-port"]);
-  const validForwardedPort = /^\d{1,5}$/.test(forwardedPort) && Number(forwardedPort) > 0 && Number(forwardedPort) <= 65535
-    ? forwardedPort
-    : "";
+  const fp = firstHdr(req.headers["x-forwarded-port"]), validFp = /^\d{1,5}$/.test(fp) && Number(fp) > 0 && Number(fp) <= 65535 ? fp : "";
   const hasPort = /^\[[^\]]+\]:\d+$/.test(host) || /^[^:]+:\d+$/.test(host);
-  const defaultPort = (proto === "https" && validForwardedPort === "443") || (proto === "http" && validForwardedPort === "80");
-  const hostWithPort = !hasPort && validForwardedPort && !defaultPort ? `${host}:${validForwardedPort}` : host;
+  const defPort = (proto === "https" && validFp === "443") || (proto === "http" && validFp === "80");
   try {
-    const url = new URL(`${proto}://${hostWithPort}`);
-    url.pathname = forwardedPrefix(req) || "/";
+    const u = new URL(`${proto}://${!hasPort && validFp && !defPort ? `${host}:${validFp}` : host}`);
+    u.pathname = fwdPrefix(req) || "/";
     if (Number.isInteger(backendPortOverride) && backendPortOverride >= 1 && backendPortOverride <= 65535) {
-      const isOverrideDefault = (url.protocol === "http:" && backendPortOverride === 80)
-        || (url.protocol === "https:" && backendPortOverride === 443);
-      url.port = isOverrideDefault ? "" : String(backendPortOverride);
+      u.port = (u.protocol === "http:" && backendPortOverride === 80) || (u.protocol === "https:" && backendPortOverride === 443) ? "" : String(backendPortOverride);
     }
-    return normalizePanelUrl(url.toString());
-  } catch {
-    return "";
-  }
-}
-
-function isReverseProxiedOrHttpsRequest(req: Request): boolean {
-  if (forwardedProto(req) === "https") return true;
-  return Boolean(
-    firstHeaderValue(req.headers["x-forwarded-proto"])
-    || firstHeaderValue(req.headers["x-forwarded-host"])
-    || firstHeaderValue(req.headers["x-forwarded-port"]),
-  );
+    return normalizePanelUrl(u.toString());
+  } catch { return ""; }
 }
 
 export function resolvePanelUrlFromRequest(req: Request, configuredPanelUrl = ""): string {
-  const configured = normalizePanelUrl(configuredPanelUrl);
-  if (configured) return configured;
-  const publicBackendPort = getPublicBackendPort();
-  const publicWebPort = getPublicWebPort(req);
-  const proxiedOrHttps = isReverseProxiedOrHttpsRequest(req);
-  const shouldOverridePort = !proxiedOrHttps || ENV.publicBackendPort > 0;
-  const overridePort = shouldOverridePort && publicBackendPort > 0 && publicBackendPort !== publicWebPort
-    ? publicBackendPort
-    : 0;
-  return resolveRequestPanelUrl(req, "", overridePort);
+  const cfg = normalizePanelUrl(configuredPanelUrl);
+  if (cfg) return cfg;
+  const pubB = getPublicBackendPort(), pubW = getPublicWebPort(req);
+  const proxied = fwdProto(req) === "https" || Boolean(firstHdr(req.headers["x-forwarded-proto"]) || firstHdr(req.headers["x-forwarded-host"]) || firstHdr(req.headers["x-forwarded-port"]));
+  return resolveRequestPanelUrl(req, "", (!proxied || ENV.publicBackendPort > 0) && pubB > 0 && pubB !== pubW ? pubB : 0);
 }
 
-export async function resolvePanelUrl(req: Request, _host?: unknown): Promise<string> {
-  return resolvePanelUrlFromRequest(req, await getConfiguredPanelUrl());
-}
+export const resolvePanelUrl = async (req: Request, _host?: unknown) => resolvePanelUrlFromRequest(req, await getConfiguredPanelUrl());

@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
@@ -20,336 +22,184 @@ type hostFirewallPortSpec struct {
 	Proto string
 	Port  int
 }
-
 type hostFirewallState struct {
-	UfwInstalled               bool
-	UfwActive                  bool
-	FirewalldInstalled         bool
-	FirewalldActive            bool
-	IptablesInputRestrictiveV4 bool
-	IptablesInputRestrictiveV6 bool
-	IptablesFwdRestrictiveV4   bool
-	IptablesFwdRestrictiveV6   bool
-	ExternalNftInputChains     []nftChainRef
-	ExternalNftForwardChainsV4 []nftChainRef
-	ExternalNftForwardChainsV6 []nftChainRef
-
-	iptInputListV4 string
-	iptInputListV6 string
-	nftRuleset     string
-	nftAvailable   bool
-	iptV4Available bool
-	iptV6Available bool
-	iptV4Binary    string
-	iptV6Binary    string
-	nftBinary      string
+	UfwInstalled, UfwActive, FirewalldInstalled, FirewalldActive                    bool
+	IptablesInputRestrictiveV4, IptablesInputRestrictiveV6                          bool
+	IptablesFwdRestrictiveV4, IptablesFwdRestrictiveV6                              bool
+	ExternalNftInputChains, ExternalNftForwardChainsV4, ExternalNftForwardChainsV6  []nftChainRef
+	iptInputListV4, iptInputListV6, nftRuleset, iptV4Binary, iptV6Binary, nftBinary string
+	nftAvailable, iptV4Available, iptV6Available                                    bool
 }
-
-const hostFirewallCacheTTL = 30 * time.Second
 
 var (
-	hostFirewallMu             sync.Mutex
-	hostFirewallGOOS           = runtime.GOOS
-	hostFirewallStatusExec     = runHostFirewallStatusCommand
-	hostFirewallLookPath       = exec.LookPath
-	hostFirewallIsExecutable   = isExecutableFile
-	hostFirewallLogMu          sync.Mutex
-	lastHostFirewallSummary    string
-	lastHostFirewallReconcile  time.Time
-	hostFirewallCacheValid     bool
-	lastHostFirewallDesiredKey string
-	hostFirewallHasActiveRules bool
-	hostFirewallIptChainKnown  = map[string]bool{}
-	realmTomlBoolFieldPattern  = regexp.MustCompile(`(?im)^\s*(use_udp|no_tcp)\s*=\s*(true|false)\s*$`)
+	hostFirewallMu, hostFirewallLogMu sync.Mutex
+	hostFirewallGOOS                  = runtime.GOOS
+	hostFirewallStatusExec            = func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Env = append(envWithoutProxyVars(os.Environ()), "LC_ALL=C", "LANG=C")
+		return cmd.CombinedOutput()
+	}
+	hostFirewallLookPath                               = exec.LookPath
+	hostFirewallIsExecutable                           = isExecutableFile
+	lastHostFirewallSummary                            string
+	lastHostFirewallReconcile                          time.Time
+	hostFirewallCacheValid, hostFirewallHasActiveRules bool
+	lastHostFirewallDigest                             uint64
+	lastHostFirewallCount                              int
+	hostFirewallIptChainKnown                          = map[string]bool{}
+	realmTomlBoolFieldPattern                          = regexp.MustCompile(`(?im)^\s*(use_udp|no_tcp)\s*=\s*(true|false)\s*$`)
 )
 
-func runHostFirewallStatusCommand(ctx context.Context, binary string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, binary, args...)
-	cmd.Env = append(envWithoutProxyVars(os.Environ()), "LC_ALL=C", "LANG=C")
-	return cmd.CombinedOutput()
+func hostFirewallDesiredDigest(desired []hostFirewallPortSpec) uint64 {
+	if len(desired) == 0 {
+		return 0
+	}
+	h := fnv64aOffset
+	for _, s := range desired {
+		h = fnv64aAddInt(fnv64aAddField(h, s.Proto), s.Port)
+	}
+	return h
 }
-
-func resolveUfwExecutable() (string, bool) {
-	return resolveExecutableWithFallback(hostFirewallLookPath, hostFirewallIsExecutable, "ufw", "/usr/sbin/ufw", "/sbin/ufw")
-}
-
-func resolveFirewallCmdExecutable() (string, bool) {
-	return resolveExecutableWithFallback(hostFirewallLookPath, hostFirewallIsExecutable, "firewall-cmd", "/usr/bin/firewall-cmd", "/bin/firewall-cmd")
-}
-
-func jfHostFirewallJumpComment() string {
-	return jfHostFwCommentPrefix + "input"
-}
-
-func jfHostFirewallPortComment(proto string, port int) string {
-	return fmt.Sprintf("%s%s-%d", jfHostFwCommentPrefix, proto, port)
-}
-
 func iptablesLineIsRestrictiveInput(line string, ufwActive bool) bool {
-	if line == "-P INPUT DROP" || line == "-P INPUT REJECT" {
-		return true
-	}
-	if !strings.HasPrefix(line, "-A INPUT ") {
-		return false
-	}
-	return strings.Contains(line, " -j DROP") ||
-		strings.Contains(line, " -j REJECT") ||
-		strings.Contains(line, " -j ufw-reject-input") ||
-		strings.Contains(line, " -j IN_public") ||
-		strings.Contains(line, " -j FIREWALLD") ||
-		(ufwActive && strings.Contains(line, " -j ufw-before-input"))
+	return line == "-P INPUT DROP" || line == "-P INPUT REJECT" || (strings.HasPrefix(line, "-A INPUT ") && (strings.Contains(line, " -j DROP") || strings.Contains(line, " -j REJECT") || strings.Contains(line, " -j ufw-reject-input") || strings.Contains(line, " -j IN_public") || strings.Contains(line, " -j FIREWALLD") || (ufwActive && strings.Contains(line, " -j ufw-before-input"))))
 }
-
-func iptablesFilterInputIsRestrictive(listOutput string, ufwActive bool) bool {
-	for _, rawLine := range strings.Split(listOutput, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" {
-			continue
-		}
-		if iptablesLineIsRestrictiveInput(line, ufwActive) {
-			return true
-		}
-	}
-	return false
-}
-
 func iptablesRuleFlagValue(line, flag string) string {
-	fields := splitIptablesRuleFields(line)
-	for i := 0; i+1 < len(fields); i++ {
-		if fields[i] == flag {
-			return fields[i+1]
+	f := splitIptablesRuleFields(line)
+	for i := 0; i+1 < len(f); i++ {
+		if f[i] == flag {
+			return f[i+1]
 		}
 	}
 	return ""
 }
-
 func extractIptablesRuleComment(line string) string { return iptablesRuleFlagValue(line, "--comment") }
-func iptablesRuleHasJumpTarget(line, chainName string) bool {
-	return chainName != "" && iptablesRuleFlagValue(line, "-j") == chainName
+func isHostFirewallJumpRule(line, chain, jumpCmt string) bool {
+	return extractIptablesRuleComment(line) == jumpCmt || (chain != "" && iptablesRuleFlagValue(line, "-j") == chain)
 }
-
-func isHostFirewallJumpRule(line, chainName, jumpComment string) bool {
-	return extractIptablesRuleComment(line) == jumpComment || iptablesRuleHasJumpTarget(line, chainName)
-}
-
-func runHostFirewallProbe(bin string, timeout time.Duration, args ...string) (string, bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	out, err := hostFirewallStatusExec(ctx, bin, args...)
-	return string(out), err == nil
-}
-
-func runNftWithTimeout(nftBinary string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return forwardExecCommand(ctx, nftBinary, args...)
-}
-
-func iptablesInputJumpStatus(inputList, chainName, jumpComment string, ufwActive bool) (present bool, needsReposition bool) {
-	sawRestrictive := false
-	for _, rawLine := range strings.Split(inputList, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if !strings.HasPrefix(line, "-A INPUT ") {
-			continue
-		}
-		if isHostFirewallJumpRule(line, chainName, jumpComment) {
-			present = true
-			if sawRestrictive {
-				needsReposition = true
-			}
-			continue
-		}
-		if iptablesLineIsRestrictiveInput(line, ufwActive) {
-			sawRestrictive = true
-		}
-	}
-	return present, needsReposition
-}
-
-func findRestrictiveExternalNftInputChains(ruleset string, skipIptV4, skipIptV6 bool) []nftChainRef {
-	var out []nftChainRef
-	for _, ch := range parseNftRulesetChains(ruleset) {
-		if (ch.Family != "inet" && ch.Family != "ip" && ch.Family != "ip6") ||
-			isJustForwardOwnedNftTable(ch.Table) ||
-			(skipIptV4 && ch.Family == "ip" && ch.Table == "filter" && ch.Chain == "INPUT") ||
-			(skipIptV6 && ch.Family == "ip6" && ch.Table == "filter" && ch.Chain == "INPUT") ||
-			!strings.Contains(ch.Body, "type filter hook input") {
-			continue
-		}
-		if strings.Contains(ch.Body, "policy drop") || nftChainHasDropOrReject(ch.Body) {
-			out = append(out, ch)
-		}
-	}
-	return out
+func nftLineHasCommentPrefix(text, prefix string) bool {
+	return prefix != "" && strings.Contains(text, `comment "`+prefix)
 }
 
 func detectHostFirewallState() hostFirewallState {
-	state := hostFirewallState{}
+	var st hostFirewallState
 	if hostFirewallGOOS != "linux" {
-		return state
+		return st
 	}
-
-	if ufwBin, ok := resolveUfwExecutable(); ok {
-		state.UfwInstalled = true
-		if out, ok := runHostFirewallProbe(ufwBin, 3*time.Second, "status"); ok && strings.Contains(strings.ToLower(out), "status: active") {
-			state.UfwActive = true
+	probeCmd := func(bin string, args ...string) (string, bool) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		out, err := hostFirewallStatusExec(ctx, bin, args...)
+		return string(out), err == nil
+	}
+	if bin, ok := resolveExecutableWithFallback(hostFirewallLookPath, hostFirewallIsExecutable, "ufw", "/usr/sbin/ufw", "/sbin/ufw"); ok {
+		st.UfwInstalled = true
+		if out, ok := probeCmd(bin, "status"); ok && strings.Contains(strings.ToLower(out), "status: active") {
+			st.UfwActive = true
 		}
 	}
-	if fwCmdBin, ok := resolveFirewallCmdExecutable(); ok {
-		state.FirewalldInstalled = true
-		if out, ok := runHostFirewallProbe(fwCmdBin, 3*time.Second, "--state"); ok && strings.TrimSpace(strings.ToLower(out)) == "running" {
-			state.FirewalldActive = true
+	if bin, ok := resolveExecutableWithFallback(hostFirewallLookPath, hostFirewallIsExecutable, "firewall-cmd", "/usr/bin/firewall-cmd", "/bin/firewall-cmd"); ok {
+		st.FirewalldInstalled = true
+		if out, ok := probeCmd(bin, "--state"); ok && strings.TrimSpace(strings.ToLower(out)) == "running" {
+			st.FirewalldActive = true
 		}
 	} else if hostFirewallIsExecutable("/usr/sbin/firewalld") {
-		state.FirewalldInstalled = true
+		st.FirewalldInstalled = true
 	}
-
-	probeIpt := func(name string, detectManagers bool) (avail bool, bin, inputList string, inRestr, fwdRestr bool) {
+	probeIpt := func(name string, detectMgr bool) (avail bool, bin, inList string, inRestr, fwdRestr bool) {
 		var ok bool
 		if bin, ok = resolveExecutableWithFallback(hostFirewallLookPath, hostFirewallIsExecutable, name, "/usr/sbin/"+name, "/sbin/"+name); !ok {
 			return
 		}
 		avail = true
 		if out, err := iptablesExec(bin, "-t", "filter", "-S", "INPUT"); err == nil {
-			inputList = string(out)
-			if detectManagers {
-				if strings.Contains(inputList, "-j ufw-before-input") && (strings.Contains(inputList, "-P INPUT DROP") || strings.Contains(inputList, "-j ufw-reject-input")) {
-					state.UfwActive = true
+			inList = string(out)
+			if detectMgr {
+				if strings.Contains(inList, "-j ufw-before-input") && (strings.Contains(inList, "-P INPUT DROP") || strings.Contains(inList, "-j ufw-reject-input")) {
+					st.UfwActive = true
 				}
-				if strings.Contains(inputList, "IN_public") || strings.Contains(inputList, "FIREWALLD") {
-					state.FirewalldActive = true
+				if strings.Contains(inList, "IN_public") || strings.Contains(inList, "FIREWALLD") {
+					st.FirewalldActive = true
 				}
 			}
-			inRestr = iptablesFilterInputIsRestrictive(inputList, state.UfwActive)
+			for _, raw := range strings.Split(inList, "\n") {
+				if l := strings.TrimSpace(raw); l != "" && iptablesLineIsRestrictiveInput(l, st.UfwActive) {
+					inRestr = true
+					break
+				}
+			}
 		}
 		if out, err := iptablesExec(bin, "-t", "filter", "-S", "FORWARD"); err == nil {
 			fwdRestr = iptablesFilterForwardIsRestrictive(string(out))
 		}
 		return
 	}
-	state.iptV4Available, state.iptV4Binary, state.iptInputListV4, state.IptablesInputRestrictiveV4, state.IptablesFwdRestrictiveV4 = probeIpt("iptables", true)
+	st.iptV4Available, st.iptV4Binary, st.iptInputListV4, st.IptablesInputRestrictiveV4, st.IptablesFwdRestrictiveV4 = probeIpt("iptables", true)
 	if hostSupportsIPv6Fn() {
-		state.iptV6Available, state.iptV6Binary, state.iptInputListV6, state.IptablesInputRestrictiveV6, state.IptablesFwdRestrictiveV6 = probeIpt("ip6tables", false)
+		st.iptV6Available, st.iptV6Binary, st.iptInputListV6, st.IptablesInputRestrictiveV6, st.IptablesFwdRestrictiveV6 = probeIpt("ip6tables", false)
 	}
-
 	if nftBin, ok := resolveExecutableWithFallback(hostFirewallLookPath, hostFirewallIsExecutable, "nft", "/usr/sbin/nft", "/sbin/nft"); ok {
-		state.nftAvailable, state.nftBinary = true, nftBin
-		if out, err := runNftWithTimeout(nftBin, "-a", "list", "ruleset"); err == nil && len(out) > 0 {
+		st.nftAvailable, st.nftBinary = true, nftBin
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		out, err := forwardExecCommand(ctx, nftBin, "-a", "list", "ruleset")
+		cancel()
+		if err == nil && len(out) > 0 {
 			text := string(out)
-			state.nftRuleset = text
+			st.nftRuleset = text
 			if strings.Contains(text, "table inet firewalld") || strings.Contains(text, "table ip firewalld") {
-				state.FirewalldActive = true
+				st.FirewalldActive = true
 			}
-			state.ExternalNftInputChains = findRestrictiveExternalNftInputChains(text, state.IptablesInputRestrictiveV4 || state.UfwActive, state.IptablesInputRestrictiveV6 || state.UfwActive)
-			state.ExternalNftForwardChainsV4 = findRestrictiveExternalNftForwardChains(text, "ip", state.IptablesFwdRestrictiveV4)
-			state.ExternalNftForwardChainsV6 = findRestrictiveExternalNftForwardChains(text, "ip6", state.IptablesFwdRestrictiveV6)
+			skipV4, skipV6 := st.IptablesInputRestrictiveV4 || st.UfwActive, st.IptablesInputRestrictiveV6 || st.UfwActive
+			for _, ch := range parseNftRulesetChains(text) {
+				if (ch.Family == "inet" || ch.Family == "ip" || ch.Family == "ip6") && !isJustForwardOwnedNftTable(ch.Table) &&
+					!(skipV4 && ch.Family == "ip" && ch.Table == "filter" && ch.Chain == "INPUT") &&
+					!(skipV6 && ch.Family == "ip6" && ch.Table == "filter" && ch.Chain == "INPUT") &&
+					strings.Contains(ch.Body, "type filter hook input") && (strings.Contains(ch.Body, "policy drop") || nftChainHasDropOrReject(ch.Body)) {
+					st.ExternalNftInputChains = append(st.ExternalNftInputChains, ch)
+				}
+			}
+			st.ExternalNftForwardChainsV4 = findRestrictiveExternalNftForwardChains(text, "ip", st.IptablesFwdRestrictiveV4)
+			st.ExternalNftForwardChainsV6 = findRestrictiveExternalNftForwardChains(text, "ip6", st.IptablesFwdRestrictiveV6)
 		}
 	}
-
-	logHostFirewallStateChange(state)
-	return state
-}
-
-func formatHostFirewallToolStatus(installed, active bool) string {
-	switch {
-	case active && installed:
-		return "installed(active)"
-	case active:
-		return "active"
-	case installed:
-		return "installed(inactive)"
-	default:
-		return "missing"
-	}
-}
-
-func formatHostFirewallFamilyFlags(v4, v6 bool) string {
-	switch {
-	case v4 && v6:
-		return "v4,v6"
-	case v4:
-		return "v4"
-	case v6:
-		return "v6"
-	default:
-		return "none"
-	}
-}
-
-func logHostFirewallStateChange(state hostFirewallState) {
-	summary := fmt.Sprintf(
-		"ufw=%s firewalld=%s restrictiveInput=%s restrictiveForward=%s nftInputChains=%d nftForwardChains=%d",
-		formatHostFirewallToolStatus(state.UfwInstalled, state.UfwActive),
-		formatHostFirewallToolStatus(state.FirewalldInstalled, state.FirewalldActive),
-		formatHostFirewallFamilyFlags(state.IptablesInputRestrictiveV4, state.IptablesInputRestrictiveV6),
-		formatHostFirewallFamilyFlags(state.IptablesFwdRestrictiveV4, state.IptablesFwdRestrictiveV6),
-		len(state.ExternalNftInputChains),
-		len(state.ExternalNftForwardChainsV4)+len(state.ExternalNftForwardChainsV6),
-	)
-	hostFirewallLogMu.Lock()
-	changed := summary != lastHostFirewallSummary
-	if changed {
-		lastHostFirewallSummary = summary
-	}
-	hostFirewallLogMu.Unlock()
-	if changed {
-		logf("host firewall status: %s", summary)
-	}
+	summary := fmt.Sprintf("ufw=%v/%v firewalld=%v/%v restrIn=%v/%v restrFwd=%v/%v nftIn=%d nftFwd=%d",
+		st.UfwInstalled, st.UfwActive, st.FirewalldInstalled, st.FirewalldActive, st.IptablesInputRestrictiveV4, st.IptablesInputRestrictiveV6,
+		st.IptablesFwdRestrictiveV4, st.IptablesFwdRestrictiveV6, len(st.ExternalNftInputChains), len(st.ExternalNftForwardChainsV4)+len(st.ExternalNftForwardChainsV6))
+	changed := false
+	withLock(&hostFirewallLogMu, func() {
+		doIf(summary != lastHostFirewallSummary, func() { lastHostFirewallSummary, changed = summary, true })
+	})
+	doIf(changed, func() { logf("host firewall status: %s", summary) })
+	return st
 }
 
 func isLoopbackBindHost(host string) bool {
-	cleaned := cleanForwardHost(host)
-	if cleaned == "" || cleaned == "0.0.0.0" || cleaned == "::" || cleaned == "::0" || cleaned == "*" {
+	c := cleanForwardHost(host)
+	if c == "" || c == "0.0.0.0" || c == "::" || c == "::0" || c == "*" {
 		return false
 	}
-	if strings.EqualFold(cleaned, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(cleaned)
-	return ip != nil && ip.IsLoopback()
+	a, err := netip.ParseAddr(c)
+	return strings.EqualFold(c, "localhost") || (err == nil && a.IsLoopback())
 }
-
 func extractPublicListenPort(addr string) (int, bool) {
-	trimmed := strings.TrimSpace(addr)
-	if trimmed == "" {
+	t := strings.TrimSpace(addr)
+	if idx := strings.Index(t, "://"); idx >= 0 {
+		t = t[idx+3:]
+	}
+	if strings.HasPrefix(t, ":") {
+		p, err := strconv.Atoi(t[1:])
+		return p, err == nil && validActionPort(p)
+	}
+	h, ps, err := net.SplitHostPort(t)
+	if err != nil || isLoopbackBindHost(h) {
 		return 0, false
 	}
-	if idx := strings.Index(trimmed, "://"); idx >= 0 {
-		trimmed = trimmed[idx+3:]
-	}
-	if strings.HasPrefix(trimmed, ":") {
-		port, err := strconv.Atoi(trimmed[1:])
-		return port, err == nil && port >= 1 && port <= 65535
-	}
-	host, portStr, err := net.SplitHostPort(trimmed)
-	if err != nil {
-		return 0, false
-	}
-	if isLoopbackBindHost(host) {
-		return 0, false
-	}
-	port, err := strconv.Atoi(portStr)
-	return port, err == nil && port >= 1 && port <= 65535
+	p, err := strconv.Atoi(ps)
+	return p, err == nil && validActionPort(p)
 }
-
-func gostListenerHostFirewallProtos(listenerType string) []string {
-	switch strings.ToLower(strings.TrimSpace(listenerType)) {
-	case "rtcp", "rudp":
-		// Reverse-tunnel remote listeners bind on the remote endpoint, not locally.
-		return nil
-	case "udp", "quic", "kcp", "dtls":
-		return []string{"udp"}
-	case "tcp", "tls", "mtls", "mtcp", "ws", "wss", "mws", "mwss", "grpc", "h2", "h2c", "ssh", "sshd", "relay", "obfs4":
-		return []string{"tcp"}
-	default:
-		return []string{"tcp", "udp"}
-	}
-}
-
-func collectRealmTomlFirewallPorts(data string, fallbackProto string, add func(int, string)) {
+func collectRealmTomlFirewallPorts(data, fallbackProto string, add func(int, string)) {
 	proto := strings.TrimSpace(fallbackProto)
-	if useUDP, noTCP, sawFlag := parseRealmTomlProtoFlags(data, false, false); sawFlag {
-		if proto = realmProtoFromFlags(useUDP, noTCP); proto == "" {
+	if u, n, saw := parseRealmTomlProtoFlags(data, false, false); saw {
+		if proto = realmProtoFromFlags(u, n); proto == "" {
 			return
 		}
 	}
@@ -358,126 +208,68 @@ func collectRealmTomlFirewallPorts(data string, fallbackProto string, add func(i
 	}
 	for _, m := range realmTomlListenLinePattern.FindAllStringSubmatch(data, -1) {
 		if len(m) >= 2 {
-			if port, valid := extractPublicListenPort(m[1]); valid {
+			if port, ok := extractPublicListenPort(m[1]); ok {
 				add(port, proto)
 			}
 		}
 	}
 }
-
-func isSocatLoopbackListenArgs(args []string) bool {
-	if len(args) == 0 {
-		return false
-	}
-	lower := strings.ToLower(args[0])
-	idx := strings.Index(lower, "bind=")
-	if idx < 0 {
-		return false
-	}
-	rest := lower[idx+len("bind="):]
-	if comma := strings.IndexByte(rest, ','); comma >= 0 {
-		rest = rest[:comma]
-	}
-	return isLoopbackBindHost(rest)
-}
-
-func sortedHostFirewallPorts(m map[hostFirewallPortSpec]bool) []hostFirewallPortSpec {
-	out := make([]hostFirewallPortSpec, 0, len(m))
-	for spec := range m {
-		out = append(out, spec)
-	}
-	slices.SortFunc(out, func(a, b hostFirewallPortSpec) int {
-		return cmp.Or(cmp.Compare(a.Port, b.Port), cmp.Compare(a.Proto, b.Proto))
-	})
-	return out
-}
-
-func collectManagedHostFirewallPorts() []hostFirewallPortSpec {
+func collectManagedHostFirewallPorts(extra ...hostFirewallPortSpec) ([]hostFirewallPortSpec, uint64) {
 	seen := map[hostFirewallPortSpec]bool{}
 	add := func(port int, proto string) {
-		if port < 1 || port > 65535 {
-			return
-		}
-		for _, p := range expandForwardProtocols(proto) {
-			seen[hostFirewallPortSpec{Proto: p, Port: port}] = true
+		if validActionPort(port) {
+			for _, p := range expandForwardProtocols(proto) {
+				seen[hostFirewallPortSpec{p, port}] = true
+			}
 		}
 	}
-	addRuleState := func(r localRuleState) {
-		port := parseStatePort(r.Port)
-		ft := strings.ToLower(strings.TrimSpace(r.ForwardType))
-		switch ft {
+	addRule := func(r localRuleState) {
+		switch strings.ToLower(strings.TrimSpace(r.ForwardType)) {
 		case "iptables", "nftables":
-			if isLoopbackBindHost(r.TargetIP) && r.TargetPort >= 1 && r.TargetPort <= 65535 {
+			if isLoopbackBindHost(r.TargetIP) && validActionPort(r.TargetPort) {
 				add(r.TargetPort, r.Protocol)
 			}
 		case "realm", "socat", "gost", "gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop", "guard", "":
-			add(port, r.Protocol)
+			add(parseStatePort(r.Port), r.Protocol)
 		}
 	}
-
-	for _, state := range desiredRunningRuleStatesSnapshot() {
-		addRuleState(state)
-	}
-	for _, state := range readLocalRuleStates() {
-		addRuleState(state)
-	}
-
-	for _, rule := range rustDataplane.activeGuardRules() {
-		add(rule.ListenPort, rule.Protocol)
-	}
-
-	protocolGuardMu.Lock()
-	for _, srv := range protocolGuards {
-		if srv != nil {
-			add(srv.rule.ListenPort, srv.rule.Protocol)
+	each(desiredRunningRuleStatesSnapshot(), addRule)
+	each(readLocalRuleStates(), addRule)
+	each(activeAgentGuardRules(), func(r guardRule) { add(r.ListenPort, r.Protocol) })
+	withLock(&failoverMu, func() {
+		for _, p := range failoverProxies {
+			doIf(p != nil, func() {
+				p.mu.RLock()
+				lp, bind, proto := p.spec.ListenPort, p.spec.BindAddress, strings.TrimSpace(p.spec.Protocol)
+				p.mu.RUnlock()
+				doIf(!isLoopbackBindHost(bind), func() { add(lp, mapBool(proto == "", "tcp", proto)) })
+			})
 		}
-	}
-	protocolGuardMu.Unlock()
-
-	failoverMu.Lock()
-	for _, proxy := range failoverProxies {
-		if proxy == nil {
-			continue
-		}
-		proxy.mu.Lock()
-		listenPort := proxy.spec.ListenPort
-		bindAddr := proxy.spec.BindAddress
-		proto := strings.TrimSpace(proxy.spec.Protocol)
-		proxy.mu.Unlock()
-		if proto == "" {
-			proto = "tcp"
-		}
-		if !isLoopbackBindHost(bindAddr) {
-			add(listenPort, proto)
-		}
-	}
-	failoverMu.Unlock()
-
-	for _, cfgPath := range []string{runtimeConfigPath, tunnelRuntimeConfigPath} {
-		listens, ok := readGostRuntimeServiceListens(cfgPath)
-		if !ok {
-			continue
-		}
-		for _, listen := range listens {
-			if port, valid := extractPublicListenPort(listen.Addr); valid {
-				for _, proto := range gostListenerHostFirewallProtos(listen.Protocol) {
-					seen[hostFirewallPortSpec{Proto: proto, Port: port}] = true
+	})
+	for _, cp := range []string{runtimeConfigPath, tunnelRuntimeConfigPath} {
+		if ls, ok := readGostRuntimeServiceListens(cp); ok {
+			for _, l := range ls {
+				if port, ok := extractPublicListenPort(l.Addr); ok {
+					switch strings.ToLower(strings.TrimSpace(l.Protocol)) {
+					case "rtcp", "rudp":
+					case "udp", "quic", "kcp", "dtls":
+						seen[hostFirewallPortSpec{"udp", port}] = true
+					case "tcp", "tls", "mtls", "mtcp", "ws", "wss", "mws", "mwss", "grpc", "h2", "h2c", "ssh", "sshd", "relay", "obfs4":
+						seen[hostFirewallPortSpec{"tcp", port}] = true
+					default:
+						seen[hostFirewallPortSpec{"tcp", port}], seen[hostFirewallPortSpec{"udp", port}] = true, true
+					}
 				}
 			}
 		}
 	}
-
 	if entries, err := os.ReadDir(managedRealmConfigDir); err == nil {
-		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
-			}
-			if match := realmPortConfigFilePattern.FindStringSubmatch(entry.Name()); len(match) == 3 {
-				data, readErr := os.ReadFile(managedRealmConfigDir + "/" + entry.Name())
-				if readErr == nil && len(data) > 0 {
-					collectRealmTomlFirewallPorts(string(data), match[2], add)
-				} else if port, err := strconv.Atoi(match[1]); err == nil {
-					add(port, match[2])
+		for _, e := range entries {
+			if m := realmPortConfigFilePattern.FindStringSubmatch(e.Name()); !e.IsDir() && len(m) == 3 {
+				if data, err := os.ReadFile(managedRealmConfigDir + "/" + e.Name()); err == nil && len(data) > 0 {
+					collectRealmTomlFirewallPorts(string(data), m[2], add)
+				} else if port, err := strconv.Atoi(m[1]); err == nil {
+					add(port, m[2])
 				}
 			}
 		}
@@ -485,91 +277,47 @@ func collectManagedHostFirewallPorts() []hostFirewallPortSpec {
 	if data, err := os.ReadFile(realmTunnelExitConfigPath); err == nil && len(data) > 0 {
 		collectRealmTomlFirewallPorts(string(data), "tcp", add)
 	}
-
-	supervisedSocatPorts := map[int]bool{}
-	processSupervisor.mu.Lock()
-	for name, proc := range processSupervisor.processes {
-		if proc == nil || !proc.isRunning() {
-			continue
-		}
-		kind, proto, port, ok := parseManagedPerPortServiceName(name)
-		if !ok || kind != "socat" {
-			continue
-		}
-		supervisedSocatPorts[port] = true
-		if !isSocatLoopbackListenArgs(proc.args) {
-			add(port, proto)
-		}
-	}
-	processSupervisor.mu.Unlock()
-
-	ownedSocatPortsMu.RLock()
-	for port := range ownedSocatPortsMem {
-		if !supervisedSocatPorts[port] {
-			add(port, "both")
-		}
-	}
-	ownedSocatPortsMu.RUnlock()
-
-	return sortedHostFirewallPorts(seen)
-}
-
-func collectDesiredHostFirewallPorts(extraPorts ...hostFirewallPortSpec) ([]hostFirewallPortSpec, string) {
-	desiredMap := map[hostFirewallPortSpec]bool{}
-	for _, spec := range collectManagedHostFirewallPorts() {
-		desiredMap[spec] = true
-	}
-	for _, spec := range extraPorts {
-		if spec.Port >= 1 && spec.Port <= 65535 {
-			for _, p := range expandForwardProtocols(spec.Proto) {
-				desiredMap[hostFirewallPortSpec{Proto: p, Port: spec.Port}] = true
+	supSocat := map[int]bool{}
+	withLock(&processSupervisor.mu, func() {
+		for name, proc := range processSupervisor.processes {
+			if kind, proto, port, ok := parseManagedPerPortServiceName(name); proc != nil && proc.isRunning() && ok && kind == "socat" {
+				supSocat[port] = true
+				lo := false
+				if len(proc.args) > 0 {
+					if _, rest, ok := strings.Cut(strings.ToLower(proc.args[0]), "bind="); ok {
+						h, _, _ := strings.Cut(rest, ",")
+						lo = isLoopbackBindHost(h)
+					}
+				}
+				doIf(!lo, func() { add(port, proto) })
 			}
 		}
-	}
-	desired := sortedHostFirewallPorts(desiredMap)
-	return desired, formatHostFirewallDesiredKey(desired)
-}
-
-func formatHostFirewallDesiredKey(desired []hostFirewallPortSpec) string {
-	if len(desired) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	for i, spec := range desired {
-		if i > 0 {
-			b.WriteByte(',')
+	})
+	withLock(ownedSocatPortsMu.RLocker(), func() {
+		for port := range ownedSocatPortsMem {
+			doIf(!supSocat[port], func() { add(port, "both") })
 		}
-		b.WriteString(spec.Proto)
-		b.WriteByte(':')
-		b.WriteString(strconv.Itoa(spec.Port))
-	}
-	return b.String()
+	})
+	each(extra, func(s hostFirewallPortSpec) { add(s.Port, s.Proto) })
+	out := slices.Collect(maps.Keys(seen))
+	slices.SortFunc(out, func(a, b hostFirewallPortSpec) int {
+		return cmp.Or(cmp.Compare(a.Port, b.Port), cmp.Compare(a.Proto, b.Proto))
+	})
+	return out, hostFirewallDesiredDigest(out)
 }
 
-func reconcileHostFirewallPortsWithCache(force bool, extraPorts ...hostFirewallPortSpec) {
+func reconcileHostFirewallPortsIfChanged(extra ...hostFirewallPortSpec) {
 	if hostFirewallGOOS != "linux" {
 		return
 	}
-	desired, desiredKey := collectDesiredHostFirewallPorts(extraPorts...)
+	desired, digest := collectManagedHostFirewallPorts(extra...)
 	hostFirewallMu.Lock()
 	defer hostFirewallMu.Unlock()
-	if !force && hostFirewallCacheValid &&
-		desiredKey == lastHostFirewallDesiredKey &&
-		!lastHostFirewallReconcile.IsZero() &&
-		time.Since(lastHostFirewallReconcile) < hostFirewallCacheTTL {
+	if hostFirewallCacheValid && digest == lastHostFirewallDigest && len(desired) == lastHostFirewallCount && !lastHostFirewallReconcile.IsZero() && time.Since(lastHostFirewallReconcile) < 30*time.Second {
 		return
 	}
-	reconcileHostFirewallPortsLocked(desired, desiredKey)
+	reconcileHostFirewallPortsLocked(desired, digest)
 }
-
-func reconcileHostFirewallPorts(extraPorts ...hostFirewallPortSpec) {
-	reconcileHostFirewallPortsWithCache(true, extraPorts...)
-}
-
-func reconcileHostFirewallPortsIfChanged(extraPorts ...hostFirewallPortSpec) {
-	reconcileHostFirewallPortsWithCache(false, extraPorts...)
-}
-
 func maybeReconcileHostFirewallPeriodic(interval time.Duration) {
 	if hostFirewallGOOS != "linux" || interval <= 0 {
 		return
@@ -580,83 +328,70 @@ func maybeReconcileHostFirewallPeriodic(interval time.Duration) {
 		return
 	}
 	hostFirewallMu.Unlock()
-
-	desired, desiredKey := collectDesiredHostFirewallPorts()
+	desired, digest := collectManagedHostFirewallPorts()
 	hostFirewallMu.Lock()
 	defer hostFirewallMu.Unlock()
 	if !lastHostFirewallReconcile.IsZero() && time.Since(lastHostFirewallReconcile) < interval {
 		return
 	}
-	if desiredKey == "" && hostFirewallCacheValid && lastHostFirewallDesiredKey == "" && !hostFirewallHasActiveRules {
+	if len(desired) == 0 && hostFirewallCacheValid && lastHostFirewallCount == 0 && !hostFirewallHasActiveRules {
 		lastHostFirewallReconcile = time.Now()
 		return
 	}
-	reconcileHostFirewallPortsLocked(desired, desiredKey)
+	reconcileHostFirewallPortsLocked(desired, digest)
 }
-
-func reconcileHostFirewallPortsLocked(desired []hostFirewallPortSpec, desiredKey string) {
+func reconcileHostFirewallPortsLocked(desired []hostFirewallPortSpec, digest uint64) {
 	lastHostFirewallReconcile = time.Now()
-	state := detectHostFirewallState()
-
-	allOK, hasActive := true, false
-	for _, fam := range []struct {
-		avail, restrictive bool
-		bin, list          string
-	}{
-		{state.iptV4Available, state.IptablesInputRestrictiveV4 || state.UfwActive, state.iptV4Binary, state.iptInputListV4},
-		{state.iptV6Available, state.IptablesInputRestrictiveV6 || state.UfwActive, state.iptV6Binary, state.iptInputListV6},
-	} {
-		if fam.avail {
-			ok, active := reconcileIptablesHostFirewallInput(fam.bin, fam.list, fam.restrictive, state.UfwActive, desired)
-			allOK, hasActive = allOK && ok, hasActive || active
+	st, allOK, hasActive := detectHostFirewallState(), true, false
+	for _, f := range []struct {
+		avail, restr bool
+		bin, list    string
+	}{{st.iptV4Available, st.IptablesInputRestrictiveV4 || st.UfwActive, st.iptV4Binary, st.iptInputListV4}, {st.iptV6Available, st.IptablesInputRestrictiveV6 || st.UfwActive, st.iptV6Binary, st.iptInputListV6}} {
+		if f.avail {
+			ok, act := reconcileIptablesHostFirewallInput(f.bin, f.list, f.restr, st.UfwActive, desired)
+			allOK, hasActive = allOK && ok, hasActive || act
 		}
 	}
-	if state.nftAvailable && state.nftRuleset != "" {
-		ok, active := reconcileNftHostFirewallInput(state.nftBinary, state.ExternalNftInputChains, desired)
-		allOK = allOK && ok
-		hasActive = hasActive || active
-
-		// Clean up any stale instance-owned hostfw rules left in external nft chains
-		// that are no longer classified as restrictive.
-		restrictiveSet := make(map[string]bool, len(state.ExternalNftInputChains))
-		for _, ch := range state.ExternalNftInputChains {
-			restrictiveSet[ch.Family+"\x00"+ch.Table+"\x00"+ch.Chain] = true
+	if st.nftAvailable && st.nftRuleset != "" {
+		ok, act := reconcileNftHostFirewallInput(st.nftBinary, st.ExternalNftInputChains, desired)
+		allOK, hasActive = allOK && ok, hasActive || act
+		restr := make(map[string]bool, len(st.ExternalNftInputChains))
+		for _, ch := range st.ExternalNftInputChains {
+			restr[ch.Family+"\x00"+ch.Table+"\x00"+ch.Chain] = true
 		}
-		var staleChains []nftChainRef
-		for _, ch := range parseNftRulesetChains(state.nftRuleset) {
-			if isJustForwardOwnedNftTable(ch.Table) {
-				continue
-			}
-			if restrictiveSet[ch.Family+"\x00"+ch.Table+"\x00"+ch.Chain] {
-				continue
-			}
-			if nftLineHasCommentPrefix(ch.Body, jfHostFwCommentPrefix) {
-				staleChains = append(staleChains, ch)
+		var stale []nftChainRef
+		for _, ch := range parseNftRulesetChains(st.nftRuleset) {
+			if !isJustForwardOwnedNftTable(ch.Table) && !restr[ch.Family+"\x00"+ch.Table+"\x00"+ch.Chain] && nftLineHasCommentPrefix(ch.Body, jfHostFwCommentPrefix) {
+				stale = append(stale, ch)
 			}
 		}
-		if len(staleChains) > 0 {
-			staleOK, _ := reconcileNftHostFirewallInput(state.nftBinary, staleChains, nil)
-			allOK = allOK && staleOK
+		if len(stale) > 0 {
+			sok, _ := reconcileNftHostFirewallInput(st.nftBinary, stale, nil)
+			allOK = allOK && sok
 		}
 	}
-
-	hostFirewallHasActiveRules = hasActive
+	hostFirewallHasActiveRules, hostFirewallCacheValid = hasActive, allOK
 	if allOK {
-		hostFirewallCacheValid = true
-		lastHostFirewallDesiredKey = desiredKey
-	} else {
-		hostFirewallCacheValid = false
+		lastHostFirewallDigest, lastHostFirewallCount = digest, len(desired)
 	}
 }
 
-func reconcileIptablesHostFirewallInput(binary, inputList string, restrictive bool, ufwActive bool, desired []hostFirewallPortSpec) (bool, bool) {
-	chainName := jfHostFwInputChain
-	jumpComment := jfHostFirewallJumpComment()
-	jumpPresent, jumpNeedsReposition := iptablesInputJumpStatus(inputList, chainName, jumpComment, ufwActive)
-
+func reconcileIptablesHostFirewallInput(binary, inputList string, restrictive, ufwActive bool, desired []hostFirewallPortSpec) (bool, bool) {
+	chain, jumpCmt := jfHostFwInputChain, jfHostFwCommentPrefix+"input"
+	present, repos, sawRestr := false, false, false
+	for _, raw := range strings.Split(inputList, "\n") {
+		if l := strings.TrimSpace(raw); strings.HasPrefix(l, "-A INPUT ") {
+			if isHostFirewallJumpRule(l, chain, jumpCmt) {
+				present = true
+				repos = repos || sawRestr
+			} else if iptablesLineIsRestrictiveInput(l, ufwActive) {
+				sawRestr = true
+			}
+		}
+	}
 	if !restrictive || len(desired) == 0 {
-		if jumpPresent || hostFirewallIptChainKnown[binary] {
-			ok := teardownIptablesHostFirewallChain(binary, chainName, jumpComment)
+		if present || hostFirewallIptChainKnown[binary] {
+			ok := teardownIptablesHostFirewallChain(binary, chain, jumpCmt)
 			if ok {
 				delete(hostFirewallIptChainKnown, binary)
 			}
@@ -664,235 +399,150 @@ func reconcileIptablesHostFirewallInput(binary, inputList string, restrictive bo
 		}
 		return true, false
 	}
-
-	existingOut, err := iptablesExec(binary, "-t", "filter", "-S", chainName)
+	existingOut, err := iptablesExec(binary, "-t", "filter", "-S", chain)
 	if err != nil {
-		if _, createErr := iptablesExec(binary, "-t", "filter", "-N", chainName); createErr != nil {
-			logf("host firewall chain create failed binary=%s chain=%s: %v", binary, chainName, createErr)
+		if _, cerr := iptablesExec(binary, "-t", "filter", "-N", chain); cerr != nil {
+			logf("host firewall chain create failed binary=%s chain=%s: %v", binary, chain, cerr)
 			return false, hostFirewallIptChainKnown[binary]
 		}
 		existingOut = nil
 	}
 	hostFirewallIptChainKnown[binary] = true
-
-	jumpArgs := []string{"-j", chainName, "-m", "comment", "--comment", jumpComment}
-	if jumpNeedsReposition {
-		deleteIptablesRulesMatching(binary, "filter", "INPUT", func(line string) bool {
-			return isHostFirewallJumpRule(line, chainName, jumpComment)
-		})
-		jumpPresent = false
+	if repos {
+		deleteIptablesRulesMatching(binary, "filter", "INPUT", func(l string) bool { return isHostFirewallJumpRule(l, chain, jumpCmt) })
+		present = false
 	}
-	if !jumpPresent {
-		if err := iptablesEnsureRuleFirst(binary, "filter", "INPUT", jumpArgs); err != nil {
-			logf("host firewall input jump failed binary=%s chain=%s: %v", binary, chainName, err)
+	if !present {
+		if err := iptablesEnsureRuleFirst(binary, "filter", "INPUT", []string{"-j", chain, "-m", "comment", "--comment", jumpCmt}); err != nil {
+			logf("host firewall input jump failed binary=%s chain=%s: %v", binary, chain, err)
 			return false, true
 		}
 	}
-
-	desiredComments := make(map[string]bool, len(desired))
-	for _, spec := range desired {
-		desiredComments[jfHostFirewallPortComment(spec.Proto, spec.Port)] = true
+	desiredCmts := make(map[string]bool, len(desired))
+	for _, s := range desired {
+		desiredCmts[jfHostFwCommentPrefix+s.Proto+"-"+strconv.Itoa(s.Port)] = true
 	}
-
-	allOK := true
-	existingComments := map[string]bool{}
-	existingLines := strings.Split(string(existingOut), "\n")
-	for i := len(existingLines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(existingLines[i])
-		if !strings.HasPrefix(line, "-A "+chainName+" ") {
+	allOK, existingCmts, lines := true, map[string]bool{}, strings.Split(string(existingOut), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(l, "-A "+chain+" ") {
 			continue
 		}
-		comment := extractIptablesRuleComment(line)
-		if comment != "" && desiredComments[comment] && !existingComments[comment] {
-			existingComments[comment] = true
+		if cmt := extractIptablesRuleComment(l); cmt != "" && desiredCmts[cmt] && !existingCmts[cmt] {
+			existingCmts[cmt] = true
 			continue
 		}
-		fields := splitIptablesRuleFields(line)
-		if len(fields) >= 3 {
-			fields[0] = "-D"
-			delArgs := append([]string{"-t", "filter"}, fields...)
-			if _, delErr := iptablesExec(binary, delArgs...); delErr != nil {
+		if f := splitIptablesRuleFields(l); len(f) >= 3 {
+			f[0] = "-D"
+			if _, derr := iptablesExec(binary, append([]string{"-t", "filter"}, f...)...); derr != nil {
 				allOK = false
-				logf("host firewall stale rule delete failed binary=%s chain=%s: %v", binary, chainName, delErr)
 			}
 		}
 	}
-
-	for _, spec := range desired {
-		comment := jfHostFirewallPortComment(spec.Proto, spec.Port)
-		if existingComments[comment] {
-			continue
-		}
-		ruleArgs := []string{
-			"-p", spec.Proto,
-			"--dport", strconv.Itoa(spec.Port),
-			"-j", "ACCEPT",
-			"-m", "comment", "--comment", comment,
-		}
-		if err := iptablesEnsureRule(binary, "filter", chainName, ruleArgs); err != nil {
-			allOK = false
-			logf("host firewall allow port failed binary=%s proto=%s port=%d: %v", binary, spec.Proto, spec.Port, err)
+	for _, s := range desired {
+		if cmt := jfHostFwCommentPrefix + s.Proto + "-" + strconv.Itoa(s.Port); !existingCmts[cmt] {
+			if iptablesEnsureRule(binary, "filter", chain, []string{"-p", s.Proto, "--dport", strconv.Itoa(s.Port), "-j", "ACCEPT", "-m", "comment", "--comment", cmt}) != nil {
+				allOK = false
+			}
 		}
 	}
 	return allOK, true
 }
-
-func teardownIptablesHostFirewallChain(binary, chainName, jumpComment string) bool {
-	deleteIptablesRulesMatching(binary, "filter", "INPUT", func(line string) bool {
-		return isHostFirewallJumpRule(line, chainName, jumpComment)
-	})
-	_, flushErr := iptablesExec(binary, "-t", "filter", "-F", chainName)
-	_, delErr := iptablesExec(binary, "-t", "filter", "-X", chainName)
-	if flushErr == nil && delErr == nil {
+func teardownIptablesHostFirewallChain(binary, chain, jumpCmt string) bool {
+	deleteIptablesRulesMatching(binary, "filter", "INPUT", func(l string) bool { return isHostFirewallJumpRule(l, chain, jumpCmt) })
+	_, fErr := iptablesExec(binary, "-t", "filter", "-F", chain)
+	_, dErr := iptablesExec(binary, "-t", "filter", "-X", chain)
+	if fErr == nil && dErr == nil {
 		return true
 	}
-	// If the chain no longer exists, teardown is already complete.
-	_, checkErr := iptablesExec(binary, "-t", "filter", "-S", chainName)
-	return checkErr != nil
+	_, chkErr := iptablesExec(binary, "-t", "filter", "-S", chain)
+	return chkErr != nil
 }
-
 func cleanupHostFirewallInputRules() {
-	hostFirewallMu.Lock()
-	defer hostFirewallMu.Unlock()
-	chainName, jumpComment := jfHostFwInputChain, jfHostFirewallJumpComment()
-	for _, ipv6 := range []bool{false, true} {
-		binary := resolveIptablesBinary(ipv6)
-		out, err := iptablesExec(binary, "-t", "filter", "-S")
-		if err != nil {
-			continue
-		}
-		for _, rawLine := range strings.Split(string(out), "\n") {
-			line := strings.TrimSpace(rawLine)
-			if line == "-N "+chainName || isHostFirewallJumpRule(line, chainName, jumpComment) {
-				teardownIptablesHostFirewallChain(binary, chainName, jumpComment)
-				break
+	withLock(&hostFirewallMu, func() {
+		chain, jumpCmt := jfHostFwInputChain, jfHostFwCommentPrefix+"input"
+		for _, ipv6 := range []bool{false, true} {
+			bin := resolveIptablesBinary(ipv6)
+			if out, err := iptablesExec(bin, "-t", "filter", "-S"); err == nil {
+				anyLine(string(out), func(l string) bool {
+					if l == "-N "+chain || isHostFirewallJumpRule(l, chain, jumpCmt) {
+						teardownIptablesHostFirewallChain(bin, chain, jumpCmt)
+						return true
+					}
+					return false
+				})
 			}
 		}
-	}
-	hostFirewallCacheValid, lastHostFirewallDesiredKey, hostFirewallHasActiveRules = false, "", false
-	hostFirewallIptChainKnown = map[string]bool{}
-}
-
-func nftLineHasCommentPrefix(text, prefix string) bool {
-	return prefix != "" && strings.Contains(text, `comment "`+prefix)
-}
-
-func nftChainHasRuleProtoComment(body, proto, comment string) bool {
-	wantComment := fmt.Sprintf("comment %q", comment)
-	for _, rawLine := range strings.Split(body, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || !strings.Contains(line, wantComment) {
-			continue
-		}
-		if proto == "" || strings.Contains(line, " "+proto+" ") || strings.HasPrefix(line, proto+" ") {
-			return true
-		}
-	}
-	return false
+		hostFirewallCacheValid, lastHostFirewallDigest, lastHostFirewallCount, hostFirewallHasActiveRules = false, 0, 0, false
+		hostFirewallIptChainKnown = map[string]bool{}
+	})
 }
 
 func reconcileNftHostFirewallInput(nftBinary string, chains []nftChainRef, desired []hostFirewallPortSpec) (bool, bool) {
-	desiredComments := make(map[string]bool, len(desired))
-	for _, spec := range desired {
-		desiredComments[jfHostFirewallPortComment(spec.Proto, spec.Port)] = true
+	desiredCmts := make(map[string]bool, len(desired))
+	for _, s := range desired {
+		desiredCmts[jfHostFwCommentPrefix+s.Proto+"-"+strconv.Itoa(s.Port)] = true
 	}
-
-	allOK := true
-	hasActive := len(chains) > 0 && len(desired) > 0
+	allOK, hasActive := true, len(chains) > 0 && len(desired) > 0
 	for _, ext := range chains {
-		keptComments := map[string]bool{}
-		for _, rawLine := range strings.Split(ext.Body, "\n") {
-			trimmed := strings.TrimSpace(rawLine)
-			if trimmed == "" || !nftLineHasCommentPrefix(trimmed, jfHostFwCommentPrefix) {
+		kept := map[string]bool{}
+		for _, raw := range strings.Split(ext.Body, "\n") {
+			t := strings.TrimSpace(raw)
+			if t == "" || !nftLineHasCommentPrefix(t, jfHostFwCommentPrefix) {
 				continue
 			}
-			matchedComment := ""
-			for comment := range desiredComments {
-				if strings.Contains(trimmed, fmt.Sprintf("comment %q", comment)) {
-					matchedComment = comment
+			matched := ""
+			for cmt := range desiredCmts {
+				if strings.Contains(t, fmt.Sprintf("comment %q", cmt)) {
+					matched = cmt
 					break
 				}
 			}
-			if matchedComment != "" && !keptComments[matchedComment] {
-				keptComments[matchedComment] = true
+			if matched != "" && !kept[matched] {
+				kept[matched] = true
 				continue
 			}
-			idx := strings.LastIndex(trimmed, "# handle ")
-			if idx < 0 {
-				continue
-			}
-			handle := strings.TrimSpace(trimmed[idx+len("# handle "):])
-			if _, parseErr := strconv.Atoi(handle); parseErr != nil {
-				continue
-			}
-			if _, err := runNftWithTimeout(nftBinary, "delete", "rule", ext.Family, ext.Table, ext.Chain, "handle", handle); err != nil {
-				allOK = false
+			if idx := strings.LastIndex(t, "# handle "); idx >= 0 {
+				if h := strings.TrimSpace(t[idx+9:]); atoi(h) > 0 || h == "0" {
+					_, err := runCmd(5, nftBinary, "delete", "rule", ext.Family, ext.Table, ext.Chain, "handle", h)
+					allOK = allOK && err == nil
+				}
 			}
 		}
-
-		for _, spec := range desired {
-			comment := jfHostFirewallPortComment(spec.Proto, spec.Port)
-			if keptComments[comment] {
-				continue
-			}
-			if out, err := runNftWithTimeout(
-				nftBinary,
-				"insert", "rule", ext.Family, ext.Table, ext.Chain,
-				"meta", "l4proto", spec.Proto,
-				spec.Proto, "dport", strconv.Itoa(spec.Port),
-				"accept", "comment", fmt.Sprintf("%q", comment),
-			); err != nil {
-				allOK = false
-				logf("host firewall nft allow port failed %s %s %s proto=%s port=%d: %v (%s)", ext.Family, ext.Table, ext.Chain, spec.Proto, spec.Port, err, compactLogOutput(string(out)))
+		for _, s := range desired {
+			if cmt := jfHostFwCommentPrefix + s.Proto + "-" + strconv.Itoa(s.Port); !kept[cmt] {
+				_, err := runCmd(5, nftBinary, "insert", "rule", ext.Family, ext.Table, ext.Chain, "meta", "l4proto", s.Proto, s.Proto, "dport", strconv.Itoa(s.Port), "accept", "comment", fmt.Sprintf("%q", cmt))
+				allOK = allOK && err == nil
 			}
 		}
 	}
 	return allOK, hasActive
 }
-
 func ensureCompanionExternalNftForwardRules(spec PortForwardSpec, skipIptablesFilterForward bool) error {
-	rulesetOut, rulesetErr := nftExec("-a", "list", "ruleset")
-	if rulesetErr != nil || len(rulesetOut) == 0 {
+	out, err := nftExec("-a", "list", "ruleset")
+	if err != nil || len(out) == 0 {
 		return nil
 	}
-	family := "ip"
-	if isIPv6Host(spec.TargetHost) {
-		family = "ip6"
+	fam, ps, tps, cmt := mapBool(isIPv6Host(spec.TargetHost), "ip6", "ip"), strconv.Itoa(spec.ListenPort), strconv.Itoa(spec.TargetPort), jfRuleComment(spec.RuleID)
+	hasRule := func(body, proto, c string) bool {
+		want := fmt.Sprintf("comment %q", c)
+		return anyLine(body, func(raw string) bool {
+			l := strings.TrimSpace(raw)
+			return l != "" && strings.Contains(l, want) && (proto == "" || strings.Contains(l, " "+proto+" ") || strings.HasPrefix(l, proto+" "))
+		})
 	}
-	portStr := strconv.Itoa(spec.ListenPort)
-	targetPortStr := strconv.Itoa(spec.TargetPort)
-	comment := jfRuleComment(spec.RuleID)
-	inComment := comment + "-in"
-	outComment := comment + "-out"
-
-	externalChains := findRestrictiveExternalNftForwardChains(string(rulesetOut), family, skipIptablesFilterForward)
-	for _, ext := range externalChains {
+	for _, ext := range findRestrictiveExternalNftForwardChains(string(out), fam, skipIptablesFilterForward) {
 		for _, proto := range expandForwardProtocols(spec.Protocol) {
 			for _, dir := range []struct {
-				label, cmt string
-				args       []string
+				c    string
+				args []string
 			}{
-				{
-					"forward-in", inComment,
-					[]string{
-						"insert", "rule", ext.Family, ext.Table, ext.Chain,
-						"meta", "l4proto", proto, family, "daddr", spec.TargetHost, proto, "dport", targetPortStr,
-						"ct", "original", "proto-dst", portStr, "accept", "comment", fmt.Sprintf("%q", inComment),
-					},
-				},
-				{
-					"forward-out", outComment,
-					[]string{
-						"insert", "rule", ext.Family, ext.Table, ext.Chain,
-						"meta", "l4proto", proto, family, "saddr", spec.TargetHost, proto, "sport", targetPortStr,
-						"ct", "original", "proto-dst", portStr, "ct", "state", "established,related",
-						"accept", "comment", fmt.Sprintf("%q", outComment),
-					},
-				},
+				{cmt + "-in", []string{"insert", "rule", ext.Family, ext.Table, ext.Chain, "meta", "l4proto", proto, fam, "daddr", spec.TargetHost, proto, "dport", tps, "ct", "original", "proto-dst", ps, "accept", "comment", fmt.Sprintf("%q", cmt+"-in")}},
+				{cmt + "-out", []string{"insert", "rule", ext.Family, ext.Table, ext.Chain, "meta", "l4proto", proto, fam, "saddr", spec.TargetHost, proto, "sport", tps, "ct", "original", "proto-dst", ps, "ct", "state", "established,related", "accept", "comment", fmt.Sprintf("%q", cmt+"-out")}},
 			} {
-				if !nftChainHasRuleProtoComment(ext.Body, proto, dir.cmt) {
-					if out, err := nftExec(dir.args...); err != nil {
-						return fmt.Errorf("nft companion %s %s %s %s rule failed: %w (%s)", ext.Family, ext.Table, ext.Chain, dir.label, err, compactLogOutput(string(out)))
+				if !hasRule(ext.Body, proto, dir.c) {
+					if o, err := nftExec(dir.args...); err != nil {
+						return fmt.Errorf("nft companion %s %s %s failed: %w (%s)", ext.Family, ext.Table, ext.Chain, err, compactLogOutput(string(o)))
 					}
 				}
 			}

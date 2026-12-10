@@ -4,89 +4,46 @@ export type PanelBackendUrlAssessment =
   | { level: "loopback"; hostname: string }
   | { level: "missing"; hostname: "" };
 
-function normalizeHostname(raw: string): string {
-  const trimmed = raw.trim().toLowerCase().replace(/\.+$/, "");
-  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
-}
+const normHost = (raw: string) => { const t = raw.trim().toLowerCase().replace(/\.+$/, ""); return t.startsWith("[") && t.endsWith("]") ? t.slice(1, -1) : t; };
+const parseIpv4 = (h: string) => { const p = h.split("."); return p.length === 4 && p.every((x) => /^\d{1,3}$/.test(x) && Number(x) <= 255) ? p.map(Number) : null; };
+const parseV4MappedV6 = (c: string): number[] | null => {
+  if (!c.startsWith("::ffff:")) return null;
+  const tail = c.slice(7);
+  const dotted = parseIpv4(tail);
+  if (dotted) return dotted;
+  const hex = tail.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (!hex) return null;
+  const hi = parseInt(hex[1], 16), lo = parseInt(hex[2], 16);
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+};
+const isV4OctetsLoopback = (p: number[]) => p[0] === 127 || (p[0] === 0 && p[1] === 0 && p[2] === 0 && p[3] === 0);
+const isV4OctetsPrivate = (p: number[]) => { const [a, b] = p; return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 169 && b === 254); };
+const isV4Private = (h: string) => { const p = parseIpv4(h); return p ? isV4OctetsPrivate(p) : false; };
+const isV6Loopback = (h: string) => { const c = h.split("%", 1)[0]; const m = parseV4MappedV6(c); return c === "::1" || c === "::" || c === "0:0:0:0:0:0:0:1" || c === "0:0:0:0:0:0:0:0" || (m ? isV4OctetsLoopback(m) : false); };
+const isV6Private = (h: string) => { const c = h.split("%", 1)[0]; const m = parseV4MappedV6(c); return c.includes(":") && (/^fe[89ab][0-9a-f]:/i.test(c) || /^f[cd][0-9a-f]{2}:/i.test(c) || (m ? isV4OctetsPrivate(m) : false)); };
 
-function isIpv4Loopback(host: string): boolean {
-  const parts = host.split(".");
-  if (parts.length !== 4 || !parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)) {
-    return false;
-  }
-  return Number(parts[0]) === 127;
-}
-
-function isIpv4PrivateOrLocal(host: string): boolean {
-  const parts = host.split(".");
-  if (parts.length !== 4 || !parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255)) {
-    return false;
-  }
-  const [a, b] = parts.map(Number);
-  if (a === 10) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a === 169 && b === 254) return true;
-  return false;
-}
-
-function isIpv6LoopbackOrUnspecified(host: string): boolean {
-  const clean = host.split("%", 1)[0];
-  return clean === "::1"
-    || clean === "::"
-    || clean === "0:0:0:0:0:0:0:1"
-    || clean === "0:0:0:0:0:0:0:0"
-    || clean.startsWith("::ffff:127.")
-    || clean === "::ffff:0.0.0.0";
-}
-
-function isIpv6PrivateOrLinkLocal(host: string): boolean {
-  const clean = host.split("%", 1)[0];
-  if (!clean.includes(":")) return false;
-  if (/^fe[89ab][0-9a-f]:/i.test(clean)) return true;
-  if (/^f[cd][0-9a-f]{2}:/i.test(clean)) return true;
-  if (clean.startsWith("::ffff:")) {
-    return isIpv4PrivateOrLocal(clean.slice("::ffff:".length));
-  }
-  return false;
-}
-
-/**
- * Check whether the resolved panel backend URL used in Agent install commands
- * is reachable from remote Linux hosts.
- */
-export function assessPanelBackendUrl(rawUrl: string | null | undefined): PanelBackendUrlAssessment {
-  const value = String(rawUrl || "").trim();
-  if (!value) return { level: "missing", hostname: "" };
-  let hostname = "";
+export function sanitizeExternalHttpUrl(rawUrl: string | null | undefined): string | null {
+  const v = String(rawUrl || "").trim();
+  if (!v || /[\u0000-\u001f\u007f]/.test(v)) return null;
   try {
-    const parsed = new URL(value);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return { level: "missing", hostname: "" };
-    }
-    hostname = normalizeHostname(parsed.hostname);
-  } catch {
-    return { level: "missing", hostname: "" };
-  }
+    const parsed = new URL(v);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
+  } catch { return null; }
+}
+
+export function sanitizeInternalRedirectPath(rawPath: string | null | undefined, fallback = "/"): string {
+  const v = String(rawPath || "").trim();
+  if (!v || !v.startsWith("/") || v.startsWith("//") || v.startsWith("/\\") || /[\u0000-\u001f\u007f]/.test(v)) return fallback;
+  return v;
+}
+
+export function assessPanelBackendUrl(rawUrl: string | null | undefined): PanelBackendUrlAssessment {
+  const safe = sanitizeExternalHttpUrl(rawUrl);
+  if (!safe) return { level: "missing", hostname: "" };
+  const hostname = normHost(new URL(safe).hostname);
   if (!hostname) return { level: "missing", hostname: "" };
-
-  if (
-    hostname === "localhost"
-    || hostname.endsWith(".localhost")
-    || hostname === "0.0.0.0"
-    || isIpv4Loopback(hostname)
-    || isIpv6LoopbackOrUnspecified(hostname)
-  ) {
-    return { level: "loopback", hostname };
-  }
-
-  if (isIpv4PrivateOrLocal(hostname) || isIpv6PrivateOrLinkLocal(hostname)) {
-    return { level: "private", hostname };
-  }
-
+  const v4 = parseIpv4(hostname);
+  if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname === "0.0.0.0" || (v4 && v4[0] === 127) || isV6Loopback(hostname)) return { level: "loopback", hostname };
+  if (isV4Private(hostname) || isV6Private(hostname)) return { level: "private", hostname };
   return { level: "ok", hostname };
 }

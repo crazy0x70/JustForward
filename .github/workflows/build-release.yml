@@ -142,41 +142,7 @@ jobs:
           JUSTFORWARD_AGENT_VERSION: ${{ needs.version.outputs.version_no_v }}
           JUSTFORWARD_JWT_SECRET_PATH: ${{ runner.temp }}/justforward-test-jwt.secret
           JUSTFORWARD_LOG_DIR: ${{ runner.temp }}/justforward-test-logs
-        run: |
-          pnpm test:memory
-          pnpm test:panel-update-cache
-          pnpm test:database-network
-          pnpm test:resource-traffic
-          pnpm test:security-boundaries
-          pnpm test:rule-batch
-          pnpm test:rule-tasks
-          pnpm test:list-settings
-          pnpm test:motion
-          pnpm test:auth-captcha
-          pnpm test:host-addresses
-          pnpm test:startup
-          pnpm test:login-ui
-          pnpm test:database-upgrade
-          pnpm test:user-selection
-          pnpm test:operations
-          pnpm test:nyanpass-import
-          pnpm test:port-entry
-          pnpm test:avatars
-          pnpm test:latency-history
-          pnpm test:agent-proxy
-          pnpm test:agent-connectivity
-          pnpm test:deployment-docs
-          pnpm test:ui
-          pnpm test:password-recovery
-          pnpm test:link-speed
-          pnpm test:network-speed
-          pnpm test:port-access-limits
-          pnpm test:host-deletion
-          pnpm test:performance
-          pnpm test:i18n
-          pnpm test:migration
-          pnpm test:selftest-dispatch
-          pnpm test:server
+        run: pnpm test
 
   build-agent:
     needs: version

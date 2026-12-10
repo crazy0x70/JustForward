@@ -1,82 +1,48 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import {
-  forwardRules,
-  forwardGroups,
-  hosts,
-  userForwardGroupPermissions,
-  userHostPermissions,
-  userTunnelPermissions,
-} from "../../drizzle/schema";
+import { forwardGroups, forwardRules, hosts, userForwardGroupPermissions, userHostPermissions, userTunnelPermissions } from "../../drizzle/schema";
 import { afterDatabaseCommit, getDb, withDatabaseTransaction } from "../dbRuntime";
 import { sqlCountAll, sqlCountDistinct } from "../dbCompat";
 import { clearLinkAccessScopeCache } from "../linkAccessView";
-import { inChunks, uniquePositiveIds } from "./repositoryUtils";
+import { chunkedQuery, inChunks, touchTopology, uniquePositiveIds } from "./repositoryUtils";
 
-let lastPermissionLookupWarningAt = 0;
-
-function warnPermissionLookupFailure(error: unknown) {
+let lastWarnAt = 0;
+const warnLookup = (e: unknown) => {
   const now = Date.now();
-  if (now - lastPermissionLookupWarningAt < 60_000) return;
-  lastPermissionLookupWarningAt = now;
-  console.warn("[Permissions] optional resource lookup failed; direct user-owned resources remain available:", error instanceof Error ? error.message : String(error));
-}
+  if (now - lastWarnAt < 60_000) return;
+  lastWarnAt = now;
+  console.warn("[Permissions] optional resource lookup failed; direct user-owned resources remain available:", e instanceof Error ? e.message : String(e));
+};
 
-async function listUserPermissionIds(table: any, userIdCol: any, resourceCol: any, userId: number): Promise<number[]> {
+async function listIds(table: any, uCol: any, rCol: any, userId: number): Promise<number[]> {
   const db = await getDb();
-  if (!db) return [];
-  const rows = await db.select({ resourceId: resourceCol }).from(table).where(eq(userIdCol, userId));
-  return rows.map((r: any) => Number(r.resourceId)).filter((id: number) => Number.isFinite(id) && id > 0);
+  return db ? uniquePositiveIds((await db.select({ resourceId: rCol }).from(table).where(eq(uCol, userId))).map((r: any) => r.resourceId)) : [];
 }
 
-async function replaceUserPermissions(table: any, userIdCol: any, resourceKey: string, userId: number, ids: number[]) {
+async function replacePerms(table: any, uCol: any, rKey: string, userId: number, ids: number[]) {
   const uniqueIds = uniquePositiveIds(ids);
   await withDatabaseTransaction(async () => {
     const db = await getDb();
     if (!db) return;
-    await db.delete(table).where(eq(userIdCol, userId));
-    for (const chunk of inChunks(uniqueIds, 400)) {
-      await db.insert(table).values(chunk.map((id) => ({ userId, [resourceKey]: id })));
-    }
+    await db.delete(table).where(eq(uCol, userId));
+    for (const chunk of inChunks(uniqueIds, 400)) await db.insert(table).values(chunk.map((id) => ({ userId, [rKey]: id })));
+    touchTopology();
     await afterDatabaseCommit(() => clearLinkAccessScopeCache());
   });
 }
 
-async function hasUserPermission(table: any, userIdCol: any, resourceCol: any, userId: number, resourceId: number): Promise<boolean> {
+async function hasPerm(table: any, uCol: any, rCol: any, userId: number, resourceId: number): Promise<boolean> {
   const db = await getDb();
-  if (!db) return false;
-  const rows = await db.select().from(table).where(and(eq(userIdCol, userId), eq(resourceCol, resourceId))).limit(1);
-  return rows.length > 0;
+  return db ? (await db.select().from(table).where(and(eq(uCol, userId), eq(rCol, resourceId))).limit(1)).length > 0 : false;
 }
 
-// ==================== User-Host Permissions ====================
-
-/** 获取某用户被授权的主机ID列表（纯手动授权） */
-export async function getUserAllowedHostIds(userId: number): Promise<number[]> {
-  return listUserPermissionIds(userHostPermissions, userHostPermissions.userId, userHostPermissions.hostId, userId);
-}
-
-export async function getUserEffectiveAllowedHostIds(userId: number): Promise<number[]> {
-  return getUserAllowedHostIds(userId);
-}
+export const getUserAllowedHostIds = (userId: number) => listIds(userHostPermissions, userHostPermissions.userId, userHostPermissions.hostId, userId);
+export const getUserEffectiveAllowedHostIds = (userId: number) => getUserAllowedHostIds(userId);
+export const setUserHostPermissions = (userId: number, hostIds: number[]) => replacePerms(userHostPermissions, userHostPermissions.userId, "hostId", userId, hostIds);
+export const checkUserHostPermission = (userId: number, hostId: number) => hasPerm(userHostPermissions, userHostPermissions.userId, userHostPermissions.hostId, userId, hostId);
 
 export async function getUserAllowedHosts(userId: number) {
-  const db = await getDb();
-  if (!db) return [];
-  const hostIds = await getUserEffectiveAllowedHostIds(userId);
-  if (hostIds.length === 0) return [];
-  const rows: any[] = [];
-  for (const chunk of inChunks(hostIds, 500)) {
-    rows.push(...await db.select().from(hosts).where(inArray(hosts.id, chunk)));
-  }
-  return rows;
-}
-
-export async function setUserHostPermissions(userId: number, hostIds: number[]) {
-  return replaceUserPermissions(userHostPermissions, userHostPermissions.userId, "hostId", userId, hostIds);
-}
-
-export async function checkUserHostPermission(userId: number, hostId: number): Promise<boolean> {
-  return hasUserPermission(userHostPermissions, userHostPermissions.userId, userHostPermissions.hostId, userId, hostId);
+  const db = await getDb(), ids = db ? await getUserEffectiveAllowedHostIds(userId) : [];
+  return db && ids.length ? chunkedQuery(ids, (c) => db.select().from(hosts).where(inArray(hosts.id, c)), 500) : [];
 }
 
 export async function deleteUserPermissions(userId: number) {
@@ -86,83 +52,48 @@ export async function deleteUserPermissions(userId: number) {
     await db.delete(userHostPermissions).where(eq(userHostPermissions.userId, userId));
     await db.delete(userTunnelPermissions).where(eq(userTunnelPermissions.userId, userId));
     await db.delete(userForwardGroupPermissions).where(eq(userForwardGroupPermissions.userId, userId));
+    touchTopology();
     await afterDatabaseCommit(() => clearLinkAccessScopeCache());
   });
 }
 
-// ==================== User Rule/Port Count ====================
-
 async function countUserDirectRules(userId: number, countExpr: any): Promise<number> {
   const db = await getDb();
   if (!db) return 0;
-  const r = await db.select({ count: countExpr }).from(forwardRules).where(and(
-    eq(forwardRules.userId, userId),
-    eq(forwardRules.pendingDelete, false),
-    sql`${forwardRules.forwardGroupRuleId} IS NULL`,
-  ));
+  const r = await db.select({ count: countExpr }).from(forwardRules).where(and(eq(forwardRules.userId, userId), eq(forwardRules.pendingDelete, false), sql`${forwardRules.forwardGroupRuleId} IS NULL`));
   return Number(r[0]?.count) || 0;
 }
 
-export function getUserRuleCount(userId: number): Promise<number> {
-  return countUserDirectRules(userId, sqlCountAll());
-}
-
-export function getUserPortCount(userId: number): Promise<number> {
-  return countUserDirectRules(userId, sqlCountDistinct(forwardRules.sourcePort));
-}
+export const getUserRuleCount = (userId: number) => countUserDirectRules(userId, sqlCountAll());
+export const getUserPortCount = (userId: number) => countUserDirectRules(userId, sqlCountDistinct(forwardRules.sourcePort));
 
 export async function getAllUserHostPermissions(): Promise<Array<{ userId: number; hostId: number }>> {
   const db = await getDb();
-  if (!db) return [];
-  return db.select({ userId: userHostPermissions.userId, hostId: userHostPermissions.hostId }).from(userHostPermissions);
+  return db ? db.select({ userId: userHostPermissions.userId, hostId: userHostPermissions.hostId }).from(userHostPermissions) : [];
 }
 
 export async function getAllUserTunnelPermissions(): Promise<Array<{ userId: number; tunnelId: number }>> {
   const db = await getDb();
-  if (!db) return [];
-  return db.select({ userId: userTunnelPermissions.userId, tunnelId: userTunnelPermissions.tunnelId }).from(userTunnelPermissions);
+  return db ? db.select({ userId: userTunnelPermissions.userId, tunnelId: userTunnelPermissions.tunnelId }).from(userTunnelPermissions) : [];
 }
 
-export async function getUserAllowedTunnelIds(userId: number): Promise<number[]> {
-  return listUserPermissionIds(userTunnelPermissions, userTunnelPermissions.userId, userTunnelPermissions.tunnelId, userId);
-}
-
-export async function getUserEffectiveAllowedTunnelIds(userId: number): Promise<number[]> {
-  return getUserAllowedTunnelIds(userId);
-}
-
-export async function getUserManualAllowedForwardGroupIds(userId: number): Promise<number[]> {
-  return listUserPermissionIds(userForwardGroupPermissions, userForwardGroupPermissions.userId, userForwardGroupPermissions.forwardGroupId, userId);
-}
+export const getUserAllowedTunnelIds = (userId: number) => listIds(userTunnelPermissions, userTunnelPermissions.userId, userTunnelPermissions.tunnelId, userId);
+export const getUserEffectiveAllowedTunnelIds = (userId: number) => getUserAllowedTunnelIds(userId);
+export const setUserTunnelPermissions = (userId: number, tunnelIds: number[]) => replacePerms(userTunnelPermissions, userTunnelPermissions.userId, "tunnelId", userId, tunnelIds);
+export const checkUserTunnelPermission = (userId: number, tunnelId: number) => hasPerm(userTunnelPermissions, userTunnelPermissions.userId, userTunnelPermissions.tunnelId, userId, tunnelId);
+export const getUserManualAllowedForwardGroupIds = (userId: number) => listIds(userForwardGroupPermissions, userForwardGroupPermissions.userId, userForwardGroupPermissions.forwardGroupId, userId);
+export const setUserForwardGroupPermissions = (userId: number, forwardGroupIds: number[]) => replacePerms(userForwardGroupPermissions, userForwardGroupPermissions.userId, "forwardGroupId", userId, forwardGroupIds);
 
 export async function getUserAllowedForwardGroupIds(userId: number): Promise<number[]> {
   const db = await getDb();
   if (!db) return [];
-  const [ownedRows, manualRows] = await Promise.all([
-    db.select({ id: forwardGroups.id }).from(forwardGroups).where(eq(forwardGroups.userId, userId)).catch((error: unknown) => {
-      warnPermissionLookupFailure(error);
-      return [];
-    }),
-    getUserManualAllowedForwardGroupIds(userId).catch((error) => {
-      warnPermissionLookupFailure(error);
-      return [];
-    }),
+  const [owned, manual] = await Promise.all([
+    db.select({ id: forwardGroups.id }).from(forwardGroups).where(eq(forwardGroups.userId, userId)).catch((e: unknown) => { warnLookup(e); return []; }),
+    getUserManualAllowedForwardGroupIds(userId).catch((e) => { warnLookup(e); return []; }),
   ]);
-  return Array.from(new Set([...ownedRows.map((row: any) => Number(row.id)), ...manualRows]));
-}
-
-export async function setUserForwardGroupPermissions(userId: number, forwardGroupIds: number[]) {
-  return replaceUserPermissions(userForwardGroupPermissions, userForwardGroupPermissions.userId, "forwardGroupId", userId, forwardGroupIds);
+  return Array.from(new Set([...owned.map((r: any) => Number(r.id)), ...manual]));
 }
 
 export async function checkUserForwardGroupPermission(userId: number, forwardGroupId: number): Promise<boolean> {
   return (await getUserAllowedForwardGroupIds(userId)).includes(Number(forwardGroupId));
-}
-
-export async function setUserTunnelPermissions(userId: number, tunnelIds: number[]) {
-  return replaceUserPermissions(userTunnelPermissions, userTunnelPermissions.userId, "tunnelId", userId, tunnelIds);
-}
-
-export async function checkUserTunnelPermission(userId: number, tunnelId: number): Promise<boolean> {
-  return hasUserPermission(userTunnelPermissions, userTunnelPermissions.userId, userTunnelPermissions.tunnelId, userId, tunnelId);
 }

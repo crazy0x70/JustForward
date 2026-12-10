@@ -7,159 +7,119 @@ import { getForwardRulesForUserSync } from "./forwardRuleRepository";
 import { runForwardGroupFailover, syncForwardGroupRules } from "./forwardGroupRepository";
 import { getTunnelById, getTunnelExitNodes, getTunnelHops, updateTunnel } from "./tunnelRepository";
 import { getUserById, type ForwardAccessPauseReason } from "./userRepository";
+import { inChunks, rowBool, touchTopology, uniquePositiveIds } from "./repositoryUtils";
 
-type RuntimeGroupState = { isEnabled: boolean; groupMode: string; entryGroupId: number | null };
+type GroupState = { isEnabled: boolean; groupMode: string; entryGroupId: number | null };
 export type UserForwardRuleRecoveryResult = { clearedRuleIds: number[]; enabledRuleIds: number[]; refreshedHostIds: number[] };
 
-const queuedRecoveryUsers = new Set<number>();
-const enabled = (v: unknown) => v === true || v === 1 || v === "1" || String(v).toLowerCase() === "true";
-const normalizedPauseReason = (v: unknown): ForwardAccessPauseReason | null => (String(v || "").trim() || null) as ForwardAccessPauseReason | null;
-const userAllowsRuleRecovery = (user: any) => !!user && enabled(user.accountEnabled) && enabled(user.canAddRules) && !normalizedPauseReason(user.forwardAccessPauseReason);
-const addPositive = (set: Set<number>, value: unknown) => { const n = Number(value || 0); if (n > 0) set.add(n); };
+const queuedUsers = new Set<number>();
+const allowsRecovery = (u: any) => !!u && rowBool(u.accountEnabled) && rowBool(u.canAddRules) && !(String(u.forwardAccessPauseReason || "").trim() as ForwardAccessPauseReason);
+const addPos = (set: Set<number>, v: unknown) => { const n = Number(v || 0); if (n > 0) set.add(n); };
 
-async function runtimeGroupState(groupId: number, cache: Map<number, RuntimeGroupState | null>) {
+async function groupState(groupId: number, cache: Map<number, GroupState | null>) {
   if (cache.has(groupId)) return cache.get(groupId) ?? null;
-  const db = await getDb();
-  if (!db || groupId <= 0) return null;
-  const row = (await db.select({ isEnabled: forwardGroups.isEnabled, groupMode: forwardGroups.groupMode, entryGroupId: forwardGroups.entryGroupId })
-    .from(forwardGroups).where(eq(forwardGroups.id, groupId)).limit(1))[0] as any;
-  const state = row ? { isEnabled: enabled(row.isEnabled), groupMode: String(row.groupMode || "").toLowerCase(), entryGroupId: Number(row.entryGroupId || 0) || null } : null;
+  const db = groupId > 0 ? await getDb() : null;
+  if (!db) return null;
+  const row = (await db.select({ isEnabled: forwardGroups.isEnabled, groupMode: forwardGroups.groupMode, entryGroupId: forwardGroups.entryGroupId }).from(forwardGroups).where(eq(forwardGroups.id, groupId)).limit(1))[0] as any;
+  const state = row ? { isEnabled: rowBool(row.isEnabled), groupMode: String(row.groupMode || "").toLowerCase(), entryGroupId: Number(row.entryGroupId || 0) || null } : null;
   cache.set(groupId, state);
   return state;
 }
 
-async function groupAllowsRuntime(groupId: number, cache: Map<number, RuntimeGroupState | null>, expectedMode?: "entry" | "exit"): Promise<boolean> {
-  const group = await runtimeGroupState(groupId, cache);
-  if (!group?.isEnabled || (expectedMode && group.groupMode !== expectedMode)) return false;
-  return group.groupMode !== "chain" || !group.entryGroupId ? true : groupAllowsRuntime(group.entryGroupId, cache, "entry");
+async function groupAllows(groupId: number, cache: Map<number, GroupState | null>, expected?: "entry" | "exit"): Promise<boolean> {
+  const g = await groupState(groupId, cache);
+  if (!g?.isEnabled || (expected && g.groupMode !== expected)) return false;
+  return g.groupMode !== "chain" || !g.entryGroupId ? true : groupAllows(g.entryGroupId, cache, "entry");
 }
 
-async function addEndpointGroupHostIds(groupId: number, expectedMode: "entry" | "exit", groupCache: Map<number, RuntimeGroupState | null>, hostIds: Set<number>) {
-  const group = await runtimeGroupState(groupId, groupCache);
-  const db = group?.isEnabled && group.groupMode === expectedMode ? await getDb() : null;
-  if (!db) return;
-  const members = await db.select({ hostId: forwardGroupMembers.hostId }).from(forwardGroupMembers)
-    .where(and(eq(forwardGroupMembers.groupId, groupId), eq(forwardGroupMembers.memberType, "host"), eq(forwardGroupMembers.isEnabled, true)));
-  for (const member of members as any[]) addPositive(hostIds, member.hostId);
-}
-
-async function ruleRuntimeControlState(rule: any, groupCache: Map<number, RuntimeGroupState | null>) {
-  let blockedByGroup = enabled(rule.disabledByGroup);
-  let blockedByTunnel = enabled(rule.disabledByTunnel);
-  const groupId = Number(rule.forwardGroupId || 0);
-  if (groupId > 0 && !(await groupAllowsRuntime(groupId, groupCache))) blockedByGroup = true;
-
-  const tunnelId = Number(rule.tunnelId || 0);
-  if (tunnelId > 0) {
-    const tunnel = await getTunnelById(tunnelId) as any;
-    if (!tunnel || !enabled(tunnel.isEnabled) || enabled(tunnel.disabledByGroup)) {
-      blockedByTunnel = true;
-    } else {
-      const entryGroupId = Number(tunnel.entryGroupId || 0), exitGroupId = Number(tunnel.exitGroupId || 0);
-      if (entryGroupId > 0 && !(await groupAllowsRuntime(entryGroupId, groupCache, "entry"))) blockedByTunnel = true;
-      if (exitGroupId > 0 && !(await groupAllowsRuntime(exitGroupId, groupCache, "exit"))) blockedByTunnel = true;
-    }
+async function ruleControlState(rule: any, cache: Map<number, GroupState | null>) {
+  let blockedByGroup = rowBool(rule.disabledByGroup), blockedByTunnel = rowBool(rule.disabledByTunnel);
+  const gid = Number(rule.forwardGroupId || 0), tid = Number(rule.tunnelId || 0);
+  if (gid > 0 && !(await groupAllows(gid, cache))) blockedByGroup = true;
+  if (tid > 0) {
+    const t = await getTunnelById(tid) as any;
+    if (!t || !rowBool(t.isEnabled) || rowBool(t.disabledByGroup)
+      || (Number(t.entryGroupId || 0) > 0 && !(await groupAllows(Number(t.entryGroupId), cache, "entry")))
+      || (Number(t.exitGroupId || 0) > 0 && !(await groupAllows(Number(t.exitGroupId), cache, "exit")))) blockedByTunnel = true;
   }
   return { blockedByGroup, blockedByTunnel, canEnable: !blockedByGroup && !blockedByTunnel && !String(rule.protocolBlockReason || "").trim() };
 }
 
 export async function getUserForwardRuleIdsDisabledByAccess(userId: number) {
-  const db = await getDb();
-  if (!db || userId <= 0) return [];
-  const rows = await db.select({ id: forwardRules.id }).from(forwardRules)
-    .where(and(eq(forwardRules.userId, userId), eq(forwardRules.disabledByUser, true), eq(forwardRules.pendingDelete, false)));
-  return rows.map((row: any) => Number(row.id || 0)).filter((id: number) => id > 0);
+  const db = userId > 0 ? await getDb() : null;
+  if (!db) return [];
+  const rows = await db.select({ id: forwardRules.id }).from(forwardRules).where(and(eq(forwardRules.userId, userId), eq(forwardRules.disabledByUser, true), eq(forwardRules.pendingDelete, false)));
+  return uniquePositiveIds((rows as any[]).map((r) => r.id));
 }
 
 export async function restoreUserForwardRulesAfterAccessRecovery(userId: number): Promise<UserForwardRuleRecoveryResult> {
   const empty: UserForwardRuleRecoveryResult = { clearedRuleIds: [], enabledRuleIds: [], refreshedHostIds: [] };
-  const db = await getDb();
-  if (!db || userId <= 0 || !userAllowsRuleRecovery(await getUserById(userId))) return empty;
-
+  const db = userId > 0 ? await getDb() : null;
+  if (!db || !allowsRecovery(await getUserById(userId))) return empty;
   const pausedFilter = and(eq(forwardRules.userId, userId), eq(forwardRules.disabledByUser, true), eq(forwardRules.pendingDelete, false));
   const pausedRules = await db.select().from(forwardRules).where(pausedFilter) as any[];
-  if (pausedRules.length === 0) return empty;
-
-  const clearedRuleIds = pausedRules.map((rule) => Number(rule.id)).filter((id) => id > 0);
+  if (!pausedRules.length) return empty;
+  const clearedRuleIds = uniquePositiveIds(pausedRules.map((r) => r.id));
   const rollbackIfRevoked = async () => {
-    if (userAllowsRuleRecovery(await getUserById(userId))) return false;
-    const rollbackNow = nowDate();
-    for (let offset = 0; offset < clearedRuleIds.length; offset += 400) {
-      await db.update(forwardRules)
-        .set({ isEnabled: false, isRunning: false, disabledByUser: true, updatedAt: rollbackNow } as any)
-        .where(inArray(forwardRules.id, clearedRuleIds.slice(offset, offset + 400)));
+    if (allowsRecovery(await getUserById(userId))) return false;
+    const now = nowDate();
+    for (const chunk of inChunks(clearedRuleIds, 400)) {
+      await db.update(forwardRules).set({ isEnabled: false, isRunning: false, disabledByUser: true, updatedAt: now } as any).where(inArray(forwardRules.id, chunk));
     }
+    touchTopology();
     return true;
   };
-
   await db.update(forwardRules).set({ disabledByUser: false, isRunning: false, updatedAt: nowDate() } as any).where(pausedFilter);
-
-  const groupCache = new Map<number, RuntimeGroupState | null>();
-  const enabledRuleIds: number[] = [];
-  const affectedGroupIds = new Set<number>();
-  for (const rule of pausedRules) {
-    addPositive(affectedGroupIds, rule.forwardGroupId);
-    const control = await ruleRuntimeControlState(rule, groupCache);
-    if (control.blockedByGroup || control.blockedByTunnel) {
-      await db.update(forwardRules).set({
-        isEnabled: false, isRunning: false, disabledByGroup: control.blockedByGroup, disabledByTunnel: control.blockedByTunnel, updatedAt: nowDate(),
-      } as any).where(eq(forwardRules.id, Number(rule.id)));
+  const groupCache = new Map<number, GroupState | null>(), enabledRuleIds: number[] = [], affectedGroups = new Set<number>();
+  for (const r of pausedRules) {
+    addPos(affectedGroups, r.forwardGroupId);
+    const ctrl = await ruleControlState(r, groupCache);
+    if (ctrl.blockedByGroup || ctrl.blockedByTunnel) {
+      await db.update(forwardRules).set({ isEnabled: false, isRunning: false, disabledByGroup: ctrl.blockedByGroup, disabledByTunnel: ctrl.blockedByTunnel, updatedAt: nowDate() } as any).where(eq(forwardRules.id, Number(r.id)));
     }
-    if (Number(rule.forwardGroupRuleId || 0) > 0 || !control.canEnable) continue;
-    await db.update(forwardRules).set({ isEnabled: true, isRunning: false, updatedAt: nowDate() } as any)
-      .where(and(eq(forwardRules.id, Number(rule.id)), eq(forwardRules.pendingDelete, false), eq(forwardRules.disabledByUser, false)));
-    enabledRuleIds.push(Number(rule.id));
+    if (Number(r.forwardGroupRuleId || 0) > 0 || !ctrl.canEnable) continue;
+    await db.update(forwardRules).set({ isEnabled: true, isRunning: false, updatedAt: nowDate() } as any).where(and(eq(forwardRules.id, Number(r.id)), eq(forwardRules.pendingDelete, false), eq(forwardRules.disabledByUser, false)));
+    enabledRuleIds.push(Number(r.id));
   }
-
+  touchTopology();
   if (await rollbackIfRevoked()) return empty;
-  for (const groupId of affectedGroupIds) {
-    try {
-      await syncForwardGroupRules(groupId);
-      await runForwardGroupFailover(groupId);
-    } catch (error) {
-      console.warn(`[ForwardAccess] group restore sync failed user=${userId} group=${groupId}:`, error instanceof Error ? error.message : String(error));
-    }
+  for (const gid of affectedGroups) {
+    try { await syncForwardGroupRules(gid); await runForwardGroupFailover(gid); }
+    catch (e) { console.warn(`[ForwardAccess] group restore sync failed user=${userId} group=${gid}:`, e instanceof Error ? e.message : String(e)); }
   }
   if (await rollbackIfRevoked()) return empty;
 
-  const affectedRuleIds = new Set(clearedRuleIds);
-  const runtimeRules = (await getForwardRulesForUserSync(userId) as any[]).filter((rule) =>
-    enabled(rule.isEnabled) && (affectedRuleIds.has(Number(rule.id)) || affectedGroupIds.has(Number(rule.forwardGroupId || 0))),
-  );
-  const hostIds = new Set<number>();
-  const tunnelIds = new Set<number>();
-  for (const rule of runtimeRules) { addPositive(hostIds, rule.hostId); addPositive(tunnelIds, rule.tunnelId); }
-  for (const tunnelId of tunnelIds) {
-    const tunnel = await getTunnelById(tunnelId) as any;
-    if (!tunnel) continue;
-    await updateTunnel(tunnelId, { isRunning: false } as any);
-    addPositive(hostIds, tunnel.entryHostId);
-    addPositive(hostIds, tunnel.exitHostId);
-    for (const hop of await getTunnelHops(tunnelId) as any[]) addPositive(hostIds, hop.hostId);
-    for (const exit of await getTunnelExitNodes(tunnelId) as any[]) addPositive(hostIds, exit.hostId);
-    await addEndpointGroupHostIds(Number(tunnel.entryGroupId || 0), "entry", groupCache, hostIds);
-    await addEndpointGroupHostIds(Number(tunnel.exitGroupId || 0), "exit", groupCache, hostIds);
+  const affectedSet = new Set(clearedRuleIds), hostIds = new Set<number>(), tunnelIds = new Set<number>();
+  for (const r of (await getForwardRulesForUserSync(userId) as any[]).filter((x) => rowBool(x.isEnabled) && (affectedSet.has(Number(x.id)) || affectedGroups.has(Number(x.forwardGroupId || 0))))) {
+    addPos(hostIds, r.hostId); addPos(tunnelIds, r.tunnelId);
   }
-  for (const hostId of hostIds) pushAgentRefresh(hostId, "user-forward-access-restored", { urgent: true });
+  for (const tid of tunnelIds) {
+    const t = await getTunnelById(tid) as any;
+    if (!t) continue;
+    await updateTunnel(tid, { isRunning: false } as any);
+    addPos(hostIds, t.entryHostId); addPos(hostIds, t.exitHostId);
+    for (const h of [...await getTunnelHops(tid), ...await getTunnelExitNodes(tid)] as any[]) addPos(hostIds, h.hostId);
+    for (const [egid, mode] of [[Number(t.entryGroupId || 0), "entry"], [Number(t.exitGroupId || 0), "exit"]] as const) {
+      const g = await groupState(egid, groupCache);
+      if (g?.isEnabled && g.groupMode === mode) {
+        const ms = await db.select({ hostId: forwardGroupMembers.hostId }).from(forwardGroupMembers).where(and(eq(forwardGroupMembers.groupId, egid), eq(forwardGroupMembers.memberType, "host"), eq(forwardGroupMembers.isEnabled, true)));
+        for (const m of ms as any[]) addPos(hostIds, m.hostId);
+      }
+    }
+  }
+  for (const hid of hostIds) pushAgentRefresh(hid, "user-forward-access-restored", { urgent: true });
   return { clearedRuleIds, enabledRuleIds, refreshedHostIds: Array.from(hostIds) };
 }
 
 export async function scheduleUserForwardRulesAfterAccessRecovery(userId: number): Promise<UserForwardRuleRecoveryResult | null> {
   let result: UserForwardRuleRecoveryResult | null = null;
-  const run = async () => {
-    try {
-      return await restoreUserForwardRulesAfterAccessRecovery(userId);
-    } catch (error) {
-      console.warn(`[ForwardAccess] rule restore failed user=${userId}:`, error instanceof Error ? error.message : String(error));
-      return null;
-    }
-  };
+  const run = () => restoreUserForwardRulesAfterAccessRecovery(userId).catch((e) => { console.warn(`[ForwardAccess] rule restore failed user=${userId}:`, e instanceof Error ? e.message : String(e)); return null; });
   await afterDatabaseCommit(async () => {
-    const lockKey = trafficBillingUserLockKey(userId);
-    if (keyedTaskDepth(lockKey) === 0) { result = await run(); return; }
-    if (queuedRecoveryUsers.has(userId)) return;
-    queuedRecoveryUsers.add(userId);
-    void withKeyedTaskLock(lockKey, run).finally(() => queuedRecoveryUsers.delete(userId));
+    const key = trafficBillingUserLockKey(userId);
+    if (keyedTaskDepth(key) === 0) { result = await run(); return; }
+    if (queuedUsers.has(userId)) return;
+    queuedUsers.add(userId);
+    void withKeyedTaskLock(key, run).finally(() => queuedUsers.delete(userId));
   });
-  return result as UserForwardRuleRecoveryResult | null;
+  return result;
 }

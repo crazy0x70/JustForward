@@ -5,44 +5,30 @@ import { pushAgentRefresh } from "./agentEvents";
 
 export async function refreshHostTrafficPolicyRuntime(hostId: number) {
   const [groups, tunnels] = await Promise.all([getForwardGroups(), getTunnels()]);
-  const affectedHosts = new Set<number>([hostId]);
-  const affectedTunnels = new Set<number>();
-  const tunnelIds = (tunnels as any[]).map((tunnel) => Number(tunnel.id));
+  const affectedHosts = new Set<number>([hostId]), affectedTunnels = new Set<number>(), affectedGroups = new Set<number>();
+  const tunnelIds = (tunnels as any[]).map((t) => Number(t.id));
   const [hops, exits] = await Promise.all([getTunnelHopsByTunnelIds(tunnelIds), getTunnelExitNodesByTunnelIds(tunnelIds)]);
-  const hopsByTunnel = new Map<number, any[]>();
-  const exitsByTunnel = new Map<number, any[]>();
-  for (const [rows, map] of [[hops, hopsByTunnel], [exits, exitsByTunnel]] as const) {
-    for (const row of rows as any[]) {
-      const id = Number(row.tunnelId);
-      const items = map.get(id) || [];
-      items.push(row);
-      map.set(id, items);
-    }
+  const groupByTunnel = (rows: any[]) => {
+    const map = new Map<number, any[]>();
+    for (const r of rows) { const id = Number(r.tunnelId); (map.get(id) || (map.set(id, []), map.get(id)!)).push(r); }
+    return map;
+  };
+  const hopsByTunnel = groupByTunnel(hops as any[]), exitsByTunnel = groupByTunnel(exits as any[]);
+  const topology = (tunnels as any[]).map((t) => {
+    const th = hopsByTunnel.get(Number(t.id)) || [], te = exitsByTunnel.get(Number(t.id)) || [];
+    return { tunnel: t, hostIds: [t.entryHostId, t.exitHostId, ...th.map((h: any) => h.hostId), ...te.map((e: any) => e.hostId)].map(Number) };
+  });
+  for (const { tunnel, hostIds } of topology) if (hostIds.includes(hostId)) affectedTunnels.add(Number(tunnel.id));
+  for (const g of groups as any[]) if ((g.members || []).some((m: any) => Number(m.hostId) === hostId || affectedTunnels.has(Number(m.tunnelId)))) affectedGroups.add(Number(g.id));
+  for (const g of groups as any[]) if (affectedGroups.has(Number(g.entryGroupId))) affectedGroups.add(Number(g.id));
+  for (const { tunnel, hostIds } of topology) {
+    if (affectedTunnels.has(Number(tunnel.id)) || affectedGroups.has(Number(tunnel.entryGroupId)) || affectedGroups.has(Number(tunnel.exitGroupId))) hostIds.forEach((id) => affectedHosts.add(id));
   }
-  const topology = (tunnels as any[]).map((tunnel) => ({ tunnel, hops: hopsByTunnel.get(Number(tunnel.id)) || [], exits: exitsByTunnel.get(Number(tunnel.id)) || [] }));
-  for (const { tunnel, hops, exits } of topology) {
-    if ([tunnel.entryHostId, tunnel.exitHostId, ...hops.map((h: any) => h.hostId), ...exits.map((e: any) => e.hostId)].map(Number).includes(hostId)) {
-      affectedTunnels.add(Number(tunnel.id));
-    }
+  for (const g of groups as any[]) {
+    if (!affectedGroups.has(Number(g.id))) continue;
+    for (const m of g.members || []) affectedHosts.add(Number(m.hostId));
+    for (const r of await getForwardGroupChildRules(Number(g.id))) affectedHosts.add(Number(r.hostId));
   }
-  const affectedGroups = new Set<number>();
-  for (const group of groups as any[]) {
-    if ((group.members || []).some((m: any) => Number(m.hostId) === hostId || affectedTunnels.has(Number(m.tunnelId)))) affectedGroups.add(Number(group.id));
-  }
-  for (const group of groups as any[]) {
-    if (affectedGroups.has(Number(group.entryGroupId))) affectedGroups.add(Number(group.id));
-  }
-  for (const { tunnel, hops, exits } of topology) {
-    if (affectedTunnels.has(Number(tunnel.id)) || affectedGroups.has(Number(tunnel.entryGroupId)) || affectedGroups.has(Number(tunnel.exitGroupId))) {
-      [tunnel.entryHostId, tunnel.exitHostId, ...hops.map((h: any) => h.hostId), ...exits.map((e: any) => e.hostId)].forEach((id) => affectedHosts.add(Number(id)));
-    }
-  }
-  for (const group of groups as any[]) {
-    if (!affectedGroups.has(Number(group.id))) continue;
-    for (const member of group.members || []) affectedHosts.add(Number(member.hostId));
-    for (const rule of await getForwardGroupChildRules(Number(group.id))) affectedHosts.add(Number(rule.hostId));
-  }
-  // Includes exit groups for status; no configuration/port allocation is changed.
   scheduleForwardGroupFailover([...affectedGroups]);
   for (const id of affectedHosts) if (id > 0) pushAgentRefresh(id, "host-traffic-policy-changed", { urgent: true });
 }

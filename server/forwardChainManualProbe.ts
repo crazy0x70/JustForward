@@ -2,196 +2,56 @@ import { executeRaw, getDatabaseKind, nowDate, queryRaw, rawAffectedRows, withDa
 import { boolLiteral, quoteIdentifier as q } from "./dbCompat";
 import { parseSelfTestMeta } from "./agentRouteUtils";
 import { aggregateHopTestResults, type HopTestLatencyMode, type HopTestResult } from "./hopTestState";
-import {
-  isProbeRowPending,
-  isProbeRowSettled,
-  probeRowOutcomeMessage,
-  structuredLinkTestMessage,
-} from "./linkTestMessages";
+import { isProbeRowPending, isProbeRowSettled, probeRowOutcomeMessage, structuredLinkTestMessage } from "./linkTestMessages";
 import { normalizeLinkProbeMethod } from "../shared/latencyProbe";
 import { insertForwardGroupLatencyStat } from "./repositories/metricsRepository";
 import { clearRuleLatencyQueryCaches } from "./ruleLatencyQueryCache";
-import { selfTestSweepActivity } from "./selfTestTiming";
+import { recoverUnsettledProbeBatches } from "./tunnelManualProbe";
 import { appendPanelLog } from "./_core/panelLogger";
 
-export type ForwardChainBatchDetail = HopTestResult & {
-  pending?: boolean;
-};
+export type ForwardChainBatchDetail = HopTestResult & { pending?: boolean };
 
 export function buildForwardChainProbeResult(rows: any[]) {
   if (!rows.length) return undefined;
-  const settledSummaryRow = rows.find((row) => {
-    if (typeof row?.message !== "string" || !row.message.includes("forward-chain-hop-summary")) return false;
-    try {
-      const parsed = JSON.parse(row.message);
-      return parsed && typeof parsed === "object" && parsed.kind === "forward-chain-hop-summary";
-    } catch {
-      return false;
-    }
+  const settled = rows.find((r) => {
+    if (typeof r?.message !== "string" || !r.message.includes("forward-chain-hop-summary")) return false;
+    try { const p = JSON.parse(r.message); return p && typeof p === "object" && p.kind === "forward-chain-hop-summary"; } catch { return false; }
   });
-  if (settledSummaryRow) {
-    return settledSummaryRow;
-  }
-
-  let groupId = 0;
-  let latencyMode: HopTestLatencyMode = "sum";
-  const details: ForwardChainBatchDetail[] = rows.map((row, index) => {
-    const request = parseSelfTestMeta(row?.requestMessage ?? row?.message) as any;
-    if (!groupId && Number(request?.groupId || 0) > 0) {
-      groupId = Number(request.groupId);
-    }
-    if (request?.latencyMode === "multi-source-remaining-path") {
-      latencyMode = "multi-source-remaining-path";
-    } else if (request?.latencyMode === "remaining-path" && latencyMode === "sum") {
-      latencyMode = "remaining-path";
-    }
-    const pending = isProbeRowPending(row);
-    const success = row.status === "success" && Number(row.latencyMs) > 0;
-    return {
-      success,
-      pending,
-      latencyMs: success ? Number(row.latencyMs) : null,
-      message: probeRowOutcomeMessage(row),
-      hopLabel: String(request?.hopLabel || `hop-${index + 1}`),
-      routeLabel: typeof request?.routeLabel === "string" ? request.routeLabel : null,
-      method: normalizeLinkProbeMethod(request?.method),
-    };
+  if (settled) return settled;
+  let groupId = 0, latencyMode: HopTestLatencyMode = "sum";
+  const details: ForwardChainBatchDetail[] = rows.map((row, i) => {
+    const req = parseSelfTestMeta(row?.requestMessage ?? row?.message) as any;
+    if (!groupId && Number(req?.groupId || 0) > 0) groupId = Number(req.groupId);
+    if (req?.latencyMode === "multi-source-remaining-path") latencyMode = "multi-source-remaining-path";
+    else if (req?.latencyMode === "remaining-path" && latencyMode === "sum") latencyMode = "remaining-path";
+    const ok = row.status === "success" && Number(row.latencyMs) > 0;
+    return { success: ok, pending: isProbeRowPending(row), latencyMs: ok ? Number(row.latencyMs) : null, message: probeRowOutcomeMessage(row), hopLabel: String(req?.hopLabel || `hop-${i + 1}`), routeLabel: typeof req?.routeLabel === "string" ? req.routeLabel : null, method: normalizeLinkProbeMethod(req?.method) };
   });
-
   const last = rows[rows.length - 1];
-  const pending = details.some((detail) => detail.pending);
-  if (pending) {
-    const completed = details.filter((detail) => !detail.pending).length;
-    return {
-      ...last,
-      status: "running" as const,
-      listenOk: false,
-      targetReachable: false,
-      forwardOk: false,
-      latencyMs: null,
-      message: structuredLinkTestMessage({
-        kind: "forward-chain-hop-summary",
-        groupId,
-        message: `转发链逐跳探测中：${completed}/${rows.length}`,
-        details,
-        totalLatencyMs: null,
-      }),
-    };
+  if (details.some((d) => d.pending)) {
+    return { ...last, status: "running" as const, listenOk: false, targetReachable: false, forwardOk: false, latencyMs: null, message: structuredLinkTestMessage({ kind: "forward-chain-hop-summary", groupId, message: `转发链逐跳探测中：${details.filter((d) => !d.pending).length}/${rows.length}`, details, totalLatencyMs: null }) };
   }
-
-  const aggregate = aggregateHopTestResults(
-    groupId,
-    details.map(({ pending: _pending, ...detail }) => detail),
-    {
-      successPrefix: "转发链逐跳测试成功",
-      failurePrefix: "转发链逐跳测试失败",
-      latencyMode,
-    },
-  );
-  const status = aggregate.success
-    ? "success" as const
-    : rows.some((row) => row.status === "timeout")
-      ? "timeout" as const
-      : "failed" as const;
-  return {
-    ...last,
-    status,
-    listenOk: aggregate.success,
-    targetReachable: aggregate.success,
-    forwardOk: aggregate.success,
-    latencyMs: aggregate.success ? aggregate.latencyMs : null,
-    message: structuredLinkTestMessage({
-      kind: "forward-chain-hop-summary",
-      groupId,
-      message: aggregate.message,
-      details: aggregate.details,
-      totalLatencyMs: aggregate.latencyMs,
-    }),
-  };
+  const agg = aggregateHopTestResults(groupId, details.map(({ pending: _p, ...d }) => d), { successPrefix: "转发链逐跳测试成功", failurePrefix: "转发链逐跳测试失败", latencyMode });
+  const status = agg.success ? "success" as const : rows.some((r) => r.status === "timeout") ? "timeout" as const : "failed" as const;
+  return { ...last, status, listenOk: agg.success, targetReachable: agg.success, forwardOk: agg.success, latencyMs: agg.success ? agg.latencyMs : null, message: structuredLinkTestMessage({ kind: "forward-chain-hop-summary", groupId, message: agg.message, details: agg.details, totalLatencyMs: agg.latencyMs }) };
 }
 
 export async function settleForwardChainProbeBatch(batchId: string) {
   if (!batchId?.startsWith("fc-")) return false;
   return withDatabaseTransaction(async () => {
-    const lock = getDatabaseKind() === "sqlite" ? "" : " FOR UPDATE";
-    const rows = await queryRaw<any>(
-      `SELECT * FROM ${q("forward_tests")} WHERE ${q("batchId")} = ? ORDER BY ${q("id")}${lock}`,
-      [batchId],
-    );
-    if (!rows.length || rows.every(isProbeRowSettled)) {
-      return false;
-    }
-    if (rows.some(isProbeRowPending)) {
-      return false;
-    }
-    const result = buildForwardChainProbeResult(rows);
-    if (!result || result.status === "running") return false;
-
-    const claimed = await executeRaw(
-      `UPDATE ${q("forward_tests")} SET ${q("batchSettled")} = ${boolLiteral(true)}
-        WHERE ${q("batchId")} = ? AND ${q("batchSettled")} = ${boolLiteral(false)}`,
-      [batchId],
-    );
-    if (!rawAffectedRows(claimed)) return false;
-
-    const summaryRowId = Number(result.id || rows[rows.length - 1]?.id || 0);
-    if (summaryRowId > 0) {
-      await executeRaw(
-        `UPDATE ${q("forward_tests")}
-            SET ${q("status")} = ?,
-                ${q("listenOk")} = ?,
-                ${q("targetReachable")} = ?,
-                ${q("forwardOk")} = ?,
-                ${q("latencyMs")} = ?,
-                ${q("message")} = ?,
-                ${q("updatedAt")} = ?
-          WHERE ${q("id")} = ?`,
-        [
-          result.status,
-          !!result.listenOk,
-          !!result.targetReachable,
-          !!result.forwardOk,
-          result.latencyMs ?? null,
-          result.message ?? null,
-          nowDate(),
-          summaryRowId,
-        ],
-      );
-    }
-
-    const firstMeta = parseSelfTestMeta(rows[0]?.requestMessage ?? rows[0]?.message) as any;
-    const groupId = Number(firstMeta?.groupId || 0);
-    const ruleId = Number(result.ruleId || 0);
-    const success = result.status === "success";
-    if (groupId > 0) {
-      await insertForwardGroupLatencyStat({
-        groupId,
-        latencyMs: success ? (result.latencyMs ?? null) : null,
-        isTimeout: !success,
-      });
-    }
-    if (ruleId > 0) {
-      clearRuleLatencyQueryCaches();
-    }
-    const missingHosts = [...new Set(rows.filter((row) => row.status === "timeout").map((row) => row.hostId))];
-    appendPanelLog(
-      success && !missingHosts.length ? "info" : "warn",
-      `[SelfTest] forward-chain group=${groupId || "-"} rule=${ruleId || "-"} batch=${batchId} completed segments=${rows.length} status=${result.status} latency=${result.latencyMs ?? "-"}ms unreportedHosts=${missingHosts.join(",") || "-"}`,
-    );
+    const rows = await queryRaw<any>(`SELECT * FROM ${q("forward_tests")} WHERE ${q("batchId")} = ? ORDER BY ${q("id")}${getDatabaseKind() === "sqlite" ? "" : " FOR UPDATE"}`, [batchId]);
+    if (!rows.length || rows.every(isProbeRowSettled) || rows.some(isProbeRowPending)) return false;
+    const res = buildForwardChainProbeResult(rows); if (!res || res.status === "running") return false;
+    if (!rawAffectedRows(await executeRaw(`UPDATE ${q("forward_tests")} SET ${q("batchSettled")} = ${boolLiteral(true)} WHERE ${q("batchId")} = ? AND ${q("batchSettled")} = ${boolLiteral(false)}`, [batchId]))) return false;
+    const summaryRowId = Number(res.id || rows[rows.length - 1]?.id || 0);
+    if (summaryRowId > 0) await executeRaw(`UPDATE ${q("forward_tests")} SET ${q("status")} = ?, ${q("listenOk")} = ?, ${q("targetReachable")} = ?, ${q("forwardOk")} = ?, ${q("latencyMs")} = ?, ${q("message")} = ?, ${q("updatedAt")} = ? WHERE ${q("id")} = ?`, [res.status, !!res.listenOk, !!res.targetReachable, !!res.forwardOk, res.latencyMs ?? null, res.message ?? null, nowDate(), summaryRowId]);
+    const groupId = Number((parseSelfTestMeta(rows[0]?.requestMessage ?? rows[0]?.message) as any)?.groupId || 0), ruleId = Number(res.ruleId || 0), ok = res.status === "success";
+    if (groupId > 0) await insertForwardGroupLatencyStat({ groupId, latencyMs: ok ? (res.latencyMs ?? null) : null, isTimeout: !ok });
+    if (ruleId > 0) clearRuleLatencyQueryCaches();
+    const missing = [...new Set(rows.filter((r) => r.status === "timeout").map((r) => r.hostId))];
+    appendPanelLog(ok && !missing.length ? "info" : "warn", `[SelfTest] forward-chain group=${groupId || "-"} rule=${ruleId || "-"} batch=${batchId} completed segments=${rows.length} status=${res.status} latency=${res.latencyMs ?? "-"}ms unreportedHosts=${missing.join(",") || "-"}`);
     return true;
   });
 }
 
-export async function recoverForwardChainProbeBatches() {
-  const batches = await queryRaw<{ batchId: string }>(
-    `SELECT ${q("batchId")} FROM ${q("forward_tests")}
-      WHERE ${q("batchSettled")} = ${boolLiteral(false)} AND ${q("batchId")} LIKE 'fc-%'
-      GROUP BY ${q("batchId")}
-     HAVING SUM(CASE WHEN ${q("status")} IN ('pending', 'running') THEN 1 ELSE 0 END) = 0
-      LIMIT 100`,
-  );
-  for (const { batchId } of batches) {
-    await settleForwardChainProbeBatch(batchId);
-  }
-  if (batches.length === 100) selfTestSweepActivity.markActive();
-}
+export const recoverForwardChainProbeBatches = () => recoverUnsettledProbeBatches("fc-", settleForwardChainProbeBatch);

@@ -7,46 +7,24 @@ export const AGENT_AUTH_RESULT_HEADER = "X-JustForward-Agent-Auth-Result";
 export const AGENT_AUTH_RESULT_ACCEPTED = "accepted";
 export const AGENT_AUTH_RESULT_REJECTED = "rejected";
 
-function tokenCandidateForProof(raw: string, tokens: string[]) {
-  const proof = parseAgentAuthProof(raw);
-  return proof ? findTokenByFingerprint(tokens, proof.fingerprint) || null : null;
-}
+const HEX64_RE = /^[a-f0-9]{64}$/;
+const installationIdFrom = (req: Request) => typeof (req as any).agentInstallationId === "string" && HEX64_RE.test((req as any).agentInstallationId) ? (req as any).agentInstallationId as string : undefined;
 
-export function getResolvedAgentToken(req: Request): string | undefined {
-  return (req as any).agentToken || undefined;
-}
-
-export function hasClocklessAgentAuth(req: Request) {
-  return (req as any).agentAuthVersion === "v2";
-}
-
-export function hasVerifiedAgentAuthProof(req: Request) {
-  return (req as any).agentAuthVersion === "v1" || (req as any).agentAuthVersion === "v2";
-}
-
-export function hasSignedAgentAuthAttempt(req: Request) {
-  return (req as any).agentSignedAuthAttempted === true;
-}
+export const getResolvedAgentToken = (req: Request): string | undefined => (req as any).agentToken || undefined;
+export const hasClocklessAgentAuth = (req: Request) => (req as any).agentAuthVersion === "v2";
+export const hasVerifiedAgentAuthProof = (req: Request) => (req as any).agentAuthVersion === "v1" || (req as any).agentAuthVersion === "v2";
+export const hasSignedAgentAuthAttempt = (req: Request) => (req as any).agentSignedAuthAttempted === true;
 
 export function getAgentAuthRequestPath(req: Request) {
-  const baseUrl = String(req.baseUrl || "").replace(/\/+$/, "");
-  const path = String(req.path || "");
-  if (!baseUrl) return path || "/";
-  if (!path) return baseUrl || "/";
-  return `${baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
+  const base = String(req.baseUrl || "").replace(/\/+$/, ""), p = String(req.path || "");
+  if (!base) return p || "/";
+  return p ? `${base}${p.startsWith("/") ? p : `/${p}`}` : base;
 }
 
-export async function getAgentHostFromRequest(
-  req: Request,
-  options: { recordActivity?: boolean } = {},
-) {
+export async function getAgentHostFromRequest(req: Request, options: { recordActivity?: boolean } = {}) {
   const token = getResolvedAgentToken(req);
   if (!token) return null;
-  const installationId = typeof (req as any).agentInstallationId === "string"
-    && /^[a-f0-9]{64}$/.test((req as any).agentInstallationId)
-    ? (req as any).agentInstallationId
-    : undefined;
-  const host = await db.getHostByAgentToken(token, installationId);
+  const host = await db.getHostByAgentToken(token, installationIdFrom(req));
   if (host && options.recordActivity !== false) recordAuthenticatedAgentActivity((host as any).id);
   return host;
 }
@@ -54,11 +32,7 @@ export async function getAgentHostFromRequest(
 export async function getAgentHostIdentityFromRequest(req: Request) {
   const token = getResolvedAgentToken(req);
   if (!token) return null;
-  const installationId = typeof (req as any).agentInstallationId === "string"
-    && /^[a-f0-9]{64}$/.test((req as any).agentInstallationId)
-    ? (req as any).agentInstallationId
-    : undefined;
-  const host = await db.getAgentAuthHostIdentity(token, { installationId });
+  const host = await db.getAgentAuthHostIdentity(token, { installationId: installationIdFrom(req) });
   if (host) recordAuthenticatedAgentActivity((host as any).id);
   return host;
 }
@@ -66,55 +40,33 @@ export async function getAgentHostIdentityFromRequest(req: Request) {
 export async function getAgentPresenceHostFromRequest(req: Request) {
   const token = getResolvedAgentToken(req);
   if (!token) return null;
-  // The presence route must inspect the pre-request liveness state before this
-  // request records activity, otherwise it can miss an offline -> online
-  // recovery transition and skip runtime reconciliation.
-  const installationId = typeof (req as any).agentInstallationId === "string"
-    && /^[a-f0-9]{64}$/.test((req as any).agentInstallationId)
-    ? (req as any).agentInstallationId
-    : undefined;
-  const identity = await db.getAgentAuthHostIdentity(token, { installationId });
-  if (!identity) return null;
-  return db.getHostAgentPresenceById(identity.id);
+  const identity = await db.getAgentAuthHostIdentity(token, { installationId: installationIdFrom(req) });
+  return identity ? db.getHostAgentPresenceById(identity.id) : null;
 }
 
-export async function getCandidateAgentTokens() {
-  return db.getAgentAuthTokenCandidates();
-}
+export const getCandidateAgentTokens = () => db.getAgentAuthTokenCandidates();
 
-export async function resolveAgentTokenFromAuthorization(
-  req: Request,
-  bodyText: string | Buffer = "",
-  nowMs?: number,
-  challengeBodyText: string | Buffer = bodyText,
-) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader?.startsWith("Bearer ")) return null;
-  const credential = authHeader.substring(7).trim();
-  if (!credential) return null;
-  if (!credential.startsWith("v1.") && !credential.startsWith("v2.")) {
-    // Encryption with a caller-chosen key is not authentication. Raw-token
-    // compatibility must obey the same issuer/revocation checks as signed auth.
-    if (await db.isKnownAgentAuthToken(credential)) return credential;
-    if (await db.isKnownAgentAuthToken(credential, { force: true })) return credential;
+export async function resolveAgentTokenFromAuthorization(req: Request, bodyText: string | Buffer = "", nowMs?: number, challengeBodyText: string | Buffer = bodyText) {
+  const auth = req.headers.authorization;
+  if (!auth?.startsWith("Bearer ")) return null;
+  const cred = auth.substring(7).trim();
+  if (!cred) return null;
+  if (!cred.startsWith("v1.") && !cred.startsWith("v2.")) {
+    if (await db.isKnownAgentAuthToken(cred) || await db.isKnownAgentAuthToken(cred, { force: true })) return cred;
     throw new Error("Invalid Agent auth proof");
   }
   (req as any).agentSignedAuthAttempted = true;
+  const proof = parseAgentAuthProof(cred);
+  if (!proof) return null;
   const verify = (tokens: string[]) => {
-    const candidate = tokenCandidateForProof(credential, tokens);
+    const candidate = findTokenByFingerprint(tokens, proof.fingerprint);
     if (!candidate) return null;
     const verified = verifyAgentAuthProofDetails({
-      raw: credential,
-      candidateTokens: [candidate],
-      method: req.method,
-      path: getAgentAuthRequestPath(req),
-      bodyText: credential.startsWith("v2.") ? challengeBodyText : bodyText,
-      nowMs,
+      raw: cred, candidateTokens: [candidate], method: req.method, path: getAgentAuthRequestPath(req),
+      bodyText: cred.startsWith("v2.") ? challengeBodyText : bodyText, nowMs,
     });
     if (verified) (req as any).agentAuthVersion = verified.version;
     return verified?.token || null;
   };
-  const token = verify(await getCandidateAgentTokens());
-  if (token) return token;
-  return verify(await db.getAgentAuthTokenCandidates({ force: true }));
+  return verify(await getCandidateAgentTokens()) || verify(await db.getAgentAuthTokenCandidates({ force: true }));
 }

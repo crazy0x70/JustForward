@@ -15,9 +15,8 @@ export function formatAddressWithPort(address: string, port: number | string): s
 export function isValidRuleTargetHost(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return false;
-  if (trimmed.includes(":")) {
-    return /^[a-fA-F0-9:.]+$/.test(trimmed);
-  }
+  if (trimmed.includes(":")) return /^[a-fA-F0-9:.]+$/.test(trimmed);
+  if (/^\d+(?:\.\d+){3}$/.test(trimmed)) return trimmed.split(".").every((o) => Number(o) <= 255);
   return /^[a-zA-Z0-9]([a-zA-Z0-9\-_.]*[a-zA-Z0-9])?$/.test(trimmed);
 }
 

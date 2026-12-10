@@ -1,45 +1,31 @@
 import { hostTrafficExcluded, hostPolicyBool as enabled } from "../shared/hostTrafficPolicy";
-import { parsePortEntrySyncDiagnostic, parseRuleRuntimeDiagnostic } from "../shared/portEntryDiagnostics";
-import type { PortEntryNodeRuntime, PortEntryRuntimeSummary } from "../shared/portEntryDiagnostics";
+import { parsePortEntrySyncDiagnostic, parseRuleRuntimeDiagnostic, type PortEntryNodeRuntime, type PortEntryRuntimeSummary } from "../shared/portEntryDiagnostics";
 
-export function summarizePortEntryRuntime(input: {group: any; members: any[]; templates: any[]; children: any[]; dependencyEnabled?: boolean}): PortEntryRuntimeSummary {
+export function summarizePortEntryRuntime(input: { group: any; members: any[]; templates: any[]; children: any[]; dependencyEnabled?: boolean }): PortEntryRuntimeSummary {
   const disabled = !enabled(input.group?.isEnabled) || input.dependencyEnabled === false;
-  const templates = input.templates.filter((rule) => enabled(rule.isEnabled) && !enabled(rule.pendingDelete));
-  const templateIds = new Set(templates.map((rule) => Number(rule.id)));
+  const templates = input.templates.filter((r) => enabled(r.isEnabled) && !enabled(r.pendingDelete)), templateIds = new Set(templates.map((r) => Number(r.id)));
   const childrenByMember = new Map<string, any[]>();
-  for (const child of input.children) {
-    if (enabled(child.pendingDelete) || !templateIds.has(Number(child.forwardGroupRuleId))) continue;
-    const key = `${Number(child.forwardGroupMemberId)}:${Number(child.hostId)}`;
-    const rows = childrenByMember.get(key) || [];
-    rows.push(child);
-    childrenByMember.set(key, rows);
+  for (const c of input.children) {
+    if (enabled(c.pendingDelete) || !templateIds.has(Number(c.forwardGroupRuleId))) continue;
+    const k = `${Number(c.forwardGroupMemberId)}:${Number(c.hostId)}`;
+    (childrenByMember.get(k) || (childrenByMember.set(k, []), childrenByMember.get(k)!)).push(c);
   }
-  const nodes = input.members.filter((member) => member.memberType === "host" && Number(member.hostId) > 0).map((member) => {
-    const hostId = Number(member.hostId);
-    const nodeDisabled = disabled || !enabled(member.isEnabled);
-    const expectedRuleCount = nodeDisabled ? 0 : templateIds.size;
-    const children = childrenByMember.get(`${Number(member.id)}:${hostId}`) || [];
-    const running = new Set(children.filter((child) => enabled(child.isEnabled) && enabled(child.isRunning)).map((child) => Number(child.forwardGroupRuleId)));
-    const runningRuleCount = nodeDisabled ? 0 : running.size;
-    const configured = new Set(children.map((child) => Number(child.forwardGroupRuleId)));
-    const syncDiagnostic = nodeDisabled ? null : parsePortEntrySyncDiagnostic(member.syncDiagnostic);
-    const runtimeErrors = children.filter((child) => !enabled(child.isRunning) && enabled(child.isEnabled))
-      .map((child) => ({ ruleId:Number(child.forwardGroupRuleId), runtimeRuleId:Number(child.id), ...parseRuleRuntimeDiagnostic(child.runtimeDiagnostic) }))
-      .filter((error) => !!error.message).sort((a,b) => Number(b.reportedAt || 0)-Number(a.reportedAt || 0)).slice(0,3);
-    const unconfirmedRules = nodeDisabled ? [] : templates.filter(template => !running.has(Number(template.id))).slice(0,3).map(template => {
-      const child = children.find(child => Number(child.forwardGroupRuleId) === Number(template.id));
-      return {ruleId:Number(template.id),name:String(template.name || ""),sourcePort:Number(template.sourcePort || 0),
-        state:!child ? "not-synced" as const : !enabled(child.isEnabled) ? "disabled" as const : "unconfirmed" as const};
+  const nodes = input.members.filter((m) => m.memberType === "host" && Number(m.hostId) > 0).map((m) => {
+    const hostId = Number(m.hostId), nodeDisabled = disabled || !enabled(m.isEnabled), expectedRuleCount = nodeDisabled ? 0 : templateIds.size;
+    const children = childrenByMember.get(`${Number(m.id)}:${hostId}`) || [];
+    const running = new Set(children.filter((c) => enabled(c.isEnabled) && enabled(c.isRunning)).map((c) => Number(c.forwardGroupRuleId)));
+    const runningRuleCount = nodeDisabled ? 0 : running.size, configured = new Set(children.map((c) => Number(c.forwardGroupRuleId)));
+    const syncDiagnostic = nodeDisabled ? null : parsePortEntrySyncDiagnostic(m.syncDiagnostic);
+    const runtimeErrors = children.filter((c) => !enabled(c.isRunning) && enabled(c.isEnabled))
+      .map((c) => ({ ruleId: Number(c.forwardGroupRuleId), runtimeRuleId: Number(c.id), ...parseRuleRuntimeDiagnostic(c.runtimeDiagnostic) }))
+      .filter((e) => !!e.message).sort((a, b) => Number(b.reportedAt || 0) - Number(a.reportedAt || 0)).slice(0, 3);
+    const unconfirmedRules = nodeDisabled ? [] : templates.filter((t) => !running.has(Number(t.id))).slice(0, 3).map((t) => {
+      const c = children.find((x) => Number(x.forwardGroupRuleId) === Number(t.id));
+      return { ruleId: Number(t.id), name: String(t.name || ""), sourcePort: Number(t.sourcePort || 0), state: !c ? "not-synced" as const : !enabled(c.isEnabled) ? "disabled" as const : "unconfirmed" as const };
     });
-    const online = enabled(member.host?.isOnline);
-    const excluded = hostTrafficExcluded(member.host);
-    const status: PortEntryNodeRuntime["status"] = nodeDisabled ? "disabled" : expectedRuleCount === 0 ? "idle"
-      : excluded ? "excluded" : !online ? "offline" : runningRuleCount === expectedRuleCount && !syncDiagnostic ? "running"
-        : runningRuleCount > 0 ? "degraded" : "pending";
-    return {memberId:Number(member.id),hostId,hostName:String(member.host?.name || ""),status,online,
-      expectedRuleCount,runningRuleCount,configuredRuleCount:configured.size,
-      syncDiagnostic,runtimeErrors,unconfirmedRules};
+    const online = enabled(m.host?.isOnline), excluded = hostTrafficExcluded(m.host);
+    const status: PortEntryNodeRuntime["status"] = nodeDisabled ? "disabled" : expectedRuleCount === 0 ? "idle" : excluded ? "excluded" : !online ? "offline" : runningRuleCount === expectedRuleCount && !syncDiagnostic ? "running" : runningRuleCount > 0 ? "degraded" : "pending";
+    return { memberId: Number(m.id), hostId, hostName: String(m.host?.name || ""), status, online, expectedRuleCount, runningRuleCount, configuredRuleCount: configured.size, syncDiagnostic, runtimeErrors, unconfirmedRules };
   });
-  return { expectedHostCount:nodes.filter((node) => node.status !== "disabled").length,
-    runningHostCount:nodes.filter((node) => node.status === "running").length,nodes };
+  return { expectedHostCount: nodes.filter((n) => n.status !== "disabled").length, runningHostCount: nodes.filter((n) => n.status === "running").length, nodes };
 }

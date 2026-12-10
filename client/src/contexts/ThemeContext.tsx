@@ -1,100 +1,41 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 
 export type Theme = "dark" | "light" | "system";
+interface ThemeState { theme: Theme; resolvedTheme: "dark" | "light"; setTheme: (t: Theme) => void }
+const ThemeCtx = createContext<ThemeState>({ theme: "dark", resolvedTheme: "dark", setTheme: () => null });
+const normTheme = (v: string | null | undefined, fb: Theme): Theme => (v === "dark" || v === "light" || v === "system" ? v : fb);
+const resolveTheme = (t: Theme): "dark" | "light" => t !== "system" ? t : (typeof window !== "undefined" && !window.matchMedia("(prefers-color-scheme: dark)").matches ? "light" : "dark");
 
-interface ThemeProviderProps {
-  children: ReactNode;
-  defaultTheme?: Theme;
-  storageKey?: string;
-}
-
-interface ThemeProviderState {
-  theme: Theme;
-  resolvedTheme: "dark" | "light";
-  setTheme: (theme: Theme) => void;
-}
-
-const ThemeProviderContext = createContext<ThemeProviderState>({
-  theme: "dark",
-  resolvedTheme: "dark",
-  setTheme: () => null,
-});
-
-function normalizeStoredTheme(value: string | null | undefined, fallback: Theme): Theme {
-  if (value === "dark" || value === "light" || value === "system") return value;
-  return fallback;
-}
-
-function getResolvedTheme(theme: Theme): "dark" | "light" {
-  if (theme === "system") {
-    if (typeof window === "undefined") return "dark";
-    return window.matchMedia("(prefers-color-scheme: dark)").matches
-      ? "dark"
-      : "light";
-  }
-  return theme;
-}
-
-export function ThemeProvider({
-  children,
-  defaultTheme = "dark",
-  storageKey = "justforward-theme",
-}: ThemeProviderProps) {
+export function ThemeProvider({ children, defaultTheme = "dark", storageKey = "justforward-theme" }: { children: ReactNode; defaultTheme?: Theme; storageKey?: string }) {
   const [theme, setThemeState] = useState<Theme>(() => {
     if (typeof window === "undefined") return defaultTheme;
-    try {
-      return normalizeStoredTheme(localStorage.getItem(storageKey), defaultTheme);
-    } catch {
-      return defaultTheme;
-    }
+    try { return normTheme(localStorage.getItem(storageKey), defaultTheme); } catch { return defaultTheme; }
   });
-
-  const [systemTheme, setSystemTheme] = useState<"dark" | "light">(() => getResolvedTheme("system"));
-  const resolvedTheme = theme === "system" ? systemTheme : getResolvedTheme(theme);
+  const [sysTheme, setSysTheme] = useState<"dark" | "light">(() => resolveTheme("system"));
+  const resolvedTheme = theme === "system" ? sysTheme : resolveTheme(theme);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const sync = () => setSystemTheme(media.matches ? "dark" : "light");
-    sync();
-    media.addEventListener("change", sync);
-    return () => media.removeEventListener("change", sync);
+    const m = window.matchMedia("(prefers-color-scheme: dark)"), sync = () => setSysTheme(m.matches ? "dark" : "light");
+    sync(); m.addEventListener("change", sync);
+    return () => m.removeEventListener("change", sync);
   }, []);
-
   useLayoutEffect(() => {
     const root = window.document.documentElement;
-    root.classList.remove("light", "dark");
-    root.classList.add(resolvedTheme);
-    root.dataset.mode = resolvedTheme;
-    root.setAttribute("data-theme", resolvedTheme);
-    root.style.colorScheme = resolvedTheme;
+    root.classList.remove("light", "dark"); root.classList.add(resolvedTheme);
+    root.dataset.mode = resolvedTheme; root.setAttribute("data-theme", resolvedTheme); root.style.colorScheme = resolvedTheme;
   }, [resolvedTheme]);
-
-  const setTheme = useCallback((newTheme: Theme) => {
-    if (newTheme === theme) return;
-    try {
-      localStorage.setItem(storageKey, newTheme);
-    } catch {
-      // Ignore storage errors when persistence is blocked.
-    }
-    setThemeState(newTheme);
+  const setTheme = useCallback((next: Theme) => {
+    if (next === theme) return;
+    try { localStorage.setItem(storageKey, next); } catch {}
+    setThemeState(next);
   }, [storageKey, theme]);
-
-  const value = useMemo(() => ({
-    theme,
-    resolvedTheme,
-    setTheme,
-  }), [resolvedTheme, setTheme, theme]);
-
-  return (
-    <ThemeProviderContext.Provider value={value}>
-      {children}
-    </ThemeProviderContext.Provider>
-  );
+  const value = useMemo(() => ({ theme, resolvedTheme, setTheme }), [resolvedTheme, setTheme, theme]);
+  return <ThemeCtx.Provider value={value}>{children}</ThemeCtx.Provider>;
 }
 
 export const useTheme = () => {
-  const context = useContext(ThemeProviderContext);
-  if (context === undefined) throw new Error("useTheme must be used within a ThemeProvider");
-  return context;
+  const ctx = useContext(ThemeCtx);
+  if (!ctx) throw new Error("useTheme must be used within a ThemeProvider");
+  return ctx;
 };

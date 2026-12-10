@@ -1,51 +1,31 @@
 import { isForwardRuleProtocolTcpEnabled } from "@shared/forwardTypes";
 
-export type PortAccessLimitSpec = {
-  userId: number;
-  maxIPs: number;
-  ports: number[];
-};
+export type PortAccessLimitSpec = { userId: number; maxIPs: number; ports: number[] };
 
 export function onlyPortAccessLimitChanged(before: any, after: any) {
-  if (!before || !after || Number(before.maxIPs || 0) === Number(after.maxIPs || 0)) return false;
-  return ["maxConnections", "gostRateLimitIn", "gostRateLimitOut"].every(key => Number(before[key] || 0) === Number(after[key] || 0));
+  return !!before && !!after && Number(before.maxIPs || 0) !== Number(after.maxIPs || 0)
+    && ["maxConnections", "gostRateLimitIn", "gostRateLimitOut"].every((k) => Number(before[k] || 0) === Number(after[k] || 0));
 }
 
-// The caller supplies only enabled/authorized rules on this entry host. A full
-// snapshot (including an empty one) also removes limits for deleted rules.
-export function portAccessLimitSpecs(
-  rules: any[],
-  limitsForUser: (userId: number) => { maxIPs?: number; maxConnections?: number },
-): PortAccessLimitSpec[] {
+export function portAccessLimitSpecs(rules: any[], limitsForUser: (userId: number) => { maxIPs?: number; maxConnections?: number }): PortAccessLimitSpec[] {
   const users = new Map<number, PortAccessLimitSpec>();
-  for (const rule of rules) {
-    if (rule.tunnelId || !isForwardRuleProtocolTcpEnabled(rule.protocol)) continue;
-    const userId = Number(rule.userId);
-    const port = Number(rule.sourcePort);
+  for (const r of rules) {
+    if (r.tunnelId || !isForwardRuleProtocolTcpEnabled(r.protocol)) continue;
+    const userId = Number(r.userId), port = Number(r.sourcePort);
     if (!Number.isSafeInteger(userId) || userId <= 0 || !Number.isInteger(port) || port < 1 || port > 65535) continue;
-    const limits = limitsForUser(userId);
-    const maxIPs = Math.max(0, Math.floor(Number(limits.maxIPs) || 0));
+    const maxIPs = Math.max(0, Math.floor(Number(limitsForUser(userId).maxIPs) || 0));
     if (!maxIPs) continue;
     const spec = users.get(userId) || { userId, maxIPs, ports: [] };
-    spec.ports.push(port);
-    users.set(userId, spec);
+    spec.ports.push(port); users.set(userId, spec);
   }
-  return [...users.values()].sort((a, b) => a.userId - b.userId).map(spec => ({
-    ...spec, ports: [...new Set(spec.ports)].sort((a, b) => a - b),
-  }));
+  return [...users.values()].sort((a, b) => a.userId - b.userId).map((s) => ({ ...s, ports: [...new Set(s.ports)].sort((a, b) => a - b) }));
 }
 
 export function portAccessLimitAction(specs: PortAccessLimitSpec[], supported: boolean) {
   if (!supported && !specs.length) return null;
   return {
-    statusType: "runtime", op: "apply", forwardType: "port-access-limit-sync",
-    sourcePort: 0, targetIp: "", targetPort: 0, protocol: "tcp",
-    reportStatus: true, portAccessLimits: specs,
-    // This auxiliary action must not keep listener recovery perpetually busy.
-    // Agent reconciliation still executes changes and checks its own health.
-    knownRunning: supported,
-    // Old Agents must report an explicit failure, never silently adopt an
-    // unknown structured field as an apparently successful empty action.
+    statusType: "runtime", op: "apply", forwardType: "port-access-limit-sync", sourcePort: 0, targetIp: "", targetPort: 0, protocol: "tcp",
+    reportStatus: true, portAccessLimits: specs, knownRunning: supported,
     commands: supported ? [] : ["echo 'TCP port access limits require an updated JustForward Agent; forwarding remains active' >&2; exit 1"],
   };
 }

@@ -2,7 +2,6 @@ import { t as translateText } from "@/i18n";
 import { translateErrorNotificationText } from "@/i18n/messages";
 import { useAuth } from "@/_core/hooks/useAuth";
 import AutoAnimateContainer from "@/components/AutoAnimateContainer";
-import ColumnResizeHandle from "@/components/ColumnResizeHandle";
 import DashboardLayout from "@/components/DashboardLayout";
 import DataSectionLoading from "@/components/DataSectionLoading";
 import { HostMultiSelect } from "@/components/HostMultiSelect";
@@ -21,20 +20,22 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useAutoFitTableColumns } from "@/hooks/useAutoFitTableColumns";
 import { useLocalTableLayout } from "@/hooks/useLocalTableLayout";
 import { useUrlTab } from "@/hooks/useUrlTab";
 import { toast } from "@/lib/localizedToast";
-import { visiblePollingInterval } from "@/lib/polling";
-import { adaptivePollingInterval } from "@/lib/queryPolicy";
-import { trpc } from "@/lib/trpc";
-import { formatEffectivePortRange, hostPrimaryIp, validatePortRangeInputs } from "@/lib/portRange";
-import { formatTunnelTestToastMessage, getTunnelCardRouteSummary, isTunnelTestPendingResult, tunnelEndpointName } from "@/lib/tunnelDisplay";
 import { operationalBadgeClass, resolveTunnelOperationalStatus } from "@/lib/operationalStatus";
+import { applyOptimisticOrder, EmptyStateCard, lsSet, PortRangeFields, QueryErrorCard, readStoredViewMode, ResizableColGroup, ResizableTableHeader, tableLayoutStyle, validateRateAndMultiplier } from "@/lib/pagePrimitives";
+import { visiblePollingInterval } from "@/lib/polling";
+import { formatEffectivePortRange, hostPrimaryIp, validatePortRangeInputs } from "@/lib/portRange";
+import { adaptivePollingInterval } from "@/lib/queryPolicy";
 import { formatTrafficMultiplierInput } from "@/lib/rulePageHelpers";
+import { trpc } from "@/lib/trpc";
+import { formatTunnelTestToastMessage, getTunnelCardRouteSummary, isTunnelTestPendingResult, tunnelEndpointName } from "@/lib/tunnelDisplay";
 import { cn } from "@/lib/utils";
+import { buildIdMap } from "@/lib/viewModelIndex";
 import { ForwardGroupsContent } from "@/pages/ForwardGroups";
 import {
   FORWARD_PROTOCOL_SHORT_LABELS, formatTunnelProtocolShort, getTunnelEngineByMode, GOST_TUNNEL_PROTOCOLS,
@@ -44,20 +45,15 @@ import {
 import type { TableColumn } from "@shared/tableLayout";
 import { formatTrafficMultiplier, trafficMultiplierFromInput } from "@shared/trafficMultiplier";
 import { ArrowRightIcon, ArrowsClockwiseIcon, GaugeIcon, GraphIcon, HardDrivesIcon, InfoIcon, MagnifyingGlassIcon, PencilSimpleIcon, PlusIcon, PulseIcon, SpinnerGapIcon, TrashIcon } from "@phosphor-icons/react";
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 type TunnelViewMode = "card" | "table";
-type DeleteRuleAction = "migrate" | "delete";
 type TunnelLoadBalanceStrategy = "round_robin" | "fallback" | "random" | "ip_hash";
 type TunnelNetworkType = "public" | "private";
-type TunnelTableColumnId = "name" | "route" | "protocol" | "portRange" | "latency" | "limits" | "status" | "actions";
-type TunnelForm = {
-  name: string; mode: TunnelProtocol; certDomain: string; entryHostIds: number[]; exitHostIds: number[];
-  networkType: TunnelNetworkType; loadBalanceStrategy: TunnelLoadBalanceStrategy;
-  portRangeStart: string; portRangeEnd: string; rateLimitMbps: string; trafficMultiplier: string;
-};
+type TunnelColId = "name" | "route" | "protocol" | "portRange" | "latency" | "limits" | "status" | "actions";
+type TunnelForm = { name: string; mode: TunnelProtocol; certDomain: string; entryHostIds: number[]; exitHostIds: number[]; networkType: TunnelNetworkType; loadBalanceStrategy: TunnelLoadBalanceStrategy; portRangeStart: string; portRangeEnd: string; rateLimitMbps: string; trafficMultiplier: string };
 
-const TUNNEL_TABLE_COLUMNS: readonly TableColumn<TunnelTableColumnId>[] = [
+const TUNNEL_COLS: readonly TableColumn<TunnelColId>[] = [
   { id: "name", label: "隧道名称", width: 180, min: 96, max: 1200, autoMax: 280 },
   { id: "route", label: "转发路径", width: 260, min: 120, max: 1200, autoMax: 340 },
   { id: "protocol", label: "转发协议", width: 200, min: 100, max: 1200, autoMax: 280 },
@@ -67,294 +63,197 @@ const TUNNEL_TABLE_COLUMNS: readonly TableColumn<TunnelTableColumnId>[] = [
   { id: "status", label: "状态", width: 140, min: 84, max: 1200, autoMax: 180 },
   { id: "actions", label: "操作", width: 204, min: 120, max: 1200, autoMax: 240 },
 ];
-const TUNNEL_LB_OPTIONS: Array<{ value: TunnelLoadBalanceStrategy; label: string }> = [
+const LB_OPTS: Array<{ value: TunnelLoadBalanceStrategy; label: string }> = [
   { value: "round_robin", label: "轮询模式 - 依次轮换" }, { value: "fallback", label: "主备模式 - 自上而下" },
   { value: "random", label: "随机模式 - 随机选择" }, { value: "ip_hash", label: "哈希模式 - IP哈希" },
 ];
-const TUNNEL_LB_SHORT_LABELS: Record<TunnelLoadBalanceStrategy, string> = { round_robin: "轮询", fallback: "主备", random: "随机", ip_hash: "IP哈希" };
-const TUNNEL_VIEW_MODE_STORAGE_KEY = "justforward.tunnels.viewMode";
-const TUNNEL_SECTION_STORAGE_KEY = "justforward.tunnels.section";
-const PAGE_SIZE = 12;
-const PLACEHOLDER_TUNNEL_ADDRESSES = new Set(["", "unknown", "0.0.0.0", "::", "[::]", "[::0]", "::0"]);
-
-function getStoredViewMode(): TunnelViewMode {
-  if (typeof window === "undefined") return "card";
-  try { return window.localStorage.getItem(TUNNEL_VIEW_MODE_STORAGE_KEY) === "table" ? "table" : "card"; } catch { return "card"; }
+const LB_SHORT: Record<TunnelLoadBalanceStrategy, string> = { round_robin: "轮询", fallback: "主备", random: "随机", ip_hash: "IP哈希" };
+const VIEW_KEY = "justforward.tunnels.viewMode", SEC_KEY = "justforward.tunnels.section", PAGE_SIZE = 12;
+const BAD_ADDR = new Set(["", "unknown", "0.0.0.0", "::", "[::]", "[::0]", "::0"]);
+const normProto = (v: unknown, fb: TunnelProtocol = "tls"): TunnelProtocol => { const s = String(v || "").trim().toLowerCase() as TunnelProtocol; return (TUNNEL_PROTOCOLS as readonly string[]).includes(s) ? s : fb; };
+const normLb = (v: unknown): TunnelLoadBalanceStrategy => { const s = String(v || "").trim().toLowerCase(); return s === "fallback" || s === "random" || s === "ip_hash" || s === "round_robin" ? s : "round_robin"; };
+const normAddr = (v: unknown) => { const s = String(v ?? "").trim(); return !s || BAD_ADDR.has(s.toLowerCase()) ? "" : s; };
+const defaultForm = (mode: TunnelProtocol = "tls"): TunnelForm => ({ name: "", mode, certDomain: "", entryHostIds: [], exitHostIds: [], networkType: "public", loadBalanceStrategy: "round_robin", portRangeStart: "", portRangeEnd: "", rateLimitMbps: "0", trafficMultiplier: "1" });
+function exitPreviewAddr(host: any, net: TunnelNetworkType) {
+  const priv = normAddr(host?.tunnelEntryIp);
+  const pub = [host?.entryIp, host?.preferredIpv4, host?.ipv4, host?.preferredIpv6, host?.ipv6, host?.ip].map(normAddr).find(Boolean) || "";
+  if (net === "private" && priv) return { address: priv, isPrivate: true, hasPrivateIp: true };
+  if (pub) return { address: pub, isPrivate: false, hasPrivateIp: Boolean(priv) };
+  return priv ? { address: priv, isPrivate: true, hasPrivateIp: true } : { address: "-", isPrivate: false, hasPrivateIp: false };
 }
-function storeViewMode(mode: TunnelViewMode) {
-  if (typeof window === "undefined") return;
-  try { window.localStorage.setItem(TUNNEL_VIEW_MODE_STORAGE_KEY, mode); } catch {}
-}
-const normalizeGostProtocol = (value: unknown, fallback: TunnelProtocol = "tls"): TunnelProtocol => {
-  const lower = String(value || "").trim().toLowerCase() as TunnelProtocol;
-  return (TUNNEL_PROTOCOLS as readonly string[]).includes(lower) ? lower : fallback;
-};
-const defaultTunnelForm = (defaultProtocol: TunnelProtocol = "tls"): TunnelForm => ({
-  name: "", mode: defaultProtocol, certDomain: "", entryHostIds: [], exitHostIds: [],
-  networkType: "public", loadBalanceStrategy: "round_robin", portRangeStart: "", portRangeEnd: "", rateLimitMbps: "0", trafficMultiplier: "1",
-});
-const normalizeTunnelAddress = (value: unknown) => {
-  const trimmed = String(value ?? "").trim();
-  return !trimmed || PLACEHOLDER_TUNNEL_ADDRESSES.has(trimmed.toLowerCase()) ? "" : trimmed;
-};
-function resolveExitHostPreviewAddress(host: any, networkType: TunnelNetworkType) {
-  const privateIp = normalizeTunnelAddress(host?.tunnelEntryIp);
-  const publicIp = [host?.entryIp, host?.preferredIpv4, host?.ipv4, host?.preferredIpv6, host?.ipv6, host?.ip].map(normalizeTunnelAddress).find(Boolean) || "";
-  if (networkType === "private" && privateIp) return { address: privateIp, isPrivate: true, hasPrivateIp: true };
-  if (publicIp) return { address: publicIp, isPrivate: false, hasPrivateIp: Boolean(privateIp) };
-  if (privateIp) return { address: privateIp, isPrivate: true, hasPrivateIp: true };
-  return { address: "-", isPrivate: false, hasPrivateIp: false };
-}
-const normalizeLoadBalanceStrategy = (value: unknown): TunnelLoadBalanceStrategy => {
-  const v = String(value || "").trim().toLowerCase();
-  return v === "fallback" || v === "random" || v === "ip_hash" || v === "round_robin" ? v : "round_robin";
-};
 
 function TunnelsContent() {
   const { user } = useAuth();
-  const isAdmin = user?.role === "admin";
-  const utils = trpc.useUtils();
-  const [activeSection, setActiveSection] = useUrlTab<LinkSection>({ values: LINK_SECTIONS, defaultValue: "tunnels", queryKey: "tab", storageKey: TUNNEL_SECTION_STORAGE_KEY });
-  const [viewMode, setViewMode] = useState<TunnelViewMode>(() => getStoredViewMode());
-  const handleViewModeChange = (mode: TunnelViewMode) => { setViewMode(mode); storeViewMode(mode); };
-  const [searchQuery, setSearchQuery] = useState("");
-  const normalizedSearch = searchQuery.trim();
-  const pageRequest = usePersistentPageRequest("justforward.tunnels.page");
-  const prevSearchRef = useRef(normalizedSearch);
-  useEffect(() => {
-    if (prevSearchRef.current === normalizedSearch) return;
-    prevSearchRef.current = normalizedSearch; pageRequest.setPage(1);
-  }, [normalizedSearch, pageRequest.setPage]);
+  const isAdmin = user?.role === "admin", utils = trpc.useUtils();
+  const [activeSection, setActiveSection] = useUrlTab<LinkSection>({ values: LINK_SECTIONS, defaultValue: "tunnels", queryKey: "tab", storageKey: SEC_KEY });
+  const [viewMode, setViewMode] = useState<TunnelViewMode>(() => readStoredViewMode(VIEW_KEY));
+  const onViewMode = (m: TunnelViewMode) => { setViewMode(m); lsSet(VIEW_KEY, m); };
+  const [searchQuery, setSearchQuery] = useState(""), normSearch = searchQuery.trim();
+  const pageReq = usePersistentPageRequest("justforward.tunnels.page"), prevSearch = useRef(normSearch);
+  useEffect(() => { if (prevSearch.current !== normSearch) { prevSearch.current = normSearch; pageReq.setPage(1); } }, [normSearch, pageReq.setPage]);
 
-  const [portCreateRequestKey, setPortCreateRequestKey] = useState(0);
-  const { data: systemSettings } = trpc.system.getSettings.useQuery();
-  const protocolSettings = useMemo(() => normalizeForwardProtocolSettings(systemSettings?.forwardProtocols), [systemSettings?.forwardProtocols]);
-  const defaultProtocol: TunnelProtocol = useMemo(() => TUNNEL_PROTOCOLS.find((p) => isForwardProtocolEnabled(protocolSettings, p)) ?? "tls", [protocolSettings]);
+  const [portCreateKey, setPortCreateKey] = useState(0);
+  const { data: sysSettings } = trpc.system.getSettings.useQuery();
+  const protoSettings = useMemo(() => normalizeForwardProtocolSettings(sysSettings?.forwardProtocols), [sysSettings?.forwardProtocols]);
+  const defaultProto = useMemo<TunnelProtocol>(() => TUNNEL_PROTOCOLS.find((p) => isForwardProtocolEnabled(protoSettings, p)) ?? "tls", [protoSettings]);
   const { data: hosts = [] } = trpc.hosts.options.useQuery(undefined, { enabled: isAdmin, staleTime: 25_000 });
-  const hostById = useMemo(() => new Map<number, any>((hosts as any[]).map((h) => [Number(h.id), h])), [hosts]);
+  const hostById = useMemo(() => buildIdMap(hosts as any[]), [hosts]);
+  const refreshMs = visiblePollingInterval("slow", true);
+  const sectionCounts = trpc.tunnels.sectionCounts.useQuery({ search: searchQuery }, { refetchInterval: adaptivePollingInterval(refreshMs), staleTime: 20_000 });
+  const pageQ = trpc.tunnels.listPage.useQuery({ search: searchQuery, page: pageReq.page, pageSize: PAGE_SIZE }, { enabled: activeSection === "tunnels", refetchInterval: adaptivePollingInterval(refreshMs), refetchOnWindowFocus: true, staleTime: 20_000, placeholderData: (p) => p });
 
-  const refreshInterval = visiblePollingInterval("slow", true);
-  const sectionCountsQuery = trpc.tunnels.sectionCounts.useQuery({ search: searchQuery }, { refetchInterval: adaptivePollingInterval(refreshInterval), staleTime: 20_000 });
-  const tunnelPageQuery = trpc.tunnels.listPage.useQuery({ search: searchQuery, page: pageRequest.page, pageSize: PAGE_SIZE }, {
-    enabled: activeSection === "tunnels", refetchInterval: adaptivePollingInterval(refreshInterval), refetchOnWindowFocus: true, staleTime: 20_000, placeholderData: (p) => p,
-  });
-
-  const [showDialog, setShowDialog] = useState(false);
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [networkTypeTouched, setNetworkTypeTouched] = useState(false);
-  const [form, setForm] = useState<TunnelForm>(() => defaultTunnelForm(defaultProtocol));
+  const [showDialog, setShowDialog] = useState(false), [editingId, setEditingId] = useState<number | null>(null), [netTouched, setNetTouched] = useState(false);
+  const [form, setForm] = useState<TunnelForm>(() => defaultForm(defaultProto));
   const [deletingTunnel, setDeletingTunnel] = useState<any | null>(null);
-  const [deleteRuleAction, setDeleteRuleAction] = useState<DeleteRuleAction>("migrate");
-  const [migrateToTunnelId, setMigrateToTunnelId] = useState<string>("");
-  const deleteRuleActionUserSelectedRef = useRef(false);
-
-  const deleteImpactQuery = trpc.tunnels.deleteImpact.useQuery({ id: Number(deletingTunnel?.id || 0) }, { enabled: isAdmin && !!deletingTunnel?.id, staleTime: 0 });
-  const migrationTargetOptionsQuery = trpc.tunnels.options.useQuery(undefined, { enabled: isAdmin && !!deletingTunnel?.id, staleTime: 10_000 });
-  const migrationTargets = useMemo(() => deletingTunnel?.id ? ((migrationTargetOptionsQuery.data || []) as any[]).filter((t) => Number(t.id) !== Number(deletingTunnel.id) && t.isEnabled !== false) : [], [deletingTunnel?.id, migrationTargetOptionsQuery.data]);
-  useEffect(() => { deleteRuleActionUserSelectedRef.current = false; }, [deletingTunnel?.id]);
+  const [deleteAction, setDeleteAction] = useState<"migrate" | "delete">("migrate"), [migrateToId, setMigrateToId] = useState("");
+  const userPickedDelAction = useRef(false);
+  const delImpactQ = trpc.tunnels.deleteImpact.useQuery({ id: Number(deletingTunnel?.id || 0) }, { enabled: isAdmin && !!deletingTunnel?.id, staleTime: 0 });
+  const migOptsQ = trpc.tunnels.options.useQuery(undefined, { enabled: isAdmin && !!deletingTunnel?.id, staleTime: 10_000 });
+  const migTargets = useMemo(() => deletingTunnel?.id ? ((migOptsQ.data || []) as any[]).filter((t) => Number(t.id) !== Number(deletingTunnel.id) && t.isEnabled !== false) : [], [deletingTunnel?.id, migOptsQ.data]);
+  useEffect(() => { userPickedDelAction.current = false; }, [deletingTunnel?.id]);
   useEffect(() => {
-    if (!deletingTunnel) { deleteRuleActionUserSelectedRef.current = false; setDeleteRuleAction("migrate"); setMigrateToTunnelId(""); return; }
-    if (migrationTargetOptionsQuery.isLoading) return;
-    if (!migrationTargets.length) { setDeleteRuleAction("delete"); setMigrateToTunnelId(""); }
-    else {
-      if (!deleteRuleActionUserSelectedRef.current) setDeleteRuleAction("migrate");
-      if (!migrateToTunnelId || !migrationTargets.some((t) => String(t.id) === migrateToTunnelId)) setMigrateToTunnelId(String(migrationTargets[0].id));
-    }
-  }, [deletingTunnel, migrationTargetOptionsQuery.isLoading, migrationTargets, migrateToTunnelId]);
+    if (!deletingTunnel) { userPickedDelAction.current = false; setDeleteAction("migrate"); setMigrateToId(""); return; }
+    if (migOptsQ.isLoading) return;
+    if (!migTargets.length) { setDeleteAction("delete"); setMigrateToId(""); }
+    else { if (!userPickedDelAction.current) setDeleteAction("migrate"); if (!migrateToId || !migTargets.some((t) => String(t.id) === migrateToId)) setMigrateToId(String(migTargets[0].id)); }
+  }, [deletingTunnel, migOptsQ.isLoading, migTargets, migrateToId]);
 
-  const invalidateAll = () => {
-    void utils.tunnels.listPage.invalidate(); void utils.tunnels.list.invalidate(); void utils.tunnels.options.invalidate();
-    void utils.tunnels.sectionCounts.invalidate(); void utils.rules.list.invalidate(); void utils.rules.listPage.invalidate();
-  };
-  const closeTunnelDialog = () => { setShowDialog(false); setEditingId(null); setNetworkTypeTouched(false); setForm(defaultTunnelForm(defaultProtocol)); };
-  const createMutation = trpc.tunnels.create.useMutation({ onSuccess: () => { invalidateAll(); closeTunnelDialog(); toast.success(translateText("隧道已创建")); }, onError: (e) => toast.error(e.message || translateText("创建隧道失败")) });
-  const updateMutation = trpc.tunnels.update.useMutation({ onSuccess: () => { invalidateAll(); closeTunnelDialog(); toast.success(translateText("隧道已更新")); }, onError: (e) => toast.error(e.message || translateText("更新隧道失败")) });
-  const toggleMutation = trpc.tunnels.update.useMutation({ onSuccess: () => { invalidateAll(); toast.success(translateText("隧道状态已更新")); }, onError: (e) => toast.error(e.message || translateText("更新状态失败")) });
-  const deleteMutation = trpc.tunnels.delete.useMutation({
+  const invalidateAll = () => { void utils.tunnels.listPage.invalidate(); void utils.tunnels.list.invalidate(); void utils.tunnels.options.invalidate(); void utils.tunnels.sectionCounts.invalidate(); void utils.rules.list.invalidate(); void utils.rules.listPage.invalidate(); };
+  const closeDialog = () => { setShowDialog(false); setEditingId(null); setNetTouched(false); setForm(defaultForm(defaultProto)); };
+  const createMut = trpc.tunnels.create.useMutation({ onSuccess: () => { invalidateAll(); closeDialog(); toast.success(translateText("隧道已创建")); }, onError: (e) => toast.error(e.message || translateText("创建隧道失败")) });
+  const updateMut = trpc.tunnels.update.useMutation({ onSuccess: () => { invalidateAll(); closeDialog(); toast.success(translateText("隧道已更新")); }, onError: (e) => toast.error(e.message || translateText("更新隧道失败")) });
+  const toggleMut = trpc.tunnels.update.useMutation({ onSuccess: () => { invalidateAll(); toast.success(translateText("隧道状态已更新")); }, onError: (e) => toast.error(e.message || translateText("更新状态失败")) });
+  const deleteMut = trpc.tunnels.delete.useMutation({
     onSuccess: (_d, v) => { invalidateAll(); setDeletingTunnel(null); toast.success(v.migrateToTunnelId ? translateText("关联规则已迁移，隧道已删除") : translateText("隧道已删除")); },
     onError: (e) => toast.error(e.message || translateText("删除隧道失败")),
   });
 
-  const [testingId, setTestingId] = useState<number | null>(null);
-  const testPollRunRef = useRef(0);
-  useEffect(() => () => { testPollRunRef.current += 1; }, []);
-  const pollTunnelTestResult = async (tunnelId: number, runId: number) => {
-    for (let attempt = 0; attempt < 35; attempt++) {
+  const [testingId, setTestingId] = useState<number | null>(null), testRunRef = useRef(0);
+  useEffect(() => () => { testRunRef.current += 1; }, []);
+  const pollTest = async (tid: number, runId: number) => {
+    for (let i = 0; i < 35; i++) {
       await new Promise((r) => window.setTimeout(r, 400));
-      if (testPollRunRef.current !== runId) return;
+      if (testRunRef.current !== runId) return;
       try {
-        const row: any = await utils.tunnels.getById.fetch({ id: tunnelId }, { staleTime: 0 });
-        if (testPollRunRef.current !== runId) return;
+        const row: any = await utils.tunnels.getById.fetch({ id: tid }, { staleTime: 0 });
+        if (testRunRef.current !== runId) return;
         if (row && !isTunnelTestPendingResult({ status: row.lastTestStatus, message: row.lastTestMessage })) {
-          invalidateAll(); setTestingId((prev) => (prev === tunnelId ? null : prev));
-          if (row.lastTestStatus === "success" || (row.lastTestStatus !== "failed" && row.latestLatencyMs != null && !row.latestLatencyIsTimeout)) {
-            toast.success(formatTunnelTestToastMessage(row.lastTestMessage, row.latestLatencyMs != null ? translateText("隧道连通性正常（{0}ms）", [Math.round(Number(row.latestLatencyMs))]) : translateText("隧道连通性测试成功")));
-          } else toast.error(formatTunnelTestToastMessage(row.lastTestMessage, translateText("隧道连通性测试失败")));
+          invalidateAll(); setTestingId((p) => (p === tid ? null : p));
+          if (row.lastTestStatus === "success" || (row.lastTestStatus !== "failed" && row.latestLatencyMs != null && !row.latestLatencyIsTimeout)) toast.success(formatTunnelTestToastMessage(row.lastTestMessage, row.latestLatencyMs != null ? translateText("隧道连通性正常（{0}ms）", [Math.round(Number(row.latestLatencyMs))]) : translateText("隧道连通性测试成功")));
+          else toast.error(formatTunnelTestToastMessage(row.lastTestMessage, translateText("隧道连通性测试失败")));
           return;
         }
       } catch {}
     }
-    if (testPollRunRef.current !== runId) return;
-    invalidateAll(); setTestingId((prev) => (prev === tunnelId ? null : prev));
-    toast.info(translateText("隧道测试已下发，请稍候查看延迟结果"));
+    if (testRunRef.current === runId) { invalidateAll(); setTestingId((p) => (p === tid ? null : p)); toast.info(translateText("隧道测试已下发，请稍候查看延迟结果")); }
   };
-  const testMutation = trpc.tunnels.test.useMutation();
-  const handleTestTunnel = (tunnelId: number) => {
-    if (testingId !== null || testMutation.isPending) return;
-    const runId = ++testPollRunRef.current;
-    setTestingId(tunnelId);
-    testMutation.mutate({ id: tunnelId }, {
-      onSuccess: (result: any) => {
-        if (testPollRunRef.current !== runId) return;
+  const testMut = trpc.tunnels.test.useMutation();
+  const runTest = (tid: number) => {
+    if (testingId !== null || testMut.isPending) return;
+    const runId = ++testRunRef.current; setTestingId(tid);
+    testMut.mutate({ id: tid }, {
+      onSuccess: (res: any) => {
+        if (testRunRef.current !== runId) return;
         void utils.tunnels.listPage.invalidate();
-        if (isTunnelTestPendingResult(result)) { void pollTunnelTestResult(tunnelId, runId); return; }
-        invalidateAll(); setTestingId((prev) => (prev === tunnelId ? null : prev));
-        if (result?.success === false || result?.status === "failed") toast.error(formatTunnelTestToastMessage(result?.message, translateText("隧道连通性测试失败")));
-        else toast.success(formatTunnelTestToastMessage(result?.message, translateText("隧道连通性测试成功")));
+        if (isTunnelTestPendingResult(res)) { void pollTest(tid, runId); return; }
+        invalidateAll(); setTestingId((p) => (p === tid ? null : p));
+        if (res?.success === false || res?.status === "failed") toast.error(formatTunnelTestToastMessage(res?.message, translateText("隧道连通性测试失败")));
+        else toast.success(formatTunnelTestToastMessage(res?.message, translateText("隧道连通性测试成功")));
       },
-      onError: (err) => {
-        if (testPollRunRef.current !== runId) return;
-        setTestingId((prev) => (prev === tunnelId ? null : prev));
-        toast.error(formatTunnelTestToastMessage(err?.message, translateText("隧道测试失败")));
-      },
+      onError: (e) => { if (testRunRef.current === runId) { setTestingId((p) => (p === tid ? null : p)); toast.error(formatTunnelTestToastMessage(e?.message, translateText("隧道测试失败"))); } },
     });
   };
 
-  const [optimisticOrder, setOptimisticOrder] = useState<number[] | null>(null);
-  const reorderReqRef = useRef(0);
-  const reorderMutation = trpc.tunnels.reorder.useMutation({ onError: (e) => toast.error(e.message || translateText("排序保存失败")) });
-  const items = useMemo<any[]>(() => {
-    const raw = (tunnelPageQuery.data?.items || []) as any[];
-    if (!optimisticOrder) return raw;
-    const rank = new Map(optimisticOrder.map((id, idx) => [id, idx]));
-    return raw.length !== rank.size || raw.some((t) => !rank.has(Number(t.id))) ? raw : [...raw].sort((a, b) => Number(rank.get(Number(a.id))) - Number(rank.get(Number(b.id))));
-  }, [tunnelPageQuery.data?.items, optimisticOrder]);
-  const pagination = useServerPagination(items, Number(tunnelPageQuery.data?.totalItems || 0), pageRequest, { pageSize: PAGE_SIZE, isReady: !tunnelPageQuery.isLoading });
-  const sortingEnabled = isAdmin && !normalizedSearch && items.length > 1;
-  const tunnelTableRef = useRef<HTMLTableElement | null>(null);
-  const tunnelLayout = useLocalTableLayout("justforward.tunnels.tableLayout", TUNNEL_TABLE_COLUMNS);
-  const visibleTunnelColumns = useMemo(() => (isAdmin ? tunnelLayout.columns : tunnelLayout.columns.filter((c) => c.id !== "actions")), [isAdmin, tunnelLayout.columns]);
-  const effectiveTunnelColumns = useAutoFitTableColumns({ tableRef: tunnelTableRef, columns: visibleTunnelColumns, userWidths: tunnelLayout.widths, deps: [activeSection, viewMode, items, sortingEnabled, isAdmin, hosts] });
+  const [optOrder, setOptOrder] = useState<number[] | null>(null), reorderReq = useRef(0);
+  const reorderMut = trpc.tunnels.reorder.useMutation({ onError: (e) => toast.error(e.message || translateText("排序保存失败")) });
+  const items = useMemo<any[]>(() => applyOptimisticOrder((pageQ.data?.items || []) as any[], optOrder), [pageQ.data?.items, optOrder]);
+  const pagination = useServerPagination(items, Number(pageQ.data?.totalItems || 0), pageReq, { pageSize: PAGE_SIZE, isReady: !pageQ.isLoading });
+  const sortingOn = isAdmin && !normSearch && items.length > 1;
+  const tableRef = useRef<HTMLTableElement | null>(null);
+  const layout = useLocalTableLayout("justforward.tunnels.tableLayout", TUNNEL_COLS);
+  const visCols = useMemo(() => (isAdmin ? layout.columns : layout.columns.filter((c) => c.id !== "actions")), [isAdmin, layout.columns]);
+  const effCols = useAutoFitTableColumns({ tableRef, columns: visCols, userWidths: layout.widths, deps: [activeSection, viewMode, items, sortingOn, isAdmin, hosts] });
   const sortable = useSortableReorder({
-    items, getId: (t: any) => Number(t.id),
-    disabled: !sortingEnabled || tunnelPageQuery.isPlaceholderData || reorderMutation.isPending,
-    onReorder: (nextItems) => {
-      const ids = nextItems.map((t: any) => Number(t.id)).filter((id) => Number.isInteger(id) && id > 0);
-      const reqId = ++reorderReqRef.current;
-      setOptimisticOrder(ids);
-      reorderMutation.mutate({ ids, startIndex: (pagination.currentPage - 1) * pagination.pageSize }, {
-        onError: () => { if (reorderReqRef.current === reqId) setOptimisticOrder(null); },
-        onSettled: async () => { await utils.tunnels.listPage.invalidate(); if (reorderReqRef.current === reqId) setOptimisticOrder(null); },
+    items, getId: (t: any) => Number(t.id), disabled: !sortingOn || pageQ.isPlaceholderData || reorderMut.isPending,
+    onReorder: (next) => {
+      const ids = next.map((t: any) => Number(t.id)).filter((id) => Number.isInteger(id) && id > 0), req = ++reorderReq.current;
+      setOptOrder(ids);
+      reorderMut.mutate({ ids, startIndex: (pagination.currentPage - 1) * pagination.pageSize }, {
+        onError: () => { if (reorderReq.current === req) setOptOrder(null); },
+        onSettled: async () => { await utils.tunnels.listPage.invalidate(); if (reorderReq.current === req) setOptOrder(null); },
       });
     },
   });
 
-  const openCreateTunnel = () => { setEditingId(null); setNetworkTypeTouched(false); setForm(defaultTunnelForm(defaultProtocol)); setShowDialog(true); };
-  const openEditTunnel = (tunnel: any) => {
-    setEditingId(Number(tunnel.id)); setNetworkTypeTouched(true);
-    const pickIds = (arr: any, fallback: any) => Array.isArray(arr) && arr.length > 0 ? arr.map(Number).filter((id: number) => id > 0) : (fallback ? [Number(fallback)] : []);
-    setForm({
-      name: tunnel.name || "", mode: normalizeGostProtocol(tunnel.mode, defaultProtocol), certDomain: tunnel.certDomain || "",
-      entryHostIds: pickIds(tunnel.entryHostIds, tunnel.entryHostId), exitHostIds: pickIds(tunnel.exitHostIds, tunnel.exitHostId),
-      networkType: tunnel.networkType === "private" ? "private" : "public", loadBalanceStrategy: normalizeLoadBalanceStrategy(tunnel.loadBalanceStrategy),
-      portRangeStart: tunnel.portRangeStart != null ? String(tunnel.portRangeStart) : "", portRangeEnd: tunnel.portRangeEnd != null ? String(tunnel.portRangeEnd) : "",
-      rateLimitMbps: String(Number(tunnel.rateLimitMbps || 0)), trafficMultiplier: formatTrafficMultiplierInput(tunnel.trafficMultiplier),
-    });
+  const openCreate = () => { setEditingId(null); setNetTouched(false); setForm(defaultForm(defaultProto)); setShowDialog(true); };
+  const openEdit = (t: any) => {
+    const pick = (a: any, fb: any) => Array.isArray(a) && a.length ? a.map(Number).filter((x: number) => x > 0) : (fb ? [Number(fb)] : []);
+    setEditingId(Number(t.id)); setNetTouched(true);
+    setForm({ name: t.name || "", mode: normProto(t.mode, defaultProto), certDomain: t.certDomain || "", entryHostIds: pick(t.entryHostIds, t.entryHostId), exitHostIds: pick(t.exitHostIds, t.exitHostId), networkType: t.networkType === "private" ? "private" : "public", loadBalanceStrategy: normLb(t.loadBalanceStrategy), portRangeStart: t.portRangeStart != null ? String(t.portRangeStart) : "", portRangeEnd: t.portRangeEnd != null ? String(t.portRangeEnd) : "", rateLimitMbps: String(Number(t.rateLimitMbps || 0)), trafficMultiplier: formatTrafficMultiplierInput(t.trafficMultiplier) });
     setShowDialog(true);
   };
-
   const handleSubmit = () => {
-    const name = form.name.trim();
-    const entryHostIds = Array.from(new Set(form.entryHostIds.filter((id) => Number.isInteger(id) && id > 0)));
-    const exitHostIds = Array.from(new Set(form.exitHostIds.filter((id) => Number.isInteger(id) && id > 0)));
+    const name = form.name.trim(), entryHostIds = Array.from(new Set(form.entryHostIds.filter((x) => Number.isInteger(x) && x > 0))), exitHostIds = Array.from(new Set(form.exitHostIds.filter((x) => Number.isInteger(x) && x > 0)));
     if (!name || !entryHostIds.length || !exitHostIds.length) { toast.error(translateText("请填写隧道名称，并至少选择 1 台入口主机和 1 台出口主机")); return; }
     const entrySet = new Set(entryHostIds);
-    if (exitHostIds.some((id) => entrySet.has(id))) { toast.error(translateText("入口主机和出口主机不能重叠")); return; }
-    const portRange = validatePortRangeInputs(form.portRangeStart, form.portRangeEnd);
-    if (!portRange.ok) { toast.error(portRange.error); return; }
-    const rateLimitMbps = Math.max(0, Math.floor(Number(form.rateLimitMbps || 0)));
-    if (!Number.isFinite(rateLimitMbps) || rateLimitMbps > 1_000_000) { toast.error(translateText("限速必须在 0-1000000 Mbps 之间")); return; }
-    const multInput = Number(form.trafficMultiplier);
-    if (!Number.isFinite(multInput) || multInput < 0.01 || multInput > 50) { toast.error(translateText("流量倍率必须在 0.01 到 50 之间")); return; }
+    if (exitHostIds.some((x) => entrySet.has(x))) { toast.error(translateText("入口主机和出口主机不能重叠")); return; }
+    const pr = validatePortRangeInputs(form.portRangeStart, form.portRangeEnd); if (!pr.ok) { toast.error(pr.error); return; }
+    const rm = validateRateAndMultiplier(form.rateLimitMbps, form.trafficMultiplier); if (!rm.ok) { toast.error(rm.error); return; }
     const payload = {
       name, mode: form.mode, certDomain: isRealmTunnelProtocol(form.mode) && form.mode !== "realm_tcp" ? (form.certDomain.trim() || null) : null,
       entryHostId: entryHostIds[0], exitHostId: exitHostIds[0], entryHostIds, exitHostIds, networkType: form.networkType, loadBalanceStrategy: form.loadBalanceStrategy,
-      hopHostIds: [entryHostIds[0], exitHostIds[0]], entryGroupId: null, exitGroupId: null, portRangeStart: portRange.start, portRangeEnd: portRange.end,
-      rateLimitMbps, trafficMultiplier: trafficMultiplierFromInput(multInput),
+      hopHostIds: [entryHostIds[0], exitHostIds[0]], entryGroupId: null, exitGroupId: null, portRangeStart: pr.start, portRangeEnd: pr.end,
+      rateLimitMbps: rm.rateLimitMbps, trafficMultiplier: trafficMultiplierFromInput(rm.multInput),
       proxyProtocolReceive: false, proxyProtocolSend: false, proxyProtocolExitReceive: false, proxyProtocolExitSend: false, proxyProtocolVersion: 2 as const,
       blockHttp: false, blockSocks: false, blockTls: false,
     };
-    if (editingId) updateMutation.mutate({ id: editingId, ...payload }); else createMutation.mutate(payload);
+    if (editingId) updateMut.mutate({ id: editingId, ...payload }); else createMut.mutate(payload);
   };
-
-  const handleConfirmDelete = () => {
+  const confirmDelete = () => {
     if (!deletingTunnel) return;
-    const ruleCount = Number(deleteImpactQuery.data?.forwardRuleCount || 0);
-    if (ruleCount > 0 && deleteRuleAction === "migrate") {
-      const targetId = Number(migrateToTunnelId);
+    const rc = Number(delImpactQ.data?.forwardRuleCount || 0);
+    if (rc > 0 && deleteAction === "migrate") {
+      const targetId = Number(migrateToId);
       if (!Number.isInteger(targetId) || targetId <= 0) { toast.error(translateText("请选择要迁移规则的目标隧道")); return; }
-      deleteMutation.mutate({ id: Number(deletingTunnel.id), migrateToTunnelId: targetId }); return;
+      deleteMut.mutate({ id: Number(deletingTunnel.id), migrateToTunnelId: targetId }); return;
     }
-    deleteMutation.mutate({ id: Number(deletingTunnel.id), confirmRules: ruleCount > 0 });
+    deleteMut.mutate({ id: Number(deletingTunnel.id), confirmRules: rc > 0 });
   };
 
-  const isSaving = createMutation.isPending || updateMutation.isPending;
-  const forwardRuleCount = Number(deleteImpactQuery.data?.forwardRuleCount || 0);
-  const renderTunnelActions = (tunnel: any, options: { includeSwitch?: boolean; centered?: boolean } = {}) => {
-    if (!isAdmin) return null;
-    return (
-      <div className={options.centered ? "inline-flex items-center justify-center gap-1" : "flex shrink-0 items-center justify-end gap-1"}>
-        <Button type="button" variant="ghost" size="icon" className="h-7 w-7" title={translateText("链路延迟")} aria-label={translateText("链路延迟")} disabled={testingId !== null || testMutation.isPending} onClick={() => handleTestTunnel(Number(tunnel.id))}>
-          {testingId === Number(tunnel.id) ? <SpinnerGapIcon className="h-3.5 w-3.5 animate-spin" /> : <PulseIcon className="h-3.5 w-3.5" />}
-        </Button>
-        <LinkSpeedTestButton resourceType="tunnel" resourceId={tunnel.id} name={tunnel.name} />
-        {options.includeSwitch !== false && <Switch checked={tunnel.isEnabled !== false} disabled={toggleMutation.isPending} onCheckedChange={(checked) => toggleMutation.mutate({ id: Number(tunnel.id), isEnabled: checked })} aria-label={tunnel.isEnabled !== false ? translateText("停用") : translateText("启用")} />}
-        <Button type="button" variant="ghost" size="icon" className="h-7 w-7" title={translateText("编辑隧道")} aria-label={translateText("编辑隧道")} onClick={() => openEditTunnel(tunnel)}><PencilSimpleIcon className="h-3.5 w-3.5" /></Button>
-        <Button type="button" variant="ghost" size="icon" className="h-7 w-7 text-kumo-subtle hover:bg-kumo-danger-tint hover:text-kumo-danger" title={translateText("删除隧道")} aria-label={translateText("删除隧道")} onClick={() => setDeletingTunnel(tunnel)}><TrashIcon className="h-3.5 w-3.5" /></Button>
-      </div>
-    );
-  };
-
-  const selectedEntryHostIdSet = useMemo(() => new Set(form.entryHostIds), [form.entryHostIds]);
-  const selectedExitHostIdSet = useMemo(() => new Set(form.exitHostIds), [form.exitHostIds]);
-  const selectedExitPreviews = useMemo(() => form.exitHostIds.map((id) => {
-    const host = hostById.get(id);
-    return host ? { id, name: String(host.name || `#${id}`), ...resolveExitHostPreviewAddress(host, form.networkType) } : null;
-  }).filter((item): item is NonNullable<typeof item> => item !== null), [form.exitHostIds, form.networkType, hostById]);
-  const tunnelLatencyTooltip = translateText("入口主机至出口主机的链路延迟；规则链路延迟 = 隧道链路延迟 + 出口至目标链路延迟；内网互通节点可在编辑隧道中选择「内网优先」");
-  const renderLatencyLabel = (label: string) => (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <button type="button" className="inline-flex min-w-0 max-w-full cursor-help items-center justify-center gap-1 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50" aria-label={tunnelLatencyTooltip}>
-          <span className="truncate">{label}</span><InfoIcon className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
-        </button>
-      </TooltipTrigger>
-      <TooltipContent side="top" className="max-w-72 text-xs leading-relaxed">{tunnelLatencyTooltip}</TooltipContent>
-    </Tooltip>
+  const isSaving = createMut.isPending || updateMut.isPending, ruleCount = Number(delImpactQ.data?.forwardRuleCount || 0);
+  const renderActions = (t: any, opts: { includeSwitch?: boolean; centered?: boolean } = {}) => !isAdmin ? null : (
+    <div className={opts.centered ? "inline-flex items-center justify-center gap-1" : "flex shrink-0 items-center justify-end gap-1"}>
+      <Button type="button" variant="ghost" size="icon" className="h-7 w-7" title={translateText("链路延迟")} aria-label={translateText("链路延迟")} disabled={testingId !== null || testMut.isPending} onClick={() => runTest(Number(t.id))}>{testingId === Number(t.id) ? <SpinnerGapIcon className="h-3.5 w-3.5 animate-spin" /> : <PulseIcon className="h-3.5 w-3.5" />}</Button>
+      <LinkSpeedTestButton resourceType="tunnel" resourceId={t.id} name={t.name} />
+      {opts.includeSwitch !== false && <Switch checked={t.isEnabled !== false} disabled={toggleMut.isPending} onCheckedChange={(c) => toggleMut.mutate({ id: Number(t.id), isEnabled: c })} aria-label={t.isEnabled !== false ? translateText("停用") : translateText("启用")} />}
+      <Button type="button" variant="ghost" size="icon" className="h-7 w-7" title={translateText("编辑隧道")} aria-label={translateText("编辑隧道")} onClick={() => openEdit(t)}><PencilSimpleIcon className="h-3.5 w-3.5" /></Button>
+      <Button type="button" variant="ghost" size="icon" className="h-7 w-7 text-kumo-subtle hover:bg-kumo-danger-tint hover:text-kumo-danger" title={translateText("删除隧道")} aria-label={translateText("删除隧道")} onClick={() => setDeletingTunnel(t)}><TrashIcon className="h-3.5 w-3.5" /></Button>
+    </div>
   );
 
-  const resolveTunnelViewModel = (tunnel: any) => {
-    const entryHostsList: any[] = Array.isArray(tunnel.entryHosts) && tunnel.entryHosts.length > 0 ? tunnel.entryHosts : [hostById.get(Number(tunnel.entryHostId)) || tunnel.entryHost].filter(Boolean);
-    const exitHostsList: any[] = Array.isArray(tunnel.exitHosts) && tunnel.exitHosts.length > 0 ? tunnel.exitHosts : [hostById.get(Number(tunnel.exitHostId)) || tunnel.exitHost].filter(Boolean);
-    const proto = normalizeGostProtocol(tunnel.mode);
+  const entrySet = useMemo(() => new Set(form.entryHostIds), [form.entryHostIds]);
+  const exitSet = useMemo(() => new Set(form.exitHostIds), [form.exitHostIds]);
+  const exitPreviews = useMemo(() => form.exitHostIds.map((id) => { const h = hostById.get(id); return h ? { id, name: String(h.name || `#${id}`), ...exitPreviewAddr(h, form.networkType) } : null; }).filter((x): x is NonNullable<typeof x> => x !== null), [form.exitHostIds, form.networkType, hostById]);
+  const latencyTip = translateText("入口主机至出口主机的链路延迟；规则链路延迟 = 隧道链路延迟 + 出口至目标链路延迟；内网互通节点可在编辑隧道中选择「内网优先」");
+  const renderLatencyTip = (label: string) => (
+    <Tooltip>
+      <TooltipTrigger asChild><button type="button" className="inline-flex min-w-0 max-w-full cursor-help items-center justify-center gap-1 rounded-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50" aria-label={latencyTip}><span className="truncate">{label}</span><InfoIcon className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" /></button></TooltipTrigger>
+      <TooltipContent side="top" className="max-w-72 text-xs leading-relaxed">{latencyTip}</TooltipContent>
+    </Tooltip>
+  );
+  const resolveVm = (t: any) => {
+    const entryHosts: any[] = Array.isArray(t.entryHosts) && t.entryHosts.length ? t.entryHosts : [hostById.get(Number(t.entryHostId)) || t.entryHost].filter(Boolean);
+    const exitHosts: any[] = Array.isArray(t.exitHosts) && t.exitHosts.length ? t.exitHosts : [hostById.get(Number(t.exitHostId)) || t.exitHost].filter(Boolean);
+    const proto = normProto(t.mode);
     return {
-      entryHostsList, exitHostsList,
-      engineLabel: getTunnelEngineByMode(proto) === "realm" ? "Realm" : "GOST",
-      shortProtoLabel: formatTunnelProtocolShort(proto),
-      portRangeText: formatEffectivePortRange(tunnel, entryHostsList),
-      entryLabel: entryHostsList[0]?.name || tunnelEndpointName(tunnel, "entry", hosts as any[]),
-      exitLabel: exitHostsList[0]?.name || tunnelEndpointName(tunnel, "exit", hosts as any[]),
-      hasEffectivePrivateDialAddress: Array.isArray(tunnel.effectiveDialAddresses) && tunnel.effectiveDialAddresses.some((d: any) => d?.isPrivate),
-      opStatus: resolveTunnelOperationalStatus({
-        isEnabled: tunnel.isEnabled !== false, entryHosts: entryHostsList, exitHosts: exitHostsList,
-        latestLatencyMs: tunnel.latestLatencyMs, latestLatencyIsTimeout: !!tunnel.latestLatencyIsTimeout, lastTestStatus: tunnel.lastTestStatus,
-      }),
+      entryHosts, exitHosts, engine: getTunnelEngineByMode(proto) === "realm" ? "Realm" : "GOST", shortProto: formatTunnelProtocolShort(proto),
+      portRangeText: formatEffectivePortRange(t, entryHosts), entryLabel: entryHosts[0]?.name || tunnelEndpointName(t, "entry", hostById), exitLabel: exitHosts[0]?.name || tunnelEndpointName(t, "exit", hostById),
+      hasPrivate: Array.isArray(t.effectiveDialAddresses) && t.effectiveDialAddresses.some((d: any) => d?.isPrivate),
+      opStatus: resolveTunnelOperationalStatus({ isEnabled: t.isEnabled !== false, entryHosts, exitHosts, latestLatencyMs: t.latestLatencyMs, latestLatencyIsTimeout: !!t.latestLatencyIsTimeout, lastTestStatus: t.lastTestStatus }),
     };
   };
-  const resolveAutoNetworkType = (prevType: TunnelNetworkType, exitIds: number[]): TunnelNetworkType =>
-    editingId || networkTypeTouched ? prevType : exitIds.some((id) => Boolean(normalizeTunnelAddress(hostById.get(id)?.tunnelEntryIp))) ? "private" : "public";
-
-  const renderRouteEndpoint = (list: any[], label: string) => (
+  const autoNetType = (prev: TunnelNetworkType, exitIds: number[]): TunnelNetworkType => editingId || netTouched ? prev : exitIds.some((id) => Boolean(normAddr(hostById.get(id)?.tunnelEntryIp))) ? "private" : "public";
+  const renderEndpt = (list: any[], label: string) => (
     <span className="inline-flex min-w-0 items-center gap-1">
       <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", list.some((h) => h?.isOnline) ? "bg-emerald-500" : "bg-destructive")} />
       <span className="min-w-0 truncate">{label}</span>
@@ -367,30 +266,17 @@ function TunnelsContent() {
       <div className="pearl-page-header flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="min-w-0">
           <h1 className="text-xl font-semibold sm:text-2xl">{translateText("隧道管理")}</h1>
-          <p className="mt-1 text-xs text-muted-foreground">
-            {isAdmin
-              ? translateText(activeSection === "tunnels" ? "管理入口主机与出口主机之间的 GOST / Realm 转发隧道" : "管理端口转发入口主机与转发工具")
-              : translateText(activeSection === "tunnels" ? "查看管理员为您分配的可用隧道转发" : "查看管理员为您分配的可用端口转发")}
-          </p>
+          <p className="mt-1 text-xs text-muted-foreground">{isAdmin ? translateText(activeSection === "tunnels" ? "管理入口主机与出口主机之间的 GOST / Realm 转发隧道" : "管理端口转发入口主机与转发工具") : translateText(activeSection === "tunnels" ? "查看管理员为您分配的可用隧道转发" : "查看管理员为您分配的可用端口转发")}</p>
         </div>
-
         <div className="responsive-actions pearl-toolbar flex flex-wrap items-center gap-2 sm:justify-end">
-          <HostViewSelect value={viewMode} onChange={handleViewModeChange} />
-          <Button variant="outline" size="sm" className="gap-1.5" onClick={() => { void sectionCountsQuery.refetch(); if (activeSection === "tunnels") void tunnelPageQuery.refetch(); else void utils.forwardGroups.listPage.invalidate(); }}>
-            <ArrowsClockwiseIcon className="h-3.5 w-3.5" />
-            <span>{translateText("刷新")}</span>
-          </Button>
-          {isAdmin && (
-            <Button size="sm" className="gap-1.5" onClick={() => { if (activeSection === "tunnels") openCreateTunnel(); else setPortCreateRequestKey((v) => v + 1); }}>
-              <PlusIcon className="h-4 w-4" />
-              <span>{activeSection === "tunnels" ? translateText("新建隧道转发") : translateText("新建端口转发")}</span>
-            </Button>
-          )}
+          <HostViewSelect value={viewMode} onChange={onViewMode} />
+          <Button variant="outline" size="sm" className="gap-1.5" onClick={() => { void sectionCounts.refetch(); if (activeSection === "tunnels") void pageQ.refetch(); else void utils.forwardGroups.listPage.invalidate(); }}><ArrowsClockwiseIcon className="h-3.5 w-3.5" /><span>{translateText("刷新")}</span></Button>
+          {isAdmin && <Button size="sm" className="gap-1.5" onClick={() => { if (activeSection === "tunnels") openCreate(); else setPortCreateKey((v) => v + 1); }}><PlusIcon className="h-4 w-4" /><span>{activeSection === "tunnels" ? translateText("新建隧道转发") : translateText("新建端口转发")}</span></Button>}
         </div>
       </div>
 
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <LinkSectionTabs activeSection={activeSection} onSectionChange={setActiveSection} counts={{ tunnels: sectionCountsQuery.data?.tunnels, ports: sectionCountsQuery.data?.ports }} />
+        <LinkSectionTabs activeSection={activeSection} onSectionChange={setActiveSection} counts={{ tunnels: sectionCounts.data?.tunnels, ports: sectionCounts.data?.ports }} />
         <div className="relative w-full sm:w-80">
           <MagnifyingGlassIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
           <Input value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder={activeSection === "tunnels" ? translateText("搜索隧道名称 / 主机 / 协议") : translateText("搜索端口转发名称 / 主机 / 工具")} className="h-9 pl-9 text-sm" />
@@ -398,100 +284,43 @@ function TunnelsContent() {
       </div>
 
       {activeSection === "ports" ? (
-        <ForwardGroupsContent mode="port" embedded viewMode={viewMode} onViewModeChange={handleViewModeChange} hideHeaderActions createRequestKey={portCreateRequestKey} searchQuery={searchQuery} />
-      ) : tunnelPageQuery.isLoading && items.length === 0 ? (
+        <ForwardGroupsContent mode="port" embedded viewMode={viewMode} onViewModeChange={onViewMode} hideHeaderActions createRequestKey={portCreateKey} searchQuery={searchQuery} />
+      ) : pageQ.isLoading && items.length === 0 ? (
         <DataSectionLoading label={translateText("正在加载隧道转发列表...")} />
-      ) : tunnelPageQuery.isError ? (
-        <Card className="border-destructive/40 bg-destructive/5">
-          <CardContent className="flex flex-col items-center justify-center gap-2 py-10 text-center">
-            <p className="text-sm font-medium text-destructive">{tunnelPageQuery.error?.message || translateText("加载隧道列表失败")}</p>
-            <Button variant="outline" size="sm" onClick={() => void tunnelPageQuery.refetch()}>{translateText("重试")}</Button>
-          </CardContent>
-        </Card>
+      ) : pageQ.isError ? (
+        <QueryErrorCard message={pageQ.error?.message || translateText("加载隧道列表失败")} onRetry={() => void pageQ.refetch()} />
       ) : items.length === 0 ? (
-        <Card className="border-dashed border-kumo-line bg-kumo-recessed/60">
-          <CardContent className="flex flex-col items-center justify-center gap-3 py-14 text-center">
-            <GraphIcon className="h-10 w-10 text-muted-foreground/50" />
-            <div className="space-y-1">
-              <p className="text-sm font-medium">{normalizedSearch ? translateText("没有匹配的隧道") : translateText("暂无隧道转发")}</p>
-              <p className="text-xs text-muted-foreground">
-                {normalizedSearch ? translateText("请尝试更换搜索关键字") : isAdmin ? translateText("选择入口主机与出口主机即可建立 GOST / Realm 转发隧道") : translateText("管理员暂未为您分配可用的隧道转发")}
-              </p>
-            </div>
-            {isAdmin && !normalizedSearch && (
-              <Button size="sm" className="mt-1 gap-1.5" onClick={openCreateTunnel}>
-                <PlusIcon className="h-4 w-4" />{translateText("新建隧道转发")}
-              </Button>
-            )}
-          </CardContent>
-        </Card>
+        <EmptyStateCard icon={<GraphIcon className="h-10 w-10 text-muted-foreground/50" />} title={normSearch ? translateText("没有匹配的隧道") : translateText("暂无隧道转发")} description={normSearch ? translateText("请尝试更换搜索关键字") : isAdmin ? translateText("选择入口主机与出口主机即可建立 GOST / Realm 转发隧道") : translateText("管理员暂未为您分配可用的隧道转发")} action={isAdmin && !normSearch ? <Button size="sm" className="mt-1 gap-1.5" onClick={openCreate}><PlusIcon className="h-4 w-4" />{translateText("新建隧道转发")}</Button> : undefined} />
       ) : viewMode === "table" ? (
-        <Table floatingScrollbar ref={tunnelTableRef} className="table-fixed" style={{
-          ...Object.fromEntries(effectiveTunnelColumns.map((col) => [`--list-col-${col.id}`, `${col.width}px`])),
-          width: `max(100%, calc(${[...(sortingEnabled ? ["32px"] : []), ...effectiveTunnelColumns.map((col) => `var(--list-col-${col.id})`)].join(" + ")}))`,
-        } as CSSProperties}>
-          <colgroup>
-            {sortingEnabled && <col className="w-8" />}
-            {effectiveTunnelColumns.map((col) => (
-              <col key={col.id} data-autofit-col={col.id} style={{ width: col.id === effectiveTunnelColumns.at(-1)?.id ? undefined : `var(--list-col-${col.id})` }} />
-            ))}
-          </colgroup>
-          <TableHeader>
-            <TableRow>
-              {sortingEnabled && <TableHead className="w-8 px-1" />}
-              {effectiveTunnelColumns.map((col) => (
-                <TableHead key={col.id} data-col-id={col.id} className="relative overflow-hidden whitespace-nowrap select-none">
-                  {col.id === "latency" ? (
-                    <div className="flex min-w-0 items-center justify-center">{renderLatencyLabel(translateText(col.label))}</div>
-                  ) : (
-                    <span className="block truncate" title={translateText(col.label)}>{translateText(col.label)}</span>
-                  )}
-                  <ColumnResizeHandle column={col} onResize={(width) => tunnelLayout.setColumnWidth(col.id, width)} onReset={() => tunnelLayout.resetColumnWidth(col.id)} />
-                </TableHead>
-              ))}
-            </TableRow>
-          </TableHeader>
+        <Table floatingScrollbar ref={tableRef} className="table-fixed" style={tableLayoutStyle(effCols, sortingOn ? "32px" : undefined)}>
+          <ResizableColGroup columns={effCols} prefixClass={sortingOn ? "w-8" : undefined} />
+          <ResizableTableHeader columns={effCols} prefixClass={sortingOn ? "w-8 px-1" : undefined} onResize={layout.setColumnWidth} onReset={layout.resetColumnWidth} renderLabel={(col) => col.id === "latency" ? <div className="flex min-w-0 items-center justify-center">{renderLatencyTip(translateText(col.label))}</div> : <span className="block truncate" title={translateText(col.label)}>{translateText(col.label)}</span>} />
           <SortableReorderContext sortable={sortable} strategy="vertical">
             <TableBody>
-              {items.map((tunnel) => {
-                const { entryHostsList, exitHostsList, engineLabel, shortProtoLabel, portRangeText, entryLabel, exitLabel, hasEffectivePrivateDialAddress, opStatus } = resolveTunnelViewModel(tunnel);
-                const routeTitle = `${entryLabel}${entryHostsList.length > 1 ? ` +${entryHostsList.length - 1}` : ""} → ${exitLabel}${exitHostsList.length > 1 ? ` +${exitHostsList.length - 1}` : ""}`;
-                const limitsText = `${Number(tunnel.rateLimitMbps || 0) > 0 ? `${tunnel.rateLimitMbps} Mbps` : translateText("不限速")} · ${formatTrafficMultiplier(tunnel.trafficMultiplier)}`;
+              {items.map((t) => {
+                const { entryHosts, exitHosts, engine, shortProto, portRangeText, entryLabel, exitLabel, hasPrivate, opStatus } = resolveVm(t);
+                const routeTitle = `${entryLabel}${entryHosts.length > 1 ? ` +${entryHosts.length - 1}` : ""} → ${exitLabel}${exitHosts.length > 1 ? ` +${exitHosts.length - 1}` : ""}`;
+                const limitsText = `${Number(t.rateLimitMbps || 0) > 0 ? `${t.rateLimitMbps} Mbps` : translateText("不限速")} · ${formatTrafficMultiplier(t.trafficMultiplier)}`;
                 return (
-                  <SortableItem key={tunnel.id} id={Number(tunnel.id)} itemKind="row" disabled={!sortingEnabled}>
+                  <SortableItem key={t.id} id={Number(t.id)} itemKind="row" disabled={!sortingOn}>
                     {({ itemProps, handleProps, isDragging }) => (
                       <TableRow {...itemProps} className={cn("group/sortable", isDragging && "opacity-60")}>
-                        {sortingEnabled && <TableCell className="w-8 px-1"><SortableDragHandle dragHandleProps={handleProps} /></TableCell>}
-                        <TableCell className="overflow-hidden font-medium"><div className="min-w-0 truncate whitespace-nowrap" title={tunnel.name}>{tunnel.name}</div></TableCell>
-                        <TableCell className="overflow-hidden">
-                          <div className="flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap text-xs" title={routeTitle}>
-                            {renderRouteEndpoint(entryHostsList, entryLabel)}
-                            <ArrowRightIcon className="h-3 w-3 shrink-0 text-muted-foreground" />
-                            {renderRouteEndpoint(exitHostsList, exitLabel)}
-                          </div>
-                        </TableCell>
+                        {sortingOn && <TableCell className="w-8 px-1"><SortableDragHandle dragHandleProps={handleProps} /></TableCell>}
+                        <TableCell className="overflow-hidden font-medium"><div className="min-w-0 truncate whitespace-nowrap" title={t.name}>{t.name}</div></TableCell>
+                        <TableCell className="overflow-hidden"><div className="flex min-w-0 items-center justify-center gap-1.5 whitespace-nowrap text-xs" title={routeTitle}>{renderEndpt(entryHosts, entryLabel)}<ArrowRightIcon className="h-3 w-3 shrink-0 text-muted-foreground" />{renderEndpt(exitHosts, exitLabel)}</div></TableCell>
                         <TableCell className="overflow-hidden">
                           <div className="flex min-w-0 items-center justify-center gap-1.5 overflow-hidden whitespace-nowrap">
-                            <Badge variant="secondary" className="shrink-0 text-[11px] font-medium">{engineLabel}</Badge>
-                            <Badge variant="outline" className="shrink-0 font-mono text-xs">{shortProtoLabel}</Badge>
-                            <Badge variant="outline" className="shrink-0 text-[11px] font-normal">{translateText(TUNNEL_LB_SHORT_LABELS[normalizeLoadBalanceStrategy(tunnel.loadBalanceStrategy)])}</Badge>
-                            {hasEffectivePrivateDialAddress && <Badge variant="outline" className="shrink-0 border-emerald-500/35 bg-emerald-500/10 text-[11px] font-normal text-emerald-700 dark:text-emerald-400">{translateText("内网优先")}</Badge>}
+                            <Badge variant="secondary" className="shrink-0 text-[11px] font-medium">{engine}</Badge>
+                            <Badge variant="outline" className="shrink-0 font-mono text-xs">{shortProto}</Badge>
+                            <Badge variant="outline" className="shrink-0 text-[11px] font-normal">{translateText(LB_SHORT[normLb(t.loadBalanceStrategy)])}</Badge>
+                            {hasPrivate && <Badge variant="outline" className="shrink-0 border-emerald-500/35 bg-emerald-500/10 text-[11px] font-normal text-emerald-700 dark:text-emerald-400">{translateText("内网优先")}</Badge>}
                           </div>
                         </TableCell>
                         <TableCell className="overflow-hidden font-mono text-xs text-muted-foreground tabular-nums"><span className="block min-w-0 truncate whitespace-nowrap" title={portRangeText}>{portRangeText}</span></TableCell>
-                        <TableCell className="overflow-hidden text-center">
-                          <div className="flex min-w-0 items-center justify-center whitespace-nowrap">
-                            <LatencyRating latencyMs={tunnel.latestLatencyMs} isTimeout={!!tunnel.latestLatencyIsTimeout} emptyText={translateText("未测试")} timeoutText={translateText("超时")} icon="none" />
-                          </div>
-                        </TableCell>
+                        <TableCell className="overflow-hidden text-center"><div className="flex min-w-0 items-center justify-center whitespace-nowrap"><LatencyRating latencyMs={t.latestLatencyMs} isTimeout={!!t.latestLatencyIsTimeout} emptyText={translateText("未测试")} timeoutText={translateText("超时")} icon="none" /></div></TableCell>
                         <TableCell className="overflow-hidden text-xs text-muted-foreground tabular-nums"><span className="block min-w-0 truncate whitespace-nowrap" title={limitsText}>{limitsText}</span></TableCell>
-                        <TableCell className="overflow-hidden">
-                          <div className="flex min-w-0 items-center justify-center gap-1.5 overflow-hidden whitespace-nowrap" title={opStatus.title}>
-                            {tunnel.isEnabled !== false && <Badge variant="outline" className="shrink-0 border-emerald-500/35 text-emerald-600 dark:text-emerald-400">{translateText("已启用")}</Badge>}
-                            <Badge variant="outline" className={cn("shrink-0", operationalBadgeClass(opStatus.tone))}>{opStatus.label}</Badge>
-                          </div>
-                        </TableCell>
-                        {isAdmin && <TableCell className="overflow-hidden whitespace-nowrap">{renderTunnelActions(tunnel, { centered: true })}</TableCell>}
+                        <TableCell className="overflow-hidden"><div className="flex min-w-0 items-center justify-center gap-1.5 overflow-hidden whitespace-nowrap" title={opStatus.title}>{t.isEnabled !== false && <Badge variant="outline" className="shrink-0 border-emerald-500/35 text-emerald-600 dark:text-emerald-400">{translateText("已启用")}</Badge>}<Badge variant="outline" className={cn("shrink-0", operationalBadgeClass(opStatus.tone))}>{opStatus.label}</Badge></div></TableCell>
+                        {isAdmin && <TableCell className="overflow-hidden whitespace-nowrap">{renderActions(t, { centered: true })}</TableCell>}
                       </TableRow>
                     )}
                   </SortableItem>
@@ -503,18 +332,12 @@ function TunnelsContent() {
       ) : (
         <SortableReorderContext sortable={sortable}>
           <AutoAnimateContainer className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-            {items.map((tunnel) => {
-              const { entryHostsList, exitHostsList, engineLabel, shortProtoLabel, portRangeText, entryLabel, exitLabel, hasEffectivePrivateDialAddress, opStatus } = resolveTunnelViewModel(tunnel);
-              const cardRouteSummary = entryHostsList.length > 1 || exitHostsList.length > 1
-                ? `${entryLabel}${entryHostsList.length > 1 ? ` +${entryHostsList.length - 1}` : ""} → ${exitLabel}${exitHostsList.length > 1 ? ` +${exitHostsList.length - 1}` : ""}`
-                : getTunnelCardRouteSummary(tunnel, hosts as any[]);
-              const effectiveDialByHostId = new Map<number, { address: string; isPrivate: boolean }>(
-                (Array.isArray(tunnel.effectiveDialAddresses) ? tunnel.effectiveDialAddresses : [])
-                  .filter((e: any) => Number(e?.hostId || 0) > 0 && e?.address)
-                  .map((e: any) => [Number(e.hostId), { address: String(e.address), isPrivate: !!e.isPrivate }]),
-              );
+            {items.map((t) => {
+              const { entryHosts, exitHosts, engine, shortProto, portRangeText, entryLabel, exitLabel, hasPrivate, opStatus } = resolveVm(t);
+              const cardSummary = entryHosts.length > 1 || exitHosts.length > 1 ? `${entryLabel}${entryHosts.length > 1 ? ` +${entryHosts.length - 1}` : ""} → ${exitLabel}${exitHosts.length > 1 ? ` +${exitHosts.length - 1}` : ""}` : getTunnelCardRouteSummary(t, hostById);
+              const dialByHost = new Map<number, { address: string; isPrivate: boolean }>((Array.isArray(t.effectiveDialAddresses) ? t.effectiveDialAddresses : []).filter((e: any) => Number(e?.hostId || 0) > 0 && e?.address).map((e: any) => [Number(e.hostId), { address: String(e.address), isPrivate: !!e.isPrivate }]));
               return (
-                <SortableItem key={tunnel.id} id={Number(tunnel.id)} disabled={!sortingEnabled}>
+                <SortableItem key={t.id} id={Number(t.id)} disabled={!sortingOn}>
                   {({ itemProps, handleProps, isDragging }) => (
                     <div {...itemProps}>
                       <Card interactive className={cn("group/sortable h-full border-kumo-hairline bg-kumo-base transition-colors hover:border-kumo-line", isDragging && "opacity-60 ring-2 ring-primary/40")}>
@@ -522,64 +345,39 @@ function TunnelsContent() {
                           <div className="flex items-start justify-between gap-2">
                             <div className="flex min-w-0 items-center gap-2">
                               <span className="pearl-icon-badge h-7 w-7 text-primary"><GraphIcon className="h-3.5 w-3.5" /></span>
-                              {sortingEnabled && <SortableDragHandle dragHandleProps={handleProps} />}
+                              {sortingOn && <SortableDragHandle dragHandleProps={handleProps} />}
                               <div className="min-w-0">
-                                <CardTitle className="truncate text-sm font-semibold" title={tunnel.name}>{tunnel.name}</CardTitle>
+                                <CardTitle className="truncate text-sm font-semibold" title={t.name}>{t.name}</CardTitle>
                                 <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground" title={opStatus.title}>
-                                  {tunnel.isEnabled !== false && <span className="text-emerald-600 dark:text-emerald-400">{translateText("已启用")}</span>}
+                                  {t.isEnabled !== false && <span className="text-emerald-600 dark:text-emerald-400">{translateText("已启用")}</span>}
                                   <Badge variant="outline" className={cn("h-4 rounded px-1.5 text-[10px] font-medium", operationalBadgeClass(opStatus.tone))}>{opStatus.label}</Badge>
                                 </div>
                               </div>
                             </div>
-                            {isAdmin && (
-                              <Switch checked={tunnel.isEnabled !== false} disabled={toggleMutation.isPending} onCheckedChange={(checked) => toggleMutation.mutate({ id: Number(tunnel.id), isEnabled: checked })} aria-label={tunnel.isEnabled !== false ? translateText("停用") : translateText("启用")} className="mt-0.5 shrink-0" />
-                            )}
+                            {isAdmin && <Switch checked={t.isEnabled !== false} disabled={toggleMut.isPending} onCheckedChange={(c) => toggleMut.mutate({ id: Number(t.id), isEnabled: c })} aria-label={t.isEnabled !== false ? translateText("停用") : translateText("启用")} className="mt-0.5 shrink-0" />}
                           </div>
                         </CardHeader>
-
                         <CardContent className="space-y-3 text-xs">
-                          <TunnelCardRoute summary={cardRouteSummary} name={tunnel.name} mode={`${engineLabel} · ${shortProtoLabel}`}>
+                          <TunnelCardRoute summary={cardSummary} name={t.name} mode={`${engine} · ${shortProto}`}>
                             <div className="space-y-2.5 text-xs">
-                              {([
-                                { key: "entry", title: translateText("入口主机"), list: entryHostsList, addr: (h: any) => hostPrimaryIp(h) },
-                                { key: "exit", title: translateText("出口主机"), list: exitHostsList, addr: (h: any) => effectiveDialByHostId.get(Number(h.id))?.address || hostPrimaryIp(h) },
-                              ]).map(({ key, title, list, addr }) => (
+                              {([{ key: "entry", title: translateText("入口主机"), list: entryHosts, addr: (h: any) => hostPrimaryIp(h) }, { key: "exit", title: translateText("出口主机"), list: exitHosts, addr: (h: any) => dialByHost.get(Number(h.id))?.address || hostPrimaryIp(h) }]).map(({ key, title, list, addr }) => (
                                 <div key={key} className="space-y-1.5 rounded-md border border-kumo-hairline bg-kumo-recessed p-3">
                                   <span className="text-muted-foreground">{title} ({list.length})</span>
-                                  <div className="space-y-1">
-                                    {list.map((h: any) => (
-                                      <div key={h.id} className="flex items-center justify-between gap-2 font-medium">
-                                        <span className="inline-flex min-w-0 items-center gap-1.5 truncate"><HardDrivesIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" /><span className="truncate">{h.name}</span></span>
-                                        <span className="shrink-0 font-mono text-muted-foreground">{addr(h)}</span>
-                                      </div>
-                                    ))}
-                                  </div>
+                                  <div className="space-y-1">{list.map((h: any) => <div key={h.id} className="flex items-center justify-between gap-2 font-medium"><span className="inline-flex min-w-0 items-center gap-1.5 truncate"><HardDrivesIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" /><span className="truncate">{h.name}</span></span><span className="shrink-0 font-mono text-muted-foreground">{addr(h)}</span></div>)}</div>
                                 </div>
                               ))}
-                              <div className="flex items-center justify-between rounded-md border border-kumo-hairline bg-kumo-recessed p-3">
-                                <span className="text-muted-foreground">{translateText("端口范围")}</span>
-                                <span className="font-mono font-medium tabular-nums">{portRangeText}</span>
-                              </div>
+                              <div className="flex items-center justify-between rounded-md border border-kumo-hairline bg-kumo-recessed p-3"><span className="text-muted-foreground">{translateText("端口范围")}</span><span className="font-mono font-medium tabular-nums">{portRangeText}</span></div>
                             </div>
                           </TunnelCardRoute>
-
-                          <div className="flex items-center justify-between text-xs">
-                            <span className="text-muted-foreground">{translateText("端口范围")}</span>
-                            <span className="font-mono tabular-nums text-foreground">{portRangeText}</span>
-                          </div>
-                          <div className="flex items-center justify-between text-xs">
-                            {renderLatencyLabel(translateText("链路延迟"))}
-                            <LatencyRating latencyMs={tunnel.latestLatencyMs} isTimeout={!!tunnel.latestLatencyIsTimeout} emptyText={translateText("未测试")} timeoutText={translateText("超时")} icon="none" />
-                          </div>
-
+                          <div className="flex items-center justify-between text-xs"><span className="text-muted-foreground">{translateText("端口范围")}</span><span className="font-mono tabular-nums text-foreground">{portRangeText}</span></div>
+                          <div className="flex items-center justify-between text-xs">{renderLatencyTip(translateText("链路延迟"))}<LatencyRating latencyMs={t.latestLatencyMs} isTimeout={!!t.latestLatencyIsTimeout} emptyText={translateText("未测试")} timeoutText={translateText("超时")} icon="none" /></div>
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <Badge variant="secondary" className="h-5 rounded px-1.5 font-normal"><GaugeIcon className="h-3 w-3" />{Number(tunnel.rateLimitMbps || 0) > 0 ? `${tunnel.rateLimitMbps} Mbps` : translateText("不限速")}</Badge>
-                            <Badge variant="secondary" className="h-5 rounded px-1.5 font-normal">{translateText("倍率 ")}{formatTrafficMultiplier(tunnel.trafficMultiplier)}</Badge>
-                            <Badge variant="outline" className="h-5 rounded px-1.5 text-[11px] font-normal">{translateText(TUNNEL_LB_SHORT_LABELS[normalizeLoadBalanceStrategy(tunnel.loadBalanceStrategy)])}</Badge>
-                            {hasEffectivePrivateDialAddress && <Badge variant="outline" className="h-5 rounded border-emerald-500/35 bg-emerald-500/10 px-1.5 text-[11px] font-normal text-emerald-700 dark:text-emerald-400">{translateText("内网优先")}</Badge>}
+                            <Badge variant="secondary" className="h-5 rounded px-1.5 font-normal"><GaugeIcon className="h-3 w-3" />{Number(t.rateLimitMbps || 0) > 0 ? `${t.rateLimitMbps} Mbps` : translateText("不限速")}</Badge>
+                            <Badge variant="secondary" className="h-5 rounded px-1.5 font-normal">{translateText("倍率 ")}{formatTrafficMultiplier(t.trafficMultiplier)}</Badge>
+                            <Badge variant="outline" className="h-5 rounded px-1.5 text-[11px] font-normal">{translateText(LB_SHORT[normLb(t.loadBalanceStrategy)])}</Badge>
+                            {hasPrivate && <Badge variant="outline" className="h-5 rounded border-emerald-500/35 bg-emerald-500/10 px-1.5 text-[11px] font-normal text-emerald-700 dark:text-emerald-400">{translateText("内网优先")}</Badge>}
                           </div>
-
-                          {isAdmin && <div className="flex items-center justify-end border-t border-kumo-hairline pt-2">{renderTunnelActions(tunnel, { includeSwitch: false })}</div>}
+                          {isAdmin && <div className="flex items-center justify-end border-t border-kumo-hairline pt-2">{renderActions(t, { includeSwitch: false })}</div>}
                         </CardContent>
                       </Card>
                     </div>
@@ -590,244 +388,108 @@ function TunnelsContent() {
           </AutoAnimateContainer>
         </SortableReorderContext>
       )}
-
       {activeSection === "tunnels" && <PersistentPagination pagination={pagination} itemName={translateText("条")} />}
 
       {isAdmin && (
-        <Dialog open={showDialog} onOpenChange={(open) => { if (open) setShowDialog(true); else closeTunnelDialog(); }}>
+        <Dialog open={showDialog} onOpenChange={(o) => { if (o) setShowDialog(true); else closeDialog(); }}>
           <DialogContent className="max-h-[88svh] overflow-y-auto sm:max-w-xl">
             <DialogHeader><DialogTitle>{editingId ? translateText("编辑隧道转发") : translateText("新建隧道转发")}</DialogTitle></DialogHeader>
-
             <div className="space-y-4 py-1">
-              <div className="space-y-2">
-                <Label>{translateText("隧道名称")}</Label>
-                <Input placeholder={translateText("例如: 沪港 TLS 专线")} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-              </div>
-
+              <div className="space-y-2"><Label>{translateText("隧道名称")}</Label><Input placeholder={translateText("例如: 沪港 TLS 专线")} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></div>
               <div className="grid gap-3 sm:grid-cols-3">
                 <div className="space-y-2">
                   <Label>{translateText("隧道引擎")}</Label>
-                  <Select value={getTunnelEngineByMode(form.mode)} onValueChange={(value) => {
-                    const candidates = (value as TunnelEngine) === "realm" ? REALM_TUNNEL_PROTOCOLS : GOST_TUNNEL_PROTOCOLS;
-                    setForm({ ...form, mode: candidates.find((p) => isForwardProtocolEnabled(protocolSettings, p)) ?? candidates[0] });
-                  }}>
+                  <Select value={getTunnelEngineByMode(form.mode)} onValueChange={(v) => { const cands = (v as TunnelEngine) === "realm" ? REALM_TUNNEL_PROTOCOLS : GOST_TUNNEL_PROTOCOLS; setForm({ ...form, mode: cands.find((p) => isForwardProtocolEnabled(protoSettings, p)) ?? cands[0] }); }}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="gost">GOST</SelectItem>
-                      <SelectItem value="realm">Realm</SelectItem>
-                    </SelectContent>
+                    <SelectContent><SelectItem value="gost">GOST</SelectItem><SelectItem value="realm">Realm</SelectItem></SelectContent>
                   </Select>
                 </div>
-
                 <div className="space-y-2">
                   <Label>{translateText("转发协议")}</Label>
-                  <Select value={form.mode} onValueChange={(value) => setForm({ ...form, mode: value as TunnelProtocol })}>
+                  <Select value={form.mode} onValueChange={(v) => setForm({ ...form, mode: v as TunnelProtocol })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      {(getTunnelEngineByMode(form.mode) === "realm" ? REALM_TUNNEL_PROTOCOLS : GOST_TUNNEL_PROTOCOLS).map((proto) => {
-                        const disabled = !isForwardProtocolEnabled(protocolSettings, proto);
-                        return <SelectItem key={proto} value={proto} disabled={disabled}>{FORWARD_PROTOCOL_SHORT_LABELS[proto]}{disabled ? ` (${translateText("系统已禁用")})` : ""}</SelectItem>;
-                      })}
-                    </SelectContent>
+                    <SelectContent>{(getTunnelEngineByMode(form.mode) === "realm" ? REALM_TUNNEL_PROTOCOLS : GOST_TUNNEL_PROTOCOLS).map((p) => { const dis = !isForwardProtocolEnabled(protoSettings, p); return <SelectItem key={p} value={p} disabled={dis}>{FORWARD_PROTOCOL_SHORT_LABELS[p]}{dis ? ` (${translateText("系统已禁用")})` : ""}</SelectItem>; })}</SelectContent>
                   </Select>
                 </div>
-
                 <div className="space-y-2">
                   <Label>{translateText("负载策略")}</Label>
-                  <Select value={form.loadBalanceStrategy} onValueChange={(value) => setForm({ ...form, loadBalanceStrategy: normalizeLoadBalanceStrategy(value) })}>
+                  <Select value={form.loadBalanceStrategy} onValueChange={(v) => setForm({ ...form, loadBalanceStrategy: normLb(v) })}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      {TUNNEL_LB_OPTIONS.map((opt) => (
-                        <SelectItem key={opt.value} value={opt.value} textValue={translateText(TUNNEL_LB_SHORT_LABELS[opt.value])}>{translateText(opt.label)}</SelectItem>
-                      ))}
-                    </SelectContent>
+                    <SelectContent>{LB_OPTS.map((o) => <SelectItem key={o.value} value={o.value} textValue={translateText(LB_SHORT[o.value])}>{translateText(o.label)}</SelectItem>)}</SelectContent>
                   </Select>
                 </div>
               </div>
-
               {isRealmTunnelProtocol(form.mode) && form.mode !== "realm_tcp" && (
                 <div className="space-y-2">
-                  <div className="flex min-h-5 items-center justify-between gap-2">
-                    <Label>{translateText("伪装域名 (SNI / Host)")}</Label>
-                    <span className="text-xs text-muted-foreground">{translateText("可选，默认 www.bing.com")}</span>
-                  </div>
+                  <div className="flex min-h-5 items-center justify-between gap-2"><Label>{translateText("伪装域名 (SNI / Host)")}</Label><span className="text-xs text-muted-foreground">{translateText("可选，默认 www.bing.com")}</span></div>
                   <Input placeholder="www.bing.com" value={form.certDomain} onChange={(e) => setForm({ ...form, certDomain: e.target.value })} />
                 </div>
               )}
-
-              <div className="space-y-2">
-                <Label>{translateText("入口主机（可多选）")}</Label>
-                <HostMultiSelect
-                  hosts={hosts as any[]}
-                  value={form.entryHostIds}
-                  onChange={(nextIds) => {
-                    const nextSet = new Set(nextIds);
-                    setForm((prev) => {
-                      const nextExitHostIds = prev.exitHostIds.filter((id) => !nextSet.has(id));
-                      return { ...prev, entryHostIds: nextIds, exitHostIds: nextExitHostIds, networkType: resolveAutoNetworkType(prev.networkType, nextExitHostIds) };
-                    });
-                  }}
-                  disabledHostIds={selectedExitHostIdSet}
-                  disabledReason={translateText("已选为出口")}
-                  placeholder={translateText("请选择至少 1 台入口主机")}
-                />
-              </div>
-
-              <div className="space-y-2">
-                <Label>{translateText("出口主机（可多选）")}</Label>
-                <HostMultiSelect
-                  hosts={hosts as any[]}
-                  value={form.exitHostIds}
-                  onChange={(nextIds) => setForm((prev) => ({ ...prev, exitHostIds: nextIds, networkType: resolveAutoNetworkType(prev.networkType, nextIds) }))}
-                  disabledHostIds={selectedEntryHostIdSet}
-                  disabledReason={translateText("已选为入口")}
-                  placeholder={translateText("请选择至少 1 台出口主机")}
-                />
-              </div>
-
-              {(selectedExitPreviews.some((item) => item.hasPrivateIp) || form.networkType === "private") && (
+              <div className="space-y-2"><Label>{translateText("入口主机（可多选）")}</Label><HostMultiSelect hosts={hosts as any[]} value={form.entryHostIds} onChange={(next) => { const s = new Set(next); setForm((p) => { const ex = p.exitHostIds.filter((id) => !s.has(id)); return { ...p, entryHostIds: next, exitHostIds: ex, networkType: autoNetType(p.networkType, ex) }; }); }} disabledHostIds={exitSet} disabledReason={translateText("已选为出口")} placeholder={translateText("请选择至少 1 台入口主机")} /></div>
+              <div className="space-y-2"><Label>{translateText("出口主机（可多选）")}</Label><HostMultiSelect hosts={hosts as any[]} value={form.exitHostIds} onChange={(next) => setForm((p) => ({ ...p, exitHostIds: next, networkType: autoNetType(p.networkType, next) }))} disabledHostIds={entrySet} disabledReason={translateText("已选为入口")} placeholder={translateText("请选择至少 1 台出口主机")} /></div>
+              {(exitPreviews.some((i) => i.hasPrivateIp) || form.networkType === "private") && (
                 <div className="space-y-2">
-                  <div className="flex min-h-5 flex-wrap items-center justify-between gap-2">
-                    <Label>{translateText("连接地址")}</Label>
-                    <span className="text-xs text-muted-foreground">
-                      {form.networkType === "private" ? translateText("优先使用出口主机的专用内网/隧道地址，未配置时回退默认入口地址") : translateText("使用出口主机的默认入口地址建立隧道")}
-                    </span>
-                  </div>
-                  <Select value={form.networkType} onValueChange={(value) => { setNetworkTypeTouched(true); setForm((prev) => ({ ...prev, networkType: value === "private" ? "private" : "public" })); }}>
+                  <div className="flex min-h-5 flex-wrap items-center justify-between gap-2"><Label>{translateText("连接地址")}</Label><span className="text-xs text-muted-foreground">{form.networkType === "private" ? translateText("优先使用出口主机的专用内网/隧道地址，未配置时回退默认入口地址") : translateText("使用出口主机的默认入口地址建立隧道")}</span></div>
+                  <Select value={form.networkType} onValueChange={(v) => { setNetTouched(true); setForm((p) => ({ ...p, networkType: v === "private" ? "private" : "public" })); }}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="public">{translateText("默认入口地址")}</SelectItem>
-                      <SelectItem value="private">{translateText("专用内网地址优先")}</SelectItem>
-                    </SelectContent>
+                    <SelectContent><SelectItem value="public">{translateText("默认入口地址")}</SelectItem><SelectItem value="private">{translateText("专用内网地址优先")}</SelectItem></SelectContent>
                   </Select>
-                  {selectedExitPreviews.length > 0 && (
+                  {exitPreviews.length > 0 && (
                     <div className="space-y-1.5 rounded-md border border-kumo-hairline bg-kumo-recessed/70 px-3 py-2 text-xs">
-                      {selectedExitPreviews.map((item) => (
-                        <div key={item.id} className="flex items-center justify-between gap-2">
-                          <span className="truncate font-medium text-foreground">{item.name}</span>
-                          <span className={cn("shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px]", item.isPrivate ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400" : "border border-kumo-hairline bg-kumo-base text-muted-foreground")}>
-                            {item.isPrivate ? translateText("内网: {0}", [item.address]) : translateText("入口: {0}", [item.address])}
-                          </span>
-                        </div>
-                      ))}
-                      {form.networkType === "private" && selectedExitPreviews.some((item) => !item.hasPrivateIp) && (
-                        <p className="text-[11px] text-amber-600 dark:text-amber-400">{translateText("部分出口主机未配置专用内网地址，将自动回退使用默认入口地址。")}</p>
-                      )}
+                      {exitPreviews.map((i) => <div key={i.id} className="flex items-center justify-between gap-2"><span className="truncate font-medium text-foreground">{i.name}</span><span className={cn("shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px]", i.isPrivate ? "border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400" : "border border-kumo-hairline bg-kumo-base text-muted-foreground")}>{i.isPrivate ? translateText("内网: {0}", [i.address]) : translateText("入口: {0}", [i.address])}</span></div>)}
+                      {form.networkType === "private" && exitPreviews.some((i) => !i.hasPrivateIp) && <p className="text-[11px] text-amber-600 dark:text-amber-400">{translateText("部分出口主机未配置专用内网地址，将自动回退使用默认入口地址。")}</p>}
                     </div>
                   )}
                 </div>
               )}
-
-              <div className="space-y-2">
-                <div className="flex min-h-5 items-center justify-between gap-2">
-                  <Label>{translateText("端口限制")}</Label>
-                  <span className="text-xs text-muted-foreground">{translateText("留空不限")}</span>
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  {([
-                    { key: "portRangeStart", label: translateText("起始端口") },
-                    { key: "portRangeEnd", label: translateText("结束端口") },
-                  ] as const).map(({ key, label }) => (
-                    <div key={key} className="space-y-1.5">
-                      <Label className="text-xs text-muted-foreground">{label}</Label>
-                      <Input type="number" min={1} max={65535} step={1} placeholder={translateText("不限制（跟随入口主机）")} value={form[key]} onChange={(e) => setForm({ ...form, [key]: e.target.value })} />
-                    </div>
-                  ))}
-                </div>
-                {form.portRangeStart.trim() && form.portRangeEnd.trim() && Number(form.portRangeStart) > Number(form.portRangeEnd) && (
-                  <p className="text-xs text-destructive">{translateText("起始端口不能大于结束端口")}</p>
-                )}
-              </div>
-
+              <PortRangeFields start={form.portRangeStart} end={form.portRangeEnd} onStart={(v) => setForm({ ...form, portRangeStart: v })} onEnd={(v) => setForm({ ...form, portRangeEnd: v })} />
               <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-2">
-                  <Label>{translateText("限速 (Mbps)")}</Label>
-                  <Input type="number" min={0} max={1000000} value={form.rateLimitMbps} onChange={(e) => setForm({ ...form, rateLimitMbps: e.target.value })} placeholder="0" />
-                </div>
-                <div className="space-y-2">
-                  <Label>{translateText("流量倍率")}</Label>
-                  <Input type="number" step="0.01" min={0.01} max={50} value={form.trafficMultiplier} onChange={(e) => setForm({ ...form, trafficMultiplier: e.target.value })} placeholder="1" />
-                </div>
+                <div className="space-y-2"><Label>{translateText("限速 (Mbps)")}</Label><Input type="number" min={0} max={1000000} value={form.rateLimitMbps} onChange={(e) => setForm({ ...form, rateLimitMbps: e.target.value })} placeholder="0" /></div>
+                <div className="space-y-2"><Label>{translateText("流量倍率")}</Label><Input type="number" step="0.01" min={0.01} max={50} value={form.trafficMultiplier} onChange={(e) => setForm({ ...form, trafficMultiplier: e.target.value })} placeholder="1" /></div>
               </div>
             </div>
-
             <DialogFooter>
-              <Button variant="outline" onClick={closeTunnelDialog} disabled={isSaving}>{translateText("取消")}</Button>
-              <Button onClick={handleSubmit} disabled={isSaving}>
-                {isSaving && <SpinnerGapIcon className="h-4 w-4 animate-spin" />}
-                {editingId ? translateText("保存") : translateText("创建隧道")}
-              </Button>
+              <Button variant="outline" onClick={closeDialog} disabled={isSaving}>{translateText("取消")}</Button>
+              <Button onClick={handleSubmit} disabled={isSaving}>{isSaving && <SpinnerGapIcon className="h-4 w-4 animate-spin" />}{editingId ? translateText("保存") : translateText("创建隧道")}</Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
       )}
 
       {isAdmin && (
-        <Dialog open={!!deletingTunnel} onOpenChange={(open) => { if (!open && !deleteMutation.isPending) setDeletingTunnel(null); }}>
+        <Dialog open={!!deletingTunnel} onOpenChange={(o) => { if (!o && !deleteMut.isPending) setDeletingTunnel(null); }}>
           <DialogContent className="sm:max-w-lg">
-            <DialogHeader>
-              <DialogTitle>{translateText("删除隧道")}{deletingTunnel ? ` · ${deletingTunnel.name}` : ""}</DialogTitle>
-              <DialogDescription>{translateText("删除前将检查此隧道上的关联转发规则，支持直接迁移至其他隧道或一并删除。")}</DialogDescription>
-            </DialogHeader>
-
-            {deleteImpactQuery.isLoading ? (
-              <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
-                <SpinnerGapIcon className="h-4 w-4 animate-spin" /><span>{translateText("正在检查关联规则...")}</span>
-              </div>
-            ) : deleteImpactQuery.isError ? (
+            <DialogHeader><DialogTitle>{translateText("删除隧道")}{deletingTunnel ? ` · ${deletingTunnel.name}` : ""}</DialogTitle><DialogDescription>{translateText("删除前将检查此隧道上的关联转发规则，支持直接迁移至其他隧道或一并删除。")}</DialogDescription></DialogHeader>
+            {delImpactQ.isLoading ? <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground"><SpinnerGapIcon className="h-4 w-4 animate-spin" /><span>{translateText("正在检查关联规则...")}</span></div> : delImpactQ.isError ? (
               <div role="alert" className="space-y-3 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
-                <p className="break-words">{translateErrorNotificationText(deleteImpactQuery.error?.message || "获取隧道关联规则失败，请重试")}</p>
-                <Button type="button" size="sm" variant="outline" disabled={deleteImpactQuery.isFetching} onClick={() => void deleteImpactQuery.refetch()}>{translateText("重新检查")}</Button>
+                <p className="break-words">{translateErrorNotificationText(delImpactQ.error?.message || "获取隧道关联规则失败，请重试")}</p>
+                <Button type="button" size="sm" variant="outline" disabled={delImpactQ.isFetching} onClick={() => void delImpactQ.refetch()}>{translateText("重新检查")}</Button>
               </div>
-            ) : forwardRuleCount > 0 ? (
+            ) : ruleCount > 0 ? (
               <div className="space-y-3 text-sm">
-                <p className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-amber-500">
-                  {translateText("当前隧道关联了 {0} 条转发规则，请选择处理方式：", [forwardRuleCount])}
-                </p>
-
+                <p className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-amber-500">{translateText("当前隧道关联了 {0} 条转发规则，请选择处理方式：", [ruleCount])}</p>
                 <div className="space-y-2">
-                  <label className={cn("flex cursor-pointer items-start gap-2.5 rounded-md border p-3 transition-colors", deleteRuleAction === "migrate" ? "border-primary bg-primary/5" : "border-kumo-hairline bg-kumo-recessed", !migrationTargetOptionsQuery.isLoading && migrationTargets.length === 0 && "cursor-not-allowed opacity-55")}>
-                    <input type="radio" name="tunnel-delete-rule-action" checked={deleteRuleAction === "migrate"} disabled={!migrationTargetOptionsQuery.isLoading && migrationTargets.length === 0} onChange={() => { deleteRuleActionUserSelectedRef.current = true; setDeleteRuleAction("migrate"); }} className="mt-1" />
+                  <label className={cn("flex cursor-pointer items-start gap-2.5 rounded-md border p-3 transition-colors", deleteAction === "migrate" ? "border-primary bg-primary/5" : "border-kumo-hairline bg-kumo-recessed", !migOptsQ.isLoading && !migTargets.length && "cursor-not-allowed opacity-55")}>
+                    <input type="radio" name="tunnel-delete-rule-action" checked={deleteAction === "migrate"} disabled={!migOptsQ.isLoading && !migTargets.length} onChange={() => { userPickedDelAction.current = true; setDeleteAction("migrate"); }} className="mt-1" />
                     <div className="min-w-0 flex-1 space-y-2">
                       <div className="font-medium">{translateText("将关联规则迁移至其他隧道")}</div>
-                      <p className="text-xs text-muted-foreground">
-                        {migrationTargetOptionsQuery.isLoading ? translateText("读取中...") : migrationTargets.length > 0 ? translateText("保留入口端口，自动在目标隧道重新分配出口端口并同步下发。") : translateText("当前没有其他可用的启用隧道，无法迁移。")}
-                      </p>
-                      {deleteRuleAction === "migrate" && migrationTargets.length > 0 && (
-                        <Select value={migrateToTunnelId} onValueChange={setMigrateToTunnelId}>
-                          <SelectTrigger className="h-8 text-xs"><SelectValue placeholder={translateText("选择目标隧道")} /></SelectTrigger>
-                          <SelectContent>
-                            {migrationTargets.map((target) => (
-                              <SelectItem key={target.id} value={String(target.id)}>{target.name} ({getTunnelCardRouteSummary(target, hosts as any[])})</SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
+                      <p className="text-xs text-muted-foreground">{migOptsQ.isLoading ? translateText("读取中...") : migTargets.length ? translateText("保留入口端口，自动在目标隧道重新分配出口端口并同步下发。") : translateText("当前没有其他可用的启用隧道，无法迁移。")}</p>
+                      {deleteAction === "migrate" && migTargets.length > 0 && (
+                        <Select value={migrateToId} onValueChange={setMigrateToId}><SelectTrigger className="h-8 text-xs"><SelectValue placeholder={translateText("选择目标隧道")} /></SelectTrigger><SelectContent>{migTargets.map((target) => <SelectItem key={target.id} value={String(target.id)}>{target.name} ({getTunnelCardRouteSummary(target, hostById)})</SelectItem>)}</SelectContent></Select>
                       )}
                     </div>
                   </label>
-
-                  <label className={cn("flex cursor-pointer items-start gap-2.5 rounded-md border p-3 transition-colors", deleteRuleAction === "delete" ? "border-destructive bg-destructive/5" : "border-kumo-hairline bg-kumo-recessed")}>
-                    <input type="radio" name="tunnel-delete-rule-action" checked={deleteRuleAction === "delete"} onChange={() => { deleteRuleActionUserSelectedRef.current = true; setDeleteRuleAction("delete"); }} className="mt-1" />
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="font-medium text-destructive">{translateText("连同关联规则一并删除")}</div>
-                      <p className="text-xs text-muted-foreground">{translateText("删除该隧道及其名下全部 {0} 条转发规则，此操作不可撤销。", [forwardRuleCount])}</p>
-                    </div>
+                  <label className={cn("flex cursor-pointer items-start gap-2.5 rounded-md border p-3 transition-colors", deleteAction === "delete" ? "border-destructive bg-destructive/5" : "border-kumo-hairline bg-kumo-recessed")}>
+                    <input type="radio" name="tunnel-delete-rule-action" checked={deleteAction === "delete"} onChange={() => { userPickedDelAction.current = true; setDeleteAction("delete"); }} className="mt-1" />
+                    <div className="min-w-0 flex-1 space-y-1"><div className="font-medium text-destructive">{translateText("连同关联规则一并删除")}</div><p className="text-xs text-muted-foreground">{translateText("删除该隧道及其名下全部 {0} 条转发规则，此操作不可撤销。", [ruleCount])}</p></div>
                   </label>
                 </div>
               </div>
-            ) : (
-              <p className="text-sm">{translateText("该隧道当前没有关联转发规则，确定要删除吗？")}</p>
-            )}
-
+            ) : <p className="text-sm">{translateText("该隧道当前没有关联转发规则，确定要删除吗？")}</p>}
             <DialogFooter>
-              <Button variant="outline" onClick={() => setDeletingTunnel(null)} disabled={deleteMutation.isPending}>{translateText("取消")}</Button>
-              <Button
-                variant={forwardRuleCount > 0 && deleteRuleAction === "migrate" ? "default" : "destructive"}
-                disabled={deleteMutation.isPending || deleteImpactQuery.isFetching || deleteImpactQuery.isError || !deleteImpactQuery.data || (forwardRuleCount > 0 && deleteRuleAction === "migrate" && (migrationTargetOptionsQuery.isLoading || !migrateToTunnelId))}
-                onClick={handleConfirmDelete}
-              >
-                {deleteMutation.isPending && <SpinnerGapIcon className="h-4 w-4 animate-spin" />}
-                {forwardRuleCount > 0 && deleteRuleAction === "migrate" ? translateText("迁移规则并删除隧道") : translateText("确认删除")}
+              <Button variant="outline" onClick={() => setDeletingTunnel(null)} disabled={deleteMut.isPending}>{translateText("取消")}</Button>
+              <Button variant={ruleCount > 0 && deleteAction === "migrate" ? "default" : "destructive"} disabled={deleteMut.isPending || delImpactQ.isFetching || delImpactQ.isError || !delImpactQ.data || (ruleCount > 0 && deleteAction === "migrate" && (migOptsQ.isLoading || !migrateToId))} onClick={confirmDelete}>
+                {deleteMut.isPending && <SpinnerGapIcon className="h-4 w-4 animate-spin" />}{ruleCount > 0 && deleteAction === "migrate" ? translateText("迁移规则并删除隧道") : translateText("确认删除")}
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -837,6 +499,4 @@ function TunnelsContent() {
   );
 }
 
-export default function Tunnels() {
-  return <DashboardLayout><TunnelsContent /></DashboardLayout>;
-}
+export default function Tunnels() { return <DashboardLayout><TunnelsContent /></DashboardLayout>; }

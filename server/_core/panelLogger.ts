@@ -2,162 +2,83 @@ import { appendJsonLog, clearJsonLogFile, getLogFilePath, pruneJsonLogFile, read
 
 export type PanelLogLevel = "log" | "info" | "warn" | "error";
 export type PanelLogFilterLevel = PanelLogLevel | "all";
+export type PanelLogEntry = { id: string | number; level: PanelLogLevel; message: string; createdAt: string };
 
-export type PanelLogEntry = {
-  id: string | number;
-  level: PanelLogLevel;
-  message: string;
-  createdAt: string;
-};
-
+const LEVELS: PanelLogLevel[] = ["log", "info", "warn", "error"];
+const NOISY_RE = /^\[AgentEvent\].*(?:event=agent-refresh\b|\b(?:dis)?connected\b)|^\[Agent TCPing\]|^\[(?:TunnelTraffic|Traffic)\]/;
+const PANEL_LOG_FILE = getLogFilePath("panel.jsonl");
 let nextLogId = 1;
 let installed = false;
-const PANEL_LOG_FILE = getLogFilePath("panel.jsonl");
 
-function stringifyArg(arg: unknown) {
+const stringifyArg = (arg: unknown) => {
   if (arg instanceof Error) return arg.stack || arg.message;
   if (typeof arg === "string") return arg;
-  try {
-    return JSON.stringify(arg);
-  } catch {
-    return String(arg);
-  }
-}
-
-function isNoisyPanelLog(message: string) {
-  return (
-    /^\[AgentEvent\].*event=agent-refresh\b/.test(message) ||
-    /^\[AgentEvent\].*\bconnected\b/.test(message) ||
-    /^\[AgentEvent\].*\bdisconnected\b/.test(message) ||
-    /^\[Agent TCPing\]/.test(message) ||
-    /^\[(TunnelTraffic|Traffic)\]/.test(message)
-  );
-}
+  try { return JSON.stringify(arg); } catch { return String(arg); }
+};
 
 export function appendPanelLog(level: PanelLogLevel, ...args: unknown[]) {
   const message = args.map(stringifyArg).join(" ").trim();
-  if (!message) return;
-  if (level !== "warn" && level !== "error" && isNoisyPanelLog(message)) return;
-  appendJsonLog(PANEL_LOG_FILE, {
-    id: `${Date.now()}-${nextLogId++}`,
-    level,
-    message,
-    createdAt: new Date().toISOString(),
-  });
+  if (!message || (level !== "warn" && level !== "error" && NOISY_RE.test(message))) return;
+  appendJsonLog(PANEL_LOG_FILE, { id: `${Date.now()}-${nextLogId++}`, level, message, createdAt: new Date().toISOString() });
 }
 
-export async function getPanelLogs() {
-  return await readRecentJsonLogsAsync(PANEL_LOG_FILE) as PanelLogEntry[];
-}
+export const getPanelLogs = async () => await readRecentJsonLogsAsync(PANEL_LOG_FILE) as PanelLogEntry[];
+export const clearPanelLogs = async () => { await clearJsonLogFile(PANEL_LOG_FILE); };
 
-export async function getPanelLogPage(
-  input: { level?: PanelLogFilterLevel; limit?: number | null; offset?: number | null; all?: boolean } = {},
-) {
+export async function getPanelLogPage(input: { level?: PanelLogFilterLevel; limit?: number | null; offset?: number | null; all?: boolean } = {}) {
   const level = input.level || "all";
   if (input.all === true) {
-    const allLogs = await readRecentJsonLogsAsync(PANEL_LOG_FILE) as PanelLogEntry[];
+    const allLogs = await getPanelLogs();
     const summary = { all: 0, log: 0, info: 0, warn: 0, error: 0 };
     const matched: PanelLogEntry[] = [];
     for (const entry of allLogs) {
-      const entryLevel = String(entry.level || "").trim().toLowerCase() || "log";
+      const lv = String(entry.level || "").trim().toLowerCase() || "log";
       summary.all += 1;
-      if (entryLevel === "log" || entryLevel === "info" || entryLevel === "warn" || entryLevel === "error") {
-        summary[entryLevel] += 1;
-      }
-      if (level === "all" || entryLevel === level) {
-        matched.push(entry);
-      }
+      if (lv === "log" || lv === "info" || lv === "warn" || lv === "error") summary[lv] += 1;
+      if (level === "all" || lv === level) matched.push(entry);
     }
     const logs = matched.reverse();
-    return {
-      logs,
-      total: logs.length,
-      summary,
-      limit: logs.length || 1,
-      offset: 0,
-      hasMore: false,
-      nextOffset: logs.length,
-    };
+    return { logs, total: logs.length, summary, limit: logs.length || 1, offset: 0, hasMore: false, nextOffset: logs.length };
   }
-  const page = await readRecentJsonLogPageAsync<PanelLogEntry>(PANEL_LOG_FILE, {
-    level,
-    limit: input.limit,
-    offset: input.offset,
-  });
+  const page = await readRecentJsonLogPageAsync<PanelLogEntry>(PANEL_LOG_FILE, { level, limit: input.limit, offset: input.offset });
   return {
     ...page,
-    summary: {
-      all: page.summary.all || 0,
-      log: page.summary.log || 0,
-      info: page.summary.info || 0,
-      warn: page.summary.warn || 0,
-      error: page.summary.error || 0,
-    },
+    summary: { all: page.summary.all || 0, log: page.summary.log || 0, info: page.summary.info || 0, warn: page.summary.warn || 0, error: page.summary.error || 0 },
   };
-}
-
-export async function clearPanelLogs() {
-  await clearJsonLogFile(PANEL_LOG_FILE);
 }
 
 export async function formatPanelLogsForExport(level: PanelLogFilterLevel = "all", metadata: Record<string, unknown> = {}) {
   const currentLogs = await getPanelLogs();
-  const selectedLogs = level === "all" ? currentLogs : currentLogs.filter((entry) => entry.level === level);
-  const summary = currentLogs.reduce<Record<string, number>>((acc, entry) => {
-    acc[entry.level] = (acc[entry.level] || 0) + 1;
-    acc.all = (acc.all || 0) + 1;
-    return acc;
-  }, { all: 0, log: 0, info: 0, warn: 0, error: 0 });
+  const selectedLogs = level === "all" ? currentLogs : currentLogs.filter((e) => e.level === level);
+  const summary: Record<string, number> = { all: 0, log: 0, info: 0, warn: 0, error: 0 };
+  for (const e of currentLogs) { summary[e.level] = (summary[e.level] || 0) + 1; summary.all += 1; }
   const generatedAt = new Date().toISOString();
-  const header = [
-    "JustForward Panel Logs",
-    `Generated At: ${generatedAt}`,
-    `Level: ${level}`,
-    `Exported Count: ${selectedLogs.length}`,
-    `Summary: all=${summary.all || 0}, log=${summary.log || 0}, info=${summary.info || 0}, warn=${summary.warn || 0}, error=${summary.error || 0}`,
-    ...Object.entries(metadata).map(([key, value]) => `${key}: ${String(value ?? "")}`),
+  const lines = [
+    "JustForward Panel Logs", `Generated At: ${generatedAt}`, `Level: ${level}`, `Exported Count: ${selectedLogs.length}`,
+    `Summary: all=${summary.all}, log=${summary.log}, info=${summary.info}, warn=${summary.warn}, error=${summary.error}`,
+    ...Object.entries(metadata).map(([k, v]) => `${k}: ${String(v ?? "")}`),
+    "", "---- Logs ----",
+    ...selectedLogs.map((e) => `[${e.createdAt}] [${e.level.toUpperCase()}] ${e.message}`),
     "",
-    "---- Logs ----",
   ];
-  const body = selectedLogs.map((entry) => {
-    return `[${entry.createdAt}] [${entry.level.toUpperCase()}] ${entry.message}`;
-  });
-  return {
-    content: [...header, ...body, ""].join("\n"),
-    count: selectedLogs.length,
-    generatedAt,
-  };
+  return { content: lines.join("\n"), count: selectedLogs.length, generatedAt };
 }
 
 export function installPanelLogger() {
   if (installed) return;
   installed = true;
-  const runRetention = () => {
-    void pruneJsonLogFile(PANEL_LOG_FILE).catch((error) => {
-      process.stderr.write(`[JustForward] panel log retention failed: ${error instanceof Error ? error.message : String(error)}\n`);
-    });
-  };
-  runRetention();
+  const runRetention = () => void pruneJsonLogFile(PANEL_LOG_FILE).catch((err) => {
+    process.stderr.write(`[JustForward] panel log retention failed: ${err instanceof Error ? err.message : String(err)}\n`);
+  });
   const scheduleRetention = () => {
     const next = new Date();
     next.setHours(24, 0, 0, 0);
-    const timer = setTimeout(() => {
-      runRetention();
-      scheduleRetention();
-    }, Math.max(1_000, next.getTime() - Date.now()));
-    timer.unref?.();
+    setTimeout(() => { runRetention(); scheduleRetention(); }, Math.max(1_000, next.getTime() - Date.now())).unref?.();
   };
+  runRetention();
   scheduleRetention();
-  const original = {
-    log: console.log.bind(console),
-    info: console.info.bind(console),
-    warn: console.warn.bind(console),
-    error: console.error.bind(console),
-  };
-  (["log", "info", "warn", "error"] as PanelLogLevel[]).forEach((level) => {
-    console[level] = (...args: unknown[]) => {
-      appendPanelLog(level, ...args);
-      original[level](...args);
-    };
-  });
+  for (const level of LEVELS) {
+    const orig = console[level].bind(console);
+    console[level] = (...args: unknown[]) => { appendPanelLog(level, ...args); orig(...args); };
+  }
 }

@@ -64,7 +64,7 @@ export function parseCompatibleRuleTransferText(text: string): CompatibleRulePar
   if (new TextEncoder().encode(text).byteLength>RULE_TRANSFER_MAX_FILE_SIZE) return {ok:false,error:t("规则文件不能超过 5 MiB")};
   const source = text.replace(/^\uFEFF/,"").trim();
   if (!source) return {ok:false,error:t("文件中没有可导入的规则")};
-  if (!/^[\[{"]/.test(source) || /^\[[^\]\r\n]+\]\s*[:：]/.test(source)) {
+  if (!/^[\[{"]/.test(source) || /^\[[0-9a-fA-F:.]+\]\s*[:：]/.test(source)) {
     const parsed = parseRuleTransferText(source);
     return parsed.ok ? { ok: true, file: { ...parsed.file, importSource: "text" } } : parsed;
   }

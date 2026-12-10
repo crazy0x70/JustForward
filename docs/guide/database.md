@@ -1,100 +1,18 @@
 # 数据库配置
 
-JustForward 支持 SQLite、MySQL 和 PostgreSQL。Docker 容器首次启动默认使用本地 SQLite（`./data/justforward.db`），登录后可在「系统设置 → 备份恢复 → 数据库在线切换」在线测试并切换至外部 MySQL 或 PostgreSQL。
+JustForward 支持 **SQLite（默认）**、**MySQL 8.0.13+** 与 **PostgreSQL 12+**。
 
-## 如何选择
+## 推荐方式：后台在线切换
 
-| 类型 | 适用场景 | 需要准备 |
-| --- | --- | --- |
-| SQLite | 单实例、小规模、希望减少运维组件 | 持久化数据目录及写权限 |
-| MySQL | 已有 MySQL 运维环境 | MySQL 8.0.13+、数据库和独立账号 |
-| PostgreSQL | 已有 PostgreSQL 运维环境 | PostgreSQL 12+、数据库和独立账号 |
+1. 以默认 SQLite（`./data/justforward.db`）启动面板并登录。
+2. 进入「系统设置 → 备份恢复 → 数据库在线切换」，填写目标 MySQL / PostgreSQL 连接参数，点击**测试连接**后执行一键迁移。
+3. 面板自动将配置持久化至 `./data/database.json`（权限 `0600`），重启后自动生效；SQLite 路径变更也须保持在 `/data/` 内。
 
-数据库类型并不是高可用开关。先选择适合自己的运维方式，并定期验证备份。切换数据库不等于自动复制旧数据；跨类型导入或面板迁移应按对应功能的限制操作。
+## 环境变量覆盖（首次启动直连外部库）
 
-## 配置入口和优先级
+如需强制固定数据库类型，可在 `docker-compose.yml` 设置 `DATABASE_TYPE=mysql|postgresql` 及 `MYSQL_*` / `POSTGRES_*`（详见 [环境变量](./env-vars.md)）。注意：设置 `DATABASE_TYPE` 后会覆盖 `./data/database.json`；Docker 内访问宿主机数据库请使用 `host.docker.internal` 或内网 IP，勿填 `127.0.0.1`。
 
-默认使用本地 SQLite（`./data/justforward.db`）；如需切换到外部 MySQL / PostgreSQL，请在后台「系统设置 → 备份恢复 → 数据库在线切换」选择类型并填写地址、端口、数据库名、账号、密码及 SSL 后测试连接并应用。
+## 连接池与排障
 
-数据库连接配置写入 `database.json`（默认 `/data/database.json`，由 `DATABASE_CONFIG_PATH` 决定）；SQLite 文件位置默认 `/data/justforward.db`（由 `SQLITE_PATH` 决定），详见 [目录与日志](./paths-logs.md)。
-
-环境变量可以覆盖数据库选择或连接信息，详见 [环境变量](./env-vars.md)。设置 DATABASE_TYPE / DB_TYPE 后，网页切换可能被启动环境重新覆盖，排障时应同时核对服务环境和配置文件，避免误连旧库。
-
-复用已有数据库时，原管理员和业务数据继续存在；重装面板不会重置密码。
-
-## Docker 中的数据库地址
-
-| 数据库位置 | 填写方式 |
-| --- | --- |
-| 同一个 Docker 网络中的数据库容器 | 该网络可解析的服务名，例如 postgres |
-| Docker 宿主机 | 宿主机可访问的内网地址，或已配置的 host.docker.internal |
-| 其他服务器 | 从面板容器可达的域名或 IP |
-
-容器中的 127.0.0.1 指向面板容器自身，而不是宿主机。仓库根目录的 `docker-compose.yml` 已默认包含 `host.docker.internal` 的 `host-gateway` 映射；若自行编写自定义 Compose 文件，可按需在 `justforward` 服务下添加：
-
-~~~yaml
-extra_hosts:
-  - "host.docker.internal:host-gateway"
-~~~
-
-需要支持 host-gateway 的 Docker 版本。数据库也必须监听容器能访问的地址，并允许相应来源账号连接；仅改主机名不能解决监听或授权问题。不要为方便连接而将数据库无认证暴露到公网。
-
-## 连接异常怎么判断
-
-| 提示 | 优先检查 |
-| --- | --- |
-| ENOTFOUND / getaddrinfo | 主机名、容器网络和 DNS |
-| ECONNREFUSED / connection refused | 数据库是否启动、监听地址与端口 |
-| timeout / ETIMEDOUT | 路由、安全组、防火墙、数据库负载 |
-| Queue limit reached / 服务繁忙 | 连接池积压、慢查询、锁等待、磁盘延迟及数据库内存配置 |
-| access denied / authentication failed | 用户、密码、来源授权 |
-| database does not exist / unknown database | 数据库名及是否已创建 |
-| readonly / permission denied | SQLite 文件及父目录权限、磁盘挂载状态 |
-| disk full / I/O error | 空间、inode、宿主机磁盘与内核日志 |
-
-数据库异常时，面板提供独立异常提示与诊断信息；它不依赖业务数据库来展示故障状态。但若宿主机、Node 进程或反代本身失去响应，仍可能无法打开网页。
-
-连接池排队满不等于登录失效。面板会保留登录凭证、限制鉴权与展示查询的积压，主要实时页面查询失败后自动降低刷新频率，恢复后回到原频率。鉴权不使用展示缓存；禁用账号、撤销会话仍实时检查。该优化适用于三种数据库，并不依赖调大连接池。
-
-持续拥堵时，应检查慢查询和锁等待，再结合实际可用内存调整数据库。小内存机器与面板共用时，不要按机器总内存全部分配给 MySQL，也不要仅增大 `max_connections`：更多并发连接可能进一步放大内存和 I/O 压力。
-
-宝塔或 SysV 管理的 PostgreSQL 显示 active (exited)，只代表启动脚本执行完成，不代表数据库仍在运行。可在数据库所在宿主机只读检查：
-
-~~~bash
-ss -lntp | grep -E ':5432|:3306'
-ps -ef | grep -E '[p]ostgres|[m]ysqld|[m]ariadbd'
-~~~
-
-端口按实际配置调整，并查看数据库自身的最新日志。不要依赖只适用于发行版 PostgreSQL 包的 pg_lsclusters 去判断宝塔安装的数据库。
-
-## 查询与并发优化
-
-列表筛选和分页在数据库执行，主机指标只读取当前所需主机的最近两条样本。累计流量优先读取计数表，规则流量汇总不会顺带查询延迟历史。历史图表仍按指定对象和时间范围聚合，不能用累计数代替区间统计。
-
-权限判断走独立的资源 ID 查询；设置支持批量读写，权限相关读取保持实时。改动适用于 SQLite、MySQL 和 PostgreSQL，不需要 Redis，也不依赖调大连接池。
-
-展示短缓存不能用于授权判定，流量统计仅按实际规则计量。
-
-Agent 流量记账按批更新用户与规则配额，仅读取判定所需字段；MySQL 已有计数行优先更新，减少重复插入的锁竞争。仅对确认回滚成功的记账死锁／序列化冲突进行有限重试，不重放提交结果不明的请求。
-
-## 历史数据保留与清理
-
-生产模式启动约 2 分钟后执行首次清理，此后每 5 分钟检查一次。清理会实际删除数据库中过期的行，不只是隐藏图表；SQLite、MySQL、PostgreSQL 使用相同的保留策略。
-
-| 数据 | 保留时间 |
-| --- | --- |
-| 规则 TCPing、隧道/端口转发延迟、探测计数快照、主机在线历史 | 最近 30 天 |
-| 主机性能指标、细粒度流量明细及流量分桶、自测记录 | 最近 72 小时 |
-| 运维流量日汇总、资源告警事件 | 最近 30 天 |
-| 用户、主机、隧道、规则配置与累计用量等业务数据 | 不按图表历史周期删除 |
-
-清理按表串行、小批量执行，并限制每轮耗时；大量积压会分多轮消化，因此截止线附近或积压期间可能暂时保留部分过期记录。数据库不可用时暂停，恢复后继续。本地 `dev:panel` 模式默认禁用后台调度，不会自动清理调试数据。
-
-删除后数据库通常会复用释放的内部空间，磁盘文件不一定立即缩小；不要为了缩小文件而在线频繁执行 SQLite `VACUUM` 或 MySQL 表重建，以免锁表和增加 I/O。
-
-## 备份与迁移
-
-- [升级与备份](./upgrade-backup.md)：SQLite 在线一致备份、外部数据库备份、加密或无密码备份导出/恢复与数据库切换。
-- [管理员账号恢复](./account-recovery.md)：不删除数据库恢复密码。
-
-数据库连接配置、备份文件和导出的日志可能包含敏感信息，不要直接公开。
+- MySQL / PostgreSQL 连接池按主机规模自动调整（`16/24/32` 档位），支持启动健康检查与数据库不可用门控页。
+- 连接失败排查：核对端口、账号权限、SSL 开关、容器网络连通性以及 `docker logs justforward-panel`。详见 [常见问题排查](./troubleshooting.md)。

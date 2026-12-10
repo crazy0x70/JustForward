@@ -3,106 +3,40 @@ import type { TableColumn } from "@shared/tableLayout";
 
 export type LocalTableWidths<Id extends string = string> = Partial<Record<Id, number>>;
 
-function sanitizeWidths<Id extends string>(
-  raw: unknown,
-  definitions: readonly TableColumn<Id>[],
-): LocalTableWidths<Id> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const source = raw as Record<string, unknown>;
-  const widths: LocalTableWidths<Id> = {};
-  for (const column of definitions) {
-    const value = source[column.id];
-    if (typeof value === "number" && Number.isFinite(value)) {
-      widths[column.id] = Math.max(column.min, Math.min(column.max, Math.round(value)));
-    }
-  }
-  return widths;
-}
-
-function readStoredWidths<Id extends string>(
-  storageKey: string,
-  definitions: readonly TableColumn<Id>[],
-): LocalTableWidths<Id> {
+function readStored<Id extends string>(key: string, defs: readonly TableColumn<Id>[]): LocalTableWidths<Id> {
   if (typeof window === "undefined") return {};
   try {
-    const raw = window.localStorage.getItem(storageKey);
+    const raw = window.localStorage.getItem(key);
     if (!raw || raw.length > 16_384) return {};
-    return sanitizeWidths(JSON.parse(raw), definitions);
-  } catch {
-    return {};
-  }
-}
-
-function writeStoredWidths(storageKey: string, widths: Record<string, number | undefined>) {
-  if (typeof window === "undefined") return;
-  try {
-    if (Object.keys(widths).length === 0) {
-      window.localStorage.removeItem(storageKey);
-    } else {
-      window.localStorage.setItem(storageKey, JSON.stringify(widths));
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: LocalTableWidths<Id> = {};
+    for (const c of defs) {
+      const v = (parsed as Record<string, unknown>)[c.id];
+      if (typeof v === "number" && Number.isFinite(v)) out[c.id] = Math.max(c.min, Math.min(c.max, Math.round(v)));
     }
-  } catch {
-    // Ignore storage quota or private browsing errors.
-  }
+    return out;
+  } catch { return {}; }
 }
+const writeStored = (key: string, w: Record<string, number | undefined>) => {
+  if (typeof window === "undefined") return;
+  try { if (!Object.keys(w).length) window.localStorage.removeItem(key); else window.localStorage.setItem(key, JSON.stringify(w)); } catch {}
+};
 
-export function useLocalTableLayout<Id extends string>(
-  storageKey: string,
-  definitions: readonly TableColumn<Id>[],
-) {
-  const loadedKeyRef = useRef(storageKey);
-  const [widths, setWidths] = useState<LocalTableWidths<Id>>(() => readStoredWidths(storageKey, definitions));
-
-  useEffect(() => {
-    if (loadedKeyRef.current === storageKey) return;
-    loadedKeyRef.current = storageKey;
-    setWidths(readStoredWidths(storageKey, definitions));
-  }, [storageKey, definitions]);
-
+export function useLocalTableLayout<Id extends string>(storageKey: string, definitions: readonly TableColumn<Id>[]) {
+  const loadedRef = useRef(storageKey);
+  const [widths, setWidths] = useState<LocalTableWidths<Id>>(() => readStored(storageKey, definitions));
+  useEffect(() => { if (loadedRef.current !== storageKey) { loadedRef.current = storageKey; setWidths(readStored(storageKey, definitions)); } }, [storageKey, definitions]);
+  const defById = useMemo(() => new Map(definitions.map((d) => [d.id, d])), [definitions]);
   const setColumnWidth = useCallback((id: Id, width: number) => {
-    const column = definitions.find((item) => item.id === id);
-    if (!column || !Number.isFinite(width)) return;
-    const clamped = Math.max(column.min, Math.min(column.max, Math.round(width)));
-    setWidths((prev) => {
-      if (prev[id] === clamped) return prev;
-      const next: LocalTableWidths<Id> = { ...prev, [id]: clamped };
-      writeStoredWidths(storageKey, next);
-      return next;
-    });
-  }, [storageKey, definitions]);
-
+    const c = defById.get(id); if (!c || !Number.isFinite(width)) return;
+    const clamped = Math.max(c.min, Math.min(c.max, Math.round(width)));
+    setWidths((p) => { if (p[id] === clamped) return p; const n = { ...p, [id]: clamped }; writeStored(storageKey, n); return n; });
+  }, [storageKey, defById]);
   const resetColumnWidth = useCallback((id: Id) => {
-    setWidths((prev) => {
-      if (prev[id] === undefined) return prev;
-      const next: LocalTableWidths<Id> = { ...prev };
-      delete next[id];
-      writeStoredWidths(storageKey, next);
-      return next;
-    });
+    setWidths((p) => { if (p[id] === undefined) return p; const n = { ...p }; delete n[id]; writeStored(storageKey, n); return n; });
   }, [storageKey]);
-
-  const reset = useCallback(() => {
-    setWidths((prev) => {
-      if (Object.keys(prev).length === 0) return prev;
-      writeStoredWidths(storageKey, {});
-      return {};
-    });
-  }, [storageKey]);
-
-  const columns = useMemo<TableColumn<Id>[]>(
-    () => definitions.map((column) => (
-      widths[column.id] !== undefined
-        ? { ...column, width: widths[column.id]! }
-        : { ...column }
-    )),
-    [definitions, widths],
-  );
-
-  return {
-    widths,
-    columns,
-    setColumnWidth,
-    resetColumnWidth,
-    reset,
-  };
+  const reset = useCallback(() => { setWidths((p) => { if (!Object.keys(p).length) return p; writeStored(storageKey, {}); return {}; }); }, [storageKey]);
+  const columns = useMemo<TableColumn<Id>[]>(() => definitions.map((c) => (widths[c.id] !== undefined ? { ...c, width: widths[c.id]! } : { ...c })), [definitions, widths]);
+  return { widths, columns, setColumnWidth, resetColumnWidth, reset };
 }

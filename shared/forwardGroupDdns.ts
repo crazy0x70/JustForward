@@ -1,28 +1,20 @@
 import { normalizeHostIp } from "./hostAddresses";
 
-// CNAME is retained for saved configurations, not offered for new groups.
 export type ForwardGroupRecordType = "A" | "AAAA" | "BOTH" | "CNAME";
-
-export function normalizeForwardGroupRecordType(value: unknown): ForwardGroupRecordType {
-  const type = String(value || "A").trim().toUpperCase();
-  return type === "AAAA" || type === "BOTH" || type === "CNAME" ? type : "A";
-}
-
-export function splitForwardGroupDdnsValues(value: string): string[] {
-  return [...new Set(value.split(",").map(item => item.trim()).filter(Boolean))];
-}
+export const normalizeForwardGroupRecordType = (value: unknown): ForwardGroupRecordType => {
+  const t = String(value || "A").trim().toUpperCase();
+  return t === "AAAA" || t === "BOTH" || t === "CNAME" ? t : "A";
+};
+export const splitForwardGroupDdnsValues = (value: string): string[] =>
+  [...new Set(value.split(",").map((i) => i.trim()).filter(Boolean))];
 
 export function forwardGroupDdnsHostValue(host: any, recordType: ForwardGroupRecordType): string {
-  const unbracket = (value: unknown) => String(value || "").trim().replace(/^\[([^\]]+)\]$/, "$1");
+  const unbracket = (v: unknown) => String(v || "").trim().replace(/^\[([^\]]+)\]$/, "$1");
   const manual = unbracket(host?.entryIp);
   if (recordType === "CNAME") {
     if (manual && !normalizeHostIp(manual, "ipv4") && !normalizeHostIp(manual, "ipv6")) return manual;
     return host?.ddnsEnabled ? String(host?.ddnsDomain || "").trim() : "";
   }
-  const families = recordType === "BOTH" ? ["ipv4", "ipv6"] as const
-    : [recordType === "AAAA" ? "ipv6" : "ipv4"] as const;
-  return families.map(family => normalizeHostIp(manual, family)
-    || normalizeHostIp(unbracket(host?.[family]), family)
-    || normalizeHostIp(unbracket(host?.ip), family))
-    .filter(Boolean).join(",");
+  const families = recordType === "BOTH" ? (["ipv4", "ipv6"] as const) : ([recordType === "AAAA" ? "ipv6" : "ipv4"] as const);
+  return families.map((f) => normalizeHostIp(manual, f) || normalizeHostIp(unbracket(host?.[f]), f) || normalizeHostIp(unbracket(host?.ip), f)).filter(Boolean).join(",");
 }

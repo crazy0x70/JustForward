@@ -5,143 +5,77 @@ import { configAuditEvents } from "../drizzle/schema";
 import { afterDatabaseCommit, executeRaw, getDatabaseKind, getDb, insertAndGetId, isDatabaseTransactionActive } from "./dbRuntime";
 import { invalidateAgentStableHeartbeatPlan } from "./agentHeartbeatGate";
 
-export type ConfigAuditContext = {
-  actorUserId?: number | null;
-  actorName?: string | null;
-  source: string;
-  requestId?: string | null;
-  requestPath?: string | null;
-};
-
+export type ConfigAuditContext = { actorUserId?: number | null; actorName?: string | null; source: string; requestId?: string | null; requestPath?: string | null };
 type AuditResourceType = "host" | "tunnel" | "forward_rule" | "runtime";
 type AuditAction = "create" | "update" | "delete" | "dispatch";
+type SecretMode = "redact" | "hash" | "plain";
 
 const auditContext = new AsyncLocalStorage<ConfigAuditContext>();
 const SECRET_KEY = /(password|passwd|secret|token|private.?key|certificate|authorization|cookie|credential)/i;
 const VOLATILE_KEYS = new Set([
-  "createdAt", "updatedAt", "lastHeartbeat", "isOnline", "isRunning", "lastLatencyMs",
-  "lastTestAt", "lastTestStatus", "lastTestMessage", "lastError", "trafficUsed",
-  "lastDdnsValue", "lastDdnsAt", "lastDdnsError", "geoUpdatedAt", "mimicCheckedAt",
-  "mimicMessage", "mimicStatus", "mimicRuntimeStatus", "mimicRuntimeMessage",
-  "mimicRuntimeCheckedAt", "agentRecoveryStartedAt", "agentRecoveryCompletedAt",
-  "agentRecoveryExpected", "agentRecoveryReady", "agentLastReceivedRevision",
-  "agentLastAppliedRevision", "agentLastReceivedHash", "agentLastAppliedHash",
+  "createdAt", "updatedAt", "lastHeartbeat", "isOnline", "isRunning", "lastLatencyMs", "lastTestAt", "lastTestStatus",
+  "lastTestMessage", "lastError", "trafficUsed", "lastDdnsValue", "lastDdnsAt", "lastDdnsError", "geoUpdatedAt",
+  "mimicCheckedAt", "mimicMessage", "mimicStatus", "mimicRuntimeStatus", "mimicRuntimeMessage", "mimicRuntimeCheckedAt",
+  "agentRecoveryStartedAt", "agentRecoveryCompletedAt", "agentRecoveryExpected", "agentRecoveryReady",
+  "agentLastReceivedRevision", "agentLastAppliedRevision", "agentLastReceivedHash", "agentLastAppliedHash",
 ]);
-
-type SecretMode = "redact" | "hash" | "plain";
 
 function normalize(value: any, omitVolatile = false, secretMode: SecretMode = "redact"): any {
   if (value === null || value === undefined) return value ?? null;
   if (value instanceof Date) return value.toISOString();
   if (typeof value === "bigint") return value.toString();
-  if (Array.isArray(value)) return value.map((item) => normalize(item, omitVolatile, secretMode));
+  if (Array.isArray(value)) return value.map((i) => normalize(i, omitVolatile, secretMode));
   if (typeof value !== "object") return value;
-  const result: Record<string, any> = {};
-  for (const key of Object.keys(value).sort()) {
-    if (omitVolatile && VOLATILE_KEYS.has(key)) continue;
-    if (SECRET_KEY.test(key) && secretMode !== "plain") {
-      result[key] = secretMode === "redact"
-        ? "[REDACTED]"
-        : `sha256:${createHash("sha256").update(JSON.stringify(normalize(value[key], false, "plain")) ?? "null").digest("hex")}`;
-    } else {
-      result[key] = normalize(value[key], omitVolatile, secretMode);
-    }
+  const out: Record<string, any> = {};
+  for (const k of Object.keys(value).sort()) {
+    if (omitVolatile && VOLATILE_KEYS.has(k)) continue;
+    out[k] = SECRET_KEY.test(k) && secretMode !== "plain"
+      ? (secretMode === "redact" ? "[REDACTED]" : `sha256:${createHash("sha256").update(JSON.stringify(normalize(value[k], false, "plain")) ?? "null").digest("hex")}`)
+      : normalize(value[k], omitVolatile, secretMode);
   }
-  return result;
+  return out;
 }
 
-function stableJson(value: any) {
-  return JSON.stringify(normalize(value));
-}
-
-export function hashConfig(value: any) {
-  return createHash("sha256").update(JSON.stringify(normalize(value, true, "hash"))).digest("hex");
-}
-
-export function shouldAuditConfigPatch(value: Record<string, any> | null | undefined) {
-  return !!value && Object.keys(value).some((key) => !VOLATILE_KEYS.has(key));
-}
+export const hashConfig = (value: any) => createHash("sha256").update(JSON.stringify(normalize(value, true, "hash"))).digest("hex");
+export const shouldAuditConfigPatch = (v: Record<string, any> | null | undefined) => !!v && Object.keys(v).some((k) => !VOLATILE_KEYS.has(k));
 
 function buildDiff(before: any, after: any) {
-  const left = normalize(before || {}, true, "plain") as Record<string, any>;
-  const right = normalize(after || {}, true, "plain") as Record<string, any>;
+  const l = normalize(before || {}, true, "plain") as Record<string, any>, r = normalize(after || {}, true, "plain") as Record<string, any>;
   const diff: Record<string, { before: any; after: any }> = {};
-  for (const key of Array.from(new Set([...Object.keys(left), ...Object.keys(right)])).sort()) {
-    const leftComparable = normalize({ [key]: left[key] }, false, "hash");
-    const rightComparable = normalize({ [key]: right[key] }, false, "hash");
-    if (JSON.stringify(leftComparable) !== JSON.stringify(rightComparable)) {
-      diff[key] = {
-        before: normalize({ [key]: left[key] }, false, "redact")[key] ?? null,
-        after: normalize({ [key]: right[key] }, false, "redact")[key] ?? null,
-      };
+  for (const k of Array.from(new Set([...Object.keys(l), ...Object.keys(r)])).sort()) {
+    if (JSON.stringify(normalize({ [k]: l[k] }, false, "hash")) !== JSON.stringify(normalize({ [k]: r[k] }, false, "hash"))) {
+      diff[k] = { before: normalize({ [k]: l[k] }, false, "redact")[k] ?? null, after: normalize({ [k]: r[k] }, false, "redact")[k] ?? null };
     }
   }
   return diff;
 }
 
-export function runWithConfigAuditContext<T>(context: Partial<ConfigAuditContext>, callback: () => T): T {
-  return auditContext.run({
-    source: context.source || "system",
-    actorUserId: context.actorUserId || null,
-    actorName: context.actorName || null,
-    requestId: context.requestId || randomUUID(),
-    requestPath: context.requestPath || null,
-  }, callback);
-}
+export const runWithConfigAuditContext = <T>(ctx: Partial<ConfigAuditContext>, cb: () => T): T =>
+  auditContext.run({ source: ctx.source || "system", actorUserId: ctx.actorUserId || null, actorName: ctx.actorName || null, requestId: ctx.requestId || randomUUID(), requestPath: ctx.requestPath || null }, cb);
+export const currentConfigAuditContext = () => auditContext.getStore();
 
-export function currentConfigAuditContext() {
-  return auditContext.getStore();
-}
-
-export async function recordConfigAuditEvent(input: {
-  resourceType: AuditResourceType;
-  resourceId: number;
-  hostId?: number | null;
-  action: AuditAction;
-  before?: any;
-  after?: any;
-  source?: string;
-}) {
+export async function recordConfigAuditEvent(input: { resourceType: AuditResourceType; resourceId: number; hostId?: number | null; action: AuditAction; before?: any; after?: any; source?: string }) {
   const resourceId = Math.floor(Number(input.resourceId || 0));
   if (resourceId <= 0) return 0;
-  const before = normalize(input.before ?? null, true, "redact");
-  const after = normalize(input.after ?? null, true, "redact");
-  const diff = buildDiff(input.before, input.after);
-  if (input.action === "update" && Object.keys(diff).length === 0) return 0;
-  const context = currentConfigAuditContext();
-  const usePgSavepoint = getDatabaseKind() === "postgresql" && isDatabaseTransactionActive();
-  const savepoint = usePgSavepoint ? `jf_audit_${randomUUID().replace(/-/g, "")}` : "";
+  const before = normalize(input.before ?? null, true, "redact"), after = normalize(input.after ?? null, true, "redact"), diff = buildDiff(input.before, input.after);
+  if (input.action === "update" && !Object.keys(diff).length) return 0;
+  const ctx = currentConfigAuditContext(), useSp = getDatabaseKind() === "postgresql" && isDatabaseTransactionActive();
+  const sp = useSp ? `jf_audit_${randomUUID().replace(/-/g, "")}` : "";
   try {
-    if (usePgSavepoint) await executeRaw(`SAVEPOINT ${savepoint}`);
-    const revision = await insertAndGetId("config_audit_events", {
-      resourceType: input.resourceType,
-      resourceId,
-      hostId: Number(input.hostId || 0) > 0 ? Number(input.hostId) : null,
-      action: input.action,
-      source: input.source || context?.source || "system",
-      actorUserId: context?.actorUserId || null,
-      actorName: context?.actorName || null,
-      requestId: context?.requestId || null,
-      requestPath: context?.requestPath || null,
-      beforeJson: input.before === undefined ? null : stableJson(before),
-      afterJson: input.after === undefined ? null : stableJson(after),
-      diffJson: stableJson(diff),
-      configHash: hashConfig(input.after),
+    if (useSp) await executeRaw(`SAVEPOINT ${sp}`);
+    const rev = await insertAndGetId("config_audit_events", {
+      resourceType: input.resourceType, resourceId, hostId: Number(input.hostId || 0) > 0 ? Number(input.hostId) : null, action: input.action,
+      source: input.source || ctx?.source || "system", actorUserId: ctx?.actorUserId || null, actorName: ctx?.actorName || null,
+      requestId: ctx?.requestId || null, requestPath: ctx?.requestPath || null,
+      beforeJson: input.before === undefined ? null : JSON.stringify(normalize(before)), afterJson: input.after === undefined ? null : JSON.stringify(normalize(after)),
+      diffJson: JSON.stringify(normalize(diff)), configHash: hashConfig(input.after),
     });
-    if (usePgSavepoint) await executeRaw(`RELEASE SAVEPOINT ${savepoint}`);
-    if (input.action !== "dispatch") {
-      const hostId = Number(input.hostId || 0);
-      await afterDatabaseCommit(() => {
-        invalidateAgentStableHeartbeatPlan(hostId > 0 ? hostId : undefined);
-      });
-    }
-    return revision;
-  } catch (error) {
-    if (usePgSavepoint) {
-      await executeRaw(`ROLLBACK TO SAVEPOINT ${savepoint}`).catch(() => undefined);
-      await executeRaw(`RELEASE SAVEPOINT ${savepoint}`).catch(() => undefined);
-    }
-    console.warn(`[ConfigAudit] write failed resource=${input.resourceType}:${resourceId}: ${error instanceof Error ? error.message : String(error)}`);
+    if (useSp) await executeRaw(`RELEASE SAVEPOINT ${sp}`);
+    if (input.action !== "dispatch") { const hid = Number(input.hostId || 0); await afterDatabaseCommit(() => invalidateAgentStableHeartbeatPlan(hid > 0 ? hid : undefined)); }
+    return rev;
+  } catch (e) {
+    if (useSp) { await executeRaw(`ROLLBACK TO SAVEPOINT ${sp}`).catch(() => undefined); await executeRaw(`RELEASE SAVEPOINT ${sp}`).catch(() => undefined); }
+    console.warn(`[ConfigAudit] write failed resource=${input.resourceType}:${resourceId}: ${e instanceof Error ? e.message : String(e)}`);
     return 0;
   }
 }
@@ -149,8 +83,6 @@ export async function recordConfigAuditEvent(input: {
 export async function getResourceConfigRevision(resourceType: string, resourceId: number) {
   const db = await getDb();
   if (!db) return 0;
-  const rows = await db.select({ id: configAuditEvents.id }).from(configAuditEvents)
-    .where(and(eq(configAuditEvents.resourceType, resourceType as any), eq(configAuditEvents.resourceId, resourceId)))
-    .orderBy(desc(configAuditEvents.id)).limit(1);
+  const rows = await db.select({ id: configAuditEvents.id }).from(configAuditEvents).where(and(eq(configAuditEvents.resourceType, resourceType as any), eq(configAuditEvents.resourceId, resourceId))).orderBy(desc(configAuditEvents.id)).limit(1);
   return Number(rows[0]?.id || 0);
 }

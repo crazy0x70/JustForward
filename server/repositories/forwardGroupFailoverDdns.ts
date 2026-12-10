@@ -1,716 +1,273 @@
 import { and, asc, desc, eq, isNull, notInArray, or } from "drizzle-orm";
 import { forwardGroupMembers, forwardGroups } from "../../drizzle/schema";
-import {
-  normalizeForwardGroupRecordType,
-  splitForwardGroupDdnsValues,
-  type ForwardGroupRecordType,
-} from "../../shared/forwardGroupDdns";
+import { normalizeForwardGroupRecordType, splitForwardGroupDdnsValues, type ForwardGroupRecordType } from "../../shared/forwardGroupDdns";
 import { getDb, nowDate } from "../dbRuntime";
 import { getForwardGroupChildRules, getForwardGroupTemplateRules } from "./forwardRuleRepository";
-import {
-  ForwardGroupEvaluationBatchError,
-  FORWARD_GROUP_AGENT_HEALTH_FRESHNESS_TTL_MS,
-  FORWARD_GROUP_CHINA_HEALTH_FRESHNESS_TTL_MS,
-  forwardGroupAgentHealthStateAt,
-  forwardGroupChinaHealthStateAt,
-  nextForwardGroupChinaHealthExpiryAt,
-  nextForwardGroupHealthRecheckAt,
-} from "../forwardGroupHealthRecheck";
+import { ForwardGroupEvaluationBatchError, FORWARD_GROUP_AGENT_HEALTH_FRESHNESS_TTL_MS, FORWARD_GROUP_CHINA_HEALTH_FRESHNESS_TTL_MS, forwardGroupAgentHealthStateAt, forwardGroupChinaHealthStateAt, nextForwardGroupChinaHealthExpiryAt, nextForwardGroupHealthRecheckAt } from "../forwardGroupHealthRecheck";
 import { withKeyedTaskLock } from "../keyedTaskLock";
 import { queryLatestHistoryRows } from "./latencyHistoryRepository";
 import { getTrafficExcludedHostIds } from "../hostTrafficPolicy";
-import {
-  agentHealthSampleIsCurrent,
-  dbBool,
-  describeDdnsTarget,
-  failoverAgentSelectionStillCurrent,
-  firstAvailableResolvableMember,
-  forwardGroupDdnsSelectionStillCurrent,
-  forwardGroupFailoverDelayMs,
-  forwardGroupRecoverDelayMs,
-  freshForwardGroupRuleProbe,
-  getForwardGroupById,
-  getForwardGroupFailoverRuntime,
-  groupModeOf,
-  insertForwardGroupEvent,
-  memberDdnsValue,
-  recordTypeRequirementLabel,
-  resolveMemberAgentLiveness,
-  scheduleForwardGroupFailover,
-  sortedMembers,
-  syncForwardGroupRules,
-  toDate,
-  updateForwardGroupRuntimeIfChanged,
-  type ForwardGroupFailoverOptions,
-  type MemberAgentLiveness,
-} from "./forwardGroupRepository";
+import { agentHealthSampleIsCurrent, dbBool, describeDdnsTarget, failoverAgentSelectionStillCurrent, firstAvailableResolvableMember, forwardGroupDdnsSelectionStillCurrent, forwardGroupFailoverDelayMs, forwardGroupRecoverDelayMs, freshForwardGroupRuleProbe, getForwardGroupById, getForwardGroupFailoverRuntime, groupModeOf, insertForwardGroupEvent, memberDdnsValue, recordTypeRequirementLabel, resolveMemberAgentLiveness, scheduleForwardGroupFailover, sortedMembers, syncForwardGroupRules, toDate, updateForwardGroupRuntimeIfChanged, type ForwardGroupFailoverOptions, type MemberAgentLiveness } from "./forwardGroupRepository";
 import { uniquePositiveIds } from "./repositoryUtils";
 
-const RULE_PROBE_FRESH_MS = FORWARD_GROUP_AGENT_HEALTH_FRESHNESS_TTL_MS;
+const PROBE_FRESH_MS = FORWARD_GROUP_AGENT_HEALTH_FRESHNESS_TTL_MS;
+type HealthSnap = { children: any[]; enabledTemplateIds: Set<number>; probes: Map<number, any> };
+const sameTime = (a: unknown, b: Date | null) => (toDate(a)?.getTime() ?? null) === (b?.getTime() ?? null);
+const earliestFuture = (nowMs: number, ...vals: Array<number | null | undefined>) => vals.filter((v): v is number => typeof v === "number" && v > nowMs).sort((a, b) => a - b)[0] ?? null;
 
-type ForwardGroupRuleHealthSnapshot = {
-  children: any[];
-  enabledTemplateIds: Set<number>;
-  probes: Map<number, any>;
-};
+async function evaluateMemberHealth(member: any, group: any, snap: HealthSnap) {
+  const db = await getDb(), now = nowDate(), nowMs = now.getTime(), live = await resolveMemberAgentLiveness(member, nowMs);
+  const childRules = snap.children.filter((r) => Number(r.forwardGroupMemberId) === Number(member.id) && !dbBool(r.pendingDelete));
+  let healthy = false, chinaPending = false, latencyMs: number | null = null, message = "", obsFail: Date | null = null;
+  let agentPending = false, agentFailFinal = false, allAgentFinal = false, nextExpiry: number | null = null, ruleFail = false;
+  const trackExp = (ts: number) => { nextExpiry = nextExpiry === null ? ts : Math.min(nextExpiry, ts); };
 
-const sameTime = (left: unknown, right: Date | null) => (toDate(left)?.getTime() ?? null) === (right?.getTime() ?? null);
-const earliestFuture = (nowMs: number, ...values: Array<number | null | undefined>) =>
-  values.filter((v): v is number => typeof v === "number" && v > nowMs).sort((a, b) => a - b)[0] ?? null;
-
-async function evaluateMemberHealth(member: any, group: any, snapshot: ForwardGroupRuleHealthSnapshot) {
-  const db = await getDb();
-  const now = nowDate();
-  const nowMs = now.getTime();
-  const agentLiveness = await resolveMemberAgentLiveness(member, nowMs);
-  const childRules = snapshot.children.filter((rule) => Number(rule.forwardGroupMemberId) === Number(member.id) && !dbBool(rule.pendingDelete));
-  let healthy = false;
-  let chinaHealthPending = false;
-  let latencyMs: number | null = null;
-  let message = "";
-  let observedFailureSince: Date | null = null;
-  let agentHealthPending = false;
-  let agentFailureFinal = false;
-  let allRuleHealthAgentFinal = false;
-  let nextProbeExpiryAt: number | null = null;
-  let ruleFailure = false;
-  const trackExpiry = (ts: number) => {
-    nextProbeExpiryAt = nextProbeExpiryAt === null ? ts : Math.min(nextProbeExpiryAt, ts);
-  };
-
-  if (agentLiveness.trafficExcluded) {
-    message = "主机流量达到故障转移阈值，已暂停组调度";
-    agentFailureFinal = true;
-    observedFailureSince = now;
-  } else if (!dbBool(member?.isEnabled)) {
-    message = "Member disabled";
-  } else if (childRules.length === 0) {
-    message = "No forwarding rule is using this group yet";
-  } else {
-    const activeChildRules = childRules.filter((rule) => snapshot.enabledTemplateIds.has(Number(rule.forwardGroupRuleId || 0)));
-    if (activeChildRules.length === 0) {
-      message = "No enabled forwarding rule is using this group member";
-    } else if (!agentLiveness.available) {
-      observedFailureSince = agentLiveness.failureSince || now;
-      message = "Member Agent offline";
-    } else {
-      healthy = true;
-      allRuleHealthAgentFinal = true;
-      const latencies: number[] = [];
-      const pendingSync = getForwardGroupFailoverRuntime().pendingRuleSync;
-      for (const rule of activeChildRules) {
-        if (!dbBool(rule.isEnabled) || dbBool(rule.pendingDelete)) {
-          healthy = false;
-          ruleFailure = true;
-          message = "Member rule disabled";
-          break;
-        }
-        const ruleId = Number(rule.id);
-        const latestStat = snapshot.probes.get(ruleId);
-        const syncSince = pendingSync.get(ruleId);
+  if (live.trafficExcluded) { message = "主机流量达到故障转移阈值，已暂停组调度"; agentFailFinal = true; obsFail = now; }
+  else if (!dbBool(member?.isEnabled)) message = "Member disabled";
+  else if (!childRules.length) message = "No forwarding rule is using this group yet";
+  else {
+    const active = childRules.filter((r) => snap.enabledTemplateIds.has(Number(r.forwardGroupRuleId || 0)));
+    if (!active.length) message = "No enabled forwarding rule is using this group member";
+    else if (!live.available) { obsFail = live.failureSince || now; message = "Member Agent offline"; }
+    else {
+      healthy = true; allAgentFinal = true;
+      const lats: number[] = [], pendingSync = getForwardGroupFailoverRuntime().pendingRuleSync;
+      for (const rule of active) {
+        if (!dbBool(rule.isEnabled) || dbBool(rule.pendingDelete)) { healthy = false; ruleFail = true; message = "Member rule disabled"; break; }
+        const rid = Number(rule.id), latest = snap.probes.get(rid), syncSince = pendingSync.get(rid);
         if (syncSince !== undefined) {
-          const probeIsNew = (toDate(latestStat?.recordedAt)?.getTime() ?? 0) >= syncSince;
-          const reportedFailure = !!rule.runtimeDiagnostic || (probeIsNew && String(latestStat?.healthStatus) === "unhealthy");
-          if ((!dbBool(rule.isRunning) || !probeIsNew) && !reportedFailure) {
-            healthy = false;
-            allRuleHealthAgentFinal = false;
-            const expiresAt = syncSince + RULE_PROBE_FRESH_MS;
-            if (nowMs < expiresAt) {
-              agentHealthPending = true;
-              trackExpiry(expiresAt);
-              message = "Waiting for Agent rule sync and health result";
-              continue;
-            }
-            ruleFailure = true;
-            observedFailureSince = new Date(expiresAt);
-            message = "Agent rule sync confirmation expired";
-            break;
+          const isNew = (toDate(latest?.recordedAt)?.getTime() ?? 0) >= syncSince;
+          if ((!dbBool(rule.isRunning) || !isNew) && !(!!rule.runtimeDiagnostic || (isNew && String(latest?.healthStatus) === "unhealthy"))) {
+            healthy = false; allAgentFinal = false;
+            const exp = syncSince + PROBE_FRESH_MS;
+            if (nowMs < exp) { agentPending = true; trackExp(exp); message = "Waiting for Agent rule sync and health result"; continue; }
+            ruleFail = true; obsFail = new Date(exp); message = "Agent rule sync confirmation expired"; break;
           }
-          pendingSync.delete(ruleId);
+          pendingSync.delete(rid);
         }
-        if (!dbBool(rule.isRunning)) {
-          healthy = false;
-          ruleFailure = true;
-          message = "Member rule not running yet";
-          break;
-        }
-        if (!agentHealthSampleIsCurrent(agentLiveness, latestStat?.recordedAt)) {
-          healthy = false;
-          allRuleHealthAgentFinal = false;
-          agentHealthPending = true;
-          message = "Waiting for Agent health result after reconnect";
-          continue;
-        }
-        const stat = freshForwardGroupRuleProbe(latestStat, now);
+        if (!dbBool(rule.isRunning)) { healthy = false; ruleFail = true; message = "Member rule not running yet"; break; }
+        if (!agentHealthSampleIsCurrent(live, latest?.recordedAt)) { healthy = false; allAgentFinal = false; agentPending = true; message = "Waiting for Agent health result after reconnect"; continue; }
+        const stat = freshForwardGroupRuleProbe(latest, now);
         if (!stat) {
-          healthy = false;
-          allRuleHealthAgentFinal = false;
-          const recordedAt = toDate(latestStat?.recordedAt);
-          if (recordedAt) {
-            agentFailureFinal = true;
-            ruleFailure = true;
-            observedFailureSince = new Date(recordedAt.getTime() + RULE_PROBE_FRESH_MS);
-            message = "Agent health result expired";
-            break;
-          }
-          const waitingSince = toDate(member.lastCheckedAt) || toDate(group.updatedAt) || toDate(group.createdAt) || now;
-          const expiresAt = waitingSince.getTime() + RULE_PROBE_FRESH_MS;
-          if (nowMs >= expiresAt) {
-            agentFailureFinal = true;
-            ruleFailure = true;
-            observedFailureSince = new Date(expiresAt);
-            message = "Agent health result missing for 5 minutes";
-            break;
-          }
-          agentHealthPending = true;
-          trackExpiry(expiresAt);
-          message = "Waiting for Agent health result";
-          continue;
+          healthy = false; allAgentFinal = false;
+          const recAt = toDate(latest?.recordedAt);
+          if (recAt) { agentFailFinal = true; ruleFail = true; obsFail = new Date(recAt.getTime() + PROBE_FRESH_MS); message = "Agent health result expired"; break; }
+          const exp = (toDate(member.lastCheckedAt) || toDate(group.updatedAt) || toDate(group.createdAt) || now).getTime() + PROBE_FRESH_MS;
+          if (nowMs >= exp) { agentFailFinal = true; ruleFail = true; obsFail = new Date(exp); message = "Agent health result missing for 5 minutes"; break; }
+          agentPending = true; trackExp(exp); message = "Waiting for Agent health result"; continue;
         }
-        const recordedAt = toDate(stat.recordedAt);
-        if (recordedAt) trackExpiry(recordedAt.getTime() + RULE_PROBE_FRESH_MS);
-        const agentHealthStatus = String(stat.healthStatus || "").trim().toLowerCase();
-        if (agentHealthStatus === "unknown") {
-          healthy = false;
-          allRuleHealthAgentFinal = false;
-          agentHealthPending = true;
-          message = "Waiting for Agent health decision";
-          continue;
-        }
-        if (agentHealthStatus === "unhealthy") {
-          healthy = false;
-          agentFailureFinal = true;
-          ruleFailure = true;
-          message = "Agent health check failed";
-          break;
-        }
-        if (agentHealthStatus !== "healthy") {
-          allRuleHealthAgentFinal = false;
-          if (dbBool(stat.isTimeout)) {
-            healthy = false;
-            ruleFailure = true;
-            message = "Latency probe timeout";
-            break;
-          }
-        }
-        if (stat.latencyMs !== undefined && stat.latencyMs !== null) latencies.push(Number(stat.latencyMs));
+        const recAt = toDate(stat.recordedAt); if (recAt) trackExp(recAt.getTime() + PROBE_FRESH_MS);
+        const st = String(stat.healthStatus || "").trim().toLowerCase();
+        if (st === "unknown") { healthy = false; allAgentFinal = false; agentPending = true; message = "Waiting for Agent health decision"; continue; }
+        if (st === "unhealthy") { healthy = false; agentFailFinal = true; ruleFail = true; message = "Agent health check failed"; break; }
+        if (st !== "healthy") { allAgentFinal = false; if (dbBool(stat.isTimeout)) { healthy = false; ruleFail = true; message = "Latency probe timeout"; break; } }
+        if (stat.latencyMs != null) lats.push(Number(stat.latencyMs));
       }
       if (healthy && dbBool(group.chinaHealthCheckEnabled)) {
-        const chinaStatus = agentHealthSampleIsCurrent(agentLiveness, member.chinaHealthCheckedAt)
-          ? forwardGroupChinaHealthStateAt(member, nowMs)
-          : "pending";
-        if (chinaStatus === "unhealthy") {
-          healthy = false;
-          message = "国内健康度检测超时";
-        } else if (chinaStatus === "stale") {
-          healthy = false;
-          message = "国内健康度检测数据已过期";
-          const checkedAt = toDate(member.chinaHealthCheckedAt);
-          if (checkedAt) observedFailureSince = new Date(checkedAt.getTime() + FORWARD_GROUP_CHINA_HEALTH_FRESHNESS_TTL_MS);
-        } else if (chinaStatus !== "healthy") {
-          healthy = false;
-          chinaHealthPending = true;
-          message = "等待国内健康度检测数据";
-        } else if (typeof member.chinaHealthLatencyMs === "number") {
-          latencies.push(Number(member.chinaHealthLatencyMs));
-        }
+        const cs = agentHealthSampleIsCurrent(live, member.chinaHealthCheckedAt) ? forwardGroupChinaHealthStateAt(member, nowMs) : "pending";
+        if (cs === "unhealthy") { healthy = false; message = "国内健康度检测超时"; }
+        else if (cs === "stale") { healthy = false; message = "国内健康度检测数据已过期"; const ca = toDate(member.chinaHealthCheckedAt); if (ca) obsFail = new Date(ca.getTime() + FORWARD_GROUP_CHINA_HEALTH_FRESHNESS_TTL_MS); }
+        else if (cs !== "healthy") { healthy = false; chinaPending = true; message = "等待国内健康度检测数据"; }
+        else if (typeof member.chinaHealthLatencyMs === "number") lats.push(Number(member.chinaHealthLatencyMs));
       }
-      if (healthy) {
-        latencyMs = latencies.length > 0 ? Math.round(latencies.reduce((sum, v) => sum + v, 0) / latencies.length) : null;
-        message = latencies.length > 0 ? "Latency probe normal" : "Rule is running, waiting for latency probe data";
-      }
+      if (healthy) { latencyMs = lats.length ? Math.round(lats.reduce((s, v) => s + v, 0) / lats.length) : null; message = lats.length ? "Latency probe normal" : "Rule is running, waiting for latency probe data"; }
     }
   }
-
-  const healthPending = !ruleFailure && (agentHealthPending || chinaHealthPending);
-  let failureSince = healthy || healthPending ? null : (toDate(member.failureSince) || observedFailureSince || now);
-  if (failureSince && observedFailureSince && observedFailureSince.getTime() < failureSince.getTime()) {
-    failureSince = observedFailureSince;
+  const healthPending = !ruleFail && (agentPending || chinaPending);
+  let failureSince = healthy || healthPending ? null : (toDate(member.failureSince) || obsFail || now);
+  if (failureSince && obsFail && obsFail.getTime() < failureSince.getTime()) failureSince = obsFail;
+  const healthySince = healthy ? (toDate(member.healthySince) || now) : null, nextStatus = healthy ? "healthy" : healthPending ? "unknown" : "unhealthy";
+  const lastChecked = toDate(member.lastCheckedAt);
+  if (String(member.healthStatus || "unknown") !== nextStatus || !sameTime(member.failureSince, failureSince) || !sameTime(member.healthySince, healthySince) || (live.available && (!lastChecked || nowMs - lastChecked.getTime() >= 300_000))) {
+    await db.update(forwardGroupMembers).set({ healthStatus: nextStatus, lastLatencyMs: latencyMs, failureSince, healthySince, ...(live.available ? { lastCheckedAt: now } : {}), updatedAt: now } as any).where(eq(forwardGroupMembers.id, member.id));
   }
-  const healthySince = healthy ? (toDate(member.healthySince) || now) : null;
-  const nextHealthStatus = healthy ? "healthy" : healthPending ? "unknown" : "unhealthy";
-  const lastCheckedAt = toDate(member.lastCheckedAt);
-  const healthStateChanged = String(member.healthStatus || "unknown") !== nextHealthStatus
-    || !sameTime(member.failureSince, failureSince)
-    || !sameTime(member.healthySince, healthySince);
-  const healthSnapshotDue = agentLiveness.available && (!lastCheckedAt || nowMs - lastCheckedAt.getTime() >= 5 * 60 * 1000);
-  if (healthStateChanged || healthSnapshotDue) {
-    await db.update(forwardGroupMembers).set({
-      healthStatus: nextHealthStatus,
-      lastLatencyMs: latencyMs,
-      failureSince,
-      healthySince,
-      ...(agentLiveness.available ? { lastCheckedAt: now } : {}),
-      updatedAt: now,
-    } as any).where(eq(forwardGroupMembers.id, member.id));
-  }
-
-  const failedLongEnough = agentFailureFinal || (!!failureSince && Date.now() - failureSince.getTime() >= forwardGroupFailoverDelayMs(group));
-  const recoveredLongEnough = (healthy && allRuleHealthAgentFinal) || (!!healthySince && Date.now() - healthySince.getTime() >= forwardGroupRecoverDelayMs(group));
   return {
-    ...member, healthy, healthPending, chinaHealthPending, latencyMs, message,
-    failureSince, healthySince, failedLongEnough, recoveredLongEnough,
-    nextProbeExpiryAt, agentLivenessSignature: agentLiveness.signature,
+    ...member, healthy, healthPending, chinaHealthPending: chinaPending, latencyMs, message, failureSince, healthySince,
+    failedLongEnough: agentFailFinal || (!!failureSince && Date.now() - failureSince.getTime() >= forwardGroupFailoverDelayMs(group)),
+    recoveredLongEnough: (healthy && allAgentFinal) || (!!healthySince && Date.now() - healthySince.getTime() >= forwardGroupRecoverDelayMs(group)),
+    nextProbeExpiryAt: nextExpiry, agentLivenessSignature: live.signature,
   };
 }
 
-async function forwardGroupDdnsFallbackValue(group: any, recordType: ForwardGroupRecordType) {
-  const previousValues = new Set(splitForwardGroupDdnsValues(String(group?.lastDdnsValue || "")));
-  const candidates: Array<{ value: string; available: boolean }> = [];
-  for (const member of sortedMembers(group, true) as any[]) {
-    const value = await memberDdnsValue(member, recordType).catch(() => "");
-    if (!value) continue;
-    const liveness = await resolveMemberAgentLiveness(member);
-    if (liveness.trafficExcluded) continue;
-    // Retain history only via a current enabled member's address.
-    if (splitForwardGroupDdnsValues(value).some((address) => previousValues.has(address))) return value;
-    candidates.push({ value, available: liveness.available });
+async function ddnsFallbackValue(group: any, recordType: ForwardGroupRecordType) {
+  const prev = new Set(splitForwardGroupDdnsValues(String(group?.lastDdnsValue || ""))), cands: Array<{ value: string; available: boolean }> = [];
+  for (const m of sortedMembers(group, true) as any[]) {
+    const value = await memberDdnsValue(m, recordType).catch(() => ""); if (!value) continue;
+    const live = await resolveMemberAgentLiveness(m); if (live.trafficExcluded) continue;
+    if (splitForwardGroupDdnsValues(value).some((a) => prev.has(a))) return value;
+    cands.push({ value, available: live.available });
   }
-  return candidates.find((candidate) => candidate.available)?.value || candidates[0]?.value || "";
+  return cands.find((c) => c.available)?.value || cands[0]?.value || "";
 }
 
-async function preserveForwardGroupDdns(group: any, reason: string) {
-  const db = await getDb();
-  const groupId = Number(group.id);
-  const recordType = normalizeForwardGroupRecordType(group.recordType);
-  const stillCurrent = async () => {
-    if (await forwardGroupDdnsSelectionStillCurrent(group)) return true;
-    scheduleForwardGroupFailover([groupId]);
-    return false;
-  };
-  if (!(await stillCurrent())) return;
-  const quotaExcluded = await getTrafficExcludedHostIds();
-  const enabledMembers = sortedMembers(group, true);
-  const quotaBlocked = await Promise.all(enabledMembers.map(async (m: any) => (await resolveMemberAgentLiveness(m)).trafficExcluded));
-  if (quotaExcluded.size > 0 && quotaBlocked.some(Boolean)) {
-    const allowedValues = new Set<string>();
-    for (const [index, member] of enabledMembers.entries()) {
-      if (!quotaBlocked[index]) {
-        for (const value of splitForwardGroupDdnsValues(await memberDdnsValue(member, recordType))) allowedValues.add(value);
-      }
-    }
-    const retainedValues = String(group.lastDdnsValue || "").split(",").map((v) => v.trim()).filter((v) => v && allowedValues.has(v));
-    if (!(await stillCurrent())) return;
-    await updateForwardGroupRuntimeIfChanged(db, group, {
-      activeMemberId: null,
-      lastDdnsValue: retainedValues.join(",") || null,
-      lastStatus: "down",
-      lastMessage: retainedValues.length ? `${reason}；保留未超量入口，等待恢复` : "没有可用成员，超量主机已暂停参与；等待流量重置或关闭流量故障转移",
-    });
+async function preserveDdns(group: any, reason: string) {
+  const db = await getDb(), gid = Number(group.id), rt = normalizeForwardGroupRecordType(group.recordType);
+  const stillCur = async () => (await forwardGroupDdnsSelectionStillCurrent(group)) || (scheduleForwardGroupFailover([gid]), false);
+  if (!await stillCur()) return;
+  const quotaExcl = await getTrafficExcludedHostIds(), enabled = sortedMembers(group, true);
+  const blocked = await Promise.all(enabled.map(async (m: any) => (await resolveMemberAgentLiveness(m)).trafficExcluded));
+  if (quotaExcl.size > 0 && blocked.some(Boolean)) {
+    const allowed = new Set<string>();
+    for (const [i, m] of enabled.entries()) if (!blocked[i]) for (const v of splitForwardGroupDdnsValues(await memberDdnsValue(m, rt))) allowed.add(v);
+    const kept = String(group.lastDdnsValue || "").split(",").map((v) => v.trim()).filter((v) => v && allowed.has(v));
+    if (!await stillCur()) return;
+    await updateForwardGroupRuntimeIfChanged(db, group, { activeMemberId: null, lastDdnsValue: kept.join(",") || null, lastStatus: "down", lastMessage: kept.length ? `${reason}；保留未超量入口，等待恢复` : "没有可用成员，超量主机已暂停参与；等待流量重置或关闭流量故障转移" });
     return;
   }
-  const retainedValue = await forwardGroupDdnsFallbackValue(group, recordType);
-  if (!(await stillCurrent())) return;
-  await updateForwardGroupRuntimeIfChanged(db, group, {
-    lastDdnsValue: retainedValue || null,
-    lastStatus: "down",
-    lastMessage: retainedValue
-      ? `${reason}；保留最后一条解析 ${retainedValue}，系统 DDNS 未启用`
-      : `${reason}；无法确定保底地址，未修改解析`,
-  });
+  const retained = await ddnsFallbackValue(group, rt);
+  if (!await stillCur()) return;
+  await updateForwardGroupRuntimeIfChanged(db, group, { lastDdnsValue: retained || null, lastStatus: "down", lastMessage: retained ? `${reason}；保留最后一条解析 ${retained}，系统 DDNS 未启用` : `${reason}；无法确定保底地址，未修改解析` });
 }
 
 async function syncEntryGroupDdns(group: any) {
-  const db = await getDb();
-  const members = sortedMembers(group, true) as any[];
-  const recordType = normalizeForwardGroupRecordType(group.recordType);
-  const previousValue = String(group.lastDdnsValue || "").trim();
-  const previousValues = new Set(previousValue.split(",").map((v) => v.trim()).filter(Boolean));
-  const values: string[] = [];
-  const excluded: string[] = [];
-  const healthWindows: any[] = [];
-  const initialHealthSnapshot = new Map<number, string>();
-  const initialAgentLivenessSnapshot = new Map<number, string>();
-  const agentLivenessByMemberId = new Map<number, MemberAgentLiveness>();
-  const pendingHealthExpiryCandidates: number[] = [];
-  let activeMemberId: number | null = null;
-  const chinaHealthEnabled = dbBool(group.chinaHealthCheckEnabled);
-  const nowMs = Date.now();
-  const healthNow = new Date(nowMs);
-  const failoverMs = forwardGroupFailoverDelayMs(group);
-  const recoverMs = forwardGroupRecoverDelayMs(group);
-  let pendingAgentHealth = false;
-  let trafficExcludedMemberCount = 0;
+  const db = await getDb(), members = sortedMembers(group, true) as any[], rt = normalizeForwardGroupRecordType(group.recordType);
+  const prevVal = String(group.lastDdnsValue || "").trim(), prevSet = new Set(prevVal.split(",").map((v) => v.trim()).filter(Boolean));
+  const values: string[] = [], excluded: string[] = [], windows: any[] = [], initHealth = new Map<number, string>(), initLive = new Map<number, string>(), liveMap = new Map<number, MemberAgentLiveness>(), pendingExps: number[] = [];
+  const chinaOn = dbBool(group.chinaHealthCheckEnabled), nowMs = Date.now(), now = new Date(nowMs), failMs = forwardGroupFailoverDelayMs(group), recMs = forwardGroupRecoverDelayMs(group);
+  let activeMemberId: number | null = null, pendingAgent = false, trafficExclCount = 0;
+  const includeMem = (m: any, val: string) => { for (const a of splitForwardGroupDdnsValues(val)) if (!values.includes(a)) values.push(a); if (!activeMemberId) activeMemberId = Number(m.id || 0) || null; };
 
-  const includeMember = (member: any, value: string) => {
-    for (const address of splitForwardGroupDdnsValues(value)) {
-      if (!values.includes(address)) values.push(address);
+  for (const m of members) {
+    if (m.memberType !== "host") continue;
+    const val = await memberDdnsValue(m, rt).catch(() => ""); if (!val) continue;
+    const prevInc = splitForwardGroupDdnsValues(val).some((a) => prevSet.has(a)), live = await resolveMemberAgentLiveness(m, nowMs), mid = Number(m.id);
+    initLive.set(mid, live.signature); liveMap.set(mid, live);
+    if (live.trafficExcluded) { trafficExclCount++; if (!excluded.includes(val)) excluded.push(val); continue; }
+    const checkedAt = chinaOn ? m.chinaHealthCheckedAt : m.lastCheckedAt, storedSt = chinaOn ? m.chinaHealthStatus : m.healthStatus;
+    initHealth.set(mid, `${String(storedSt || "unknown")}:${toDate(checkedAt)?.getTime() || 0}`);
+    let obsFail: Date | null = live.available ? null : (live.failureSince || now);
+    let st = !live.available ? "offline" : !agentHealthSampleIsCurrent(live, checkedAt) ? "pending" : chinaOn ? forwardGroupChinaHealthStateAt(m, nowMs) : forwardGroupAgentHealthStateAt(m, nowMs);
+    if (st === "pending" && (!toDate(checkedAt) || !agentHealthSampleIsCurrent(live, checkedAt))) {
+      const waitSince = live.lastOfflineAt ? new Date(live.lastOfflineAt) : toDate(m.updatedAt) || toDate(m.createdAt) || toDate(group.updatedAt) || toDate(group.createdAt) || now;
+      const exp = waitSince.getTime() + PROBE_FRESH_MS;
+      if (nowMs >= exp) { st = "stale"; obsFail = new Date(exp); } else pendingExps.push(exp);
     }
-    if (!activeMemberId) activeMemberId = Number(member.id || 0) || null;
-  };
-
-  for (const member of members) {
-    if (member.memberType !== "host") continue;
-    const value = await memberDdnsValue(member, recordType).catch(() => "");
-    if (!value) continue;
-    const previouslyIncluded = splitForwardGroupDdnsValues(value).some((addr) => previousValues.has(addr));
-    const liveness = await resolveMemberAgentLiveness(member, nowMs);
-    const memberId = Number(member.id);
-    initialAgentLivenessSnapshot.set(memberId, liveness.signature);
-    agentLivenessByMemberId.set(memberId, liveness);
-    if (liveness.trafficExcluded) {
-      trafficExcludedMemberCount += 1;
-      if (!excluded.includes(value)) excluded.push(value);
-      continue;
+    if (st === "pending") { pendingAgent = true; if (prevInc) includeMem(m, val); if (rt === "CNAME" && prevInc) break; continue; }
+    const healthy = st === "healthy";
+    if (!healthy && !obsFail) { const oa = toDate(checkedAt); if (oa) obsFail = new Date(Math.min(nowMs, oa.getTime() + (st === "stale" ? PROBE_FRESH_MS : 0))); }
+    const pFail = toDate(m.failureSince), pHeal = toDate(m.healthySince), wasBad = String(m.healthStatus || "unknown") === "unhealthy" || !!pFail;
+    let failureSince: Date | null = null, healthySince: Date | null = null, failedLongEnough = false, recoveredLongEnough = false, inc = false;
+    if (healthy) { healthySince = pHeal || now; recoveredLongEnough = nowMs - healthySince.getTime() >= recMs; inc = prevInc || !wasBad || recoveredLongEnough; }
+    else { failureSince = pFail || obsFail || now; if (obsFail && obsFail.getTime() < failureSince.getTime()) failureSince = obsFail; failedLongEnough = nowMs - failureSince.getTime() >= failMs; inc = prevInc && !failedLongEnough; }
+    const nextSt = healthy ? "healthy" : "unhealthy";
+    if (String(m.healthStatus || "unknown") !== nextSt || !sameTime(m.failureSince, failureSince) || !sameTime(m.healthySince, healthySince)) {
+      await db.update(forwardGroupMembers).set({ healthStatus: nextSt, failureSince, healthySince, updatedAt: now } as any).where(eq(forwardGroupMembers.id, m.id));
     }
-    const checkedAt = chinaHealthEnabled ? member.chinaHealthCheckedAt : member.lastCheckedAt;
-    const storedStatus = chinaHealthEnabled ? member.chinaHealthStatus : member.healthStatus;
-    initialHealthSnapshot.set(memberId, `${String(storedStatus || "unknown")}:${toDate(checkedAt)?.getTime() || 0}`);
-    let observedFailureSince: Date | null = liveness.available ? null : (liveness.failureSince || healthNow);
-    let healthStatus = !liveness.available
-      ? "offline"
-      : !agentHealthSampleIsCurrent(liveness, checkedAt)
-        ? "pending"
-        : chinaHealthEnabled
-          ? forwardGroupChinaHealthStateAt(member, nowMs)
-          : forwardGroupAgentHealthStateAt(member, nowMs);
-    if (healthStatus === "pending" && (!toDate(checkedAt) || !agentHealthSampleIsCurrent(liveness, checkedAt))) {
-      const waitingSince = liveness.lastOfflineAt
-        ? new Date(liveness.lastOfflineAt)
-        : toDate(member.updatedAt) || toDate(member.createdAt) || toDate(group.updatedAt) || toDate(group.createdAt) || healthNow;
-      const expiresAt = waitingSince.getTime() + RULE_PROBE_FRESH_MS;
-      if (nowMs >= expiresAt) {
-        healthStatus = "stale";
-        observedFailureSince = new Date(expiresAt);
-      } else {
-        pendingHealthExpiryCandidates.push(expiresAt);
-      }
-    }
-    if (healthStatus === "pending") {
-      pendingAgentHealth = true;
-      if (previouslyIncluded) includeMember(member, value);
-      if (recordType === "CNAME" && previouslyIncluded) break;
-      continue;
-    }
-
-    const healthy = healthStatus === "healthy";
-    if (!healthy && !observedFailureSince) {
-      const observedAt = toDate(checkedAt);
-      if (observedAt) {
-        const failureAt = observedAt.getTime() + (healthStatus === "stale" ? RULE_PROBE_FRESH_MS : 0);
-        observedFailureSince = new Date(Math.min(nowMs, failureAt));
-      }
-    }
-    const prevFailure = toDate(member.failureSince);
-    const prevHealthy = toDate(member.healthySince);
-    const wasUnhealthy = String(member.healthStatus || "unknown") === "unhealthy" || !!prevFailure;
-    let failureSince: Date | null = null;
-    let healthySince: Date | null = null;
-    let failedLongEnough = false;
-    let recoveredLongEnough = false;
-    let include = false;
-    if (healthy) {
-      healthySince = prevHealthy || healthNow;
-      recoveredLongEnough = nowMs - healthySince.getTime() >= recoverMs;
-      include = previouslyIncluded || !wasUnhealthy || recoveredLongEnough;
-    } else {
-      failureSince = prevFailure || observedFailureSince || healthNow;
-      if (observedFailureSince && observedFailureSince.getTime() < failureSince.getTime()) failureSince = observedFailureSince;
-      failedLongEnough = nowMs - failureSince.getTime() >= failoverMs;
-      include = previouslyIncluded && !failedLongEnough;
-    }
-
-    const nextHealthStatus = healthy ? "healthy" : "unhealthy";
-    if (String(member.healthStatus || "unknown") !== nextHealthStatus
-      || !sameTime(member.failureSince, failureSince)
-      || !sameTime(member.healthySince, healthySince)) {
-      await db.update(forwardGroupMembers).set({
-        healthStatus: nextHealthStatus, failureSince, healthySince, updatedAt: healthNow,
-      } as any).where(eq(forwardGroupMembers.id, member.id));
-    }
-
-    if (include) includeMember(member, value);
-    else if (!excluded.includes(value)) excluded.push(value);
-    healthWindows.push({ healthy, failureSince, healthySince, failedLongEnough, recoveredLongEnough });
-    if (recordType === "CNAME" && include) break;
+    if (inc) includeMem(m, val); else if (!excluded.includes(val)) excluded.push(val);
+    windows.push({ healthy, failureSince, healthySince, failedLongEnough, recoveredLongEnough });
+    if (rt === "CNAME" && inc) break;
   }
 
-  const healthWindowRecheckAt = nextForwardGroupHealthRecheckAt({ members: healthWindows, failoverMs, recoverMs, now: nowMs });
-  const expiryEligibleMembers = members.filter((member: any) => {
-    const liveness = agentLivenessByMemberId.get(Number(member.id));
-    const checkedAt = chinaHealthEnabled ? member.chinaHealthCheckedAt : member.lastCheckedAt;
-    return !!liveness?.available && agentHealthSampleIsCurrent(liveness, checkedAt);
-  });
-  const healthExpiryAt = chinaHealthEnabled
-    ? nextForwardGroupChinaHealthExpiryAt({ enabled: true, members: expiryEligibleMembers, now: nowMs })
-    : earliestFuture(nowMs, ...expiryEligibleMembers
-      .filter((m: any) => forwardGroupAgentHealthStateAt(m, nowMs) === "healthy")
-      .map((m: any) => (toDate(m.lastCheckedAt)?.getTime() || 0) + RULE_PROBE_FRESH_MS));
-  getForwardGroupFailoverRuntime().forwardGroupHealthRechecks.replace(
-    Number(group.id),
-    earliestFuture(nowMs, healthWindowRecheckAt, healthExpiryAt, ...pendingHealthExpiryCandidates),
-  );
+  const elig = members.filter((m: any) => { const l = liveMap.get(Number(m.id)); return !!l?.available && agentHealthSampleIsCurrent(l, chinaOn ? m.chinaHealthCheckedAt : m.lastCheckedAt); });
+  const expAt = chinaOn ? nextForwardGroupChinaHealthExpiryAt({ enabled: true, members: elig, now: nowMs }) : earliestFuture(nowMs, ...elig.filter((m: any) => forwardGroupAgentHealthStateAt(m, nowMs) === "healthy").map((m: any) => (toDate(m.lastCheckedAt)?.getTime() || 0) + PROBE_FRESH_MS));
+  getForwardGroupFailoverRuntime().forwardGroupHealthRechecks.replace(Number(group.id), earliestFuture(nowMs, nextForwardGroupHealthRecheckAt({ members: windows, failoverMs: failMs, recoverMs: recMs, now: nowMs }), expAt, ...pendingExps));
 
-  const agentSelectionStillCurrent = async () => {
-    for (const member of members) {
-      const initial = initialAgentLivenessSnapshot.get(Number(member.id));
-      if (initial !== undefined && (await resolveMemberAgentLiveness(member)).signature !== initial) return false;
-    }
-    if (initialHealthSnapshot.size > 0) {
-      const currentRows = await db.select({
-        id: forwardGroupMembers.id,
-        healthStatus: forwardGroupMembers.healthStatus,
-        lastCheckedAt: forwardGroupMembers.lastCheckedAt,
-        chinaHealthStatus: forwardGroupMembers.chinaHealthStatus,
-        chinaHealthCheckedAt: forwardGroupMembers.chinaHealthCheckedAt,
-      }).from(forwardGroupMembers).where(eq(forwardGroupMembers.groupId, Number(group.id)));
-      let seen = 0;
-      for (const member of currentRows as any[]) {
-        const initial = initialHealthSnapshot.get(Number(member.id));
-        if (initial === undefined) continue;
-        seen += 1;
-        const status = chinaHealthEnabled ? member.chinaHealthStatus : member.healthStatus;
-        const checkedAt = chinaHealthEnabled ? member.chinaHealthCheckedAt : member.lastCheckedAt;
-        if (`${String(status || "unknown")}:${toDate(checkedAt)?.getTime() || 0}` !== initial) return false;
-      }
-      if (seen !== initialHealthSnapshot.size) return false;
-    }
-    return true;
-  };
+  const joined = values.join(","), exclSfx = excluded.length ? `；已临时剔除 ${excluded.length} 个不健康入口` : "";
+  if (trafficExclCount === 0 && pendingAgent && (!values.length || joined === prevVal)) { await updateForwardGroupRuntimeIfChanged(db, group, { lastStatus: "unknown", lastMessage: "等待 Agent 健康度检测结果；暂不变更现有 DDNS 解析" }); return; }
+  if (!String(group.domain || "").trim()) { await updateForwardGroupRuntimeIfChanged(db, group, { lastStatus: "error", lastMessage: "入口组需要指定入口域名。" }); return; }
 
-  const joined = values.join(",");
-  const excludedSuffix = excluded.length > 0 ? `；已临时剔除 ${excluded.length} 个不健康入口` : "";
-  if (trafficExcludedMemberCount === 0 && pendingAgentHealth && (values.length === 0 || joined === previousValue)) {
-    await updateForwardGroupRuntimeIfChanged(db, group, {
-      lastStatus: "unknown",
-      lastMessage: "等待 Agent 健康度检测结果；暂不变更现有 DDNS 解析",
-    });
+  let stillCur = true;
+  for (const m of members) { const i = initLive.get(Number(m.id)); if (i !== undefined && (await resolveMemberAgentLiveness(m)).signature !== i) { stillCur = false; break; } }
+  if (stillCur && initHealth.size) {
+    const curRows = await db.select({ id: forwardGroupMembers.id, healthStatus: forwardGroupMembers.healthStatus, lastCheckedAt: forwardGroupMembers.lastCheckedAt, chinaHealthStatus: forwardGroupMembers.chinaHealthStatus, chinaHealthCheckedAt: forwardGroupMembers.chinaHealthCheckedAt }).from(forwardGroupMembers).where(eq(forwardGroupMembers.groupId, Number(group.id)));
+    let seen = 0;
+    for (const m of curRows as any[]) { const i = initHealth.get(Number(m.id)); if (i === undefined) continue; seen++; if (`${String((chinaOn ? m.chinaHealthStatus : m.healthStatus) || "unknown")}:${toDate(chinaOn ? m.chinaHealthCheckedAt : m.lastCheckedAt)?.getTime() || 0}` !== i) { stillCur = false; break; } }
+    if (seen !== initHealth.size) stillCur = false;
+  }
+  if (!stillCur) { scheduleForwardGroupFailover([Number(group.id)]); return; }
+  if (!values.length) {
+    const req = recordTypeRequirementLabel(rt), reason = excluded.length ? `入口组没有健康的${req}` : `入口组没有可用${req}`;
+    if (group.ddnsAutoResolveEnabled === false) await updateForwardGroupRuntimeIfChanged(db, group, { activeMemberId: null, lastStatus: "down", lastMessage: `${reason}；自动解析已关闭，请手动清理解析` });
+    else await preserveDdns(group, reason);
     return;
   }
-  if (!String(group.domain || "").trim()) {
-    await updateForwardGroupRuntimeIfChanged(db, group, { lastStatus: "error", lastMessage: "入口组需要指定入口域名。" });
-    return;
-  }
-  if (!(await agentSelectionStillCurrent())) {
-    scheduleForwardGroupFailover([Number(group.id)]);
-    return;
-  }
-  if (values.length === 0) {
-    const requirement = recordTypeRequirementLabel(recordType);
-    const reason = excluded.length > 0 ? `入口组没有健康的${requirement}` : `入口组没有可用${requirement}`;
-    if (group.ddnsAutoResolveEnabled === false) {
-      await updateForwardGroupRuntimeIfChanged(db, group, {
-        activeMemberId: null, lastStatus: "down", lastMessage: `${reason}；自动解析已关闭，请手动清理解析`,
-      });
-    } else {
-      await preserveForwardGroupDdns(group, reason);
-    }
-    return;
-  }
-  const autoResolveOff = group.ddnsAutoResolveEnabled === false;
-  const changed = await updateForwardGroupRuntimeIfChanged(db, group, {
-    activeMemberId,
-    lastDdnsValue: joined,
-    lastStatus: "healthy",
-    lastMessage: autoResolveOff
-      ? `自动解析已关闭；请手动将 ${String(group.domain || "-")} 解析到 ${values.join(", ")}${excludedSuffix}`
-      : `系统 DDNS 未启用；建议入口 ${values.join(", ")}${excludedSuffix}`,
-  });
-  if (changed) {
-    await insertForwardGroupEvent(
-      group.id,
-      null,
-      "ddns-skip",
-      `${autoResolveOff ? "入口组自动解析已关闭" : "入口组 DDNS 未启用"}；domain=${String(group.domain || "-")} values=${joined}${excludedSuffix}`,
-    );
+  const off = group.ddnsAutoResolveEnabled === false;
+  if (await updateForwardGroupRuntimeIfChanged(db, group, { activeMemberId, lastDdnsValue: joined, lastStatus: "healthy", lastMessage: off ? `自动解析已关闭；请手动将 ${String(group.domain || "-")} 解析到 ${values.join(", ")}${exclSfx}` : `系统 DDNS 未启用；建议入口 ${values.join(", ")}${exclSfx}` })) {
+    await insertForwardGroupEvent(group.id, null, "ddns-skip", `${off ? "入口组自动解析已关闭" : "入口组 DDNS 未启用"}；domain=${String(group.domain || "-")} values=${joined}${exclSfx}`);
   }
 }
 
-async function markExitGroupReady(group: any) {
-  const excluded = await getTrafficExcludedHostIds();
-  const members = (sortedMembers(group, true) as any[]).filter((member) => !excluded.has(Number(member.hostId)));
-  await updateForwardGroupRuntimeIfChanged(await getDb(), group, {
-    activeMemberId: Number(members[0]?.id || 0) || null,
-    lastStatus: members.length > 0 ? "healthy" : "down",
-    lastMessage: members.length > 0 ? "出口组已保存，可在隧道中作为出口组选择。" : "出口组没有可用主机，超量成员已暂停参与。",
-  });
-}
-
-async function syncSingleForwardGroupDdns(group: any, member: any, value: string, beforeCommit?: () => boolean | Promise<boolean>) {
-  if (beforeCommit && !(await beforeCommit())) return false;
-  const memberId = Number(member?.id || 0) || null;
-  const changed = await updateForwardGroupRuntimeIfChanged(await getDb(), group, {
-    activeMemberId: memberId,
-    lastDdnsValue: value,
-    lastStatus: "healthy",
-    lastMessage: `系统 DDNS 未启用；建议入口 ${value}`,
-  });
-  if (changed) {
-    await insertForwardGroupEvent(group.id, memberId, "ddns-skip", `系统 DDNS 未启用，解析记录未更新；${describeDdnsTarget(group, value, "disabled")}`);
+async function syncSingleDdns(group: any, member: any, value: string, beforeCommit?: () => boolean | Promise<boolean>) {
+  if (beforeCommit && !await beforeCommit()) return false;
+  const mid = Number(member?.id || 0) || null;
+  if (await updateForwardGroupRuntimeIfChanged(await getDb(), group, { activeMemberId: mid, lastDdnsValue: value, lastStatus: "healthy", lastMessage: `系统 DDNS 未启用；建议入口 ${value}` })) {
+    await insertForwardGroupEvent(group.id, mid, "ddns-skip", `系统 DDNS 未启用，解析记录未更新；${describeDdnsTarget(group, value, "disabled")}`);
   }
 }
 
-async function runForwardGroupFailoverForGroup(group: any, options: ForwardGroupFailoverOptions = {}) {
+async function runFailoverForGroup(group: any, options: ForwardGroupFailoverOptions = {}) {
   if (!dbBool(group?.isEnabled)) return;
   const mode = groupModeOf(group);
   if (mode === "chain" || mode === "port") return;
-  if (mode === "entry") {
-    await syncEntryGroupDdns(group);
-    return;
-  }
+  if (mode === "entry") { await syncEntryGroupDdns(group); return; }
   if (mode === "exit") {
-    await markExitGroupReady(group);
+    const excl = await getTrafficExcludedHostIds(), ms = (sortedMembers(group, true) as any[]).filter((m) => !excl.has(Number(m.hostId)));
+    await updateForwardGroupRuntimeIfChanged(await getDb(), group, { activeMemberId: Number(ms[0]?.id || 0) || null, lastStatus: ms.length ? "healthy" : "down", lastMessage: ms.length ? "出口组已保存，可在隧道中作为出口组选择。" : "出口组没有可用主机，超量成员已暂停参与。" });
     return;
   }
-
-  const db = await getDb();
-  const groupId = Number(group.id);
-  const recordType = normalizeForwardGroupRecordType(group.recordType);
-  const members = sortedMembers(group) as any[];
-  if (members.length === 0) return;
-  const chinaHealthExpiryAt = nextForwardGroupChinaHealthExpiryAt({
-    enabled: dbBool(group.chinaHealthCheckEnabled),
-    members,
-  });
-  const templates = await getForwardGroupTemplateRules(groupId);
-  if (templates.length === 0) {
-    const {
-      member: firstMember, value: firstValue, pendingChinaHealth, agentFailurePending, agentLivenessRecheckAt,
-    } = await firstAvailableResolvableMember(members, group, recordType);
-    getForwardGroupFailoverRuntime().forwardGroupHealthRechecks.replace(
-      groupId,
-      earliestFuture(Date.now(), chinaHealthExpiryAt, agentLivenessRecheckAt),
-    );
+  const db = await getDb(), gid = Number(group.id), rt = normalizeForwardGroupRecordType(group.recordType), members = sortedMembers(group) as any[];
+  if (!members.length) return;
+  const chinaExp = nextForwardGroupChinaHealthExpiryAt({ enabled: dbBool(group.chinaHealthCheckEnabled), members });
+  const templates = await getForwardGroupTemplateRules(gid);
+  if (!templates.length) {
+    const { member: fm, value: fv, pendingChinaHealth: pCh, agentFailurePending: aFailP, agentLivenessRecheckAt: aRec } = await firstAvailableResolvableMember(members, group, rt);
+    getForwardGroupFailoverRuntime().forwardGroupHealthRechecks.replace(gid, earliestFuture(Date.now(), chinaExp, aRec));
     if (group.domain) {
-      if (firstMember && firstValue && !agentFailurePending) {
-        const committed = await syncSingleForwardGroupDdns(
-          group, firstMember, firstValue,
-          () => failoverAgentSelectionStillCurrent(group, null, firstMember),
-        );
-        if (committed === false) scheduleForwardGroupFailover([groupId]);
-      } else if (agentFailurePending) {
-        await updateForwardGroupRuntimeIfChanged(db, group, {
-          lastStatus: "unknown", lastMessage: "活动 Agent 已离线，等待故障转移观察时间",
-        });
-      } else if (pendingChinaHealth) {
-        await updateForwardGroupRuntimeIfChanged(db, group, {
-          lastStatus: "unknown", lastMessage: "等待国内健康度检测结果；暂不变更现有 DDNS 解析",
-        });
-      } else {
-        await preserveForwardGroupDdns(group, `没有在线且具备${recordTypeRequirementLabel(recordType)}的成员`);
-      }
+      if (fm && fv && !aFailP) { if (await syncSingleDdns(group, fm, fv, () => failoverAgentSelectionStillCurrent(group, null, fm)) === false) scheduleForwardGroupFailover([gid]); }
+      else if (aFailP) await updateForwardGroupRuntimeIfChanged(db, group, { lastStatus: "unknown", lastMessage: "活动 Agent 已离线，等待故障转移观察时间" });
+      else if (pCh) await updateForwardGroupRuntimeIfChanged(db, group, { lastStatus: "unknown", lastMessage: "等待国内健康度检测结果；暂不变更现有 DDNS 解析" });
+      else await preserveDdns(group, `没有在线且具备${recordTypeRequirementLabel(rt)}的成员`);
       return;
     }
-    await updateForwardGroupRuntimeIfChanged(db, group, {
-      activeMemberId: Number(firstMember?.id || 0) || null,
-      lastDdnsValue: firstValue || null,
-      lastStatus: agentFailurePending ? "unknown" : firstValue ? "healthy" : "unknown",
-      lastMessage: "当前还没有转发规则使用这个组。",
-    });
+    await updateForwardGroupRuntimeIfChanged(db, group, { activeMemberId: Number(fm?.id || 0) || null, lastDdnsValue: fv || null, lastStatus: aFailP ? "unknown" : fv ? "healthy" : "unknown", lastMessage: "当前还没有转发规则使用这个组。" });
     return;
   }
-
-  if (!options.skipRuleSync) await syncForwardGroupRules(groupId, { preserveRuntime: true });
-  // Evaluate inside the group sync lock so half-published edits are not observed,
-  // then release the lock before any downstream state updates.
-  const evaluated = await withKeyedTaskLock(`forward-group-sync:${groupId}`, async () => {
-    const currentTemplates = await getForwardGroupTemplateRules(groupId);
-    const children = (await getForwardGroupChildRules(groupId) as any[]).filter((rule) => !dbBool(rule.pendingDelete));
-    const enabledTemplateIds = new Set((currentTemplates as any[]).filter((r) => dbBool(r.isEnabled)).map((r) => Number(r.id)));
-    const probeRuleIds = children.filter((r) => enabledTemplateIds.has(Number(r.forwardGroupRuleId))).map((r) => Number(r.id));
-    const probes = new Map((await queryLatestHistoryRows("tcping_stats", "ruleId", probeRuleIds, { orderByTime: true }))
-      .map((row) => [Number(row.ruleId), row]));
-    const results = [];
-    for (const member of members) results.push(await evaluateMemberHealth(member, group, { children, enabledTemplateIds, probes }));
-    return results;
+  if (!options.skipRuleSync) await syncForwardGroupRules(gid, { preserveRuntime: true });
+  const evaluated = await withKeyedTaskLock(`forward-group-sync:${gid}`, async () => {
+    const curTpls = await getForwardGroupTemplateRules(gid), children = (await getForwardGroupChildRules(gid) as any[]).filter((r) => !dbBool(r.pendingDelete));
+    const enabledTpls = new Set((curTpls as any[]).filter((r) => dbBool(r.isEnabled)).map((r) => Number(r.id)));
+    const probes = new Map((await queryLatestHistoryRows("tcping_stats", "ruleId", children.filter((r) => enabledTpls.has(Number(r.forwardGroupRuleId))).map((r) => Number(r.id)), { orderByTime: true })).map((r) => [Number(r.ruleId), r]));
+    const out = []; for (const m of members) out.push(await evaluateMemberHealth(m, group, { children, enabledTemplateIds: enabledTpls, probes })); return out;
   });
-
-  const healthWindowRecheckAt = nextForwardGroupHealthRecheckAt({
-    members: evaluated,
-    failoverMs: forwardGroupFailoverDelayMs(group),
-    recoverMs: forwardGroupRecoverDelayMs(group),
-  });
-  const probeExpiryAt = earliestFuture(Date.now(), ...evaluated.map((m: any) => Number(m.nextProbeExpiryAt || 0)));
-  const recheckCandidates = [healthWindowRecheckAt, chinaHealthExpiryAt, probeExpiryAt].filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
-  getForwardGroupFailoverRuntime().forwardGroupHealthRechecks.replace(
-    groupId,
-    recheckCandidates.length > 0 ? Math.min(...recheckCandidates) : null,
-  );
-
-  if (!group.domain) {
-    const anyHealthy = evaluated.some((m) => m.healthy);
-    const anyPending = evaluated.some((m) => m.healthPending);
-    await updateForwardGroupRuntimeIfChanged(db, group, {
-      lastStatus: anyHealthy ? "healthy" : anyPending ? "unknown" : "down",
-      lastMessage: anyPending ? "等待国内健康度检测结果；未配置 DDNS 域名，仅更新成员健康状态。" : "未配置 DDNS 域名，仅更新成员健康状态。",
-    });
-    return;
-  }
-
-  const active = evaluated.find((m) => Number(m.id) === Number(group.activeMemberId));
-  const healthyMembers = evaluated
-    .filter((m) => m.healthy)
-    .sort((a, b) => (Number(a.priority) - Number(b.priority)) || (Number(a.id) - Number(b.id)));
-  const firstHealthy = healthyMembers[0];
+  const winRec = nextForwardGroupHealthRecheckAt({ members: evaluated, failoverMs: forwardGroupFailoverDelayMs(group), recoverMs: forwardGroupRecoverDelayMs(group) });
+  const probeExp = earliestFuture(Date.now(), ...evaluated.map((m: any) => Number(m.nextProbeExpiryAt || 0)));
+  const cands = [winRec, chinaExp, probeExp].filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
+  getForwardGroupFailoverRuntime().forwardGroupHealthRechecks.replace(gid, cands.length ? Math.min(...cands) : null);
   const anyPending = evaluated.some((m) => m.healthPending);
-  const publishedAddress = String(group.lastDdnsValue || "").trim();
-  if ((active?.healthPending && publishedAddress) || (!active && !firstHealthy && anyPending)) {
-    if (publishedAddress && await forwardGroupDdnsFallbackValue(group, recordType) !== publishedAddress) {
-      await preserveForwardGroupDdns(group, "等待成员健康确认，旧解析地址已失效");
-      return;
-    }
-    await updateForwardGroupRuntimeIfChanged(db, group, {
-      lastStatus: "unknown", lastMessage: "等待国内健康度检测结果；暂不变更现有 DDNS 解析",
-    });
+  if (!group.domain) {
+    await updateForwardGroupRuntimeIfChanged(db, group, { lastStatus: evaluated.some((m) => m.healthy) ? "healthy" : anyPending ? "unknown" : "down", lastMessage: anyPending ? "等待国内健康度检测结果；未配置 DDNS 域名，仅更新成员健康状态。" : "未配置 DDNS 域名，仅更新成员健康状态。" });
     return;
   }
-
-  const failbackCandidate = healthyMembers.find((m) => m.recoveredLongEnough);
-  const shouldFailback = dbBool(group.autoFailback) && !!active && !!failbackCandidate && Number(failbackCandidate.priority) < Number(active.priority);
-  const shouldFailover = !active || (!active.healthy && active.failedLongEnough);
-  const next = options.forcePriority ? firstHealthy : shouldFailback ? failbackCandidate : shouldFailover ? firstHealthy : active;
+  const active = evaluated.find((m) => Number(m.id) === Number(group.activeMemberId));
+  const healthy = evaluated.filter((m) => m.healthy).sort((a, b) => (Number(a.priority) - Number(b.priority)) || (Number(a.id) - Number(b.id)));
+  const firstHealthy = healthy[0], pub = String(group.lastDdnsValue || "").trim();
+  if ((active?.healthPending && pub) || (!active && !firstHealthy && anyPending)) {
+    if (pub && await ddnsFallbackValue(group, rt) !== pub) { await preserveDdns(group, "等待成员健康确认，旧解析地址已失效"); return; }
+    await updateForwardGroupRuntimeIfChanged(db, group, { lastStatus: "unknown", lastMessage: "等待国内健康度检测结果；暂不变更现有 DDNS 解析" }); return;
+  }
+  const fbCand = healthy.find((m) => m.recoveredLongEnough);
+  const next = options.forcePriority ? firstHealthy : (dbBool(group.autoFailback) && !!active && !!fbCand && Number(fbCand.priority) < Number(active.priority)) ? fbCand : (!active || (!active.healthy && active.failedLongEnough)) ? firstHealthy : active;
   if (!next) {
-    if (!(await failoverAgentSelectionStillCurrent(group, active, next))) {
-      scheduleForwardGroupFailover([groupId]);
-      return;
-    }
-    await preserveForwardGroupDdns(group, "没有可用于 DDNS 故障转移的健康成员");
-    return;
+    if (!await failoverAgentSelectionStillCurrent(group, active, next)) { scheduleForwardGroupFailover([gid]); return; }
+    await preserveDdns(group, "没有可用于 DDNS 故障转移的健康成员"); return;
   }
-
-  const value = await memberDdnsValue(next, recordType);
-  if (!value) {
-    await insertForwardGroupEvent(groupId, next.id, "ddns-error", `健康成员没有可用${recordTypeRequirementLabel(recordType)}。`);
-    return;
-  }
-  const committed = await syncSingleForwardGroupDdns(
-    group, next, value,
-    () => failoverAgentSelectionStillCurrent(group, active, next),
-  );
-  if (committed === false) scheduleForwardGroupFailover([groupId]);
+  const val = await memberDdnsValue(next, rt);
+  if (!val) { await insertForwardGroupEvent(gid, next.id, "ddns-error", `健康成员没有可用${recordTypeRequirementLabel(rt)}。`); return; }
+  if (await syncSingleDdns(group, next, val, () => failoverAgentSelectionStillCurrent(group, active, next)) === false) scheduleForwardGroupFailover([gid]);
 }
 
 export async function runForwardGroupFailoverByIds(groupIds: number[], options: ForwardGroupFailoverOptions = {}) {
-  const ids = uniquePositiveIds(groupIds);
-  if (ids.length === 0) return;
+  const ids = uniquePositiveIds(groupIds); if (!ids.length) return;
   const failures: Array<{ groupId: number; error: unknown }> = [];
-  for (const groupId of ids) {
-    try {
-      await withKeyedTaskLock(`forward-group-failover:${groupId}`, async () => {
-        const group = await getForwardGroupById(groupId);
-        if (group) await runForwardGroupFailoverForGroup(group, options);
-      });
-    } catch (error) {
-      failures.push({ groupId, error });
-    }
+  for (const gid of ids) {
+    try { await withKeyedTaskLock(`forward-group-failover:${gid}`, async () => { const g = await getForwardGroupById(gid); if (g) await runFailoverForGroup(g, options); }); }
+    catch (error) { failures.push({ groupId: gid, error }); }
   }
-  if (failures.length > 0) throw new ForwardGroupEvaluationBatchError(failures);
+  if (failures.length) throw new ForwardGroupEvaluationBatchError(failures);
 }
-
-export async function runForwardGroupFailover(groupId: number, options: ForwardGroupFailoverOptions = {}) {
-  await runForwardGroupFailoverByIds([groupId], options);
-}
-
+export const runForwardGroupFailover = (groupId: number, options: ForwardGroupFailoverOptions = {}) => runForwardGroupFailoverByIds([groupId], options);
 export async function runForwardGroupFailoverSweep(options: ForwardGroupFailoverOptions = {}) {
-  const db = await getDb();
-  if (!db) return;
-  const groups = await db
-    .select({ id: forwardGroups.id })
-    .from(forwardGroups)
-    .where(and(
-      eq(forwardGroups.isEnabled, true),
-      or(isNull(forwardGroups.groupMode), notInArray(forwardGroups.groupMode, ["port", "chain", "exit"])),
-    ))
-    .orderBy(asc(forwardGroups.sortOrder), desc(forwardGroups.createdAt), desc(forwardGroups.id));
+  const db = await getDb(); if (!db) return;
+  const groups = await db.select({ id: forwardGroups.id }).from(forwardGroups).where(and(eq(forwardGroups.isEnabled, true), or(isNull(forwardGroups.groupMode), notInArray(forwardGroups.groupMode, ["port", "chain", "exit"])))).orderBy(asc(forwardGroups.sortOrder), desc(forwardGroups.createdAt), desc(forwardGroups.id));
   await runForwardGroupFailoverByIds((groups as any[]).map((g) => Number(g.id || 0)), options);
 }

@@ -1,14 +1,18 @@
 package main
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,479 +20,268 @@ import (
 	"time"
 )
 
-const (
-	selfUpgradeLockTimeout                            = 10 * time.Minute
-	encryptedResponseReplayWindow                     = 5 * time.Minute
-	encryptedResponseReplayCacheLimit                 = 4096
-	encryptedResponseClockMaxOffset                   = 24 * time.Hour
-	encryptedResponseClockHeader                      = "X-JustForward-Panel-Time"
-	iperf3IdleTimeout                                 = 3 * time.Minute
-	selfTestIdlePollInterval                          = 60 * time.Second
-	selfTestActivePollInterval                        = 2 * time.Second
-	selfTestActiveWindow                              = 2 * time.Minute
-	publicIPRefreshInterval                           = time.Minute
-	heartbeatStaticReportInterval                     = 10 * time.Minute
-	trafficCollectInterval                            = 3 * time.Second
-	trafficCollectMaxInterval                         = 30 * time.Second
-	countingChainRepairInitialDelay                   = 2 * time.Second
-	countingChainRepairPace                           = 100 * time.Millisecond
-	runtimeActionRefreshInterval                      = 30 * time.Minute
-	agentLogRetention                                 = 72 * time.Hour
-	agentLogMaxBytes                            int64 = 8 * 1024 * 1024
-	agentLogTailBytes                           int64 = 4 * 1024 * 1024
-	agentLogMinimumTailBytes                    int64 = 256 * 1024
-	agentLogDirectoryMaxBytes                   int64 = 64 * 1024 * 1024
-	agentLogDirectoryTargetBytes                int64 = 48 * 1024 * 1024
-	agentLogSizeCheckInterval                         = 10 * time.Second
-	agentLogRetentionCheckInterval                    = time.Hour
-	agentMemoryCacheRetention                         = 24 * time.Hour
-	agentReportLogMaxKeys                             = 2048
-	agentSlowRequestThreshold                         = 1500 * time.Millisecond
-	agentReportLogInterval                            = 30 * time.Second
-	transientAgentCommLogInterval                     = 5 * time.Minute
-	agentHeartbeatSummaryLogInterval                  = 5 * time.Minute
-	agentEventStreamReconnectMinDelay                 = 3 * time.Second
-	agentEventStreamReconnectMaxDelay                 = 30 * time.Second
-	agentEventStreamStableResetInterval               = 5 * time.Minute
-	agentEventStreamInactivityTimeout                 = 75 * time.Second
-	agentEventStreamMaxTokenBytes                     = 8 * 1024 * 1024
-	actionBacklogKeepaliveInterval                    = 10 * time.Second
-	agentPresenceInterval                             = 5 * time.Second
-	agentPresenceMinInterval                          = 2 * time.Second
-	agentPresenceMaxInterval                          = 5 * time.Second
-	agentFullHeartbeatInterval                        = 5 * time.Minute
-	agentIdleHeartbeatIntervalSeconds                 = 60
-	agentInteractiveHeartbeatMaxIntervalSeconds       = 3
-	agentHeartbeatRetryMinInterval                    = 5 * time.Second
-	agentHeartbeatRetryMaxInterval                    = 30 * time.Second
-	agentHeartbeatRetryLimit                          = 4
-	agentHeartbeatRetryCooldown                       = time.Minute
-	agentMetricsSchedulerResolution                   = 5 * time.Second
-	agentForwardGroupHealthProbeMaxInterval           = 30 * time.Second
-	actionQueueCapacity                               = 4096
-	actionQueueBacklogLogThreshold                    = 50
-	actionQueueSlowWaitThreshold                      = 3 * time.Second
-	actionSlowHandleThreshold                         = 15 * time.Second
-	actionShellTimeout                                = 90 * time.Second
-	actionShellSlowThreshold                          = 5 * time.Second
-	shellInlineMaxBytes                               = 8 * 1024
-	protocolGuardSampleMaxBytes                       = 512
-	protocolGuardTLSMinRecordSize                     = 64
-	protocolGuardSOCKS5MaxMethods                     = 16
-	protocolGuardUDPIdleTimeout                       = 2 * time.Minute
-	protocolGuardUDPMaxSessions                       = 512
-	protocolGuardRateBurstMin                         = 64 * 1024
-	protocolGuardRateBurstMax                         = 1024 * 1024
-	protocolGuardRateWaitChunk                        = 16 * 1024
-	protocolBlockReportQueueSize                      = 32
-	protocolBlockReportCooldown                       = 30 * time.Second
-	protocolBlockReportStateMaxKeys                   = 2048
-	agentVerboseEnv                                   = "JUSTFORWARD_AGENT_VERBOSE_LOG"
-	defaultConfigPath                                 = "/etc/justforward/agent/config.json"
-	legacyConfigPath                                  = "/etc/justforward-agent/config.json"
-	runtimeServiceName                                = "justforward-runtime"
-	tunnelRuntimeServiceName                          = "justforward-tunnel-runtime"
-	legacyGostServiceName                             = "justforward-gost"
-	legacyTunnelServiceName                           = "justforward-tunnels"
-	legacyGostConfigPath                              = "/etc/justforward-gost/config.json"
-	legacyTunnelConfigPath                            = "/etc/justforward-tunnels/config.json"
-	legacyRuntimeConfigPath                           = "/etc/justforward-runtime/config.json"
-	legacyTunnelRuntimeConfigPath                     = "/etc/justforward-tunnel-runtime/config.json"
-	localRuntimeReadinessCacheTTL                     = 5 * time.Second
-)
-
-func resolveActionWorkerBaseConcurrency() int { return min(max(runtime.NumCPU()*2, 8), 16) }
-func resolveActionWorkerMaxConcurrency() int {
-	return max(min(max(runtime.NumCPU()*8, 16), 64), actionWorkerBaseConcurrency)
-}
-
 var Version = "dev"
 
-var (
-	agentProcessStartedAt             = time.Now()
-	agentBootID                       = readAgentBootID()
-	runtimeAgentToken                 atomic.Value
-	encryptedResponseReplayMu         sync.Mutex
-	encryptedResponseReplay           = make(map[string]time.Time)
-	encryptedResponseClockMu          sync.RWMutex
-	encryptedResponseClock            = make(map[string]encryptedResponseClockAnchor)
-	actionWorkerBaseConcurrency       = resolveActionWorkerBaseConcurrency()
-	actionWorkerConcurrency           = resolveActionWorkerMaxConcurrency()
-	actionWorkerStartedCount          int64
-	agentLogDir                       = "/var/log/justforward-agent"
-	agentLogPath                      = agentLogDir + "/agent-go.log"
-	runtimeConfigPath                 = "/etc/justforward/runtime/gost.json"
-	tunnelRuntimeConfigPath           = "/etc/justforward/runtime/tunnel-gost.json"
-	desiredStateRecordPath            = "/var/lib/justforward-agent/desired_state_records.json"
-	desiredStateVersionPath           = "/var/lib/justforward-agent/desired_state_agent_version"
-	upgradeStarted                    int32
-	upgradeStartedAt                  int64
-	agentShuttingDown                 atomic.Bool
-	protocolGuardMu                   sync.Mutex
-	protocolGuards                    = map[string]*protocolGuardServer{}
-	protocolGuardsClosed              bool
-	protocolGuardSyncMu               sync.Mutex
-	protocolGuardSyncGeneration       atomic.Uint64
-	protocolGuardSyncWaitMu           sync.Mutex
-	protocolGuardRateMu               sync.Mutex
-	protocolGuardRates                = map[protocolGuardRateKey]*protocolGuardSharedRateLimiter{}
-	failoverControlMu                 sync.Mutex
-	failoverMu                        sync.Mutex
-	failoverProxies                   = map[string]*failoverProxy{}
-	failoverProxiesClosed             bool
-	lastTCPingAt                      time.Time
-	tcpingScheduleMu                  sync.Mutex
-	agentMetricsWakeCh                = make(chan struct{}, 1)
-	agentMetricsForceTCPing           atomic.Bool
-	agentLogMu                        sync.Mutex
-	agentLogSizePrunedAt              time.Time
-	agentLogRetentionPrunedAt         time.Time
-	agentLogMaintenanceOnce           sync.Once
-	activeConfigPath                  string
-	runtimePanelURL                   atomic.Value
-	actionQueue                       = make(chan actionJob, actionQueueCapacity)
-	actionEpochMu                     sync.Mutex
-	latestActionIssuedAt              = map[string]int64{}
-	latestActionConfigRevision        = map[string]int64{}
-	desiredRunningRuleMu              sync.Mutex
-	desiredRunningRulesByPort         = map[string]runningRule{}
-	desiredRunningRulesByRulePort     = map[string]runningRule{}
-	iperf3Mu                          sync.Mutex
-	iperf3Server                      *iperf3Process
-	iperf3Closed                      bool
-	dnsWatchMu                        sync.Mutex
-	dnsWatchSnapshot                  = map[string][]string{}
-	dnsWatchCandidates                = map[string]dnsWatchCandidate{}
-	dnsWatchRetiredSnapshots          = map[string]dnsWatchRetiredSnapshot{}
-	pendingDNSChanges                 []dnsChangeReport
-	publicIPMu                        sync.Mutex
-	publicIPv4Cache                   string
-	publicIPv6Cache                   string
-	publicIPCheckedAt                 time.Time
-	publicIPRefreshRunning            bool
-	lastTrafficCollectAt              time.Time
-	nextTrafficCollectInterval        = trafficCollectInterval
-	trafficCollectMu                  sync.Mutex
-	trafficCollectRunning             bool
-	cpuUsageMu                        sync.Mutex
-	previousCPUTimes                  cpuTimes
-	previousCPUReady                  bool
-	countingChainMu                   sync.Mutex
-	countingChainSignatures           = map[string]string{}
-	countingChainCheckedAt            = map[string]time.Time{}
-	countingChainRepairPending        = map[string]bool{}
-	countingChainRepairCleanup        = map[string]bool{}
-	countingChainRepairQueue          = make(chan runningRule, actionQueueCapacity)
-	countingChainRepairWorkersOnce    sync.Once
-	runtimeActionMu                   sync.Mutex
-	runtimeActionCache                = map[string]runtimeActionState{}
-	runtimeProxyLogMu                 sync.Mutex
-	runtimeProxyLogSignatures         = map[string]string{}
-	dnsWatchHostPattern               = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9\-_.]*[A-Za-z0-9])?$`)
-	agentReportLogMu                  sync.Mutex
-	agentReportLogAt                  = map[string]time.Time{}
-	agentMemoryPrunedAt               time.Time
-	actionPendingCount                int64
-	runtimeActionEpoch                atomic.Uint64
-	heartbeatWakeCh                   = make(chan struct{}, 1)
-	heartbeatWakeFromSSE              atomic.Bool
-	heartbeatUrgentWakeFromSSE        atomic.Bool
-	heartbeatForceReconcileWake       atomic.Bool
-	heartbeatMetricsWake              atomic.Bool
-	lastMetricsHeartbeatAt            atomic.Int64
-	presenceNetworkMetricsRequested   atomic.Bool
-	agentEventStreamConnected         atomic.Bool
-	agentVerboseLogs                  = isEnvTruthy(os.Getenv(agentVerboseEnv))
-	queuedActionMu                    sync.Mutex
-	queuedActionKeys                  = map[string]int64{}
-	queuedActionConfigRevision        = map[string]int64{}
-	protectedActionPortMu             sync.Mutex
-	protectedActionPorts              = map[string]int{}
-	compactAgentReports               atomic.Bool
-	agentPresenceSupported            atomic.Bool
-	heartbeatStaticReport             heartbeatStaticSnapshot
-	heartbeatStateMu                  sync.Mutex
-	heartbeatStateCache               heartbeatStateSnapshot
-	heartbeatStateSignatures          = map[string]string{}
-	localRuntimeStateMu               sync.Mutex
-	lastLocalRuntimeStateSignature    string
-	forceSendLocalRuntimeState        = true
-	localRuntimeReadinessCacheMu      sync.Mutex
-	localRuntimeReadinessCacheResult  *localRuntimeReadiness
-	localRuntimeReadinessCachedAt     time.Time
-	localRuntimeReadinessCacheInvalid bool
-	managedRuntimeListenReadyMu       sync.Mutex
-	managedRuntimeListenReadyCh       = make(chan struct{})
+func mapBool[T any](ok bool, yes, no T) T {
+	if ok {
+		return yes
+	}
+	return no
+}
+
+const (
+	selfUpgradeLockTimeout, encryptedResponseReplayWindow, encryptedResponseClockMaxOffset                      = 10 * time.Minute, 5 * time.Minute, 24 * time.Hour
+	encryptedResponseReplayCacheLimit, encryptedResponseClockHeader                                             = 4096, "X-JustForward-Panel-Time"
+	iperf3IdleTimeout, selfTestIdlePollInterval, selfTestActivePollInterval, selfTestActiveWindow               = 3 * time.Minute, 60 * time.Second, 2 * time.Second, 2 * time.Minute
+	heartbeatStaticReportInterval, trafficCollectInterval, trafficCollectMaxInterval                            = 10 * time.Minute, 3 * time.Second, 30 * time.Second
+	countingChainRepairInitialDelay, countingChainRepairPace, runtimeActionRefreshInterval                      = 2 * time.Second, 100 * time.Millisecond, 30 * time.Minute
+	agentReportLogInterval, agentHeartbeatSummaryLogInterval, agentFullHeartbeatInterval                        = 30 * time.Second, 5 * time.Minute, 5 * time.Minute
+	agentPresenceInterval, agentPresenceMinInterval, agentPresenceMaxInterval                                   = 5 * time.Second, 2 * time.Second, 5 * time.Second
+	agentIdleHeartbeatIntervalSeconds, agentInteractiveHeartbeatMaxIntervalSeconds, actionQueueCapacity         = 60, 3, 4096
+	actionBacklogKeepaliveInterval, actionShellSlowThreshold, localRuntimeReadinessCacheTTL                     = 10 * time.Second, 5 * time.Second, 5 * time.Second
+	protocolGuardSampleMaxBytes, protocolGuardTLSMinRecordSize, protocolGuardSOCKS5MaxMethods                   = 512, 64, 16
+	protocolGuardUDPIdleTimeout, protocolGuardUDPMaxSessions                                                    = 2 * time.Minute, 512
+	protocolGuardRateBurstMin, protocolGuardRateBurstMax, protocolGuardRateWaitChunk                            = 64 << 10, 1 << 20, 16 << 10
+	protocolBlockReportQueueSize, protocolBlockReportCooldown, protocolBlockReportStateMaxKeys                  = 32, 30 * time.Second, 2048
+	defaultConfigPath, legacyConfigPath                                                                         = "/etc/justforward/agent/config.json", "/etc/justforward-agent/config.json"
+	runtimeServiceName, tunnelRuntimeServiceName, legacyGostServiceName, legacyTunnelServiceName                = "justforward-runtime", "justforward-tunnel-runtime", "justforward-gost", "justforward-tunnels"
+	legacyGostConfigPath, legacyTunnelConfigPath, legacyRuntimeConfigPath, legacyTunnelRuntimeConfigPath        = "/etc/justforward-gost/config.json", "/etc/justforward-tunnels/config.json", "/etc/justforward-runtime/config.json", "/etc/justforward-tunnel-runtime/config.json"
+	agentPeriodicJitterPercent                                                                                  = 10
+	fnv64aOffset, fnv64aPrime                                                                            uint64 = 14695981039346656037, 1099511628211
 )
 
-func beginAgentShutdown() {
-	agentShuttingDown.Store(true)
-	agentSuperseded.Store(true)
-}
+var (
+	agentProcessStartedAt, agentBootID                         = time.Now(), readAgentBootID()
+	runtimeAgentToken, runtimePanelURL                         atomic.Value
+	encryptedResponseReplayMu, actionEpochMu                   sync.Mutex
+	encryptedResponseReplay                                    = map[[32]byte]time.Time{}
+	encryptedResponseClockMu                                   sync.RWMutex
+	encryptedResponseClock                                     = map[string]encryptedResponseClockAnchor{}
+	actionWorkerBaseConcurrency                                = min(max(runtime.NumCPU()*2, 8), 16)
+	actionWorkerConcurrency                                    = max(min(max(runtime.NumCPU()*8, 16), 64), actionWorkerBaseConcurrency)
+	actionWorkerStartedCount, actionPendingCount               int64
+	agentLogDir, agentLogPath                                  = "/var/log/justforward-agent", "/var/log/justforward-agent/agent-go.log"
+	runtimeConfigPath, tunnelRuntimeConfigPath                 = "/etc/justforward/runtime/gost.json", "/etc/justforward/runtime/tunnel-gost.json"
+	desiredStateRecordPath, desiredStateVersionPath            = "/var/lib/justforward-agent/desired_state_records.json", "/var/lib/justforward-agent/desired_state_agent_version"
+	upgradeStarted, upgradeStartedAt                           = int32(0), int64(0)
+	agentShuttingDown, agentMetricsForceTCPing                 atomic.Bool
+	protocolGuardMu, protocolGuardSyncMu                       sync.Mutex
+	protocolGuardSyncWaitMu, protocolGuardRateMu               sync.Mutex
+	protocolGuards, protocolGuardRates                         = map[string]*protocolGuardServer{}, map[protocolGuardRateKey]*protocolGuardSharedRateLimiter{}
+	protocolGuardsClosed, failoverProxiesClosed                bool
+	protocolGuardSyncGeneration, runtimeActionEpoch            atomic.Uint64
+	failoverControlMu, failoverMu, tcpingScheduleMu            sync.Mutex
+	failoverProxies                                            = map[string]*failoverProxy{}
+	lastTCPingAt, agentLogSizePrunedAt                         time.Time
+	agentLogRetentionPrunedAt, agentMemoryPrunedAt             time.Time
+	agentMetricsWakeCh, heartbeatWakeCh                        = make(chan struct{}, 1), make(chan struct{}, 1)
+	agentLogMu, desiredRunningRuleMu, iperf3Mu, dnsWatchMu     sync.Mutex
+	agentLogMaintenanceOnce, countingChainRepairWorkersOnce    sync.Once
+	activeConfigPath, lastLocalRuntimeStateSignature           string
+	actionQueue                                                = make(chan actionJob, actionQueueCapacity)
+	latestActionIssuedAt, latestActionConfigRevision           = map[string]int64{}, map[string]int64{}
+	desiredRunningRulesByPort, desiredRunningRulesByRulePort   = map[string]runningRule{}, map[string]runningRule{}
+	iperf3Server                                               *iperf3Process
+	iperf3Closed, publicIPRefreshRunning                       bool
+	dnsWatchSnapshot, dnsWatchCandidates                       = map[string][]string{}, map[string]dnsWatchCandidate{}
+	dnsWatchRetiredSnapshots, pendingDNSChanges                = map[string]dnsWatchRetiredSnapshot{}, []dnsChangeReport(nil)
+	publicIPMu, trafficCollectMu, cpuUsageMu                   sync.Mutex
+	publicIPv4Cache, publicIPv6Cache                           string
+	publicIPCheckedAt, lastTrafficCollectAt                    time.Time
+	nextTrafficCollectInterval                                 = trafficCollectInterval
+	trafficCollectRunning, previousCPUReady                    bool
+	previousCPUTimes                                           cpuTimes
+	countingChainMu, runtimeActionMu, runtimeProxyLogMu        sync.Mutex
+	countingChainSignatures, runtimeProxyLogSignatures         = map[string]string{}, map[string]string{}
+	countingChainCheckedAt, runtimeActionCache                 = map[string]time.Time{}, map[string]runtimeActionState{}
+	countingChainRepairPending, countingChainRepairCleanup     = map[string]bool{}, map[string]bool{}
+	countingChainRepairQueue                                   = make(chan runningRule, actionQueueCapacity)
+	dnsWatchHostPattern                                        = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9\-_.]*[A-Za-z0-9])?$`)
+	agentReportLogMu, queuedActionMu, protectedActionPortMu    sync.Mutex
+	agentReportLogAt                                           = map[string]time.Time{}
+	heartbeatWakeFromSSE, heartbeatUrgentWakeFromSSE           atomic.Bool
+	heartbeatForceReconcileWake, heartbeatMetricsWake          atomic.Bool
+	lastMetricsHeartbeatAt                                     atomic.Int64
+	presenceNetworkMetricsRequested, agentEventStreamConnected atomic.Bool
+	agentVerboseLogs                                           = isEnvTruthy(os.Getenv("JUSTFORWARD_AGENT_VERBOSE_LOG"))
+	queuedActionKeys, queuedActionConfigRevision               = map[string]int64{}, map[string]int64{}
+	protectedActionPorts                                       = map[string]int{}
+	compactAgentReports, agentPresenceSupported                atomic.Bool
+	heartbeatStaticReport                                      heartbeatStaticSnapshot
+	heartbeatStateMu, localRuntimeStateMu                      sync.Mutex
+	heartbeatStateCache                                        heartbeatStateSnapshot
+	heartbeatStateSignatures                                   = map[string]string{}
+	forceSendLocalRuntimeState                                 = true
+	localRuntimeReadinessCacheMu                               sync.Mutex
+	localRuntimeReadinessCacheResult                           *localRuntimeReadiness
+	localRuntimeReadinessCachedAt                              time.Time
+	localRuntimeReadinessCacheInvalid                          bool
+	managedRuntimeListenReadyMu                                sync.Mutex
+	managedRuntimeListenReadyCh                                = make(chan struct{})
+	agentDesiredStatePushes                                    = &desiredStatePushScheduler{process: handleAgentDesiredStatePush}
+	agentBufPool32K                                            = sync.Pool{New: func() any { return make([]byte, 32<<10) }}
+	agentBufPool65K                                            = sync.Pool{New: func() any { return make([]byte, 65<<10) }}
+)
 
-func managedRuntimeListenReadySignal() <-chan struct{} {
-	managedRuntimeListenReadyMu.Lock()
-	defer managedRuntimeListenReadyMu.Unlock()
-	return managedRuntimeListenReadyCh
+func fnv64aAddByte(h uint64, b byte) uint64 { return (h ^ uint64(b)) * fnv64aPrime }
+func fnv64aAddString(h uint64, s string) uint64 {
+	for i := range len(s) {
+		h = (h ^ uint64(s[i])) * fnv64aPrime
+	}
+	return h
 }
-
+func fnv64aAddField(h uint64, s string) uint64 { return fnv64aAddByte(fnv64aAddString(h, s), 0) }
+func fnv64aAddUint64(h, v uint64) uint64 {
+	for range 8 {
+		h = (h ^ (v & 0xff)) * fnv64aPrime
+		v >>= 8
+	}
+	return h
+}
+func fnv64aAddInt(h uint64, v int) uint64 { return fnv64aAddUint64(h, uint64(v)) }
+func beginAgentShutdown()                 { agentShuttingDown.Store(true); agentSuperseded.Store(true) }
+func managedRuntimeListenReadySignal() (ch <-chan struct{}) {
+	withLock(&managedRuntimeListenReadyMu, func() { ch = managedRuntimeListenReadyCh })
+	return ch
+}
 func broadcastManagedRuntimeListenReady() {
-	managedRuntimeListenReadyMu.Lock()
-	close(managedRuntimeListenReadyCh)
-	managedRuntimeListenReadyCh = make(chan struct{})
-	managedRuntimeListenReadyMu.Unlock()
+	withLock(&managedRuntimeListenReadyMu, func() { close(managedRuntimeListenReadyCh); managedRuntimeListenReadyCh = make(chan struct{}) })
 }
 
 type actionJob struct {
-	cfg                      Config
-	action                   action
-	previousRuntime          localActionRuntimeSnapshot
-	done                     chan struct{}
-	result                   *actionJobResult
-	resultOK                 bool
-	resultReady              bool
-	dependentResultOK        bool
-	dependentResultReady     bool
-	handoffFinalizedByResult bool
-	desiredKey               string
-	desiredSignature         string
-	enqueuedAt               time.Time
-	protectedPort            string
-	prerequisites            []<-chan struct{}
-	resultPrereqs            []*actionJobResult
-	dependentResults         []*actionJobResult
+	cfg                                         Config
+	action                                      action
+	previousRuntime                             localActionRuntimeSnapshot
+	done                                        chan struct{}
+	result                                      *actionJobResult
+	resultOK, resultReady                       bool
+	desiredKey, desiredSignature, protectedPort string
+	enqueuedAt                                  time.Time
+	prerequisites                               []<-chan struct{}
+	resultPrereqs                               []*actionJobResult
 }
-
 type localActionRuntimeSnapshot struct {
-	valid        bool
-	tunnel       bool
-	ruleID       int
-	tunnelID     int
-	forwardType  string
-	protocol     string
-	hasProtocol  bool
-	handoffState *actionHandoffState
+	valid, tunnel, hasProtocol bool
+	ruleID, tunnelID           int
+	forwardType, protocol      string
+	handoffState               *actionHandoffState
 }
-
 type actionHandoffState struct {
 	mu                      sync.Mutex
 	once                    sync.Once
-	commit                  func()
-	rollback                func()
+	commit, rollback        func()
 	stoppedSharedServices   []string
 	stoppedSharedServiceSet map[string]bool
 }
 
-func (state *actionHandoffState) setFinalizers(commit, rollback func()) {
-	if state == nil {
-		return
-	}
-	state.mu.Lock()
-	state.commit = commit
-	state.rollback = rollback
-	state.mu.Unlock()
+func (s *actionHandoffState) setFinalizers(commit, rollback func()) {
+	doIf(s != nil, func() { withLock(&s.mu, func() { s.commit, s.rollback = commit, rollback }) })
 }
-
-func (state *actionHandoffState) registerStoppedSharedService(name string) bool {
-	if state == nil {
+func (s *actionHandoffState) registerStoppedSharedService(name string) (added bool) {
+	if name = sanitizeServiceName(name); s == nil || name == "" {
 		return false
 	}
-	name = sanitizeServiceName(name)
-	if name == "" {
-		return false
-	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	if state.stoppedSharedServiceSet == nil {
-		state.stoppedSharedServiceSet = map[string]bool{}
-	}
-	if state.stoppedSharedServiceSet[name] {
-		return false
-	}
-	state.stoppedSharedServiceSet[name] = true
-	state.stoppedSharedServices = append(state.stoppedSharedServices, name)
-	return true
-}
-
-func (state *actionHandoffState) runCommit() {
-	if state == nil {
-		return
-	}
-	state.mu.Lock()
-	commit := state.commit
-	state.mu.Unlock()
-	state.once.Do(func() {
-		if commit != nil {
-			commit()
+	withLock(&s.mu, func() {
+		doIf(s.stoppedSharedServiceSet == nil, func() { s.stoppedSharedServiceSet = map[string]bool{} })
+		if !s.stoppedSharedServiceSet[name] {
+			s.stoppedSharedServiceSet[name], s.stoppedSharedServices, added = true, append(s.stoppedSharedServices, name), true
 		}
 	})
+	return added
 }
-
-func (state *actionHandoffState) finish() {
-	if state != nil {
-		state.once.Do(func() {})
-	}
+func (s *actionHandoffState) finish() { doIf(s != nil, func() { s.once.Do(func() {}) }) }
+func (s *actionHandoffState) cancel() { s.finish() }
+func (s *actionHandoffState) runCommit() {
+	doIf(s != nil, func() {
+		var c func()
+		withLock(&s.mu, func() { c = s.commit })
+		s.once.Do(func() { doIf(c != nil, c) })
+	})
 }
-
-func (state *actionHandoffState) cancel() { state.finish() }
-
-func (state *actionHandoffState) runRollback() {
-	if state == nil {
-		return
-	}
-	state.mu.Lock()
-	rollback := state.rollback
-	stoppedSharedServices := append([]string(nil), state.stoppedSharedServices...)
-	state.mu.Unlock()
-	state.once.Do(func() {
-		if rollback != nil {
-			rollback()
-		}
-		for _, service := range stoppedSharedServices {
-			restartManagedServiceProcessForHandoff(service)
-		}
-		if len(stoppedSharedServices) > 0 {
-			invalidateLocalRuntimeReadinessCache()
-			requestLocalRuntimeStateUpload()
-		}
+func (s *actionHandoffState) runRollback() {
+	doIf(s != nil, func() {
+		var rb func()
+		var stopped []string
+		withLock(&s.mu, func() { rb, stopped = s.rollback, slices.Clone(s.stoppedSharedServices) })
+		s.once.Do(func() {
+			doIf(rb != nil, rb)
+			each(stopped, restartManagedServiceProcessForHandoff)
+			doIf(len(stopped) > 0, func() { invalidateLocalRuntimeReadinessCache(); requestLocalRuntimeStateUpload() })
+		})
 	})
 }
 
 type actionJobResult struct {
-	done            chan struct{}
-	once            sync.Once
-	ok              atomic.Bool
-	finalizerMu     sync.Mutex
-	finalizerOnce   sync.Once
-	dependentCount  int
-	dependentFailed bool
-	commitFn        func()
-	rollbackFn      func()
+	done                 chan struct{}
+	once, finalizerOnce  sync.Once
+	ok                   atomic.Bool
+	finalizerMu          sync.Mutex
+	dependentCount       int
+	dependentFailed      bool
+	commitFn, rollbackFn func()
 }
 
-func newActionJobResult() *actionJobResult {
-	return &actionJobResult{done: make(chan struct{})}
+func newActionJobResult() *actionJobResult { return &actionJobResult{done: make(chan struct{})} }
+func (r *actionJobResult) complete(ok bool) {
+	doIf(r != nil, func() { r.once.Do(func() { r.ok.Store(ok); close(r.done) }) })
 }
-
-func (result *actionJobResult) complete(ok bool) {
-	if result == nil {
-		return
-	}
-	result.once.Do(func() {
-		result.ok.Store(ok)
-		close(result.done)
-	})
-}
-
-func (result *actionJobResult) wait() bool {
-	if result == nil {
+func (r *actionJobResult) wait() bool {
+	if r == nil {
 		return true
 	}
-	<-result.done
-	return result.ok.Load()
+	<-r.done
+	return r.ok.Load()
 }
-
-func (result *actionJobResult) setFinalizers(commit, rollback func()) {
-	if result == nil {
-		return
-	}
-	result.finalizerMu.Lock()
-	result.commitFn = commit
-	result.rollbackFn = rollback
-	result.finalizerMu.Unlock()
+func (r *actionJobResult) setFinalizers(commit, rollback func()) {
+	doIf(r != nil, func() { withLock(&r.finalizerMu, func() { r.commitFn, r.rollbackFn = commit, rollback }) })
 }
-
-func (result *actionJobResult) addDependent() {
-	if result == nil {
-		return
-	}
-	result.finalizerMu.Lock()
-	result.dependentCount++
-	result.finalizerMu.Unlock()
+func (r *actionJobResult) addDependent() {
+	doIf(r != nil, func() { withLock(&r.finalizerMu, func() { r.dependentCount++ }) })
 }
-
-func (result *actionJobResult) hasDependents() bool {
-	if result == nil {
-		return false
-	}
-	result.finalizerMu.Lock()
-	defer result.finalizerMu.Unlock()
-	return result.dependentCount > 0
+func (r *actionJobResult) hasDependents() (has bool) {
+	doIf(r != nil, func() { withLock(&r.finalizerMu, func() { has = r.dependentCount > 0 }) })
+	return has
 }
-
-func (result *actionJobResult) resolveDependent(ok bool) {
-	if result == nil {
+func (r *actionJobResult) resolveDependent(ok bool) {
+	if r == nil {
 		return
 	}
-	result.finalizerMu.Lock()
-	if result.dependentCount <= 0 {
-		result.finalizerMu.Unlock()
-		return
-	}
-	if !ok {
-		result.dependentFailed = true
-	}
-	result.dependentCount--
-	ready := result.dependentCount == 0
-	failed := result.dependentFailed
-	commit := result.commitFn
-	rollback := result.rollbackFn
-	result.finalizerMu.Unlock()
-	if !ready {
-		return
-	}
-	result.finalizerOnce.Do(func() {
-		if failed {
-			if rollback != nil {
-				rollback()
-			}
-			return
-		}
-		if commit != nil {
-			commit()
+	var ready bool
+	var fn func()
+	withLock(&r.finalizerMu, func() {
+		if r.dependentCount > 0 {
+			r.dependentFailed = r.dependentFailed || !ok
+			r.dependentCount--
+			ready, fn = r.dependentCount == 0, mapBool(r.dependentFailed, r.rollbackFn, r.commitFn)
 		}
 	})
+	doIf(ready, func() { r.finalizerOnce.Do(func() { doIf(fn != nil, fn) }) })
 }
-
-func (result *actionJobResult) rollback() {
-	if result == nil {
-		return
+func (r *actionJobResult) rollback() {
+	if r != nil {
+		var rb func()
+		withLock(&r.finalizerMu, func() { rb = r.rollbackFn })
+		r.finalizerOnce.Do(func() { doIf(rb != nil, rb) })
 	}
-	result.finalizerMu.Lock()
-	rollback := result.rollbackFn
-	result.finalizerMu.Unlock()
-	result.finalizerOnce.Do(func() {
-		if rollback != nil {
-			rollback()
-		}
-	})
 }
 
 type heartbeatStaticSnapshot struct {
-	PrimaryIP               string
-	IPv4                    string
-	IPv6                    string
-	DefaultNetworkInterface string
-	OSInfo                  string
-	MemoryTotal             uint64
-	Version                 string
-	ReportedAt              time.Time
-	Initialized             bool
+	PrimaryIP, IPv4, IPv6, DefaultNetworkInterface, OSInfo, Version string
+	MemoryTotal                                                     uint64
+	ReportedAt                                                      time.Time
+	Initialized                                                     bool
 }
-
 type runtimeActionState struct {
 	Signature string
 	CheckedAt time.Time
 	Success   bool
 }
-
 type Config struct {
 	PanelURL string `json:"panelUrl"`
 	Token    string `json:"token"`
 	Interval int    `json:"interval"`
 	ProxyURL string `json:"proxyUrl,omitempty"`
 }
-
 type envelope struct {
 	V   int    `json:"v"`
 	IV  string `json:"iv"`
@@ -496,24 +289,18 @@ type envelope struct {
 	MAC string `json:"mac"`
 	TS  int64  `json:"ts"`
 }
-
 type panelErrorResp struct {
 	Error   string `json:"error"`
 	Message string `json:"message"`
 	Hint    string `json:"hint"`
 }
-
 type agentHTTPStatusError struct {
-	StatusCode int
-	Status     string
-	Detail     string
+	StatusCode     int
+	Status, Detail string
 }
 
 func (e agentHTTPStatusError) Error() string {
-	if strings.TrimSpace(e.Detail) == "" {
-		return e.Status
-	}
-	return e.Status + ": " + e.Detail
+	return mapBool(strings.TrimSpace(e.Detail) == "", e.Status, e.Status+": "+e.Detail)
 }
 
 type heartbeatResp struct {
@@ -545,13 +332,10 @@ type heartbeatResp struct {
 	RefreshMetrics          bool                     `json:"refreshMetrics,omitempty"`
 	TrafficReportInterval   int                      `json:"trafficReportInterval,omitempty"`
 }
-
 type heartbeatResult struct {
-	NextInterval            int
-	ReconciliationCoalesced bool
-	MetricsOnly             bool
+	NextInterval                         int
+	ReconciliationCoalesced, MetricsOnly bool
 }
-
 type heartbeatStateSnapshot struct {
 	RunningRules       []runningRule
 	RuleLatencyProbes  []ruleLatencyProbe
@@ -560,13 +344,11 @@ type heartbeatStateSnapshot struct {
 	GuardRules         []guardRule
 	DNSWatch           []dnsWatchItem
 }
-
 type localRuntimeStatePayload struct {
 	Rules    []localRuntimeRuleState    `json:"rules,omitempty"`
 	Tunnels  []localRuntimeTunnelState  `json:"tunnels,omitempty"`
 	Services []localRuntimeServiceState `json:"services,omitempty"`
 }
-
 type localRuntimeRuleState struct {
 	Port             int    `json:"port"`
 	RuleID           int    `json:"ruleId"`
@@ -578,7 +360,6 @@ type localRuntimeRuleState struct {
 	TransportVersion string `json:"transportVersion,omitempty"`
 	Ready            bool   `json:"ready"`
 }
-
 type localRuntimeTunnelState struct {
 	Port             int    `json:"port"`
 	TunnelID         int    `json:"tunnelId"`
@@ -586,7 +367,6 @@ type localRuntimeTunnelState struct {
 	TransportVersion string `json:"transportVersion,omitempty"`
 	Ready            bool   `json:"ready"`
 }
-
 type localRuntimeServiceState struct {
 	Name            string `json:"name"`
 	Active          bool   `json:"active"`
@@ -596,97 +376,45 @@ type localRuntimeServiceState struct {
 	HooksReady      *bool  `json:"hooksReady,omitempty"`
 	ConnectionState string `json:"connectionState,omitempty"`
 }
-
 type localRuntimeReadiness struct {
-	runtimePorts               map[int]bool
-	gostRuntimePorts           map[int]bool
-	tunnelRuntimePorts         map[int]bool
-	gostRuntimePortProtocols   map[int]map[string]bool
-	tunnelRuntimePortProtocols map[int]map[string]bool
-	gostRuntimeReady           bool
-	tunnelRuntimeReady         bool
-	sharedRuntimeReady         bool
-	serviceStates              []localRuntimeServiceState
-	serviceActiveCache         map[string]bool
-	kernelSnapshot             *kernelForwardSnapshot
-	listenSnapshot             *runtimeListenSnapshot
+	runtimePorts, gostRuntimePorts, tunnelRuntimePorts       map[int]bool
+	gostRuntimePortProtocols, tunnelRuntimePortProtocols     map[int]map[string]bool
+	gostRuntimeReady, tunnelRuntimeReady, sharedRuntimeReady bool
+	serviceStates                                            []localRuntimeServiceState
+	serviceActiveCache                                       map[string]bool
+	kernelSnapshot                                           *kernelForwardSnapshot
+	listenSnapshot                                           *runtimeListenSnapshot
 }
-
-func heartbeatStateSignaturePayload() map[string]string {
-	heartbeatStateMu.Lock()
-	defer heartbeatStateMu.Unlock()
-	if len(heartbeatStateSignatures) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(heartbeatStateSignatures))
-	for key, value := range heartbeatStateSignatures {
-		if strings.TrimSpace(value) != "" {
-			out[key] = value
-		}
-	}
-	return out
-}
-
-func syncHeartbeatSlice[T any](dst *[]T, src []T, key string, respSigs map[string]string) {
-	if src == nil {
-		return
-	}
-	*dst = append([]T(nil), src...)
-	if strings.TrimSpace(respSigs[key]) == "" {
-		delete(heartbeatStateSignatures, key)
-	}
-}
-
-func applyHeartbeatState(resp heartbeatResp) heartbeatStateSnapshot {
-	heartbeatStateMu.Lock()
-	defer heartbeatStateMu.Unlock()
-	syncHeartbeatSlice(&heartbeatStateCache.RunningRules, resp.RunningRules, "runningRules", resp.StateSignatures)
-	syncHeartbeatSlice(&heartbeatStateCache.RuleLatencyProbes, resp.RuleLatencyProbes, "ruleLatencyProbes", resp.StateSignatures)
-	syncHeartbeatSlice(&heartbeatStateCache.TunnelProbes, resp.TunnelProbes, "tunnelProbes", resp.StateSignatures)
-	syncHeartbeatSlice(&heartbeatStateCache.ForwardGroupProbes, resp.ForwardGroupProbes, "forwardGroupProbes", resp.StateSignatures)
-	syncHeartbeatSlice(&heartbeatStateCache.GuardRules, resp.GuardRules, "guardRules", resp.StateSignatures)
-	syncHeartbeatSlice(&heartbeatStateCache.DNSWatch, resp.DNSWatch, "dnsWatch", resp.StateSignatures)
-	for key, value := range resp.StateSignatures {
-		if strings.TrimSpace(value) != "" {
-			heartbeatStateSignatures[key] = value
-		}
-	}
-	return heartbeatStateSnapshotCopyLocked()
-}
-
 type selfTestResp struct {
 	SelfTests []selfTest `json:"selfTests"`
 }
-
 type action struct {
-	TunnelID                  int                 `json:"tunnelId"`
-	StatusType                string              `json:"statusType"`
-	RuleID                    int                 `json:"ruleId"`
-	IssuedAt                  int64               `json:"issuedAt,omitempty"`
-	ConfigRevision            int64               `json:"configRevision,omitempty"`
-	ConfigHash                string              `json:"configHash,omitempty"`
-	KnownRunning              bool                `json:"knownRunning,omitempty"`
-	Op                        string              `json:"op"`
-	ForwardType               string              `json:"forwardType"`
-	RuntimeBackendForwardType string              `json:"runtimeBackendForwardType,omitempty"`
-	SourcePort                int                 `json:"sourcePort"`
-	TargetIP                  string              `json:"targetIp"`
-	TargetPort                int                 `json:"targetPort"`
-	Protocol                  string              `json:"protocol"`
-	NetworkInterface          string              `json:"networkInterface,omitempty"`
-	PortForward               *PortForwardSpec    `json:"portForward,omitempty"`
-	ManagedConfigs            []managedConfigSpec `json:"managedConfigs,omitempty"`
-	Failover                  *failoverSpec       `json:"failover,omitempty"`
-	ReportStatus              *bool               `json:"reportStatus,omitempty"`
-	FailureMessage            string              `json:"failureMessage,omitempty"`
-	ForceRuntimeSync          bool                `json:"forceRuntimeSync,omitempty"`
-	HandoffOnly               bool                `json:"-"`
-
-	PortAccessLimits []portAccessLimitSpec `json:"portAccessLimits,omitempty"`
-	IPAccessLimits   []ipAccessLimitSpec   `json:"ipAccessLimits,omitempty"`
-	ConnectionLimits []connectionLimitSpec `json:"connectionLimits,omitempty"`
+	TunnelID                  int                   `json:"tunnelId"`
+	StatusType                string                `json:"statusType"`
+	RuleID                    int                   `json:"ruleId"`
+	IssuedAt                  int64                 `json:"issuedAt,omitempty"`
+	ConfigRevision            int64                 `json:"configRevision,omitempty"`
+	ConfigHash                string                `json:"configHash,omitempty"`
+	KnownRunning              bool                  `json:"knownRunning,omitempty"`
+	Op                        string                `json:"op"`
+	ForwardType               string                `json:"forwardType"`
+	RuntimeBackendForwardType string                `json:"runtimeBackendForwardType,omitempty"`
+	SourcePort                int                   `json:"sourcePort"`
+	TargetIP                  string                `json:"targetIp"`
+	TargetPort                int                   `json:"targetPort"`
+	Protocol                  string                `json:"protocol"`
+	NetworkInterface          string                `json:"networkInterface,omitempty"`
+	PortForward               *PortForwardSpec      `json:"portForward,omitempty"`
+	ManagedConfigs            []managedConfigSpec   `json:"managedConfigs,omitempty"`
+	Failover                  *failoverSpec         `json:"failover,omitempty"`
+	ReportStatus              *bool                 `json:"reportStatus,omitempty"`
+	FailureMessage            string                `json:"failureMessage,omitempty"`
+	ForceRuntimeSync          bool                  `json:"forceRuntimeSync,omitempty"`
+	HandoffOnly               bool                  `json:"-"`
+	PortAccessLimits          []portAccessLimitSpec `json:"portAccessLimits,omitempty"`
+	IPAccessLimits            []ipAccessLimitSpec   `json:"ipAccessLimits,omitempty"`
+	ConnectionLimits          []connectionLimitSpec `json:"connectionLimits,omitempty"`
 }
-
 type desiredState struct {
 	Version        int      `json:"version"`
 	IssuedAt       int64    `json:"issuedAt,omitempty"`
@@ -694,7 +422,6 @@ type desiredState struct {
 	ConfigHash     string   `json:"configHash,omitempty"`
 	Actions        []action `json:"actions"`
 }
-
 type desiredActionRecord struct {
 	Signature   string `json:"signature"`
 	Success     bool   `json:"success"`
@@ -702,7 +429,6 @@ type desiredActionRecord struct {
 	ApplySchema int    `json:"applySchema,omitempty"`
 	Failures    int    `json:"failures,omitempty"`
 }
-
 type runningRule struct {
 	RuleID      int                     `json:"ruleId"`
 	TunnelID    int                     `json:"tunnelId,omitempty"`
@@ -714,19 +440,16 @@ type runningRule struct {
 	Failover    *failoverSpec           `json:"failover,omitempty"`
 	GroupHealth *forwardGroupHealthSpec `json:"forwardGroupHealth,omitempty"`
 }
-
 type forwardGroupHealthSpec struct {
 	GroupID         int `json:"groupId"`
 	MemberID        int `json:"memberId"`
 	FailoverSeconds int `json:"failoverSeconds"`
 	RecoverSeconds  int `json:"recoverSeconds"`
 }
-
 type failoverTarget struct {
 	TargetIP   string `json:"targetIp"`
 	TargetPort int    `json:"targetPort"`
 }
-
 type failoverSpec struct {
 	Enabled         bool             `json:"enabled"`
 	ListenPort      int              `json:"listenPort"`
@@ -738,7 +461,6 @@ type failoverSpec struct {
 	RecoverSeconds  int              `json:"recoverSeconds"`
 	AutoFailback    bool             `json:"autoFailback"`
 }
-
 type tunnelProbe struct {
 	TunnelID    int    `json:"tunnelId"`
 	TargetIP    string `json:"targetIp"`
@@ -752,7 +474,6 @@ type tunnelProbe struct {
 	ProbeKey    string `json:"probeKey,omitempty"`
 	TopologyKey string `json:"topologyKey,omitempty"`
 }
-
 type ruleLatencyProbe struct {
 	RuleID      int                     `json:"ruleId"`
 	TunnelID    int                     `json:"tunnelId"`
@@ -763,7 +484,6 @@ type ruleLatencyProbe struct {
 	TopologyKey string                  `json:"topologyKey,omitempty"`
 	GroupHealth *forwardGroupHealthSpec `json:"forwardGroupHealth,omitempty"`
 }
-
 type forwardGroupProbe struct {
 	GroupID         int    `json:"groupId"`
 	MemberID        int    `json:"memberId"`
@@ -778,13 +498,11 @@ type forwardGroupProbe struct {
 	ProbeKey        string `json:"probeKey,omitempty"`
 	TopologyKey     string `json:"topologyKey,omitempty"`
 }
-
 type dnsWatchItem struct {
 	Host  string `json:"host"`
 	Scope string `json:"scope"`
 	RefID int    `json:"refId"`
 }
-
 type dnsChangeReport struct {
 	Host  string   `json:"host"`
 	Scope string   `json:"scope,omitempty"`
@@ -792,24 +510,18 @@ type dnsChangeReport struct {
 	Old   []string `json:"old,omitempty"`
 	New   []string `json:"new,omitempty"`
 }
-
 type agentUpgrade struct {
 	TargetVersion  string `json:"targetVersion"`
 	ReleaseVersion string `json:"releaseVersion"`
 }
-
 type agentEventMessage struct {
 	Type string          `json:"type"`
 	Data json.RawMessage `json:"data"`
 }
-
 type agentRefreshEvent struct {
 	Reason string `json:"reason"`
 	Urgent bool   `json:"urgent"`
 }
-
-// agentDesiredStatePush 是服务端经 SSE 下发的 desiredState 推送载荷，
-// 包含运行规则及其延迟探测配置，让 Agent 无需等待下一个心跳即可立即执行。
 type agentDesiredStatePush struct {
 	DesiredState      *desiredState      `json:"desiredState,omitempty"`
 	RunningRules      []runningRule      `json:"runningRules,omitempty"`
@@ -817,112 +529,6 @@ type agentDesiredStatePush struct {
 	GuardRules        []guardRule        `json:"guardRules,omitempty"`
 	StateSignatures   map[string]string  `json:"stateSignatures,omitempty"`
 }
-
-type desiredStatePushJob struct {
-	cfg  Config
-	push agentDesiredStatePush
-}
-
-// desiredStatePushScheduler serializes reconciliation work and keeps at most
-// the newest not-yet-started push. Desired-state events are snapshots, so an
-// older pending snapshot must not delay a newer one during a push burst.
-type desiredStatePushScheduler struct {
-	mu      sync.Mutex
-	running bool
-	closed  bool
-	idleCh  chan struct{}
-	pending *desiredStatePushJob
-	process func(Config, agentDesiredStatePush)
-}
-
-func newDesiredStatePushScheduler(process func(Config, agentDesiredStatePush)) *desiredStatePushScheduler {
-	return &desiredStatePushScheduler{process: process}
-}
-
-func (scheduler *desiredStatePushScheduler) finishLocked() {
-	scheduler.pending, scheduler.running = nil, false
-	if scheduler.idleCh != nil {
-		close(scheduler.idleCh)
-		scheduler.idleCh = nil
-	}
-}
-
-func (scheduler *desiredStatePushScheduler) schedule(cfg Config, push agentDesiredStatePush) {
-	job := desiredStatePushJob{cfg: cfg, push: push}
-	scheduler.mu.Lock()
-	if scheduler.closed || agentShuttingDown.Load() || agentSuperseded.Load() {
-		scheduler.mu.Unlock()
-		return
-	}
-	actionCount := len(desiredStateActions(push.DesiredState))
-	if scheduler.running {
-		scheduler.pending = &job
-		scheduler.mu.Unlock()
-		logRateLimited("desired-state-push-coalesced", agentHeartbeatSummaryLogInterval,
-			"desired state push coalesced actions=%d runningRules=%d latencyProbes=%d", actionCount, len(push.RunningRules), len(push.RuleLatencyProbes))
-		return
-	}
-	scheduler.running, scheduler.idleCh = true, make(chan struct{})
-	scheduler.mu.Unlock()
-	logRateLimited("desired-state-push-queued", agentHeartbeatSummaryLogInterval,
-		"desired state push accepted actions=%d runningRules=%d latencyProbes=%d", actionCount, len(push.RunningRules), len(push.RuleLatencyProbes))
-	go scheduler.run(job)
-}
-
-func (scheduler *desiredStatePushScheduler) run(job desiredStatePushJob) {
-	for {
-		if agentShuttingDown.Load() || agentSuperseded.Load() {
-			scheduler.mu.Lock()
-			scheduler.finishLocked()
-			scheduler.mu.Unlock()
-			return
-		}
-		startedAt := time.Now()
-		scheduler.process(job.cfg, job.push)
-		scheduler.mu.Lock()
-		hasPending := scheduler.pending != nil && !scheduler.closed && !agentShuttingDown.Load() && !agentSuperseded.Load()
-		var nextJob desiredStatePushJob
-		if !hasPending {
-			scheduler.finishLocked()
-		} else {
-			nextJob, scheduler.pending = *scheduler.pending, nil
-		}
-		scheduler.mu.Unlock()
-		logRateLimited("desired-state-push-processed", agentHeartbeatSummaryLogInterval,
-			"desired state push processed actions=%d duration=%s pending=%v", len(desiredStateActions(job.push.DesiredState)), time.Since(startedAt).Round(time.Millisecond), hasPending)
-		if !hasPending {
-			return
-		}
-		job = nextJob
-	}
-}
-
-func (scheduler *desiredStatePushScheduler) stopAndWait(timeout time.Duration) bool {
-	scheduler.mu.Lock()
-	scheduler.closed = true
-	scheduler.pending = nil
-	idleCh := scheduler.idleCh
-	running := scheduler.running
-	scheduler.mu.Unlock()
-	if !running || idleCh == nil {
-		return true
-	}
-	if timeout <= 0 {
-		<-idleCh
-		return true
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-idleCh:
-		return true
-	case <-timer.C:
-		return false
-	}
-}
-
-var agentDesiredStatePushes = newDesiredStatePushScheduler(handleAgentDesiredStatePush)
-
 type selfTest struct {
 	TestID               int    `json:"testId"`
 	Kind                 string `json:"kind,omitempty"`
@@ -936,16 +542,13 @@ type selfTest struct {
 	TunnelID             int    `json:"tunnelId,omitempty"`
 	runtimeActionsWaited bool
 }
-
 type protocolPolicy struct {
 	BlockHTTP  bool `json:"blockHttp"`
 	BlockSocks bool `json:"blockSocks"`
 	BlockTLS   bool `json:"blockTls"`
 }
 
-func (p protocolPolicy) enabled() bool {
-	return p.BlockHTTP || p.BlockSocks || p.BlockTLS
-}
+func (p protocolPolicy) enabled() bool { return p.BlockHTTP || p.BlockSocks || p.BlockTLS }
 
 type guardRule struct {
 	RuleID               int            `json:"ruleId"`
@@ -967,9 +570,9 @@ type guardRule struct {
 }
 
 func (g *guardRule) UnmarshalJSON(data []byte) error {
-	type guardRuleAlias guardRule
+	type alias guardRule
 	var raw struct {
-		guardRuleAlias
+		alias
 		SourcePort int  `json:"sourcePort"`
 		BlockHTTP  bool `json:"blockHttp"`
 		BlockSocks bool `json:"blockSocks"`
@@ -978,268 +581,325 @@ func (g *guardRule) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	*g = guardRule(raw.guardRuleAlias)
+	*g = guardRule(raw.alias)
 	if g.ListenPort <= 0 && raw.SourcePort > 0 {
 		g.ListenPort = raw.SourcePort
 	}
-	g.Policy.BlockHTTP = g.Policy.BlockHTTP || raw.BlockHTTP
-	g.Policy.BlockSocks = g.Policy.BlockSocks || raw.BlockSocks
-	g.Policy.BlockTLS = g.Policy.BlockTLS || raw.BlockTLS
+	g.Policy.BlockHTTP, g.Policy.BlockSocks, g.Policy.BlockTLS = g.Policy.BlockHTTP || raw.BlockHTTP, g.Policy.BlockSocks || raw.BlockSocks, g.Policy.BlockTLS || raw.BlockTLS
 	return nil
 }
 
+func getAgentByteBuffer(size int) []byte {
+	switch {
+	case size <= 0:
+		return nil
+	case size <= 32<<10:
+		return agentBufPool32K.Get().([]byte)[:size]
+	case size <= 65<<10:
+		return agentBufPool65K.Get().([]byte)[:size]
+	default:
+		return make([]byte, size)
+	}
+}
+func putAgentByteBuffer(buf []byte) {
+	switch cap(buf) {
+	case 32 << 10:
+		agentBufPool32K.Put(buf[:cap(buf)])
+	case 65 << 10:
+		agentBufPool65K.Put(buf[:cap(buf)])
+	}
+}
+
+func heartbeatStateSignaturePayload() (out map[string]string) {
+	withLock(&heartbeatStateMu, func() {
+		doIf(len(heartbeatStateSignatures) > 0, func() {
+			out = make(map[string]string, len(heartbeatStateSignatures))
+			for k, v := range heartbeatStateSignatures {
+				doIf(strings.TrimSpace(v) != "", func() { out[k] = v })
+			}
+		})
+	})
+	return out
+}
+func syncHeartbeatSlice[T any](dst *[]T, src []T, key string, respSigs map[string]string) {
+	doIf(src != nil, func() {
+		*dst = slices.Clone(src)
+		doIf(strings.TrimSpace(respSigs[key]) == "", func() { delete(heartbeatStateSignatures, key) })
+	})
+}
+func applyHeartbeatState(resp heartbeatResp) (snap heartbeatStateSnapshot) {
+	withLock(&heartbeatStateMu, func() {
+		syncHeartbeatSlice(&heartbeatStateCache.RunningRules, resp.RunningRules, "runningRules", resp.StateSignatures)
+		syncHeartbeatSlice(&heartbeatStateCache.RuleLatencyProbes, resp.RuleLatencyProbes, "ruleLatencyProbes", resp.StateSignatures)
+		syncHeartbeatSlice(&heartbeatStateCache.TunnelProbes, resp.TunnelProbes, "tunnelProbes", resp.StateSignatures)
+		syncHeartbeatSlice(&heartbeatStateCache.ForwardGroupProbes, resp.ForwardGroupProbes, "forwardGroupProbes", resp.StateSignatures)
+		syncHeartbeatSlice(&heartbeatStateCache.GuardRules, resp.GuardRules, "guardRules", resp.StateSignatures)
+		syncHeartbeatSlice(&heartbeatStateCache.DNSWatch, resp.DNSWatch, "dnsWatch", resp.StateSignatures)
+		for k, v := range resp.StateSignatures {
+			doIf(strings.TrimSpace(v) != "", func() { heartbeatStateSignatures[k] = v })
+		}
+		snap = heartbeatStateSnapshotCopyLocked()
+	})
+	return snap
+}
+
+type desiredStatePushJob struct {
+	cfg  Config
+	push agentDesiredStatePush
+}
+type desiredStatePushScheduler struct {
+	mu              sync.Mutex
+	running, closed bool
+	idleCh          chan struct{}
+	pending         *desiredStatePushJob
+	process         func(Config, agentDesiredStatePush)
+}
+
+func (s *desiredStatePushScheduler) schedule(cfg Config, push agentDesiredStatePush) {
+	job, start := desiredStatePushJob{cfg, push}, false
+	withLock(&s.mu, func() {
+		if s.closed || agentShuttingDown.Load() || agentSuperseded.Load() {
+			return
+		}
+		if s.running {
+			s.pending = &job
+			return
+		}
+		s.running, s.idleCh, start = true, make(chan struct{}), true
+	})
+	if !start {
+		return
+	}
+	go func() {
+		for {
+			doIf(!agentShuttingDown.Load() && !agentSuperseded.Load(), func() { s.process(job.cfg, job.push) })
+			stop := false
+			withLock(&s.mu, func() {
+				if s.pending == nil || s.closed || agentShuttingDown.Load() || agentSuperseded.Load() {
+					s.pending, s.running, stop = nil, false, true
+					doIf(s.idleCh != nil, func() { close(s.idleCh); s.idleCh = nil })
+					return
+				}
+				job, s.pending = *s.pending, nil
+			})
+			if stop {
+				return
+			}
+		}
+	}()
+}
+func (s *desiredStatePushScheduler) stopAndWait(timeout time.Duration) bool {
+	var ch chan struct{}
+	var running bool
+	withLock(&s.mu, func() { s.closed, s.pending, ch, running = true, nil, s.idleCh, s.running })
+	return !running || ch == nil || waitSignalOrTimeoutBool(ch, timeout)
+}
+
+func stableIntervalJitter(base time.Duration, key string, pct int) time.Duration {
+	if base <= 0 || pct <= 0 || key == "" {
+		return base
+	}
+	sp := int64(min(pct, 20) * 100)
+	return max(base+time.Duration(int64(base)*(int64(fnv64aAddString(fnv64aOffset, key)%uint64(sp*2+1))-sp)/10_000), time.Millisecond)
+}
+func stableIntervalJitterBelow(base time.Duration, key string, pct int) time.Duration {
+	if base <= 0 || pct <= 0 || key == "" {
+		return base
+	}
+	sp := uint64(min(pct, 20) * 100)
+	return base - time.Duration(int64(base)*int64(fnv64aAddString(fnv64aOffset, key)%(sp+1))/10_000)
+}
+func agentPeriodicInterval(base time.Duration, scope string) time.Duration {
+	return stableIntervalJitter(base, agentBootID+":"+scope, agentPeriodicJitterPercent)
+}
+func runCommandWithTimeout(combined bool, timeout time.Duration, name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), mapBool(timeout > 0, timeout, 5*time.Second))
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	out, err := mapBool(combined, cmd.CombinedOutput, cmd.Output)()
+	if ctx.Err() == context.DeadlineExceeded {
+		return out, fmt.Errorf("%s timed out after %s: %w", name, timeout, ctx.Err())
+	}
+	return out, err
+}
+func commandOutputWithTimeout(t time.Duration, name string, args ...string) ([]byte, error) {
+	return runCommandWithTimeout(false, t, name, args...)
+}
+func commandCombinedOutputWithTimeout(t time.Duration, name string, args ...string) ([]byte, error) {
+	return runCommandWithTimeout(true, t, name, args...)
+}
+func compactShellFailureOutput(out []byte, err error, timedOut bool) string {
+	d := strings.Join(strings.Fields(string(out)), " ")
+	doIf(d == "", func() { d = mapBool(timedOut, "command timed out", mapBool(err != nil, fmt.Sprint(err), "")) })
+	if r := []rune(d); len(r) > 240 {
+		return "..." + string(r[len(r)-237:])
+	}
+	return d
+}
+func waitSignalOrTimeoutBool(ch <-chan struct{}, timeout time.Duration) bool {
+	if ch == nil {
+		return true
+	}
+	if timeout <= 0 {
+		<-ch
+		return true
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+func waitSignalOrTimeout(ch <-chan struct{}, timeout time.Duration) {
+	_ = waitSignalOrTimeoutBool(ch, timeout)
+}
+
 func main() {
-	configPath := flag.String("config", defaultConfigPath, "config file")
-	onceRegister := flag.Bool("register", false, "register and exit")
-	showVersion := flag.Bool("version", false, "print version and exit")
-	flag.BoolVar(showVersion, "v", false, "print version and exit")
+	cfgPath, onceReg, showVer := flag.String("config", defaultConfigPath, "config file"), flag.Bool("register", false, "register and exit"), flag.Bool("version", false, "print version and exit")
+	flag.BoolVar(showVer, "v", false, "print version and exit")
 	flag.Parse()
-	if *showVersion {
+	if *showVer {
 		fmt.Println(Version)
 		return
 	}
-
-	resolvedConfigPath, cfg, err := loadConfigWithFallback(*configPath)
-	if err != nil {
-		fatal("load config: %v", err)
-	}
-	if cfg.Interval <= 0 {
-		cfg.Interval = 30
-	}
-	if canon := canonicalPanelURL(cfg.PanelURL); canon != "" {
-		cfg.PanelURL = canon
-	} else {
-		cfg.PanelURL = strings.TrimRight(cfg.PanelURL, "/")
-	}
-	activeConfigPath = resolvedConfigPath
-	configureAgentInstanceContext(resolvedConfigPath, cfg.PanelURL)
-	if err := initializeAgentInstallation(resolvedConfigPath, cfg.Token); err != nil {
-		fatal("load installation identity: %v", err)
-	}
-	if err := configureAgentManagementProxy(cfg.ProxyURL); err != nil {
-		fatal("proxy configuration: %v", err)
+	resolved, cfg, err := loadConfigWithFallback(*cfgPath)
+	doIf(err != nil, func() { fatal("load config: %v", err) })
+	cfg.Interval, activeConfigPath = mapBool(cfg.Interval <= 0, 30, cfg.Interval), resolved
+	cfg.PanelURL = cmp.Or(canonicalPanelURL(cfg.PanelURL), strings.TrimRight(cfg.PanelURL, "/"))
+	configureAgentInstanceContext(resolved, cfg.PanelURL)
+	if err := runErr(func() error { return initializeAgentInstallation(resolved, cfg.Token) }, func() error { return configureAgentManagementProxy(cfg.ProxyURL) }); err != nil {
+		fatal("startup configuration: %v", err)
 	}
 	setRuntimePanelURL(cfg.PanelURL)
 	runtimeAgentToken.Store(cfg.Token)
-
-	if *onceRegister {
-		if err := register(cfg); err != nil {
-			fatal("register: %v", err)
-		}
+	if *onceReg {
+		doIf(register(cfg) != nil, func() { fatal("register failed") })
 		return
 	}
-	instanceLock, err := acquireAgentInstanceLock(resolvedConfigPath)
-	if err != nil {
-		fatal("single-instance lock: %v", err)
-	}
-	setActiveAgentInstanceLock(instanceLock)
+	lk, err := acquireAgentInstanceLock(resolved)
+	doIf(err != nil, func() { fatal("single-instance lock: %v", err) })
+	setActiveAgentInstanceLock(lk)
 	defer closeActiveAgentInstanceLock()
-
 	cleanupStaleUpgradeBackups()
 	if reexecPath := runAgentLoop(cfg); reexecPath != "" {
 		_ = closeActiveAgentInstanceLock()
-		if err := executeForegroundReexec(reexecPath, os.Args, os.Environ(), execReplaceProcess); err != nil {
+		if err := execReplaceProcess(reexecPath, os.Args, os.Environ()); err != nil {
+			rollbackPendingForegroundUpgrade()
 			fatal("re-exec upgraded agent %s: %v", reexecPath, err)
 		}
 	}
 }
-
-func executeForegroundReexec(reexecPath string, argv []string, envv []string, execFn func(string, []string, []string) error) error {
-	if execFn == nil {
-		execFn = execReplaceProcess
-	}
-	err := execFn(reexecPath, argv, envv)
-	if err != nil {
-		rollbackPendingForegroundUpgrade()
-		return err
-	}
-	return nil
-}
-
-func waitSignalOrTimeout(ch <-chan struct{}, timeout time.Duration) {
-	if ch == nil {
-		return
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-ch:
-	case <-timer.C:
-	}
-}
-
-func stopAgentWorkersAndRuntimes(restoreDone <-chan struct{}) {
-	beginAgentShutdown()
-	agentDesiredStatePushes.stopAndWait(5 * time.Second)
-	waitSignalOrTimeout(restoreDone, 5*time.Second)
-	stopActionWorkersAndWait(5 * time.Second)
-	flushDesiredActionRecordsOnce()
-	processSupervisor.stopAll()
-	stopRustDataplane()
-	stopAllProtocolGuards()
-	stopAllFailoverProxies()
-	shutdownIperf3Server("Agent 进程关闭，已停止 iperf3 服务端")
-	stopAllLinkSpeedSessions()
-}
-
 func runAgentLoop(cfg Config) string {
 	stateLock, err := acquireAgentStateLock(trafficStateDir)
-	if err != nil {
-		fatal("acquire Agent state lock: %v", err)
-	}
+	doIf(err != nil, func() { fatal("acquire Agent state lock: %v", err) })
 	defer stateLock.Close()
-
-	sigCh := make(chan os.Signal, 2)
+	sigCh, shutdownCh, pendingReexec := make(chan os.Signal, 2), make(chan struct{}), ""
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(sigCh)
-	shutdownCh := make(chan struct{})
 	var shutdownOnce sync.Once
 	var reexecMu sync.Mutex
-	pendingReexecBinary := ""
-	setForegroundReexecHandler(func(binaryPath string) error {
-		reexecMu.Lock()
-		pendingReexecBinary = binaryPath
-		reexecMu.Unlock()
-		logf("self-upgrade triggering foreground re-exec binary=%s", binaryPath)
-		beginAgentShutdown()
-		shutdownOnce.Do(func() { close(shutdownCh) })
+	triggerShutdown := func() { beginAgentShutdown(); shutdownOnce.Do(func() { close(shutdownCh) }) }
+	setForegroundReexecHandler(func(bin string) error {
+		withLock(&reexecMu, func() { pendingReexec = bin })
+		triggerShutdown()
 		return nil
 	})
 	defer setForegroundReexecHandler(nil)
-	getPendingReexecBinary := func() string {
-		reexecMu.Lock()
-		defer reexecMu.Unlock()
-		return pendingReexecBinary
-	}
+	getReexec := func() (p string) { withLock(&reexecMu, func() { p = pendingReexec }); return p }
 	go func() {
 		select {
-		case sig := <-sigCh:
-			logf("received signal %v; shutting down managed runtimes cleanly", sig)
-			beginAgentShutdown()
-			shutdownOnce.Do(func() { close(shutdownCh) })
+		case <-sigCh:
+			triggerShutdown()
 		case <-shutdownCh:
 		}
 	}()
 	restoreDone := make(chan struct{})
 	defer func() {
-		stopAgentWorkersAndRuntimes(restoreDone)
+		beginAgentShutdown()
+		agentDesiredStatePushes.stopAndWait(5 * time.Second)
+		waitSignalOrTimeout(restoreDone, 5*time.Second)
+		stopActionWorkersAndWait(5 * time.Second)
+		flushDesiredActionRecordsOnce()
+		processSupervisor.stopAll()
+		stopRustDataplane()
+		stopAllProtocolGuards()
+		stopAllFailoverProxies()
+		shutdownIperf3Server("Agent 进程关闭")
+		stopAllLinkSpeedSessions()
 	}()
 	restoreCountingChainStates(agentBootID)
-
 	startAgentLogMaintenance()
 	enableRustDataplaneIfAvailable()
 	if err := register(cfg); err != nil {
 		logAgentCommError("register", err)
-	} else if shouldLogAgentReport("register-ok", agentHeartbeatSummaryLogInterval) {
-		logf("agent registration succeeded version=%s", Version)
 	}
 	resetDesiredActionRecordsAfterAgentUpgrade()
 	startDesiredActionRecordsFlusher()
 	startActionStatusReporter()
-	go actionWorker()
-	go selfTestPoller(cfg)
-	go agentEventStream(cfg)
-	go agentPresenceLoop(cfg)
-	go agentMetricsScheduler(cfg)
-	go agentDNSWatchScheduler()
+	for _, fn := range []func(){actionWorker, func() { selfTestPoller(cfg) }, func() { agentEventStream(cfg) }, func() { agentPresenceLoop(cfg) }, func() { agentMetricsScheduler(cfg) }, agentDNSWatchScheduler} {
+		go fn()
+	}
 	go func() {
 		defer close(restoreDone)
-		if agentShuttingDown.Load() || agentSuperseded.Load() {
-			return
-		}
-		restorePersistedJustForwardRuntimes(cfg)
-		wakeHeartbeat()
+		doIf(!agentShuttingDown.Load() && !agentSuperseded.Load(), func() { restorePersistedJustForwardRuntimes(cfg); wakeHeartbeat() })
 	}()
-	lastFullHeartbeatAt := time.Time{}
-	metricsOnlyMode := false
-	for {
-		select {
-		case <-shutdownCh:
-			return getPendingReexecBinary()
-		default:
-		}
-		pending := atomic.LoadInt64(&actionPendingCount)
+	var lastFull time.Time
+	for metricsOnly := false; !isChannelClosed(shutdownCh); {
 		if agentSuperseded.Load() {
-			t := time.NewTimer(time.Minute)
-			select {
-			case <-shutdownCh:
-				t.Stop()
-				return getPendingReexecBinary()
-			case <-t.C:
+			if waitSignalOrTimeoutBool(shutdownCh, time.Minute) {
+				return getReexec()
 			}
 			continue
 		}
-		fromSSE := heartbeatWakeFromSSE.Swap(false)
-		urgentRefresh := heartbeatUrgentWakeFromSSE.Swap(false)
-		forceReconcileWake := heartbeatForceReconcileWake.Swap(false)
-		metricsWake := heartbeatMetricsWake.Swap(false)
-		now := time.Now()
-		if pending > 0 {
-			logRateLimited("heartbeat-pending-continue", agentReportLogInterval,
-				"heartbeat continue while actions pending=%d queued=%d workers=%d/%d fromSSE=%v",
-				pending, len(actionQueue), atomic.LoadInt64(&actionWorkerStartedCount), actionWorkerConcurrency, fromSSE)
-		}
-		useKeepalive := (!forceReconcileWake && shouldUseBusyHeartbeat(fromSSE, urgentRefresh, pending, lastFullHeartbeatAt, now)) ||
-			shouldUseMetricsOnlyHeartbeat(metricsOnlyMode || metricsWake, fromSSE, urgentRefresh, forceReconcileWake, pending, lastFullHeartbeatAt, now)
-		var (
-			result         heartbeatResult
-			err            error
-			forceFullAudit bool
-		)
+		pending := atomic.LoadInt64(&actionPendingCount)
+		fromSSE, urgent, forceRec, mWake, now := heartbeatWakeFromSSE.Swap(false), heartbeatUrgentWakeFromSSE.Swap(false), heartbeatForceReconcileWake.Swap(false), heartbeatMetricsWake.Swap(false), time.Now()
+		useKeepalive := (!forceRec && shouldUseBusyHeartbeat(fromSSE, urgent, pending, lastFull, now)) || shouldUseMetricsOnlyHeartbeat(metricsOnly || mWake, fromSSE, urgent, forceRec, pending, lastFull, now)
+		var res heartbeatResult
+		var herr error
+		var forceAudit bool
 		if useKeepalive {
-			result, err = heartbeatKeepalive(cfg)
+			res, herr = heartbeatKeepalive(cfg)
 		} else {
-			forceFullAudit = metricsOnlyMode && !lastFullHeartbeatAt.IsZero() && now.Sub(lastFullHeartbeatAt) >= agentFullHeartbeatInterval
-			result, err = heartbeat(cfg, fromSSE || urgentRefresh || forceReconcileWake || forceFullAudit)
+			forceAudit = metricsOnly && !lastFull.IsZero() && now.Sub(lastFull) >= agentFullHeartbeatInterval
+			res, herr = heartbeat(cfg, fromSSE || urgent || forceRec || forceAudit)
 		}
-		requestSkipped := errors.Is(err, errHeartbeatRequestInFlight)
-		if requestSkipped {
-			restoreHeartbeatWakeIntent(fromSSE, urgentRefresh, forceReconcileWake || forceFullAudit)
-			if metricsWake {
-				heartbeatMetricsWake.Store(true)
-			}
-		} else if err != nil {
-			op := "heartbeat"
-			if useKeepalive {
-				op = "heartbeat-keepalive"
-			}
-			logAgentCommError(op, err)
+		skipped := errors.Is(herr, errHeartbeatRequestInFlight)
+		if skipped {
+			restoreHeartbeatWakeIntent(fromSSE, urgent, forceRec || forceAudit)
+			doIf(mWake, func() { heartbeatMetricsWake.Store(true) })
+		} else if herr != nil {
+			logAgentCommError(mapBool(useKeepalive, "heartbeat-keepalive", "heartbeat"), herr)
 		} else {
 			lastMetricsHeartbeatAt.Store(time.Now().UnixMilli())
-			metricsOnlyMode = result.MetricsOnly
-			if !useKeepalive {
-				if result.ReconciliationCoalesced {
-					restoreHeartbeatWakeIntent(fromSSE, urgentRefresh, forceReconcileWake || forceFullAudit)
-				} else {
-					lastFullHeartbeatAt = time.Now()
-				}
-			}
+			metricsOnly = res.MetricsOnly
+			doIf(!useKeepalive && res.ReconciliationCoalesced, func() { restoreHeartbeatWakeIntent(fromSSE, urgent, forceRec || forceAudit) })
+			doIf(!useKeepalive && !res.ReconciliationCoalesced, func() { lastFull = time.Now() })
 		}
-		nextInterval := result.NextInterval
+		iv := res.NextInterval
 		switch {
-		case requestSkipped:
-			nextInterval = int(agentPresenceInterval / time.Second)
-		case err != nil:
-			nextInterval = cfg.Interval
+		case skipped:
+			iv = int(agentPresenceInterval / time.Second)
+		case herr != nil:
+			iv = cfg.Interval
 		case useKeepalive:
-			if nextInterval < 2 {
-				nextInterval = cfg.Interval
-			}
-		case result.ReconciliationCoalesced:
-			nextInterval = 5
+			iv = mapBool(iv < 2, cfg.Interval, iv)
+		case res.ReconciliationCoalesced:
+			iv = 5
 		default:
-			nextInterval = jitterSuccessfulHeartbeatDelaySeconds(successfulHeartbeatDelaySeconds(
-				nextInterval, cfg.Interval, agentPresenceSupported.Load(), agentEventStreamConnected.Load(),
-			))
+			iv = jitterSuccessfulHeartbeatDelaySeconds(successfulHeartbeatDelaySeconds(iv, cfg.Interval, agentPresenceSupported.Load(), agentEventStreamConnected.Load()))
 		}
-		waitTimer := time.NewTimer(time.Duration(max(nextInterval, 2)) * time.Second)
+		wt := time.NewTimer(time.Duration(max(iv, 2)) * time.Second)
 		select {
 		case <-shutdownCh:
-			waitTimer.Stop()
-			return getPendingReexecBinary()
+			wt.Stop()
+			return getReexec()
 		case <-heartbeatWakeCh:
-			stopProtocolGuardRateTimer(waitTimer)
-		case <-waitTimer.C:
+			stopProtocolGuardRateTimer(wt)
+		case <-wt.C:
 		}
 	}
+	return getReexec()
 }

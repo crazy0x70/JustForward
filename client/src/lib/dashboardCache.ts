@@ -1,47 +1,31 @@
 import type { QueryClient, QueryKey } from "@tanstack/react-query";
 import superjson from "superjson";
 
-// Only presentation data. Never persist auth, permissions, settings or mutations.
-const PREFIX = "justforward.dashboard.v1:";
-const MAX_AGE = 24 * 60 * 60_000;
-const MAX_BYTES = 200_000;
+const PREFIX = "justforward.dashboard.v1:", MAX_AGE = 24 * 60 * 60_000, MAX_BYTES = 200_000;
 const paths = new Set(["dashboard.stats", "dashboard.trafficTotals", "dashboard.trafficSeries", "dashboard.trafficBreakdown"]);
 type Entry = { key: QueryKey; data: unknown; at: number };
 type Snapshot = { version: 1; scope: string; entries: Entry[] };
 
-export function queryPath(key: QueryKey): string {
-  return Array.isArray(key[0]) ? key[0].join(".") : "";
-}
-
+export const queryPath = (key: QueryKey) => (Array.isArray(key[0]) ? key[0].join(".") : "");
 export function dashboardCacheScope(panel: string, user: { id: number; username?: string | null; createdAt?: unknown; role?: string } | null | undefined) {
-  if (!user || !Number.isSafeInteger(user.id) || user.id <= 0) return "";
-  return JSON.stringify([panel.replace(/\/+$/, ""), user.id, user.username, user.createdAt, user.role]);
+  return !user || !Number.isSafeInteger(user.id) || user.id <= 0 ? "" : JSON.stringify([panel.replace(/\/+$/, ""), user.id, user.username, user.createdAt, user.role]);
 }
-
-function storage() { try { return globalThis.localStorage; } catch { return undefined; } }
+const storage = () => { try { return globalThis.localStorage; } catch { return undefined; } };
 function eligible(key: QueryKey) {
-  if (!paths.has(queryPath(key))) return false;
-  const options = key[1] as { type?: string; input?: unknown } | undefined;
-  if (options?.type !== "query") return false;
-  const path = queryPath(key);
-  if (path === "dashboard.stats" || path === "dashboard.trafficTotals") return options.input === undefined;
-  const input = options.input as Record<string, unknown> | undefined;
-  return !!input && input.hours === 24 && Object.keys(input).length === 2 &&
-    (path === "dashboard.trafficSeries" ? input.bucketMinutes === 60 : input.limit === 30);
+  const path = queryPath(key), opts = key[1] as { type?: string; input?: unknown } | undefined;
+  if (!paths.has(path) || opts?.type !== "query") return false;
+  if (path === "dashboard.stats" || path === "dashboard.trafficTotals") return opts.input === undefined;
+  const input = opts.input as Record<string, unknown> | undefined;
+  return !!input && input.hours === 24 && Object.keys(input).length === 2 && (path === "dashboard.trafficSeries" ? input.bucketMinutes === 60 : input.limit === 30);
 }
-
 function validPresentation(key: QueryKey, data: unknown): boolean {
-  const record = (value: unknown): value is Record<string, any> => !!value && typeof value === "object" && !Array.isArray(value);
-  const numeric = (value: unknown) => value === undefined ||
-    ((typeof value === "number" || typeof value === "string") && Number.isFinite(Number(value)));
+  const rec = (v: unknown): v is Record<string, any> => !!v && typeof v === "object" && !Array.isArray(v);
+  const num = (v: unknown) => v === undefined || ((typeof v === "number" || typeof v === "string") && Number.isFinite(Number(v)));
   switch (queryPath(key)) {
-    case "dashboard.stats": return record(data) && ["totalRules", "activeRules", "totalHosts", "onlineHosts"].every(field => numeric(data[field]));
-    case "dashboard.trafficTotals": return record(data) && ["totalTrafficIn", "totalTrafficOut"].every(field => numeric(data[field]));
-    case "dashboard.trafficSeries": return Array.isArray(data) && data.length <= 200 && data.every(point => record(point) &&
-      (typeof point.bucket === "string" || point.bucket instanceof Date) && numeric(point.bytesIn) && numeric(point.bytesOut));
-    case "dashboard.trafficBreakdown": return record(data) && ["tunnelRules", "portRules", "forwardGroupRules"].every(field =>
-      data[field] === undefined || (Array.isArray(data[field]) && data[field].length <= 100 && data[field].every((row: unknown) =>
-        record(row) && (row.name == null || typeof row.name === "string") && numeric(row.id) && numeric(row.totalBytes))));
+    case "dashboard.stats": return rec(data) && ["totalRules", "activeRules", "totalHosts", "onlineHosts"].every((f) => num(data[f]));
+    case "dashboard.trafficTotals": return rec(data) && ["totalTrafficIn", "totalTrafficOut"].every((f) => num(data[f]));
+    case "dashboard.trafficSeries": return Array.isArray(data) && data.length <= 200 && data.every((p) => rec(p) && (typeof p.bucket === "string" || p.bucket instanceof Date) && num(p.bytesIn) && num(p.bytesOut));
+    case "dashboard.trafficBreakdown": return rec(data) && ["tunnelRules", "portRules", "forwardGroupRules"].every((f) => data[f] === undefined || (Array.isArray(data[f]) && data[f].length <= 100 && data[f].every((r: unknown) => rec(r) && (r.name == null || typeof r.name === "string") && num(r.id) && num(r.totalBytes))));
     default: return false;
   }
 }
@@ -51,65 +35,41 @@ export function readDashboardSnapshot(scope: string, now = Date.now()): Entry[] 
   try {
     const raw = storage()?.getItem(PREFIX + scope);
     if (!raw || raw.length > MAX_BYTES) return [];
-    const snapshot = superjson.parse<Snapshot>(raw);
-    if (snapshot.version !== 1 || snapshot.scope !== scope || !Array.isArray(snapshot.entries) || snapshot.entries.length > 4) return [];
-    return snapshot.entries.filter(entry => Array.isArray(entry.key) && eligible(entry.key) && validPresentation(entry.key, entry.data) &&
-      Number.isFinite(entry.at) && entry.at <= now && now - entry.at < MAX_AGE);
+    const snap = superjson.parse<Snapshot>(raw);
+    if (snap.version !== 1 || snap.scope !== scope || !Array.isArray(snap.entries) || snap.entries.length > 4) return [];
+    return snap.entries.filter((e) => Array.isArray(e.key) && eligible(e.key) && validPresentation(e.key, e.data) && Number.isFinite(e.at) && e.at <= now && now - e.at < MAX_AGE);
   } catch { return []; }
 }
 
-/** Installed before requests start. Restore only AFTER auth.me confirms the identity. */
 export function installDashboardCache(client: QueryClient, panel: () => string) {
-  let scope = "";
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let restoring = false;
+  let scope = "", timer: ReturnType<typeof setTimeout> | undefined, restoring = false;
   const clear = () => {
-    clearTimeout(timer);
-    scope = "";
-    try {
-      const target = storage();
-      if (!target) return;
-      for (let i = target.length - 1; i >= 0; i--) {
-        const key = target.key(i);
-        if (key?.startsWith(PREFIX) || key?.startsWith("justforward.stat.")) target.removeItem(key);
-      }
-    } catch { /* Private mode/quota errors must never affect navigation. */ }
+    clearTimeout(timer); scope = "";
+    try { const st = storage(); if (!st) return; for (let i = st.length - 1; i >= 0; i--) { const k = st.key(i); if (k?.startsWith(PREFIX) || k?.startsWith("justforward.stat.")) st.removeItem(k); } } catch {}
   };
-  const unsubscribe = client.getQueryCache().subscribe(event => {
-    if (event.type !== "updated" || event.action.type !== "success") return;
-    const path = queryPath(event.query.queryKey);
-    if (path === "auth.me") {
-      if (event.action.manual) return; // setQueryData is not server verification.
-      const next = dashboardCacheScope(panel(), event.query.state.data as Parameters<typeof dashboardCacheScope>[1]);
+  const unsubscribe = client.getQueryCache().subscribe((ev) => {
+    if (ev.type !== "updated" || ev.action.type !== "success") return;
+    if (queryPath(ev.query.queryKey) === "auth.me") {
+      if (ev.action.manual) return;
+      const next = dashboardCacheScope(panel(), ev.query.state.data as Parameters<typeof dashboardCacheScope>[1]);
       if (next && next === scope) return;
-      // A different identity must never inherit either the in-memory or disk snapshot.
-      if (scope || !next) {
-        clear();
-        for (const query of client.getQueryCache().getAll()) {
-          if (paths.has(queryPath(query.queryKey))) client.removeQueries({ queryKey: query.queryKey, exact: true });
-        }
+      if (scope || !next) { clear(); for (const q of client.getQueryCache().getAll()) if (paths.has(queryPath(q.queryKey))) client.removeQueries({ queryKey: q.queryKey, exact: true }); }
+      scope = next; restoring = true;
+      for (const e of readDashboardSnapshot(scope)) {
+        if ((client.getQueryState(e.key)?.dataUpdatedAt ?? 0) >= e.at) continue;
+        client.setQueryData(e.key, e.data, { updatedAt: e.at });
+        client.getQueryCache().find({ queryKey: e.key, exact: true })?.invalidate();
       }
-      scope = next;
-      restoring = true;
-      for (const entry of readDashboardSnapshot(scope)) {
-        if ((client.getQueryState(entry.key)?.dataUpdatedAt ?? 0) >= entry.at) continue;
-        client.setQueryData(entry.key, entry.data, { updatedAt: entry.at });
-        // Even a seconds-old snapshot must be checked against the server.
-        client.getQueryCache().find({ queryKey: entry.key, exact: true })?.invalidate();
-      }
-      restoring = false;
-      return;
+      restoring = false; return;
     }
-    if (!scope || restoring || !eligible(event.query.queryKey) || event.action.manual) return;
+    if (!scope || restoring || !eligible(ev.query.queryKey) || ev.action.manual) return;
     clearTimeout(timer);
-    // Coalesce parallel responses; do not serialize/write on the render hot path.
     timer = setTimeout(() => {
       try {
-        const entries = client.getQueryCache().getAll().filter(query => eligible(query.queryKey) && query.state.data !== undefined)
-          .map(query => ({ key: query.queryKey, data: query.state.data, at: query.state.dataUpdatedAt }));
+        const entries = client.getQueryCache().getAll().filter((q) => eligible(q.queryKey) && q.state.data !== undefined).map((q) => ({ key: q.queryKey, data: q.state.data, at: q.state.dataUpdatedAt }));
         const raw = superjson.stringify({ version: 1, scope, entries });
         if (raw.length <= MAX_BYTES) storage()?.setItem(PREFIX + scope, raw);
-      } catch { /* Best-effort presentation cache only. */ }
+      } catch {}
     }, 250);
   });
   return { clear, dispose() { clearTimeout(timer); unsubscribe(); } };

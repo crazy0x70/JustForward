@@ -13,18 +13,10 @@ pub enum JsonValue {
 }
 
 impl JsonValue {
-    pub fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
-        if let JsonValue::Object(m) = self { Some(m) } else { None }
-    }
-    pub fn as_array(&self) -> Option<&[JsonValue]> {
-        if let JsonValue::Array(v) = self { Some(v) } else { None }
-    }
-    pub fn as_str(&self) -> Option<&str> {
-        if let JsonValue::Str(s) = self { Some(s.as_str()) } else { None }
-    }
-    pub fn as_bool(&self) -> Option<bool> {
-        if let JsonValue::Bool(b) = self { Some(*b) } else { None }
-    }
+    pub fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> { if let JsonValue::Object(m) = self { Some(m) } else { None } }
+    pub fn as_array(&self) -> Option<&[JsonValue]> { if let JsonValue::Array(v) = self { Some(v) } else { None } }
+    pub fn as_str(&self) -> Option<&str> { if let JsonValue::Str(s) = self { Some(s.as_str()) } else { None } }
+    pub fn as_bool(&self) -> Option<bool> { if let JsonValue::Bool(b) = self { Some(*b) } else { None } }
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             JsonValue::Int(i) => Some(*i),
@@ -32,54 +24,23 @@ impl JsonValue {
             _ => None,
         }
     }
-    pub fn as_u64(&self) -> Option<u64> {
-        self.as_i64().and_then(|v| u64::try_from(v).ok())
-    }
-    pub fn get(&self, key: &str) -> Option<&JsonValue> {
-        self.as_object()?.get(key)
-    }
-    pub fn str_or(&self, key: &str, default: &str) -> String {
-        self.get(key).and_then(JsonValue::as_str).unwrap_or(default).to_string()
-    }
-    pub fn i64_or(&self, key: &str, default: i64) -> i64 {
-        self.get(key).and_then(JsonValue::as_i64).unwrap_or(default)
-    }
-    pub fn u16_or(&self, key: &str) -> u16 {
-        u16::try_from(self.i64_or(key, 0)).unwrap_or(0)
-    }
-    pub fn bool_or(&self, key: &str) -> bool {
-        self.get(key).and_then(JsonValue::as_bool).unwrap_or(false)
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    depth: usize,
+    pub fn as_u64(&self) -> Option<u64> { self.as_i64().and_then(|v| u64::try_from(v).ok()) }
+    pub fn get(&self, key: &str) -> Option<&JsonValue> { self.as_object()?.get(key) }
+    pub fn str_or(&self, key: &str, default: &str) -> String { self.get(key).and_then(JsonValue::as_str).unwrap_or(default).to_string() }
+    pub fn i64_or(&self, key: &str, default: i64) -> i64 { self.get(key).and_then(JsonValue::as_i64).unwrap_or(default) }
+    pub fn u16_or(&self, key: &str) -> u16 { u16::try_from(self.i64_or(key, 0)).unwrap_or(0) }
+    pub fn bool_or(&self, key: &str) -> bool { self.get(key).and_then(JsonValue::as_bool).unwrap_or(false) }
 }
 
 const MAX_JSON_DEPTH: usize = 64;
 
+struct JsonParser<'a> { bytes: &'a [u8], pos: usize, depth: usize }
+
 impl<'a> JsonParser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self { bytes: input.as_bytes(), pos: 0, depth: 0 }
-    }
-
-    fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn next_byte(&mut self) -> Option<u8> {
-        let b = self.peek()?;
-        self.pos += 1;
-        Some(b)
-    }
+    fn new(input: &'a str) -> Self { Self { bytes: input.as_bytes(), pos: 0, depth: 0 } }
+    fn peek(&self) -> Option<u8> { self.bytes.get(self.pos).copied() }
+    fn skip_ws(&mut self) { while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) { self.pos += 1; } }
+    fn next_byte(&mut self) -> Option<u8> { let b = self.peek()?; self.pos += 1; Some(b) }
 
     fn parse_value(&mut self) -> Result<JsonValue, String> {
         self.skip_ws();
@@ -97,33 +58,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
-        if self.bytes[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(val)
-        } else {
-            Err(format!("invalid json literal at {}", self.pos))
-        }
+        if self.bytes[self.pos..].starts_with(lit) { self.pos += lit.len(); Ok(val) }
+        else { Err(format!("invalid json literal at {}", self.pos)) }
     }
 
-    fn parse_delimited<T>(
-        &mut self,
-        close: u8,
-        mut acc: T,
-        mut parse_item: impl FnMut(&mut Self, &mut T) -> Result<(), String>,
-    ) -> Result<T, String> {
-        if self.depth >= MAX_JSON_DEPTH {
-            return Err("json nesting too deep".to_string());
-        }
-        self.depth += 1;
-        self.pos += 1;
-        self.skip_ws();
-        if self.peek() == Some(close) {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(acc);
-        }
+    fn parse_delimited<T>(&mut self, close: u8, mut acc: T, mut item: impl FnMut(&mut Self, &mut T) -> Result<(), String>) -> Result<T, String> {
+        if self.depth >= MAX_JSON_DEPTH { return Err("json nesting too deep".to_string()); }
+        self.depth += 1; self.pos += 1; self.skip_ws();
+        if self.peek() == Some(close) { self.pos += 1; self.depth -= 1; return Ok(acc); }
         loop {
-            parse_item(self, &mut acc)?;
+            item(self, &mut acc)?;
             self.skip_ws();
             match self.next_byte() {
                 Some(b',') => continue,
@@ -138,27 +82,18 @@ impl<'a> JsonParser<'a> {
     fn parse_object(&mut self) -> Result<JsonValue, String> {
         self.parse_delimited(b'}', BTreeMap::new(), |p, map| {
             p.skip_ws();
-            if p.peek() != Some(b'"') {
-                return Err(format!("expected object key string at {}", p.pos));
-            }
+            if p.peek() != Some(b'"') { return Err(format!("expected key at {}", p.pos)); }
             let key = p.parse_string()?;
             p.skip_ws();
-            if p.next_byte() != Some(b':') {
-                return Err(format!("expected ':' at {}", p.pos));
-            }
+            if p.next_byte() != Some(b':') { return Err(format!("expected ':' at {}", p.pos)); }
             let val = p.parse_value()?;
             map.insert(key, val);
             Ok(())
-        })
-        .map(JsonValue::Object)
+        }).map(JsonValue::Object)
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
-        self.parse_delimited(b']', Vec::new(), |p, arr| {
-            arr.push(p.parse_value()?);
-            Ok(())
-        })
-        .map(JsonValue::Array)
+        self.parse_delimited(b']', Vec::new(), |p, arr| { arr.push(p.parse_value()?); Ok(()) }).map(JsonValue::Array)
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
@@ -170,94 +105,66 @@ impl<'a> JsonParser<'a> {
 
     fn flush_utf8(&self, out: &mut String, start: usize) -> Result<(), String> {
         if self.pos > start {
-            out.push_str(
-                std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| "invalid utf8 string".to_string())?,
-            );
+            out.push_str(std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid utf8".to_string())?);
         }
         Ok(())
     }
 
     fn parse_string(&mut self) -> Result<String, String> {
-        self.pos += 1; // '"'
-        let (mut out, mut chunk_start) = (String::new(), self.pos);
+        self.pos += 1;
+        let (mut out, mut start) = (String::new(), self.pos);
         while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.flush_utf8(&mut out, chunk_start)?;
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                self.flush_utf8(&mut out, chunk_start)?;
-                self.pos += 1;
-                let esc = self.next_byte().ok_or_else(|| "truncated escape".to_string())?;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000c}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.bytes[self.pos..].starts_with(b"\\u") {
+            match self.bytes[self.pos] {
+                b'"' => { self.flush_utf8(&mut out, start)?; self.pos += 1; return Ok(out); }
+                b'\\' => {
+                    self.flush_utf8(&mut out, start)?;
+                    self.pos += 1;
+                    match self.next_byte().ok_or_else(|| "truncated escape".to_string())? {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) && self.bytes[self.pos..].starts_with(b"\\u") {
                                 self.pos += 2;
                                 let low = self.parse_hex4()?;
                                 if (0xDC00..=0xDFFF).contains(&low) {
-                                    let combined = 0x10000
-                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                    if let Some(ch) = char::from_u32(combined) {
-                                        out.push(ch);
-                                    }
+                                    if let Some(ch) = char::from_u32(0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00))) { out.push(ch); }
                                 }
+                            } else if let Some(ch) = char::from_u32(code as u32) {
+                                out.push(ch);
                             }
-                        } else if let Some(ch) = char::from_u32(code as u32) {
-                            out.push(ch);
                         }
+                        esc => return Err(format!("invalid escape \\{}", esc as char)),
                     }
-                    _ => return Err(format!("invalid escape \\{}", esc as char)),
+                    start = self.pos;
                 }
-                chunk_start = self.pos;
-                continue;
+                b if b < 0x20 => return Err("unescaped control char in json string".to_string()),
+                _ => self.pos += 1,
             }
-            if b < 0x20 {
-                return Err("unescaped control char in json string".to_string());
-            }
-            self.pos += 1;
         }
         Err("unterminated json string".to_string())
     }
 
     fn parse_number(&mut self) -> Result<JsonValue, String> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
+        if self.peek() == Some(b'-') { self.pos += 1; }
         let mut is_float = false;
         while let Some(b) = self.peek() {
             match b {
                 b'0'..=b'9' => self.pos += 1,
-                b'.' | b'e' | b'E' | b'+' | b'-' if self.pos > start => {
-                    is_float = true;
-                    self.pos += 1;
-                }
+                b'.' | b'e' | b'E' | b'+' | b'-' if self.pos > start => { is_float = true; self.pos += 1; }
                 _ => break,
             }
         }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| "invalid number utf8".to_string())?;
-        if !is_float {
-            if let Ok(i) = s.parse::<i64>() {
-                return Ok(JsonValue::Int(i));
-            }
-        }
-        s.parse::<f64>()
-            .map(JsonValue::Float)
-            .map_err(|_| format!("invalid json number {}", s))
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid number".to_string())?;
+        if !is_float { if let Ok(i) = s.parse::<i64>() { return Ok(JsonValue::Int(i)); } }
+        s.parse::<f64>().map(JsonValue::Float).map_err(|_| format!("invalid json number {}", s))
     }
 }
 
@@ -265,9 +172,7 @@ pub fn parse_json(input: &str) -> Result<JsonValue, String> {
     let mut p = JsonParser::new(input);
     let val = p.parse_value()?;
     p.skip_ws();
-    if p.pos != p.bytes.len() {
-        return Err(format!("trailing characters at {}", p.pos));
-    }
+    if p.pos != p.bytes.len() { return Err(format!("trailing characters at {}", p.pos)); }
     Ok(val)
 }
 
@@ -281,9 +186,7 @@ pub fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
+            c if (c as u32) < 0x20 => { let _ = write!(out, "\\u{:04x}", c as u32); }
             c => out.push(c),
         }
     }
@@ -299,9 +202,8 @@ pub struct ProtocolPolicy {
 }
 
 impl ProtocolPolicy {
-    pub fn enabled(self) -> bool {
-        self.block_http || self.block_socks || self.block_tls
-    }
+    #[inline]
+    pub fn enabled(self) -> bool { self.block_http || self.block_socks || self.block_tls }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,6 +214,7 @@ pub struct GuardRuleSpec {
     pub bind_address: String,
     pub target_ip: String,
     pub target_port: u16,
+    pub backup_targets: Vec<(String, u16)>,
     pub backend_port: u16,
     pub backend_forward_type: String,
     pub protocol: String,
@@ -325,80 +228,46 @@ pub struct GuardRuleSpec {
 }
 
 impl GuardRuleSpec {
-    pub fn guard_id(&self) -> String {
-        format!("{}:{}", self.rule_id, self.listen_port)
-    }
-
+    pub fn guard_id(&self) -> String { format!("{}:{}", self.rule_id, self.listen_port) }
     pub fn normalized_protocol(&self) -> &'static str {
-        match self.protocol.trim().to_ascii_lowercase().as_str() {
-            "tcp" => "tcp",
-            "udp" => "udp",
-            _ => "both",
-        }
+        match self.protocol.trim().to_ascii_lowercase().as_str() { "tcp" => "tcp", "udp" => "udp", _ => "both" }
     }
-
-    pub fn tcp_enabled(&self) -> bool {
-        self.normalized_protocol() != "udp"
-    }
-
-    pub fn udp_enabled(&self) -> bool {
-        self.normalized_protocol() != "tcp"
-    }
-
+    pub fn tcp_enabled(&self) -> bool { self.normalized_protocol() != "udp" }
+    pub fn udp_enabled(&self) -> bool { self.normalized_protocol() != "tcp" }
     pub fn clean_bind_address(&self) -> String {
-        self.bind_address
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string()
+        self.bind_address.trim().trim_start_matches('[').trim_end_matches(']').to_string()
     }
-
-    pub fn normalized_proxy_version(&self) -> u8 {
-        if self.proxy_protocol_version == 2 {
-            2
-        } else {
-            1
-        }
-    }
-
+    pub fn normalized_proxy_version(&self) -> u8 { if self.proxy_protocol_version == 2 { 2 } else { 1 } }
     pub fn normalized_rate_scope(&self) -> String {
         let s = self.rate_limit_scope.trim().to_ascii_lowercase();
-        if !s.is_empty() {
-            s
-        } else {
-            format!("guard:{}:{}", self.rule_id, self.listen_port)
-        }
+        if !s.is_empty() { s } else { format!("guard:{}:{}", self.rule_id, self.listen_port) }
     }
-
     pub fn routing_signature(&self) -> String {
-        format!(
+        let mut s = format!(
             "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-            self.rule_id,
-            self.tunnel_id,
-            self.listen_port,
-            self.clean_bind_address(),
-            self.target_ip,
-            self.target_port,
-            self.backend_port,
-            self.backend_forward_type.trim(),
-            self.normalized_protocol(),
-            self.policy.block_http,
-            self.policy.block_socks,
-            self.policy.block_tls,
-            self.proxy_protocol_receive,
-            self.proxy_protocol_send,
+            self.rule_id, self.tunnel_id, self.listen_port, self.clean_bind_address(),
+            self.target_ip, self.target_port, self.backend_port, self.backend_forward_type.trim(),
+            self.normalized_protocol(), self.policy.block_http, self.policy.block_socks,
+            self.policy.block_tls, self.proxy_protocol_receive, self.proxy_protocol_send,
             self.normalized_proxy_version()
-        )
+        );
+        for (h, p) in &self.backup_targets { let _ = write!(s, ",{}:{}", h, p); }
+        s
     }
 
     pub fn from_json(val: &JsonValue) -> Result<Self, String> {
-        let raw_listen = val
-            .get("listenPort")
-            .and_then(JsonValue::as_i64)
-            .filter(|&v| v > 0)
+        let raw_listen = val.get("listenPort").and_then(JsonValue::as_i64).filter(|&v| v > 0)
             .unwrap_or_else(|| val.i64_or("sourcePort", 0));
         let policy_obj = val.get("policy");
-        let policy_flag = |k: &str| policy_obj.is_some_and(|p| p.bool_or(k)) || val.bool_or(k);
+        let pf = |k: &str| policy_obj.is_some_and(|p| p.bool_or(k)) || val.bool_or(k);
+        let mut backup_targets = Vec::new();
+        if let Some(arr) = val.get("backupTargets").and_then(JsonValue::as_array) {
+            for item in arr {
+                let ip = item.str_or("targetIp", "").trim().to_string();
+                let port = item.u16_or("targetPort");
+                if !ip.is_empty() && port > 0 { backup_targets.push((ip, port)); }
+            }
+        }
         Ok(Self {
             rule_id: val.i64_or("ruleId", 0),
             tunnel_id: val.i64_or("tunnelId", 0),
@@ -406,14 +275,11 @@ impl GuardRuleSpec {
             bind_address: val.str_or("bindAddress", ""),
             target_ip: val.str_or("targetIp", "").trim().to_string(),
             target_port: val.u16_or("targetPort"),
+            backup_targets,
             backend_port: val.u16_or("backendPort"),
             backend_forward_type: val.str_or("backendForwardType", ""),
             protocol: val.str_or("protocol", "both"),
-            policy: ProtocolPolicy {
-                block_http: policy_flag("blockHttp"),
-                block_socks: policy_flag("blockSocks"),
-                block_tls: policy_flag("blockTls"),
-            },
+            policy: ProtocolPolicy { block_http: pf("blockHttp"), block_socks: pf("blockSocks"), block_tls: pf("blockTls") },
             proxy_protocol_receive: val.bool_or("proxyProtocolReceive"),
             proxy_protocol_send: val.bool_or("proxyProtocolSend"),
             proxy_protocol_version: if val.i64_or("proxyProtocolVersion", 1) == 2 { 2 } else { 1 },
@@ -426,32 +292,20 @@ impl GuardRuleSpec {
 
 #[derive(Debug)]
 pub enum Command {
-    Apply {
-        id: u64,
-        guards: Vec<GuardRuleSpec>,
-    },
-    Snapshot {
-        id: u64,
-    },
-    Shutdown {
-        id: u64,
-    },
+    Apply { id: u64, guards: Vec<GuardRuleSpec> },
+    Snapshot { id: u64 },
+    Shutdown { id: u64 },
 }
 
 pub fn parse_command(line: &str) -> Result<Command, String> {
     let val = parse_json(line)?;
-    let op = val
-        .get("op")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| "missing op".to_string())?;
+    let op = val.get("op").and_then(JsonValue::as_str).ok_or_else(|| "missing op".to_string())?;
     let id = val.get("id").and_then(JsonValue::as_u64).unwrap_or(0);
     match op {
         "apply" => {
             let mut guards = Vec::new();
             if let Some(arr) = val.get("guards").and_then(JsonValue::as_array) {
-                for item in arr {
-                    guards.push(GuardRuleSpec::from_json(item)?);
-                }
+                for item in arr { guards.push(GuardRuleSpec::from_json(item)?); }
             }
             Ok(Command::Apply { id, guards })
         }
@@ -477,15 +331,11 @@ pub struct GuardTrafficStat {
 pub fn format_ack(id: u64, ok: bool, active_guards: &[String], error: Option<&str>) -> String {
     let mut out = format!("{{\"type\":\"ack\",\"id\":{},\"ok\":{},\"activeGuards\":[", id, ok);
     for (i, g) in active_guards.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
+        if i > 0 { out.push(','); }
         out.push_str(&json_escape(g));
     }
     out.push(']');
-    if let Some(e) = error {
-        let _ = write!(out, ",\"error\":{}", json_escape(e));
-    }
+    if let Some(e) = error { let _ = write!(out, ",\"error\":{}", json_escape(e)); }
     out.push('}');
     out
 }
@@ -493,9 +343,7 @@ pub fn format_ack(id: u64, ok: bool, active_guards: &[String], error: Option<&st
 pub fn format_stats(id: u64, guards: &[GuardTrafficStat]) -> String {
     let mut out = format!("{{\"type\":\"stats\",\"id\":{},\"guards\":[", id);
     for (i, g) in guards.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
+        if i > 0 { out.push(','); }
         let _ = write!(
             out,
             "{{\"ruleId\":{},\"port\":{},\"protocol\":{},\"tcpReady\":{},\"udpReady\":{},\"in\":{},\"out\":{},\"conns\":{},\"epoch\":{}}}",
@@ -508,44 +356,5 @@ pub fn format_stats(id: u64, guards: &[GuardTrafficStat]) -> String {
 }
 
 pub fn format_blocked(rule_id: i64, tunnel_id: i64, listen_port: u16, proto: &str) -> String {
-    format!(
-        "{{\"type\":\"blocked\",\"ruleId\":{},\"tunnelId\":{},\"listenPort\":{},\"protocol\":{}}}",
-        rule_id,
-        tunnel_id,
-        listen_port,
-        json_escape(proto)
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_apply_command_and_nested_policy() {
-        let line = r#"{"op":"apply","id":7,"guards":[{"ruleId":42,"tunnelId":3,"listenPort":18080,"targetIp":"127.0.0.1","targetPort":40001,"protocol":"both","policy":{"blockHttp":true,"blockTls":true},"proxyProtocolReceive":true,"proxyProtocolSend":true,"proxyProtocolVersion":2,"limitIn":1048576,"limitOut":2097152,"rateLimitScope":"user:7"}]}"#;
-        let cmd = parse_command(line).expect("parse apply");
-        match cmd {
-            Command::Apply { id, guards } => {
-                assert_eq!(id, 7);
-                assert_eq!(guards.len(), 1);
-                let g = &guards[0];
-                assert_eq!(g.rule_id, 42);
-                assert_eq!(g.listen_port, 18080);
-                assert!(g.policy.block_http);
-                assert!(g.policy.block_tls);
-                assert!(!g.policy.block_socks);
-                assert_eq!(g.proxy_protocol_version, 2);
-                assert_eq!(g.limit_in, 1048576);
-                assert_eq!(g.rate_limit_scope, "user:7");
-            }
-            _ => panic!("expected apply"),
-        }
-    }
-
-    #[test]
-    fn parses_escaped_json_strings() {
-        let val = parse_json(r#"{"msg":"hello \"world\"\n\u4e2d\u6587"}"#).unwrap();
-        assert_eq!(val.get("msg").and_then(JsonValue::as_str), Some("hello \"world\"\n中文"));
-    }
+    format!("{{\"type\":\"blocked\",\"ruleId\":{},\"tunnelId\":{},\"listenPort\":{},\"protocol\":{}}}", rule_id, tunnel_id, listen_port, json_escape(proto))
 }

@@ -1,17 +1,8 @@
 import { and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
-import {
-  InsertTrafficStat,
-  forwardRules,
-  forwardGroups,
-  forwardGroupMembers,
-  tunnels,
-  tcpingStats, InsertTcpingStat,
-  tunnelLatencyStats, InsertTunnelLatencyStat,
-  forwardGroupLatencyStats, InsertForwardGroupLatencyStat,
-} from "../../drizzle/schema";
-import { afterDatabaseCommit, executeRaw, getDb, getDatabaseKind, nowDate, queryRaw, rawAffectedRows, registerDatabaseCloseHook, withDatabaseTransaction } from "../dbRuntime";
-import { boolLiteral, bucketExpression, limitOffset, quoteIdentifier } from "../dbCompat";
-import { clampPositiveInt, epochSeconds, inChunks, rowBool, rowDate, sqlBool, sqlPlaceholders, uniquePositiveIds } from "./repositoryUtils";
+import { forwardGroupLatencyStats, forwardGroupMembers, forwardGroups, forwardRules, InsertForwardGroupLatencyStat, InsertTcpingStat, InsertTrafficStat, InsertTunnelLatencyStat, tcpingStats, tunnelLatencyStats, tunnels } from "../../drizzle/schema";
+import { afterDatabaseCommit, executeRaw, getDatabaseKind, getDb, nowDate, queryRaw, rawAffectedRows, registerDatabaseCloseHook, withDatabaseTransaction } from "../dbRuntime";
+import { boolLiteral, bucketExpression, limitOffset, quoteIdentifier as q } from "../dbCompat";
+import { bulkInsertRows, chunkedQuery, clampPositiveInt, epochSeconds, inChunks, nowSec, rowBool, rowDate, sqlBool, sqlPlaceholders, uniquePositiveIds, upsertCounterRows } from "./repositoryUtils";
 import { getSetting, setSetting } from "./settingsRepository";
 import { notifyTunnelLatencyRefresh } from "../tunnelLatencyRefresh";
 import { normalizeAgentProbeCounts } from "../../shared/agentDtos";
@@ -23,930 +14,374 @@ import { mapLatencyChartBucket, queryLatencyChartBuckets, queryLatestHistoryRows
 import { scopedTrafficSource } from "./trafficQueryScope";
 import { dashboardSummaries } from "../backgroundSummaryCache";
 import { billingStartOfCalendarDay } from "../../shared/billingTime";
-import { writeMysqlTrafficCounters } from "../mysqlTrafficCounters";
 import { nonNegativeCounter } from "./hostMetricsRepository";
 
-const TRAFFIC_BUCKET_MINUTES = 30;
-const TRAFFIC_BUCKET_SECONDS = TRAFFIC_BUCKET_MINUTES * 60;
-const TRAFFIC_BUCKET_RETENTION_HOURS = 72;
-const LEGACY_TRAFFIC_REPORT_RETENTION_HOURS = 7 * 24;
-const TRAFFIC_BUCKET_BACKFILL_MARKER = "v3";
-const TRAFFIC_BUCKET_BACKFILL_SETTING = "trafficStatBucketsBackfilled";
-const USER_TRAFFIC_COUNTER_BACKFILL_SETTING = "user-traffic-counters-v2";
-const USER_TRAFFIC_COUNTER_BACKFILL_MARKER = "v2";
-const TRAFFIC_WRITE_BATCH_ROWS = 64;
-const warnedTrafficKeys = new Set<string>();
-let trafficBucketsReadyState: boolean | null = null;
-
-registerDatabaseCloseHook(() => { trafficBucketsReadyState = null; });
-
-export {
-  insertHostMetric,
-  cleanOldHostMetrics,
-  getLatestHostMetrics,
-  getLatestHostMetricRows,
-  getLatestHostMetricSnapshots,
-  summarizeHostInstantTraffic,
-  type HostTrafficMeasureMode,
-  allocateHostTrafficCorrection,
-  recordHostTrafficSample,
-  getHostTraffic,
-  getHostTrafficSummary,
-  resetHostTraffic,
-  correctHostTraffic,
-} from "./hostMetricsRepository";
-
-const numeric = (value: unknown) => Number(value) || 0;
-const trafficBucketFor = (seconds: number, bucketSeconds: number) => Math.floor(seconds / bucketSeconds) * bucketSeconds;
-const bucketStartFor = (seconds: number) => trafficBucketFor(seconds, TRAFFIC_BUCKET_SECONDS);
-const bucketExprSql = (alias: string, bucketSec: number) => bucketExpression(alias, "recordedAt", bucketSec);
-const retentionCutoffSeconds = (retainHours: number) => Math.floor((Date.now() - Math.max(1, Math.floor(Number(retainHours) || 0)) * 3_600_000) / 1000);
-const canUseTrafficBuckets = (since?: Date) => !!since && epochSeconds(since) >= retentionCutoffSeconds(TRAFFIC_BUCKET_RETENTION_HOURS);
-const mappedProbeCounts = (row: { isTimeout?: unknown; probeCount?: unknown; probeSuccesses?: unknown }) =>
-  normalizeAgentProbeCounts({ ...row, isTimeout: rowBool(row.isTimeout) });
-
-function withProbeCounts<T extends { isTimeout?: unknown; probeCount?: unknown; probeSuccesses?: unknown }>(stat: T) {
-  const probeCounts = normalizeAgentProbeCounts(stat, { legacyZeroAsSuccess: false });
-  return { ...stat, ...probeCounts, isTimeout: probeCounts.probeSuccesses <= 0 };
-}
-
-function managedParentRuleJoin(childAlias: string, parentAlias = "parent") {
-  const q = quoteIdentifier;
-  return `LEFT JOIN ${q("forward_rules")} ${parentAlias}
-          ON ${parentAlias}.${q("id")} = ${childAlias}.${q("forwardGroupRuleId")}
-         AND ${parentAlias}.${q("forwardGroupId")} = ${childAlias}.${q("forwardGroupId")}
-         AND ${parentAlias}.${q("isForwardGroupTemplate")} = ${boolLiteral(true)}`;
-}
-
-function warnTrafficOnce(key: string, label: string, error: unknown, context?: { ruleId?: number; hostId?: number; userId?: number }) {
-  if (warnedTrafficKeys.has(key)) return;
-  warnedTrafficKeys.add(key);
-  const details = [context?.ruleId ? `rule=${context.ruleId}` : "", context?.hostId ? `host=${context.hostId}` : "", context?.userId ? `user=${context.userId}` : ""].filter(Boolean).join(" ");
-  console.warn(`${label} failed${details ? ` ${details}` : ""}; report will retry:`, error instanceof Error ? error.message : String(error));
-}
-
-// ==================== Traffic Stats Queries ====================
-
+export { insertHostMetric, cleanOldHostMetrics, getLatestHostMetrics, getLatestHostMetricRows, getLatestHostMetricSnapshots, summarizeHostInstantTraffic, type HostTrafficMeasureMode, allocateHostTrafficCorrection, recordHostTrafficSample, getHostTraffic, getHostTrafficSummary, resetHostTraffic, correctHostTraffic } from "./hostMetricsRepository";
 export type TrafficStatBatchItem = { stat: InsertTrafficStat; userId: number };
+export type TimedOutForwardTest = { id: number; ruleId: number; hostId: number; message: string | null; requestMessage?: string | null; batchId?: string | null; timeoutSeconds?: number };
 
-async function executeBulkRows(tableName: string, columns: string[], rows: any[][], suffix = "") {
-  if (rows.length === 0) return;
-  const q = quoteIdentifier;
-  const rowPlaceholder = `(${sqlPlaceholders(columns.length)})`;
-  for (const batch of inChunks(rows, TRAFFIC_WRITE_BATCH_ROWS)) {
-    await executeRaw(
-      `INSERT INTO ${q(tableName)} (${columns.map(q).join(", ")}) VALUES ${batch.map(() => rowPlaceholder).join(", ")}${suffix}`,
-      batch.flat(),
-    );
-  }
-}
+type AggRow = { ruleId: number; hostId: number; userId: number; bytesIn: number; bytesOut: number; connections: number; recordedAt: Date };
+type SummaryRow = { ruleId: number; hostId: number; bytesIn: number; bytesOut: number; connections: number };
+type LatencyChild = { id: number; groupId: number; memberId: number };
+type LatencyOpts = { since?: Date; until?: Date; limit?: number; bucketSeconds?: number; dayBoundaries?: Date[]; includeTrend?: boolean };
+type ResourceBaseline = { groupId: number; ruleId: number; hostId: number; bytesIn: number; bytesOut: number; dailyIn: number; dailyOut: number; resetDay: number };
 
-async function upsertCountersBatch(spec: {
-  table: string; columns: string[]; keys: string[]; add: string[]; replace: string[]; rows: any[][];
-}) {
-  if (spec.rows.length === 0) return;
-  const kind = getDatabaseKind();
-  if (kind === "mysql") {
-    await writeMysqlTrafficCounters(spec, { query: queryRaw, execute: executeRaw });
-    return;
-  }
-  const q = quoteIdentifier;
-  const excluded = kind === "postgresql" ? "EXCLUDED" : "excluded";
-  const current = (col: string) => (kind === "postgresql" ? `${q(spec.table)}.${q(col)}` : q(col));
-  const assignments = [
-    ...spec.replace.map((col) => `${q(col)} = ${excluded}.${q(col)}`),
-    ...spec.add.map((col) => `${q(col)} = ${current(col)} + ${excluded}.${q(col)}`),
-  ];
-  await executeBulkRows(spec.table, spec.columns, spec.rows, ` ON CONFLICT (${spec.keys.map(q).join(", ")}) DO UPDATE SET ${assignments.join(", ")}`);
-}
+const BUCKET_MIN = 30, BUCKET_SEC = BUCKET_MIN * 60, BUCKET_RETENTION_H = 72, LEGACY_REPORT_H = 168;
+const BUCKET_MARKER = "v3", BUCKET_SETTING = "trafficStatBucketsBackfilled", COUNTER_SETTING = "user-traffic-counters-v2", COUNTER_MARKER = "v2";
+const warnedKeys = new Set<string>(), knownProducers = new Set<string>();
+let bucketsReadyState: boolean | null = null;
+registerDatabaseCloseHook(() => { bucketsReadyState = null; knownProducers.clear(); });
 
-type AggregatedTrafficRow = {
-  ruleId: number; hostId: number; userId: number;
-  bytesIn: number; bytesOut: number; connections: number; recordedAt: Date;
+const num = (v: unknown) => Number(v) || 0;
+const bucketOf = (sec: number, w = BUCKET_SEC) => Math.floor(sec / w) * w;
+const bucketExpr = (alias: string, w: number) => bucketExpression(alias, "recordedAt", w);
+const retentionCutoff = (h: number) => Math.floor((Date.now() - Math.max(1, Math.floor(Number(h) || 0)) * 3_600_000) / 1000);
+const canUseBuckets = (since?: Date) => !!since && epochSeconds(since) >= retentionCutoff(BUCKET_RETENTION_H);
+const withProbeCounts = <T extends { isTimeout?: unknown; probeCount?: unknown; probeSuccesses?: unknown }>(s: T) => { const c = normalizeAgentProbeCounts(s, { legacyZeroAsSuccess: false }); return { ...s, ...c, isTimeout: c.probeSuccesses <= 0 }; };
+const parentJoin = (c: string, p = "parent") => `LEFT JOIN ${q("forward_rules")} ${p} ON ${p}.${q("id")} = ${c}.${q("forwardGroupRuleId")} AND ${p}.${q("forwardGroupId")} = ${c}.${q("forwardGroupId")} AND ${p}.${q("isForwardGroupTemplate")} = ${boolLiteral(true)}`;
+const tableCount = async (t: string) => Number((await queryRaw<any>(`SELECT COUNT(*) AS ${q("count")} FROM ${q(t)}`).catch(() => []))[0]?.count || 0);
+const trackProducer = (key: string) => { if (knownProducers.size >= 10_000 && !knownProducers.has(key)) knownProducers.clear(); knownProducers.add(key); };
+const warnOnce = (key: string, label: string, err: unknown, ctx?: { ruleId?: number; hostId?: number; userId?: number }) => {
+  if (warnedKeys.has(key)) return;
+  warnedKeys.add(key);
+  const d = [ctx?.ruleId && `rule=${ctx.ruleId}`, ctx?.hostId && `host=${ctx.hostId}`, ctx?.userId && `user=${ctx.userId}`].filter(Boolean).join(" ");
+  console.warn(`${label} failed${d ? ` ${d}` : ""}; report will retry:`, err instanceof Error ? err.message : String(err));
 };
 
-function aggregateTrafficBatch(items: TrafficStatBatchItem[]) {
-  const rawRows: AggregatedTrafficRow[] = [];
-  const countersByRuleHost = new Map<string, AggregatedTrafficRow>();
-  const now = nowDate();
-  for (const item of items) {
-    const ruleId = Math.floor(Number(item.stat.ruleId || 0));
-    const hostId = Math.floor(Number(item.stat.hostId || 0));
-    if (ruleId <= 0 || hostId <= 0) continue;
-    const row: AggregatedTrafficRow = {
-      ruleId, hostId,
-      userId: Math.max(0, Math.floor(Number(item.userId || 0))),
-      bytesIn: nonNegativeCounter(item.stat.bytesIn),
-      bytesOut: nonNegativeCounter(item.stat.bytesOut),
-      connections: Math.max(0, Math.floor(numeric(item.stat.connections))),
-      recordedAt: item.stat.recordedAt instanceof Date ? item.stat.recordedAt : now,
-    };
-    rawRows.push(row);
-    if (row.userId <= 0 || (row.bytesIn <= 0 && row.bytesOut <= 0 && row.connections <= 0)) continue;
-    const key = `${row.ruleId}:${row.hostId}`;
-    const agg = countersByRuleHost.get(key);
-    if (agg) {
-      agg.userId = row.userId; agg.bytesIn += row.bytesIn; agg.bytesOut += row.bytesOut; agg.connections += row.connections;
-      if (row.recordedAt > agg.recordedAt) agg.recordedAt = row.recordedAt;
-    } else {
-      countersByRuleHost.set(key, { ...row });
-    }
-  }
-  return { rawRows, counterRows: Array.from(countersByRuleHost.values()) };
-}
-
-async function upsertTrafficAggregates(rows: AggregatedTrafficRow[]) {
-  if (rows.length === 0) return;
-  const nowSec = epochSeconds(nowDate());
-  const byUser = new Map<number, { userId: number; bytesIn: number; bytesOut: number; connections: number }>();
-  const byBucket = new Map<string, AggregatedTrafficRow & { bucketStart: number }>();
-  for (const row of rows) {
-    const u = byUser.get(row.userId) || { userId: row.userId, bytesIn: 0, bytesOut: 0, connections: 0 };
-    u.bytesIn += row.bytesIn; u.bytesOut += row.bytesOut; u.connections += row.connections;
-    byUser.set(row.userId, u);
-    const bucketStart = bucketStartFor(epochSeconds(row.recordedAt));
-    const bKey = `${bucketStart}:${row.ruleId}:${row.hostId}`;
-    const b = byBucket.get(bKey);
-    if (b) { b.userId = row.userId; b.bytesIn += row.bytesIn; b.bytesOut += row.bytesOut; b.connections += row.connections; }
-    else byBucket.set(bKey, { ...row, bucketStart });
+async function upsertTrafficAggregates(rows: AggRow[]) {
+  if (!rows.length) return;
+  const now = epochSeconds(nowDate()), byUser = new Map<number, { userId: number; bytesIn: number; bytesOut: number; connections: number }>(), byBucket = new Map<string, AggRow & { bucketStart: number }>();
+  for (const r of rows) {
+    const u = byUser.get(r.userId) || { userId: r.userId, bytesIn: 0, bytesOut: 0, connections: 0 };
+    u.bytesIn += r.bytesIn; u.bytesOut += r.bytesOut; u.connections += r.connections; byUser.set(r.userId, u);
+    const bs = bucketOf(epochSeconds(r.recordedAt)), bk = `${bs}:${r.ruleId}:${r.hostId}`, b = byBucket.get(bk);
+    if (b) { b.userId = r.userId; b.bytesIn += r.bytesIn; b.bytesOut += r.bytesOut; b.connections += r.connections; }
+    else byBucket.set(bk, { ...r, bucketStart: bs });
   }
   const first = rows[0];
   try {
-    const userValues = Array.from(byUser.values()).sort((a, b) => a.userId - b.userId);
-    await upsertCountersBatch({
-      table: "user_traffic_counters",
-      columns: ["userId", "bytesIn", "bytesOut", "connections", "createdAt", "updatedAt"],
-      keys: ["userId"], add: ["bytesIn", "bytesOut", "connections"], replace: ["updatedAt"],
-      rows: userValues.map((r) => [r.userId, r.bytesIn, r.bytesOut, r.connections, nowSec, nowSec]),
-    });
-    await upsertCountersBatch({
-      table: "forward_rule_traffic_counters",
-      columns: ["ruleId", "hostId", "userId", "bytesIn", "bytesOut", "connections", "createdAt", "updatedAt"],
-      keys: ["ruleId", "hostId"], add: ["bytesIn", "bytesOut", "connections"], replace: ["userId", "updatedAt"],
-      rows: rows.map((r) => [r.ruleId, r.hostId, r.userId, r.bytesIn, r.bytesOut, r.connections, nowSec, nowSec]),
-    });
-  } catch (error) {
-    warnTrafficOnce("user-counter", "[TrafficCounter] User counter update", error, { ruleId: first?.ruleId, userId: first?.userId });
-    throw error;
-  }
+    await upsertCounterRows({ table: "user_traffic_counters", columns: ["userId", "bytesIn", "bytesOut", "connections", "createdAt", "updatedAt"], keys: ["userId"], add: ["bytesIn", "bytesOut", "connections"], replace: ["updatedAt"], rows: Array.from(byUser.values()).sort((a, b) => a.userId - b.userId).map((r) => [r.userId, r.bytesIn, r.bytesOut, r.connections, now, now]) });
+    await upsertCounterRows({ table: "forward_rule_traffic_counters", columns: ["ruleId", "hostId", "userId", "bytesIn", "bytesOut", "connections", "createdAt", "updatedAt"], keys: ["ruleId", "hostId"], add: ["bytesIn", "bytesOut", "connections"], replace: ["userId", "updatedAt"], rows: rows.map((r) => [r.ruleId, r.hostId, r.userId, r.bytesIn, r.bytesOut, r.connections, now, now]) });
+  } catch (e) { warnOnce("user-counter", "[TrafficCounter] User counter update", e, first); throw e; }
   try {
-    await upsertCountersBatch({
-      table: "traffic_stat_buckets",
-      columns: ["bucketStart", "bucketMinutes", "userId", "ruleId", "hostId", "bytesIn", "bytesOut", "connections", "updatedAt"],
-      keys: ["bucketStart", "bucketMinutes", "ruleId", "hostId"], add: ["bytesIn", "bytesOut", "connections"], replace: ["userId", "updatedAt"],
-      rows: Array.from(byBucket.values()).map((r) => [r.bucketStart, TRAFFIC_BUCKET_MINUTES, r.userId, r.ruleId, r.hostId, r.bytesIn, r.bytesOut, r.connections, nowSec]),
-    });
-  } catch (error) {
-    warnTrafficOnce("traffic-bucket", "[TrafficSummary] Bucket update", error, { ruleId: first?.ruleId, hostId: first?.hostId, userId: first?.userId });
-    throw error;
-  }
+    await upsertCounterRows({ table: "traffic_stat_buckets", columns: ["bucketStart", "bucketMinutes", "userId", "ruleId", "hostId", "bytesIn", "bytesOut", "connections", "updatedAt"], keys: ["bucketStart", "bucketMinutes", "ruleId", "hostId"], add: ["bytesIn", "bytesOut", "connections"], replace: ["userId", "updatedAt"], rows: Array.from(byBucket.values()).map((r) => [r.bucketStart, BUCKET_MIN, r.userId, r.ruleId, r.hostId, r.bytesIn, r.bytesOut, r.connections, now]) });
+  } catch (e) { warnOnce("traffic-bucket", "[TrafficSummary] Bucket update", e, first); throw e; }
 }
 
 export async function insertTrafficStatsBatch(items: TrafficStatBatchItem[]) {
-  if (!await getDb() || items.length === 0) return { samples: 0, counters: 0, users: 0 };
-  const { rawRows, counterRows } = aggregateTrafficBatch(items);
-  if (rawRows.length === 0) return { samples: 0, counters: 0, users: 0 };
-  await executeBulkRows("traffic_stats", ["ruleId", "hostId", "bytesIn", "bytesOut", "connections", "recordedAt"],
-    rawRows.map((row) => [row.ruleId, row.hostId, row.bytesIn, row.bytesOut, row.connections, row.recordedAt]));
+  if (!items.length || !await getDb()) return { samples: 0, counters: 0, users: 0 };
+  const raw: AggRow[] = [], byRH = new Map<string, AggRow>(), now = nowDate();
+  for (const it of items) {
+    const ruleId = Math.floor(Number(it.stat.ruleId || 0)), hostId = Math.floor(Number(it.stat.hostId || 0));
+    if (ruleId <= 0 || hostId <= 0) continue;
+    const row: AggRow = { ruleId, hostId, userId: Math.max(0, Math.floor(Number(it.userId || 0))), bytesIn: nonNegativeCounter(it.stat.bytesIn), bytesOut: nonNegativeCounter(it.stat.bytesOut), connections: Math.max(0, Math.floor(num(it.stat.connections))), recordedAt: it.stat.recordedAt instanceof Date ? it.stat.recordedAt : now };
+    raw.push(row);
+    if (row.userId <= 0 || (!row.bytesIn && !row.bytesOut && !row.connections)) continue;
+    const k = `${ruleId}:${hostId}`, agg = byRH.get(k);
+    if (agg) { agg.userId = row.userId; agg.bytesIn += row.bytesIn; agg.bytesOut += row.bytesOut; agg.connections += row.connections; if (row.recordedAt > agg.recordedAt) agg.recordedAt = row.recordedAt; }
+    else byRH.set(k, { ...row });
+  }
+  if (!raw.length) return { samples: 0, counters: 0, users: 0 };
+  const counterRows = Array.from(byRH.values());
+  await bulkInsertRows("traffic_stats", ["ruleId", "hostId", "bytesIn", "bytesOut", "connections", "recordedAt"], raw.map((r) => [r.ruleId, r.hostId, r.bytesIn, r.bytesOut, r.connections, epochSeconds(r.recordedAt)]));
   await upsertTrafficAggregates(counterRows);
-  return { samples: rawRows.length, counters: counterRows.length, users: new Set(counterRows.map((row) => row.userId)).size };
+  return { samples: raw.length, counters: counterRows.length, users: new Set(counterRows.map((r) => r.userId)).size };
 }
 
-/** Claim a traffic report once per producer so network retries cannot bill it twice. */
 export async function claimAgentTrafficReport(hostId: number, reportId: string, producerId = "") {
-  const id = Math.floor(Number(hostId) || 0);
-  const key = String(reportId || "").trim().slice(0, 128);
-  const producer = String(producerId || "").trim().slice(0, 128);
+  const id = Math.floor(Number(hostId) || 0), key = String(reportId || "").trim().slice(0, 128), producer = String(producerId || "").trim().slice(0, 128);
   if (id <= 0 || !key) return true;
-  const q = quoteIdentifier;
-  const nowSec = epochSeconds(nowDate());
-  const isMysql = getDatabaseKind() === "mysql";
+  const now = epochSeconds(nowDate()), kind = getDatabaseKind(), isMy = kind === "mysql";
   if (!producer) {
-    const legacySql = isMysql
-      ? `INSERT IGNORE INTO ${q("agent_traffic_reports")} (${q("hostId")}, ${q("reportId")}, ${q("receivedAt")}) VALUES (?, ?, ?)`
-      : `INSERT INTO ${q("agent_traffic_reports")} (${q("hostId")}, ${q("reportId")}, ${q("receivedAt")}) VALUES (?, ?, ?) ON CONFLICT (${q("hostId")}, ${q("reportId")}) DO NOTHING`;
-    const inserted = rawAffectedRows(await executeRaw(legacySql, [id, key, nowSec])) > 0;
-    if (!inserted) {
-      await executeRaw(`UPDATE ${q("agent_traffic_reports")} SET ${q("receivedAt")} = ? WHERE ${q("hostId")} = ? AND ${q("reportId")} = ?`, [nowSec, id, key]);
-    }
-    return inserted;
+    const sqlText = isMy ? `INSERT IGNORE INTO ${q("agent_traffic_reports")} (${q("hostId")}, ${q("reportId")}, ${q("receivedAt")}) VALUES (?, ?, ?)` : `INSERT INTO ${q("agent_traffic_reports")} (${q("hostId")}, ${q("reportId")}, ${q("receivedAt")}) VALUES (?, ?, ?) ON CONFLICT (${q("hostId")}, ${q("reportId")}) DO NOTHING`;
+    if (rawAffectedRows(await executeRaw(sqlText, [id, key, now])) > 0) return true;
+    await executeRaw(`UPDATE ${q("agent_traffic_reports")} SET ${q("receivedAt")} = ? WHERE ${q("hostId")} = ? AND ${q("reportId")} = ?`, [now, id, key]);
+    return false;
   }
-  const insertSql = isMysql
-    ? `INSERT IGNORE INTO ${q("agent_traffic_reports")} (${q("hostId")}, ${q("producerId")}, ${q("reportId")}, ${q("receivedAt")}) VALUES (?, ?, ?, ?)`
-    : `INSERT INTO ${q("agent_traffic_reports")} (${q("hostId")}, ${q("producerId")}, ${q("reportId")}, ${q("receivedAt")}) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`;
-  if (rawAffectedRows(await executeRaw(insertSql, [id, producer, key, nowSec])) > 0) return true;
-  const updated = await executeRaw(
-    `UPDATE ${q("agent_traffic_reports")} SET ${q("reportId")} = ?, ${q("receivedAt")} = ? WHERE ${q("hostId")} = ? AND ${q("producerId")} = ? AND ${q("reportId")} <> ?`,
-    [key, nowSec, id, producer, key],
-  );
-  if (rawAffectedRows(updated) > 0) return true;
-  await executeRaw(
-    `UPDATE ${q("agent_traffic_reports")} SET ${q("receivedAt")} = ? WHERE ${q("hostId")} = ? AND ${q("producerId")} = ? AND ${q("reportId")} = ?`,
-    [nowSec, id, producer, key],
-  );
+  const pKey = `${id}:${producer}`, isPg = kind === "postgresql";
+  const updSql = `UPDATE ${kind === "sqlite" ? "OR IGNORE " : isMy ? "IGNORE " : ""}${q("agent_traffic_reports")} SET ${q("reportId")} = ?, ${q("receivedAt")} = ? WHERE ${q("hostId")} = ? AND ${q("producerId")} = ? AND ${q("reportId")} <> ?${isPg ? ` AND NOT EXISTS (SELECT 1 FROM ${q("agent_traffic_reports")} dup WHERE dup.${q("hostId")} = ? AND dup.${q("reportId")} = ?)` : ""}`;
+  const updArgs = isPg ? [key, now, id, producer, key, id, key] : [key, now, id, producer, key];
+  const insSql = isMy ? `INSERT IGNORE INTO ${q("agent_traffic_reports")} (${q("hostId")}, ${q("producerId")}, ${q("reportId")}, ${q("receivedAt")}) VALUES (?, ?, ?, ?)` : `INSERT INTO ${q("agent_traffic_reports")} (${q("hostId")}, ${q("producerId")}, ${q("reportId")}, ${q("receivedAt")}) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`;
+  if (kind === "sqlite" && knownProducers.has(pKey)) {
+    if (rawAffectedRows(await executeRaw(updSql, updArgs)) > 0) return true;
+    return rawAffectedRows(await executeRaw(insSql, [id, producer, key, now])) > 0;
+  }
+  if (rawAffectedRows(await executeRaw(insSql, [id, producer, key, now])) > 0) { void afterDatabaseCommit(() => trackProducer(pKey)); return true; }
+  if (rawAffectedRows(await executeRaw(updSql, updArgs)) > 0) { void afterDatabaseCommit(() => trackProducer(pKey)); return true; }
   return false;
 }
 
-export async function cleanOldTrafficStats(retainHours: number = 72) {
+export async function cleanOldTrafficStats(retainHours = 72) {
   if (!await getDb()) return;
-  await deleteExpiredHistoryRows("agent_traffic_reports", "receivedAt", retentionCutoffSeconds(Math.max(retainHours, LEGACY_TRAFFIC_REPORT_RETENTION_HOURS)), {
-    whereSql: `${quoteIdentifier("producerId")} IS NULL`,
-  }).catch(() => undefined);
-  await deleteExpiredHistoryRows("traffic_stats", "recordedAt", retentionCutoffSeconds(retainHours));
-}
-
-async function tableRowCount(tableName: string) {
-  const q = quoteIdentifier;
-  const rows = await queryRaw<any>(`SELECT COUNT(*) AS ${q("count")} FROM ${q(tableName)}`).catch(() => []);
-  return Number(rows[0]?.count || 0);
-}
-
-async function getCounterUserIdsForRuleIds(ruleIds: number[]) {
-  const ids = uniquePositiveIds(ruleIds);
-  const result = new Set<number>();
-  const q = quoteIdentifier;
-  for (const batch of inChunks(ids, 500)) {
-    const rows = await queryRaw<any>(
-      `SELECT DISTINCT ${q("userId")} FROM ${q("forward_rule_traffic_counters")} WHERE ${q("ruleId")} IN (${sqlPlaceholders(batch.length)})`,
-      batch,
-    ).catch(() => []);
-    for (const uid of uniquePositiveIds((rows as any[]).map((r) => r.userId))) result.add(uid);
-  }
-  return Array.from(result);
+  await deleteExpiredHistoryRows("agent_traffic_reports", "receivedAt", retentionCutoff(Math.max(retainHours, LEGACY_REPORT_H)), { whereSql: `${q("producerId")} IS NULL` }).catch(() => undefined);
+  await deleteExpiredHistoryRows("traffic_stats", "recordedAt", retentionCutoff(retainHours));
 }
 
 export async function rebuildUserTrafficCountersFromRuleCounters(userIds?: number[]) {
-  const ids = uniquePositiveIds(userIds);
-  if (userIds !== undefined && ids.length === 0) return 0;
-  const q = quoteIdentifier;
-  const nowSec = epochSeconds(nowDate());
-  if (ids.length > 0) {
-    let inserted = 0;
-    for (const batch of inChunks(ids, 400)) {
-      const where = `WHERE ${q("userId")} IN (${sqlPlaceholders(batch.length)})`;
-      await executeRaw(`DELETE FROM ${q("user_traffic_counters")} ${where}`, batch);
-      const result = await executeRaw(
-        `INSERT INTO ${q("user_traffic_counters")}
-           (${q("userId")}, ${q("bytesIn")}, ${q("bytesOut")}, ${q("connections")}, ${q("createdAt")}, ${q("updatedAt")})
-         SELECT ${q("userId")}, COALESCE(SUM(${q("bytesIn")}), 0), COALESCE(SUM(${q("bytesOut")}), 0), COALESCE(SUM(${q("connections")}), 0), ?, ?
-           FROM ${q("forward_rule_traffic_counters")} ${where} GROUP BY ${q("userId")}`,
-        [nowSec, nowSec, ...batch],
-      );
-      inserted += rawAffectedRows(result);
-    }
-    return inserted;
-  }
-  await executeRaw(`DELETE FROM ${q("user_traffic_counters")}`);
-  const result = await executeRaw(
-    `INSERT INTO ${q("user_traffic_counters")}
-       (${q("userId")}, ${q("bytesIn")}, ${q("bytesOut")}, ${q("connections")}, ${q("createdAt")}, ${q("updatedAt")})
-     SELECT ${q("userId")}, COALESCE(SUM(${q("bytesIn")}), 0), COALESCE(SUM(${q("bytesOut")}), 0), COALESCE(SUM(${q("connections")}), 0), ?, ?
-       FROM ${q("forward_rule_traffic_counters")} GROUP BY ${q("userId")}`,
-    [nowSec, nowSec],
-  );
-  return rawAffectedRows(result);
+  const ids = uniquePositiveIds(userIds); if (userIds !== undefined && !ids.length) return 0;
+  const now = epochSeconds(nowDate()), insertHead = `INSERT INTO ${q("user_traffic_counters")} (${q("userId")}, ${q("bytesIn")}, ${q("bytesOut")}, ${q("connections")}, ${q("createdAt")}, ${q("updatedAt")}) SELECT ${q("userId")}, COALESCE(SUM(${q("bytesIn")}), 0), COALESCE(SUM(${q("bytesOut")}), 0), COALESCE(SUM(${q("connections")}), 0), ?, ? FROM ${q("forward_rule_traffic_counters")}`;
+  if (!ids.length) { await executeRaw(`DELETE FROM ${q("user_traffic_counters")}`); return rawAffectedRows(await executeRaw(`${insertHead} GROUP BY ${q("userId")}`, [now, now])); }
+  let n = 0;
+  for (const b of inChunks(ids, 400)) { const w = ` WHERE ${q("userId")} IN (${sqlPlaceholders(b.length)})`; await executeRaw(`DELETE FROM ${q("user_traffic_counters")}${w}`, b); n += rawAffectedRows(await executeRaw(`${insertHead}${w} GROUP BY ${q("userId")}`, [now, now, ...b])); }
+  return n;
 }
-
-async function repairTrafficCounterOwnership() {
-  const db = await getDb();
-  if (!db) return { counterRows: 0, bucketRows: 0 };
-  const ruleRows = await db.select({
-    id: forwardRules.id, userId: forwardRules.userId, groupId: forwardRules.forwardGroupId,
-    parentRuleId: forwardRules.forwardGroupRuleId, isTemplate: forwardRules.isForwardGroupTemplate,
-  }).from(forwardRules) as any[];
-  const ruleById = new Map<number, { userId: number; groupId: number; isTemplate: boolean }>();
-  for (const row of ruleRows) {
-    const id = Number(row.id || 0), userId = Number(row.userId || 0);
-    if (id > 0 && userId > 0) ruleById.set(id, { userId, groupId: Number(row.groupId || 0), isTemplate: rowBool(row.isTemplate) });
+async function repairCounterOwnership() {
+  const db = await getDb(); if (!db) return { counterRows: 0, bucketRows: 0 };
+  const rules = await db.select({ id: forwardRules.id, userId: forwardRules.userId, groupId: forwardRules.forwardGroupId, parentRuleId: forwardRules.forwardGroupRuleId, isTemplate: forwardRules.isForwardGroupTemplate }).from(forwardRules) as any[];
+  const byId = new Map(rules.filter((r) => Number(r.id) > 0 && Number(r.userId) > 0).map((r) => [Number(r.id), { userId: Number(r.userId), groupId: Number(r.groupId || 0), isTemplate: rowBool(r.isTemplate) }])), byOwner = new Map<number, number[]>();
+  for (const r of rules) {
+    const rid = Number(r.id || 0), gid = Number(r.groupId || 0), p = byId.get(Number(r.parentRuleId || 0)), owner = p?.isTemplate && p.groupId > 0 && p.groupId === gid ? p.userId : Number(r.userId || 0);
+    if (rid > 0 && owner > 0) { const l = byOwner.get(owner); if (l) l.push(rid); else byOwner.set(owner, [rid]); }
   }
-  const ruleIdsByOwner = new Map<number, number[]>();
-  for (const row of ruleRows) {
-    const ruleId = Number(row.id || 0), groupId = Number(row.groupId || 0);
-    const parent = ruleById.get(Number(row.parentRuleId || 0));
-    const ownerId = parent?.isTemplate && parent.groupId > 0 && parent.groupId === groupId ? parent.userId : Number(row.userId || 0);
-    if (ruleId <= 0 || ownerId <= 0) continue;
-    const list = ruleIdsByOwner.get(ownerId);
-    if (list) list.push(ruleId); else ruleIdsByOwner.set(ownerId, [ruleId]);
-  }
-  const q = quoteIdentifier;
   let counterRows = 0, bucketRows = 0;
-  for (const [ownerId, ruleIds] of ruleIdsByOwner) {
-    for (const batch of inChunks(ruleIds, 500)) {
-      const ph = sqlPlaceholders(batch.length);
-      const params = [ownerId, ...batch, ownerId];
-      counterRows += rawAffectedRows(await executeRaw(`UPDATE ${q("forward_rule_traffic_counters")} SET ${q("userId")} = ? WHERE ${q("ruleId")} IN (${ph}) AND ${q("userId")} <> ?`, params));
-      bucketRows += rawAffectedRows(await executeRaw(`UPDATE ${q("traffic_stat_buckets")} SET ${q("userId")} = ? WHERE ${q("ruleId")} IN (${ph}) AND ${q("userId")} <> ?`, params));
-    }
-  }
+  for (const [owner, rids] of byOwner) for (const b of inChunks(rids, 500)) { const ph = sqlPlaceholders(b.length), ps = [owner, ...b, owner]; counterRows += rawAffectedRows(await executeRaw(`UPDATE ${q("forward_rule_traffic_counters")} SET ${q("userId")} = ? WHERE ${q("ruleId")} IN (${ph}) AND ${q("userId")} <> ?`, ps)); bucketRows += rawAffectedRows(await executeRaw(`UPDATE ${q("traffic_stat_buckets")} SET ${q("userId")} = ? WHERE ${q("ruleId")} IN (${ph}) AND ${q("userId")} <> ?`, ps)); }
   return { counterRows, bucketRows };
 }
-
+const getRuleCreatedAt = async (ruleId: number) => {
+  const db = await getDb(); if (!db) return null;
+  const r = (await db.select({ id: forwardRules.id, createdAt: forwardRules.createdAt }).from(forwardRules).where(eq(forwardRules.id, ruleId)).limit(1))[0] as any;
+  return r ? { id: Number(r.id), createdAt: r.createdAt as Date } : null;
+};
 export async function getTrafficStats(ruleId: number, limit = 60) {
   if (!await getDb()) return [];
-  const rule = await getRuleWithCreatedAt(ruleId);
-  const { queryRuleIds, parentByChildRuleId } = await expandTrafficQueryRuleIds([ruleId]);
-  const effectiveRuleIds = queryRuleIds.length > 0 ? queryRuleIds : [ruleId];
-  const q = quoteIdentifier;
-  const conditions = [`${q("ruleId")} IN (${sqlPlaceholders(effectiveRuleIds.length)})`];
-  const params: any[] = [...effectiveRuleIds];
-  if (rule?.createdAt) { conditions.push(`${q("recordedAt")} >= ?`); params.push(epochSeconds(rule.createdAt)); }
-  const limitSql = limitOffset(clampPositiveInt(limit, 60, 500));
-  const rows = await queryRaw<any>(
-    `SELECT ${q("id")}, ${q("ruleId")}, ${q("hostId")}, ${q("bytesIn")}, ${q("bytesOut")}, ${q("connections")}, ${q("recordedAt")}
-       FROM ${q("traffic_stats")} WHERE ${conditions.join(" AND ")} ORDER BY ${q("recordedAt")} DESC ${limitSql.sql}`,
-    [...params, ...limitSql.params],
-  );
-  return rows.map((row) => ({ ...row, ruleId: parentByChildRuleId.get(Number(row.ruleId)) || Number(row.ruleId), recordedAt: rowDate(row.recordedAt) }));
+  const rule = await getRuleCreatedAt(ruleId), { queryRuleIds, parentByChildRuleId } = await expandRuleIds([ruleId]), rids = queryRuleIds.length ? queryRuleIds : [ruleId];
+  const conds = [`${q("ruleId")} IN (${sqlPlaceholders(rids.length)})`], params: any[] = [...rids];
+  if (rule?.createdAt) { conds.push(`${q("recordedAt")} >= ?`); params.push(epochSeconds(rule.createdAt)); }
+  const lim = limitOffset(clampPositiveInt(limit, 60, 500));
+  return (await queryRaw<any>(`SELECT ${["id", "ruleId", "hostId", "bytesIn", "bytesOut", "connections", "recordedAt"].map(q).join(", ")} FROM ${q("traffic_stats")} WHERE ${conds.join(" AND ")} ORDER BY ${q("recordedAt")} DESC ${lim.sql}`, [...params, ...lim.params])).map((r) => ({ ...r, ruleId: parentByChildRuleId.get(Number(r.ruleId)) || Number(r.ruleId), recordedAt: rowDate(r.recordedAt) }));
 }
-
 export async function resetRuleTrafficStats(ruleIds: number[]) {
-  const empty = { requestedRuleIds: [] as number[], clearedRuleIds: [] as number[], deletedStats: 0, deletedBuckets: 0, deletedCounters: 0, deletedTcping: 0, deletedForwardTests: 0, deletedGroupLatency: 0 };
-  const requestedRuleIds = uniquePositiveIds(ruleIds);
-  if (!await getDb() || requestedRuleIds.length === 0) return empty;
-  const { queryRuleIds } = await expandTrafficQueryRuleIds(requestedRuleIds);
-  const clearedRuleIds = queryRuleIds.length > 0 ? queryRuleIds : requestedRuleIds;
-  const q = quoteIdentifier;
-  const affectedCounterUserIds = await getCounterUserIdsForRuleIds(clearedRuleIds);
-  let deletedStats = 0, deletedBuckets = 0, deletedCounters = 0, deletedTcping = 0, deletedForwardTests = 0, deletedGroupLatency = 0;
-  for (const batch of inChunks(clearedRuleIds, 500)) {
-    const ph = sqlPlaceholders(batch.length);
-    const del = (table: string) => executeRaw(`DELETE FROM ${q(table)} WHERE ${q("ruleId")} IN (${ph})`, batch).then(rawAffectedRows);
-    deletedStats += await del("traffic_stats");
-    deletedBuckets += await del("traffic_stat_buckets");
-    deletedCounters += await del("forward_rule_traffic_counters");
-    await del("resource_traffic_baselines");
-    deletedTcping += await del("tcping_stats");
-    deletedForwardTests += await del("forward_tests");
+  const req = uniquePositiveIds(ruleIds), out = { requestedRuleIds: req, clearedRuleIds: [] as number[], deletedStats: 0, deletedBuckets: 0, deletedCounters: 0, deletedTcping: 0, deletedForwardTests: 0, deletedGroupLatency: 0 };
+  if (!await getDb() || !req.length) return out;
+  const { queryRuleIds } = await expandRuleIds(req); out.clearedRuleIds = queryRuleIds.length ? queryRuleIds : req;
+  const uids = new Set<number>(), gids = new Set<number>();
+  for (const b of inChunks(out.clearedRuleIds, 500)) {
+    const ph = sqlPlaceholders(b.length), del = (t: string) => executeRaw(`DELETE FROM ${q(t)} WHERE ${q("ruleId")} IN (${ph})`, b).then(rawAffectedRows);
+    for (const r of await queryRaw<any>(`SELECT DISTINCT ${q("userId")} FROM ${q("forward_rule_traffic_counters")} WHERE ${q("ruleId")} IN (${ph})`, b).catch(() => [])) if (Number(r.userId) > 0) uids.add(Number(r.userId));
+    for (const r of await queryRaw<any>(`SELECT DISTINCT ${q("forwardGroupId")} AS ${q("gid")} FROM ${q("forward_rules")} WHERE ${q("id")} IN (${ph}) AND ${q("forwardGroupId")} IS NOT NULL`, b)) if (Number(r.gid) > 0) gids.add(Number(r.gid));
+    out.deletedStats += await del("traffic_stats"); out.deletedBuckets += await del("traffic_stat_buckets"); out.deletedCounters += await del("forward_rule_traffic_counters");
+    await del("resource_traffic_baselines"); out.deletedTcping += await del("tcping_stats"); out.deletedForwardTests += await del("forward_tests");
   }
-  if (affectedCounterUserIds.length > 0) {
-    await rebuildUserTrafficCountersFromRuleCounters(affectedCounterUserIds).catch((error) => {
-      console.warn("[TrafficCounter] User counter rebuild after rule reset skipped:", error instanceof Error ? error.message : String(error));
-    });
-  }
-  const forwardGroupIdSet = new Set<number>();
-  for (const batch of inChunks(clearedRuleIds, 400)) {
-    const groupRows = await queryRaw<any>(
-      `SELECT DISTINCT ${q("forwardGroupId")} AS ${q("forwardGroupId")} FROM ${q("forward_rules")} WHERE ${q("id")} IN (${sqlPlaceholders(batch.length)}) AND ${q("forwardGroupId")} IS NOT NULL`,
-      batch,
-    );
-    for (const gid of uniquePositiveIds(groupRows.map((r) => r.forwardGroupId))) forwardGroupIdSet.add(gid);
-  }
-  for (const batch of inChunks(Array.from(forwardGroupIdSet), 500)) {
-    deletedGroupLatency += rawAffectedRows(await executeRaw(
-      `DELETE FROM ${q("forward_group_latency_stats")} WHERE ${q("groupId")} IN (${sqlPlaceholders(batch.length)})`,
-      batch,
-    ));
-  }
-  await afterDatabaseCommit(() => dashboardSummaries.clear(affectedCounterUserIds));
-  return { requestedRuleIds, clearedRuleIds, deletedStats, deletedBuckets, deletedCounters, deletedTcping, deletedForwardTests, deletedGroupLatency };
+  const userIds = Array.from(uids);
+  if (userIds.length) await rebuildUserTrafficCountersFromRuleCounters(userIds).catch((e) => console.warn("[TrafficCounter] User counter rebuild after rule reset skipped:", e instanceof Error ? e.message : String(e)));
+  for (const b of inChunks(Array.from(gids), 500)) out.deletedGroupLatency += rawAffectedRows(await executeRaw(`DELETE FROM ${q("forward_group_latency_stats")} WHERE ${q("groupId")} IN (${sqlPlaceholders(b.length)})`, b));
+  await afterDatabaseCommit(() => dashboardSummaries.clear(userIds));
+  return out;
 }
 
-async function getRuleWithCreatedAt(ruleId: number): Promise<{ id: number; createdAt: Date } | null> {
-  const db = await getDb();
-  if (!db) return null;
-  const row = (await db.select({ id: forwardRules.id, createdAt: forwardRules.createdAt }).from(forwardRules).where(eq(forwardRules.id, ruleId)).limit(1))[0] as any;
-  return row ? { id: Number(row.id), createdAt: row.createdAt } : null;
-}
-
-async function trafficBucketsReady() {
-  if (trafficBucketsReadyState === null) {
-    trafficBucketsReadyState = (await getSetting(TRAFFIC_BUCKET_BACKFILL_SETTING).catch(() => null)) === TRAFFIC_BUCKET_BACKFILL_MARKER;
-  }
-  return trafficBucketsReadyState;
-}
-
-export async function cleanOldTrafficStatBuckets(retainHours: number = 72) {
-  if (!await getDb()) return;
-  await deleteExpiredHistoryRows("traffic_stat_buckets", "bucketStart", Math.max(0, retentionCutoffSeconds(retainHours) - TRAFFIC_BUCKET_SECONDS), {
-    whereSql: `${quoteIdentifier("bucketMinutes")} = ?`,
-    whereParams: [TRAFFIC_BUCKET_MINUTES],
-  });
+const bucketsReady = async () => (bucketsReadyState ??= (await getSetting(BUCKET_SETTING).catch(() => null)) === BUCKET_MARKER);
+export async function cleanOldTrafficStatBuckets(retainHours = 72) {
+  if (await getDb()) await deleteExpiredHistoryRows("traffic_stat_buckets", "bucketStart", Math.max(0, retentionCutoff(retainHours) - BUCKET_SEC), { whereSql: `${q("bucketMinutes")} = ?`, whereParams: [BUCKET_MIN] });
 }
 
 export async function ensureTrafficStatBucketsBackfilled(options: { force?: boolean; preserveExisting?: boolean; logger?: Pick<typeof console, "info" | "warn"> } = {}) {
   const logger = options.logger ?? console;
   if (!await getDb()) return { skipped: true, rows: 0 };
   if (options.preserveExisting) {
-    const existingRows = await tableRowCount("traffic_stat_buckets");
-    if (existingRows > 0) {
-      await setSetting(TRAFFIC_BUCKET_BACKFILL_SETTING, TRAFFIC_BUCKET_BACKFILL_MARKER);
-      await setSetting("trafficStatBucketsBackfilledAt", String(epochSeconds(nowDate())));
-      trafficBucketsReadyState = true;
-      logger.info?.(`[TrafficSummary] Imported buckets preserved rows=${existingRows}`);
-      return { skipped: true, rows: existingRows };
-    }
+    const existing = await tableCount("traffic_stat_buckets");
+    if (existing > 0) { await setSetting(BUCKET_SETTING, BUCKET_MARKER); await setSetting("trafficStatBucketsBackfilledAt", String(nowSec())); bucketsReadyState = true; logger.info?.(`[TrafficSummary] Imported buckets preserved rows=${existing}`); return { skipped: true, rows: existing }; }
   }
-  if (!options.force && (await getSetting(TRAFFIC_BUCKET_BACKFILL_SETTING).catch(() => null)) === TRAFFIC_BUCKET_BACKFILL_MARKER) {
-    trafficBucketsReadyState = true;
-    logger.info?.(`[TrafficSummary] Bucket backfill already completed marker=${TRAFFIC_BUCKET_BACKFILL_MARKER}; skipping`);
-    return { skipped: true, rows: 0 };
-  }
-  const startedAt = Date.now();
-  const q = quoteIdentifier;
-  const bucketSql = bucketExprSql("ts", TRAFFIC_BUCKET_SECONDS);
+  if (!options.force && (await getSetting(BUCKET_SETTING).catch(() => null)) === BUCKET_MARKER) { bucketsReadyState = true; logger.info?.(`[TrafficSummary] Bucket backfill already completed marker=${BUCKET_MARKER}; skipping`); return { skipped: true, rows: 0 }; }
+  const t0 = Date.now(), bSql = bucketExpr("ts", BUCKET_SEC);
   const rows = await withDatabaseTransaction(async () => {
     await executeRaw(`DELETE FROM ${q("traffic_stat_buckets")}`);
-    const result = await executeRaw(
-      `INSERT INTO ${q("traffic_stat_buckets")}
-         (${q("bucketStart")}, ${q("bucketMinutes")}, ${q("userId")}, ${q("ruleId")}, ${q("hostId")}, ${q("bytesIn")}, ${q("bytesOut")}, ${q("connections")}, ${q("updatedAt")})
-       SELECT ${bucketSql}, ?, COALESCE(parent.${q("userId")}, fr.${q("userId")}), ts.${q("ruleId")}, ts.${q("hostId")},
-              COALESCE(SUM(ts.${q("bytesIn")}), 0), COALESCE(SUM(ts.${q("bytesOut")}), 0), COALESCE(SUM(ts.${q("connections")}), 0), ?
-         FROM ${q("traffic_stats")} ts
-         INNER JOIN ${q("forward_rules")} fr ON fr.${q("id")} = ts.${q("ruleId")}
-         ${managedParentRuleJoin("fr")}
-        GROUP BY ${bucketSql}, COALESCE(parent.${q("userId")}, fr.${q("userId")}), ts.${q("ruleId")}, ts.${q("hostId")}`,
-      [TRAFFIC_BUCKET_MINUTES, epochSeconds(nowDate())],
-    );
-    await setSetting(TRAFFIC_BUCKET_BACKFILL_SETTING, TRAFFIC_BUCKET_BACKFILL_MARKER);
-    await setSetting("trafficStatBucketsBackfilledAt", String(epochSeconds(nowDate())));
-    return rawAffectedRows(result);
+    const res = await executeRaw(`INSERT INTO ${q("traffic_stat_buckets")} (${["bucketStart", "bucketMinutes", "userId", "ruleId", "hostId", "bytesIn", "bytesOut", "connections", "updatedAt"].map(q).join(", ")}) SELECT ${bSql}, ?, COALESCE(parent.${q("userId")}, fr.${q("userId")}), ts.${q("ruleId")}, ts.${q("hostId")}, COALESCE(SUM(ts.${q("bytesIn")}), 0), COALESCE(SUM(ts.${q("bytesOut")}), 0), COALESCE(SUM(ts.${q("connections")}), 0), ? FROM ${q("traffic_stats")} ts INNER JOIN ${q("forward_rules")} fr ON fr.${q("id")} = ts.${q("ruleId")} ${parentJoin("fr")} GROUP BY ${bSql}, COALESCE(parent.${q("userId")}, fr.${q("userId")}), ts.${q("ruleId")}, ts.${q("hostId")}`, [BUCKET_MIN, nowSec()]);
+    await setSetting(BUCKET_SETTING, BUCKET_MARKER); await setSetting("trafficStatBucketsBackfilledAt", String(nowSec()));
+    return rawAffectedRows(res);
   });
-  trafficBucketsReadyState = true;
-  logger.info?.(`[TrafficSummary] Bucket backfill complete marker=${TRAFFIC_BUCKET_BACKFILL_MARKER} rows=${rows} elapsedMs=${Date.now() - startedAt}`);
+  bucketsReadyState = true; logger.info?.(`[TrafficSummary] Bucket backfill complete marker=${BUCKET_MARKER} rows=${rows} elapsedMs=${Date.now() - t0}`);
   return { skipped: false, rows };
-}
-
-async function repairAndPreserveExistingCounters(ruleRows: number, userRows: number) {
-  const repaired = await withDatabaseTransaction(async () => ({
-    ...await repairTrafficCounterOwnership(),
-    rebuiltUserRows: ruleRows > 0 ? await rebuildUserTrafficCountersFromRuleCounters() : userRows,
-  }));
-  await setSetting(USER_TRAFFIC_COUNTER_BACKFILL_SETTING, USER_TRAFFIC_COUNTER_BACKFILL_MARKER);
-  return repaired;
 }
 
 export async function ensureUserTrafficCountersBackfilled(options: { force?: boolean; preserveExisting?: boolean; logger?: Pick<typeof console, "info" | "warn"> } = {}) {
   const logger = options.logger ?? console;
   if (!await getDb()) return { skipped: true, rows: 0 };
+  const preserve = async (rr: number, ur: number) => {
+    const rep = await withDatabaseTransaction(async () => ({ ...await repairCounterOwnership(), rebuiltUserRows: rr > 0 ? await rebuildUserTrafficCountersFromRuleCounters() : ur }));
+    await setSetting(COUNTER_SETTING, COUNTER_MARKER); return rep;
+  };
   if (options.preserveExisting) {
-    const [ruleRows, userRows] = await Promise.all([tableRowCount("forward_rule_traffic_counters"), tableRowCount("user_traffic_counters")]);
-    if (ruleRows > 0 || userRows > 0) {
-      const repaired = await repairAndPreserveExistingCounters(ruleRows, userRows);
-      logger.info?.(`[TrafficCounter] Imported cumulative counters preserved ruleRows=${ruleRows} userRows=${userRows} repairedRules=${repaired.counterRows} repairedBuckets=${repaired.bucketRows}`);
-      return { skipped: true, rows: ruleRows + repaired.rebuiltUserRows };
-    }
+    const [rr, ur] = await Promise.all([tableCount("forward_rule_traffic_counters"), tableCount("user_traffic_counters")]);
+    if (rr > 0 || ur > 0) { const rep = await preserve(rr, ur); logger.info?.(`[TrafficCounter] Imported cumulative counters preserved ruleRows=${rr} userRows=${ur} repairedRules=${rep.counterRows} repairedBuckets=${rep.bucketRows}`); return { skipped: true, rows: rr + rep.rebuiltUserRows }; }
   }
-  if (!options.force && (await getSetting(USER_TRAFFIC_COUNTER_BACKFILL_SETTING).catch(() => null)) === USER_TRAFFIC_COUNTER_BACKFILL_MARKER) {
-    logger.info?.("[TrafficCounter] User/rule counter backfill already completed; skipping");
-    return { skipped: true, rows: 0 };
-  }
-  const existingCounterRows = await tableRowCount("forward_rule_traffic_counters");
-  if (!options.force && existingCounterRows > 0) {
-    const repaired = await repairAndPreserveExistingCounters(existingCounterRows, 0);
-    logger.info?.(`[TrafficCounter] Existing cumulative counters detected rows=${existingCounterRows}; preserving repairedRules=${repaired.counterRows} repairedBuckets=${repaired.bucketRows}`);
-    return { skipped: true, rows: existingCounterRows + repaired.rebuiltUserRows };
-  }
-  const startedAt = Date.now();
-  const q = quoteIdentifier;
+  if (!options.force && (await getSetting(COUNTER_SETTING).catch(() => null)) === COUNTER_MARKER) { logger.info?.("[TrafficCounter] User/rule counter backfill already completed; skipping"); return { skipped: true, rows: 0 }; }
+  const existing = await tableCount("forward_rule_traffic_counters");
+  if (!options.force && existing > 0) { const rep = await preserve(existing, 0); logger.info?.(`[TrafficCounter] Existing cumulative counters detected rows=${existing}; preserving repairedRules=${rep.counterRows} repairedBuckets=${rep.bucketRows}`); return { skipped: true, rows: existing + rep.rebuiltUserRows }; }
+  const t0 = Date.now(), cols = `(${["ruleId", "hostId", "userId", "bytesIn", "bytesOut", "connections", "createdAt", "updatedAt"].map(q).join(", ")})`;
   const rebuilt = await withDatabaseTransaction(async () => {
-    const nowSec = epochSeconds(nowDate());
-    await executeRaw(`DELETE FROM ${q("forward_rule_traffic_counters")}`);
-    await executeRaw(`DELETE FROM ${q("user_traffic_counters")}`);
+    const now = nowSec();
+    await executeRaw(`DELETE FROM ${q("forward_rule_traffic_counters")}`); await executeRaw(`DELETE FROM ${q("user_traffic_counters")}`);
     let ruleRows = 0;
-    const cols = `(${q("ruleId")}, ${q("hostId")}, ${q("userId")}, ${q("bytesIn")}, ${q("bytesOut")}, ${q("connections")}, ${q("createdAt")}, ${q("updatedAt")})`;
-    if (await tableRowCount("traffic_stats") > 0) {
-      const result = await executeRaw(
-        `INSERT INTO ${q("forward_rule_traffic_counters")} ${cols}
-         SELECT ts.${q("ruleId")}, ts.${q("hostId")}, COALESCE(parent.${q("userId")}, fr.${q("userId")}),
-                COALESCE(SUM(ts.${q("bytesIn")}), 0), COALESCE(SUM(ts.${q("bytesOut")}), 0), COALESCE(SUM(ts.${q("connections")}), 0), ?, ?
-           FROM ${q("traffic_stats")} ts
-           INNER JOIN ${q("forward_rules")} fr ON fr.${q("id")} = ts.${q("ruleId")}
-           ${managedParentRuleJoin("fr")}
-          GROUP BY ts.${q("ruleId")}, ts.${q("hostId")}, COALESCE(parent.${q("userId")}, fr.${q("userId")})`,
-        [nowSec, nowSec],
-      );
-      ruleRows = rawAffectedRows(result);
-    } else if (await tableRowCount("traffic_stat_buckets") > 0) {
-      const result = await executeRaw(
-        `INSERT INTO ${q("forward_rule_traffic_counters")} ${cols}
-         SELECT b.${q("ruleId")}, b.${q("hostId")}, COALESCE(parent.${q("userId")}, fr.${q("userId")}, b.${q("userId")}),
-                COALESCE(SUM(b.${q("bytesIn")}), 0), COALESCE(SUM(b.${q("bytesOut")}), 0), COALESCE(SUM(b.${q("connections")}), 0), ?, ?
-           FROM ${q("traffic_stat_buckets")} b
-           LEFT JOIN ${q("forward_rules")} fr ON fr.${q("id")} = b.${q("ruleId")}
-           ${managedParentRuleJoin("fr")}
-          WHERE b.${q("bucketMinutes")} = ?
-          GROUP BY b.${q("ruleId")}, b.${q("hostId")}, COALESCE(parent.${q("userId")}, fr.${q("userId")}, b.${q("userId")})`,
-        [nowSec, nowSec, TRAFFIC_BUCKET_MINUTES],
-      );
-      ruleRows = rawAffectedRows(result);
+    if (await tableCount("traffic_stats") > 0) {
+      ruleRows = rawAffectedRows(await executeRaw(`INSERT INTO ${q("forward_rule_traffic_counters")} ${cols} SELECT ts.${q("ruleId")}, ts.${q("hostId")}, COALESCE(parent.${q("userId")}, fr.${q("userId")}), COALESCE(SUM(ts.${q("bytesIn")}), 0), COALESCE(SUM(ts.${q("bytesOut")}), 0), COALESCE(SUM(ts.${q("connections")}), 0), ?, ? FROM ${q("traffic_stats")} ts INNER JOIN ${q("forward_rules")} fr ON fr.${q("id")} = ts.${q("ruleId")} ${parentJoin("fr")} GROUP BY ts.${q("ruleId")}, ts.${q("hostId")}, COALESCE(parent.${q("userId")}, fr.${q("userId")})`, [now, now]));
+    } else if (await tableCount("traffic_stat_buckets") > 0) {
+      ruleRows = rawAffectedRows(await executeRaw(`INSERT INTO ${q("forward_rule_traffic_counters")} ${cols} SELECT b.${q("ruleId")}, b.${q("hostId")}, COALESCE(parent.${q("userId")}, fr.${q("userId")}, b.${q("userId")}), COALESCE(SUM(b.${q("bytesIn")}), 0), COALESCE(SUM(b.${q("bytesOut")}), 0), COALESCE(SUM(b.${q("connections")}), 0), ?, ? FROM ${q("traffic_stat_buckets")} b LEFT JOIN ${q("forward_rules")} fr ON fr.${q("id")} = b.${q("ruleId")} ${parentJoin("fr")} WHERE b.${q("bucketMinutes")} = ? GROUP BY b.${q("ruleId")}, b.${q("hostId")}, COALESCE(parent.${q("userId")}, fr.${q("userId")}, b.${q("userId")})`, [now, now, BUCKET_MIN]));
     }
-    return { ...await repairTrafficCounterOwnership(), ruleRows, userRows: await rebuildUserTrafficCountersFromRuleCounters() };
+    return { ...await repairCounterOwnership(), ruleRows, userRows: await rebuildUserTrafficCountersFromRuleCounters() };
   });
-  await setSetting(USER_TRAFFIC_COUNTER_BACKFILL_SETTING, USER_TRAFFIC_COUNTER_BACKFILL_MARKER);
-  await setSetting("userTrafficCountersBackfilledAt", String(epochSeconds(nowDate())));
-  logger.info?.(`[TrafficCounter] User/rule counter backfill complete ruleRows=${rebuilt.ruleRows} userRows=${rebuilt.userRows} repairedRules=${rebuilt.counterRows} repairedBuckets=${rebuilt.bucketRows} elapsedMs=${Date.now() - startedAt}`);
+  await setSetting(COUNTER_SETTING, COUNTER_MARKER); await setSetting("userTrafficCountersBackfilledAt", String(nowSec()));
+  logger.info?.(`[TrafficCounter] User/rule counter backfill complete ruleRows=${rebuilt.ruleRows} userRows=${rebuilt.userRows} repairedRules=${rebuilt.counterRows} repairedBuckets=${rebuilt.bucketRows} elapsedMs=${Date.now() - t0}`);
   return { skipped: false, rows: rebuilt.ruleRows + rebuilt.userRows };
 }
 
-type RuleTrafficIdentity = { id: number; hostId: number; sourcePort: number; userId: number };
-type TrafficSummaryRow = { ruleId: number; hostId: number; bytesIn: number; bytesOut: number; connections: number };
-
-const mapTrafficSummaryRows = (rows: any[]): TrafficSummaryRow[] =>
-  rows.map((r) => ({ ruleId: Number(r.ruleId), hostId: Number(r.hostId), bytesIn: numeric(r.bytesIn), bytesOut: numeric(r.bytesOut), connections: numeric(r.connections) }))
-    .filter((row) => row.ruleId > 0 && row.hostId > 0);
-
-async function queryTrafficSummaryRows(spec: {
-  table: "traffic_stat_buckets" | "traffic_stats" | "forward_rule_traffic_counters";
-  alias: string; hasOwnUserId: boolean; innerJoinRules?: boolean;
-  extraConditions?: string[]; extraParams?: any[];
-  sinceColumn?: string; sinceValue?: number;
-  opts: { userId?: number; hostId?: number; ruleIds?: number[] };
-  swallowError?: boolean;
-}) {
-  const q = quoteIdentifier;
-  const { alias, opts } = spec;
-  const source = scopedTrafficSource(spec.table, alias, opts.userId, spec.hasOwnUserId);
-  const conditions = [...(spec.extraConditions || [])];
-  const params: any[] = [...(spec.extraParams || [])];
-  if (opts.hostId) { conditions.push(`${alias}.${q("hostId")} = ?`); params.push(opts.hostId); }
-  if (spec.sinceColumn && spec.sinceValue !== undefined) { conditions.push(`${alias}.${q(spec.sinceColumn)} >= ?`); params.push(spec.sinceValue); }
-  if (opts.userId) {
-    conditions.push(`COALESCE(parent.${q("userId")}, fr.${q("userId")}${spec.hasOwnUserId ? `, ${alias}.${q("userId")}` : ""}) = ?`);
-    params.push(opts.userId);
-  }
-  if (opts.ruleIds?.length) { conditions.push(`${alias}.${q("ruleId")} IN (${sqlPlaceholders(opts.ruleIds.length)})`); params.push(...opts.ruleIds); }
-  const joinSql = spec.innerJoinRules
-    ? `INNER JOIN ${q("forward_rules")} fr ON fr.${q("id")} = ${alias}.${q("ruleId")}\n       ${managedParentRuleJoin("fr")}`
-    : opts.userId
-      ? `LEFT JOIN ${q("forward_rules")} fr ON fr.${q("id")} = ${alias}.${q("ruleId")}\n       ${managedParentRuleJoin("fr")}`
-      : "";
-  const run = queryRaw<TrafficSummaryRow>(
-    `SELECT ${alias}.${q("ruleId")} AS ${q("ruleId")}, ${alias}.${q("hostId")} AS ${q("hostId")},
-            COALESCE(SUM(${alias}.${q("bytesIn")}), 0) AS ${q("bytesIn")},
-            COALESCE(SUM(${alias}.${q("bytesOut")}), 0) AS ${q("bytesOut")},
-            COALESCE(SUM(${alias}.${q("connections")}), 0) AS ${q("connections")}
-       FROM ${source.sql} ${joinSql} ${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""}
-      GROUP BY ${alias}.${q("ruleId")}, ${alias}.${q("hostId")}`,
-    [...source.params, ...params],
-  );
-  const rows = spec.swallowError ? await run.catch(() => null) : await run;
-  return rows ? mapTrafficSummaryRows(rows as any[]) : null;
+async function querySummary(spec: { table: "traffic_stat_buckets" | "traffic_stats" | "forward_rule_traffic_counters"; alias: string; hasOwnUser: boolean; innerRules?: boolean; extra?: string[]; extraP?: any[]; sinceCol?: string; sinceVal?: number; opts: { userId?: number; hostId?: number; ruleIds?: number[] }; swallow?: boolean }) {
+  const { alias: a, opts } = spec, src = scopedTrafficSource(spec.table, a, opts.userId, spec.hasOwnUser);
+  const conds = [...(spec.extra || [])], params: any[] = [...(spec.extraP || [])];
+  if (opts.hostId) { conds.push(`${a}.${q("hostId")} = ?`); params.push(opts.hostId); }
+  if (spec.sinceCol && spec.sinceVal !== undefined) { conds.push(`${a}.${q(spec.sinceCol)} >= ?`); params.push(spec.sinceVal); }
+  if (opts.userId) { conds.push(`COALESCE(parent.${q("userId")}, fr.${q("userId")}${spec.hasOwnUser ? `, ${a}.${q("userId")}` : ""}) = ?`); params.push(opts.userId); }
+  if (opts.ruleIds?.length) { conds.push(`${a}.${q("ruleId")} IN (${sqlPlaceholders(opts.ruleIds.length)})`); params.push(...opts.ruleIds); }
+  const join = spec.innerRules ? `INNER JOIN ${q("forward_rules")} fr ON fr.${q("id")} = ${a}.${q("ruleId")} ${parentJoin("fr")}` : opts.userId ? `LEFT JOIN ${q("forward_rules")} fr ON fr.${q("id")} = ${a}.${q("ruleId")} ${parentJoin("fr")}` : "";
+  const p = queryRaw<SummaryRow>(`SELECT ${a}.${q("ruleId")} AS ${q("ruleId")}, ${a}.${q("hostId")} AS ${q("hostId")}, COALESCE(SUM(${a}.${q("bytesIn")}), 0) AS ${q("bytesIn")}, COALESCE(SUM(${a}.${q("bytesOut")}), 0) AS ${q("bytesOut")}, COALESCE(SUM(${a}.${q("connections")}), 0) AS ${q("connections")} FROM ${src.sql} ${join}${conds.length ? ` WHERE ${conds.join(" AND ")}` : ""} GROUP BY ${a}.${q("ruleId")}, ${a}.${q("hostId")}`, [...src.params, ...params]);
+  const rows = spec.swallow ? await p.catch(() => null) : await p;
+  return rows ? (rows as any[]).map((r) => ({ ruleId: Number(r.ruleId), hostId: Number(r.hostId), bytesIn: num(r.bytesIn), bytesOut: num(r.bytesOut), connections: num(r.connections) })).filter((r) => r.ruleId > 0 && r.hostId > 0) : null;
 }
 
-async function getTrafficSummaryRowsFromBuckets(opts: { userId?: number; hostId?: number; since?: Date; ruleIds?: number[] }) {
-  if (!await trafficBucketsReady() || (opts.since && !canUseTrafficBuckets(opts.since))) return null;
-  const rows = await queryTrafficSummaryRows({
-    table: "traffic_stat_buckets", alias: "b", hasOwnUserId: true,
-    extraConditions: [`b.${quoteIdentifier("bucketMinutes")} = ?`], extraParams: [TRAFFIC_BUCKET_MINUTES],
-    sinceColumn: "bucketStart", sinceValue: opts.since ? bucketStartFor(epochSeconds(opts.since)) : undefined,
-    opts, swallowError: true,
-  });
-  return rows && rows.length > 0 ? rows : null;
+const summaryFromStats = async (opts: { userId?: number; hostId?: number; since?: Date; ruleIds?: number[] }) => (await querySummary({ table: "traffic_stats", alias: "ts", hasOwnUser: false, innerRules: true, sinceCol: "recordedAt", sinceVal: opts.since ? epochSeconds(opts.since) : undefined, opts })) || [];
+const summaryFromCounters = async (opts: { userId?: number; hostId?: number; ruleIds?: number[] }) => (await querySummary({ table: "forward_rule_traffic_counters", alias: "c", hasOwnUser: true, opts, swallow: true })) || [];
+async function summaryForPeriod(opts: { userId?: number; hostId?: number; since: Date; ruleIds?: number[] }) {
+  const bRows = await bucketsReady() && canUseBuckets(opts.since) ? await querySummary({ table: "traffic_stat_buckets", alias: "b", hasOwnUser: true, extra: [`b.${q("bucketMinutes")} = ?`], extraP: [BUCKET_MIN], sinceCol: "bucketStart", sinceVal: bucketOf(epochSeconds(opts.since)), opts, swallow: true }) : null;
+  if (!bRows?.length) return summaryFromStats(opts);
+  const raw = await summaryFromStats(opts).catch(() => null);
+  if (!raw) return bRows;
+  const keys = new Set(raw.map((r) => `${r.ruleId}:${r.hostId}`));
+  return [...raw, ...bRows.filter((r) => !keys.has(`${r.ruleId}:${r.hostId}`))];
 }
 
-const getTrafficSummaryRowsFromStats = async (opts: { userId?: number; hostId?: number; since?: Date; ruleIds?: number[] }) =>
-  (await queryTrafficSummaryRows({
-    table: "traffic_stats", alias: "ts", hasOwnUserId: false, innerJoinRules: true,
-    sinceColumn: "recordedAt", sinceValue: opts.since ? epochSeconds(opts.since) : undefined, opts,
-  })) || [];
-
-const getTrafficSummaryRowsFromCounters = async (opts: { userId?: number; hostId?: number; ruleIds?: number[] }) =>
-  (await queryTrafficSummaryRows({ table: "forward_rule_traffic_counters", alias: "c", hasOwnUserId: true, opts, swallowError: true })) || [];
-
-const ruleTrafficIdentityKey = (rule: RuleTrafficIdentity | undefined | null) =>
-  rule ? `${Number(rule.userId) || 0}:${Number(rule.hostId) || 0}:${Number(rule.sourcePort) || 0}` : "";
-
-function mergeTrafficSummaryRows(rows: TrafficSummaryRow[]) {
-  const merged = new Map<string, TrafficSummaryRow>();
-  for (const item of rows) {
-    const key = `${item.ruleId}:${item.hostId}`;
-    const prev = merged.get(key);
-    if (prev) { prev.bytesIn += item.bytesIn; prev.bytesOut += item.bytesOut; prev.connections += item.connections; }
-    else merged.set(key, { ...item });
-  }
-  return Array.from(merged.values());
+function mergeSummary(rows: SummaryRow[]) { const m = new Map<string, SummaryRow>(); for (const r of rows) { const k = `${r.ruleId}:${r.hostId}`, p = m.get(k); if (p) { p.bytesIn += r.bytesIn; p.bytesOut += r.bytesOut; p.connections += r.connections; } else m.set(k, { ...r }); } return Array.from(m.values()); }
+async function groupModeMap(groupIds: number[]) { const db = await getDb(), ids = uniquePositiveIds(groupIds); return !db || !ids.length ? new Map<number, string>() : new Map(((await db.select({ id: forwardGroups.id, groupMode: forwardGroups.groupMode }).from(forwardGroups).where(inArray(forwardGroups.id, ids))) as any[]).map((r) => [Number(r.id), String(r.groupMode || "failover")])); }
+async function chainGroupForTemplate(ruleId: number) {
+  const db = await getDb(), id = Number(ruleId || 0); if (!db || !Number.isInteger(id) || id <= 0) return null;
+  const gid = Number(((await db.select({ forwardGroupId: forwardRules.forwardGroupId }).from(forwardRules).innerJoin(forwardGroups, eq(forwardGroups.id, forwardRules.forwardGroupId)).where(and(eq(forwardRules.id, id), eq(forwardRules.pendingDelete, false), eq(forwardGroups.groupMode, "chain"))).limit(1)) as any[])[0]?.forwardGroupId || 0);
+  return gid > 0 ? gid : null;
 }
-
-function fillMissingTrafficSummaryRows(primary: TrafficSummaryRow[], fallback: TrafficSummaryRow[]) {
-  const keys = new Set(primary.map((item) => `${item.ruleId}:${item.hostId}`));
-  return [...primary, ...fallback.filter((item) => !keys.has(`${item.ruleId}:${item.hostId}`))];
-}
-
-async function getForwardGroupModeMap(groupIds: number[]) {
-  const db = await getDb();
-  const ids = uniquePositiveIds(groupIds);
-  const map = new Map<number, string>();
-  if (!db || ids.length === 0) return map;
-  const rows = await db.select({ id: forwardGroups.id, groupMode: forwardGroups.groupMode }).from(forwardGroups).where(inArray(forwardGroups.id, ids));
-  for (const row of rows as any[]) map.set(Number(row.id), String(row.groupMode || "failover"));
-  return map;
-}
-
-async function getChainGroupIdForTemplateRule(ruleId: number) {
-  const db = await getDb();
-  const id = Number(ruleId || 0);
-  if (!db || !Number.isInteger(id) || id <= 0) return null;
-  const rows = await db.select({ forwardGroupId: forwardRules.forwardGroupId })
-    .from(forwardRules)
-    .innerJoin(forwardGroups, eq(forwardGroups.id, forwardRules.forwardGroupId))
-    .where(and(eq(forwardRules.id, id), eq(forwardRules.pendingDelete, false), eq(forwardGroups.groupMode, "chain")))
-    .limit(1);
-  const groupId = Number((rows as any[])[0]?.forwardGroupId || 0);
-  return groupId > 0 ? groupId : null;
-}
-
-type ForwardGroupLatencyChildRow = { id: number; groupId: number; memberId: number };
-
-function selectPreferredForwardGroupLatencyChild(
-  childRows: ForwardGroupLatencyChildRow[],
-  preferredMemberIds: number[],
-  fallbackHasData?: (row: ForwardGroupLatencyChildRow) => boolean,
-) {
-  for (const memberId of uniquePositiveIds(preferredMemberIds)) {
-    const matched = childRows.find((row) => Number(row.memberId) === memberId);
-    if (matched) return matched;
-  }
-  return (fallbackHasData && childRows.find(fallbackHasData)) || childRows[0];
-}
-
-async function getFirstEnabledMemberByGroup(groupIds: number[]) {
-  const db = await getDb();
-  const ids = uniquePositiveIds(groupIds);
-  const map = new Map<number, { id: number; hostId: number; priority: number }>();
-  if (!db || ids.length === 0) return map;
-  const rows = await db.select({
-    id: forwardGroupMembers.id, groupId: forwardGroupMembers.groupId,
-    hostId: forwardGroupMembers.hostId, priority: forwardGroupMembers.priority,
-  }).from(forwardGroupMembers).where(and(inArray(forwardGroupMembers.groupId, ids), eq(forwardGroupMembers.isEnabled, true)));
-  for (const row of rows as any[]) {
-    const groupId = Number(row.groupId || 0), id = Number(row.id || 0), priority = Number(row.priority || 0);
-    if (groupId <= 0 || id <= 0) continue;
-    const prev = map.get(groupId);
-    if (!prev || priority < prev.priority || (priority === prev.priority && id < prev.id)) {
-      map.set(groupId, { id, hostId: Number(row.hostId || 0), priority });
-    }
+async function firstEnabledByGroup(groupIds: number[]) {
+  const db = await getDb(), ids = uniquePositiveIds(groupIds), map = new Map<number, { id: number; hostId: number; priority: number }>(); if (!db || !ids.length) return map;
+  for (const r of await db.select({ id: forwardGroupMembers.id, groupId: forwardGroupMembers.groupId, hostId: forwardGroupMembers.hostId, priority: forwardGroupMembers.priority }).from(forwardGroupMembers).where(and(inArray(forwardGroupMembers.groupId, ids), eq(forwardGroupMembers.isEnabled, true))) as any[]) {
+    const gid = Number(r.groupId || 0), id = Number(r.id || 0), pri = Number(r.priority || 0), prev = map.get(gid);
+    if (gid > 0 && id > 0 && (!prev || pri < prev.priority || (pri === prev.priority && id < prev.id))) map.set(gid, { id, hostId: Number(r.hostId || 0), priority: pri });
   }
   return map;
 }
-
-async function getActiveMemberByGroup(groupIds: number[]) {
-  const db = await getDb();
-  const ids = uniquePositiveIds(groupIds);
-  const map = new Map<number, number>();
-  if (!db || ids.length === 0) return map;
-  const rows = await db.select({ id: forwardGroups.id, activeMemberId: forwardGroups.activeMemberId }).from(forwardGroups).where(inArray(forwardGroups.id, ids));
-  for (const row of rows as any[]) {
-    const groupId = Number(row.id || 0), activeMemberId = Number(row.activeMemberId || 0);
-    if (groupId > 0 && activeMemberId > 0) map.set(groupId, activeMemberId);
-  }
+async function activeMemberByGroup(groupIds: number[]) {
+  const db = await getDb(), ids = uniquePositiveIds(groupIds), map = new Map<number, number>(); if (!db || !ids.length) return map;
+  for (const r of await db.select({ id: forwardGroups.id, activeMemberId: forwardGroups.activeMemberId }).from(forwardGroups).where(inArray(forwardGroups.id, ids)) as any[]) if (Number(r.id) > 0 && Number(r.activeMemberId) > 0) map.set(Number(r.id), Number(r.activeMemberId));
   return map;
 }
-
-async function filterNonChainOrEntryChainChildren<T extends { groupId: number; memberId: number; hostId: number }>(childRows: T[]) {
-  const groupModeById = await getForwardGroupModeMap(childRows.map((r) => r.groupId));
-  const chainGroupIds = uniquePositiveIds(childRows.filter((r) => groupModeById.get(r.groupId) === "chain").map((r) => r.groupId));
-  const firstMemberByGroup = await getFirstEnabledMemberByGroup(chainGroupIds);
-  return childRows.filter((row) => {
-    if (groupModeById.get(row.groupId) !== "chain") return true;
-    const first = firstMemberByGroup.get(row.groupId);
-    return Number(first?.id || 0) === row.memberId && (!Number(first?.hostId || 0) || Number(first?.hostId || 0) === row.hostId);
-  });
+const pickLatencyChild = (rows: LatencyChild[], prefMemberIds: number[], fallback?: (r: LatencyChild) => boolean) => { for (const mid of uniquePositiveIds(prefMemberIds)) { const m = rows.find((r) => Number(r.memberId) === mid); if (m) return m; } return (fallback && rows.find(fallback)) || rows[0]; };
+async function filterChainChildren<T extends { groupId: number; memberId: number; hostId: number }>(rows: T[]) {
+  const modes = await groupModeMap(rows.map((r) => r.groupId)), firstByGroup = await firstEnabledByGroup(rows.filter((r) => modes.get(r.groupId) === "chain").map((r) => r.groupId));
+  return rows.filter((r) => { if (modes.get(r.groupId) !== "chain") return true; const f = firstByGroup.get(r.groupId); return Number(f?.id || 0) === r.memberId && (!Number(f?.hostId || 0) || Number(f?.hostId || 0) === r.hostId); });
+}
+async function expandRuleIds(ruleIds: number[]) {
+  const req = uniquePositiveIds(ruleIds), db = req.length ? await getDb() : null; if (!db) return { queryRuleIds: [] as number[], parentByChildRuleId: new Map<number, number>() };
+  const rows = await db.select({ id: forwardRules.id, parentId: forwardRules.forwardGroupRuleId, groupId: forwardRules.forwardGroupId, memberId: forwardRules.forwardGroupMemberId, hostId: forwardRules.hostId }).from(forwardRules).where(and(inArray(forwardRules.forwardGroupRuleId, req), sql`(${forwardRules.pendingDelete} = ${sqlBool(false)} OR EXISTS (SELECT 1 FROM ${forwardGroups} WHERE ${forwardGroups.id} = ${forwardRules.forwardGroupId} AND ${forwardGroups.groupMode} = 'port'))`));
+  const kids = await filterChainChildren((rows as any[]).map((r) => ({ id: Number(r.id || 0), parentId: Number(r.parentId || 0), groupId: Number(r.groupId || 0), memberId: Number(r.memberId || 0), hostId: Number(r.hostId || 0) })).filter((r) => r.id > 0 && r.parentId > 0));
+  return { queryRuleIds: uniquePositiveIds([...req, ...kids.map((r) => r.id)]), parentByChildRuleId: new Map(kids.map((r) => [r.id, r.parentId])) };
 }
 
-async function expandTrafficQueryRuleIds(ruleIds: number[]) {
-  const requestedRuleIds = uniquePositiveIds(ruleIds);
-  const db = requestedRuleIds.length > 0 ? await getDb() : null;
-  if (!db) return { queryRuleIds: [] as number[], parentByChildRuleId: new Map<number, number>() };
-  const rows = await db.select({
-    id: forwardRules.id, parentId: forwardRules.forwardGroupRuleId,
-    groupId: forwardRules.forwardGroupId, memberId: forwardRules.forwardGroupMemberId, hostId: forwardRules.hostId,
-  }).from(forwardRules).where(and(
-    inArray(forwardRules.forwardGroupRuleId, requestedRuleIds),
-    sql`(${forwardRules.pendingDelete} = ${sqlBool(false)} OR EXISTS (SELECT 1 FROM ${forwardGroups} WHERE ${forwardGroups.id} = ${forwardRules.forwardGroupId} AND ${forwardGroups.groupMode} = 'port'))`,
-  ));
-  const childRows = await filterNonChainOrEntryChainChildren((rows as any[]).map((r) => ({
-    id: Number(r.id || 0), parentId: Number(r.parentId || 0), groupId: Number(r.groupId || 0),
-    memberId: Number(r.memberId || 0), hostId: Number(r.hostId || 0),
-  })).filter((r) => r.id > 0 && r.parentId > 0));
-  return {
-    queryRuleIds: uniquePositiveIds([...requestedRuleIds, ...childRows.map((r) => r.id)]),
-    parentByChildRuleId: new Map(childRows.map((r) => [r.id, r.parentId])),
-  };
-}
-
-async function selectRuleTrafficIdentities(db: any, ruleIds: number[], extraConds: any[] = []): Promise<RuleTrafficIdentity[]> {
-  const rows: RuleTrafficIdentity[] = [];
-  for (const batch of inChunks(ruleIds, 400)) {
-    const batchRows = await db.select({
-      id: forwardRules.id, hostId: forwardRules.hostId, sourcePort: forwardRules.sourcePort, userId: forwardRules.userId,
-    }).from(forwardRules).where(and(inArray(forwardRules.id, batch), ...extraConds));
-    for (const row of batchRows as any[]) {
-      rows.push({ id: Number(row.id), hostId: Number(row.hostId), sourcePort: Number(row.sourcePort), userId: Number(row.userId) });
-    }
-  }
-  return rows;
-}
-
-async function normalizeTrafficSummaryRowsForRules(rows: TrafficSummaryRow[], opts: { userId?: number; hostId?: number }, requestedRuleIds: number[]) {
-  const db = await getDb();
-  if (!db) return rows;
-  let result = rows;
-  const groupChildIds = uniquePositiveIds(result.map((r) => r.ruleId));
-  if (groupChildIds.length > 0) {
-    const childRows = await db.select({
-      id: forwardRules.id, parentId: forwardRules.forwardGroupRuleId, groupId: forwardRules.forwardGroupId,
-      memberId: forwardRules.forwardGroupMemberId, hostId: forwardRules.hostId,
-    }).from(forwardRules).where(and(inArray(forwardRules.id, groupChildIds), sql`${forwardRules.forwardGroupRuleId} IS NOT NULL`));
-    const eligible = await filterNonChainOrEntryChainChildren((childRows as any[]).map((r) => ({
-      id: Number(r.id), parentId: Number(r.parentId), groupId: Number(r.groupId || 0),
-      memberId: Number(r.memberId || 0), hostId: Number(r.hostId || 0),
-    })));
-    const parentByChild = new Map(eligible.map((r) => [r.id, { parentId: r.parentId, hostId: r.hostId }]));
-    if (parentByChild.size > 0) {
-      result = mergeTrafficSummaryRows(result.map((item) => {
-        const parent = parentByChild.get(item.ruleId);
-        return parent ? { ...item, ruleId: parent.parentId, hostId: parent.hostId } : item;
-      }));
-    }
+async function normalizeSummaryRows(rows: SummaryRow[], opts: { userId?: number; hostId?: number }, reqIds: number[]) {
+  const db = await getDb(); if (!db) return rows;
+  let res = rows;
+  const childIds = uniquePositiveIds(res.map((r) => r.ruleId));
+  if (childIds.length) {
+    const kids = await filterChainChildren(((await db.select({ id: forwardRules.id, parentId: forwardRules.forwardGroupRuleId, groupId: forwardRules.forwardGroupId, memberId: forwardRules.forwardGroupMemberId, hostId: forwardRules.hostId }).from(forwardRules).where(and(inArray(forwardRules.id, childIds), sql`${forwardRules.forwardGroupRuleId} IS NOT NULL`))) as any[]).map((r) => ({ id: Number(r.id), parentId: Number(r.parentId), groupId: Number(r.groupId || 0), memberId: Number(r.memberId || 0), hostId: Number(r.hostId || 0) })));
+    const pMap = new Map(kids.map((r) => [r.id, { parentId: r.parentId, hostId: r.hostId }]));
+    if (pMap.size) res = mergeSummary(res.map((it) => { const p = pMap.get(it.ruleId); return p ? { ...it, ruleId: p.parentId, hostId: p.hostId } : it; }));
   }
   if (opts.userId) {
-    const userRuleRows = await db.select({ id: forwardRules.id }).from(forwardRules).where(eq(forwardRules.userId, opts.userId));
-    const ok = new Set(userRuleRows.map((r: { id: unknown }) => Number(r.id)));
-    result = result.filter((r) => ok.has(r.ruleId));
+    const ok = new Set((await db.select({ id: forwardRules.id }).from(forwardRules).where(eq(forwardRules.userId, opts.userId))).map((r: any) => Number(r.id)));
+    res = res.filter((r) => ok.has(r.ruleId));
   }
-  if (requestedRuleIds.length > 0) {
-    const requestedConds: any[] = [eq(forwardRules.pendingDelete, false)];
-    if (opts.userId) requestedConds.push(eq(forwardRules.userId, opts.userId));
-    if (opts.hostId) requestedConds.push(eq(forwardRules.hostId, opts.hostId));
-    const visibleRequestedRows = await selectRuleTrafficIdentities(db, requestedRuleIds, requestedConds);
-    const visibleRequestedIds = new Set(visibleRequestedRows.map((r) => r.id));
-    const requestedByIdentity = new Map(visibleRequestedRows.map((r) => [ruleTrafficIdentityKey(r), r] as const).filter(([k]) => !!k));
-    const identityByRuleId = new Map((await selectRuleTrafficIdentities(db, uniquePositiveIds(result.map((i) => i.ruleId)))).map((r) => [r.id, r]));
-    result = mergeTrafficSummaryRows(result.map((item) => {
-      if (visibleRequestedIds.has(item.ruleId)) return item;
-      const currentRule = requestedByIdentity.get(ruleTrafficIdentityKey(identityByRuleId.get(item.ruleId)));
-      return currentRule ? { ...item, ruleId: currentRule.id, hostId: currentRule.hostId } : item;
-    })).filter((item) => visibleRequestedIds.has(item.ruleId));
-    const existingKeys = new Set(result.map((i) => `${i.ruleId}:${i.hostId}`));
-    for (const row of visibleRequestedRows) {
-      const key = `${row.id}:${row.hostId}`;
-      if (!existingKeys.has(key)) {
-        result.push({ ruleId: row.id, hostId: row.hostId, bytesIn: 0, bytesOut: 0, connections: 0 });
-        existingKeys.add(key);
-      }
-    }
+  if (reqIds.length) {
+    const selId = (ids: number[], extra: any[] = []) => chunkedQuery<number, any>(ids, (c) => db.select({ id: forwardRules.id, hostId: forwardRules.hostId, sourcePort: forwardRules.sourcePort, userId: forwardRules.userId }).from(forwardRules).where(and(inArray(forwardRules.id, c), ...extra)));
+    const idKey = (r: any) => r ? `${Number(r.userId) || 0}:${Number(r.hostId) || 0}:${Number(r.sourcePort) || 0}` : "";
+    const visRows = await selId(reqIds, [eq(forwardRules.pendingDelete, false), ...(opts.userId ? [eq(forwardRules.userId, opts.userId)] : []), ...(opts.hostId ? [eq(forwardRules.hostId, opts.hostId)] : [])]);
+    const visSet = new Set(visRows.map((r) => Number(r.id))), byKey = new Map(visRows.map((r) => [idKey(r), r] as const).filter(([k]) => !!k));
+    const byId = new Map((await selId(uniquePositiveIds(res.map((r) => r.ruleId)))).map((r) => [Number(r.id), r]));
+    res = mergeSummary(res.map((it) => { if (visSet.has(it.ruleId)) return it; const cur = byKey.get(idKey(byId.get(it.ruleId))); return cur ? { ...it, ruleId: Number(cur.id), hostId: Number(cur.hostId) } : it; })).filter((it) => visSet.has(it.ruleId));
+    const existing = new Set(res.map((i) => `${i.ruleId}:${i.hostId}`));
+    for (const r of visRows) { const k = `${Number(r.id)}:${Number(r.hostId)}`; if (!existing.has(k)) { res.push({ ruleId: Number(r.id), hostId: Number(r.hostId), bytesIn: 0, bytesOut: 0, connections: 0 }); existing.add(k); } }
   }
-  return result;
+  return res;
 }
 
-const withEmptyTrafficLatency = (rows: TrafficSummaryRow[]) =>
-  rows.map((item) => ({ ...item, latestLatencyMs: null as number | null, latestLatencyIsTimeout: false, latestLatencyAt: null as Date | null }));
-
-export function shouldUseLatencyCandidate(
-  current: { recordedAt?: Date | string | null } | null | undefined,
-  candidate: { recordedAt?: Date | string | null },
-) {
-  const currentAt = current?.recordedAt ? new Date(current.recordedAt).getTime() : 0;
-  const candidateAt = candidate.recordedAt ? new Date(candidate.recordedAt).getTime() : 0;
-  if (!Number.isFinite(candidateAt) || candidateAt <= 0) return currentAt <= 0;
-  return !Number.isFinite(currentAt) || candidateAt >= currentAt;
+const emptyLat = (rows: SummaryRow[]) => rows.map((r) => ({ ...r, latestLatencyMs: null as number | null, latestLatencyIsTimeout: false, latestLatencyAt: null as Date | null }));
+export function shouldUseLatencyCandidate(cur: { recordedAt?: Date | string | null } | null | undefined, cand: { recordedAt?: Date | string | null }) {
+  const cAt = cur?.recordedAt ? new Date(cur.recordedAt).getTime() : 0, nAt = cand.recordedAt ? new Date(cand.recordedAt).getTime() : 0;
+  return !Number.isFinite(nAt) || nAt <= 0 ? cAt <= 0 : !Number.isFinite(cAt) || nAt >= cAt;
 }
 
 export async function getTotalTraffic(userId?: number) {
   if (!await getDb()) return { totalIn: 0, totalOut: 0 };
-  const q = quoteIdentifier;
-  const rows = await queryRaw<any>(
-    `SELECT COALESCE(SUM(${q("bytesIn")}), 0) AS ${q("totalIn")}, COALESCE(SUM(${q("bytesOut")}), 0) AS ${q("totalOut")}
-       FROM ${q("user_traffic_counters")}${userId ? ` WHERE ${q("userId")} = ?` : ""}`,
-    userId ? [userId] : [],
-  ).catch(() => []);
-  return { totalIn: numeric(rows[0]?.totalIn), totalOut: numeric(rows[0]?.totalOut) };
+  const rows = await queryRaw<any>(`SELECT COALESCE(SUM(${q("bytesIn")}), 0) AS ${q("totalIn")}, COALESCE(SUM(${q("bytesOut")}), 0) AS ${q("totalOut")} FROM ${q("user_traffic_counters")}${userId ? ` WHERE ${q("userId")} = ?` : ""}`, userId ? [userId] : []).catch(() => []);
+  return { totalIn: num(rows[0]?.totalIn), totalOut: num(rows[0]?.totalOut) };
 }
 
 export const getForwardGroupTrafficSummaries = (groupIds: number[], userId?: number) => getResourceTrafficSummaries("group", groupIds, userId);
 export const getTunnelTrafficSummaries = (tunnelIds: number[], userId?: number) => getResourceTrafficSummaries("tunnel", tunnelIds, userId);
 
-type ResourceTrafficBaseline = {
-  groupId: number; ruleId: number; hostId: number;
-  bytesIn: number; bytesOut: number; dailyIn: number; dailyOut: number; resetDay: number;
-};
-
 export async function resetPortForwardResourceTraffic(groupId: number) {
   return withDatabaseTransaction(async () => {
-    const q = quoteIdentifier;
-    const groups = await queryRaw<{ groupMode: string }>(`SELECT ${q("groupMode")} FROM ${q("forward_groups")} WHERE ${q("id")} = ?`, [groupId]);
-    if (!groups[0]) throw new Error("转发资源不存在");
-    if (groups[0].groupMode !== "port") throw new Error("仅端口转发资源支持重置统计流量");
-    const snapshot = new Map<string, ResourceTrafficBaseline>();
-    await getResourceTrafficSummaries("group", [groupId], undefined, snapshot);
+    const [grp] = await queryRaw<{ groupMode: string }>(`SELECT ${q("groupMode")} FROM ${q("forward_groups")} WHERE ${q("id")} = ?`, [groupId]);
+    if (!grp) throw new Error("转发资源不存在");
+    if (grp.groupMode !== "port") throw new Error("仅端口转发资源支持重置统计流量");
+    const snap = new Map<string, ResourceBaseline>();
+    await getResourceTrafficSummaries("group", [groupId], undefined, snap);
     await executeRaw(`DELETE FROM ${q("resource_traffic_baselines")} WHERE ${q("groupId")} = ?`, [groupId]);
-    const resetAt = epochSeconds(nowDate());
-    const columns = ["groupId", "ruleId", "hostId", "bytesIn", "bytesOut", "dailyIn", "dailyOut", "resetDay", "resetAt"] as const;
-    const rows = Array.from(snapshot.values());
-    await executeBulkRows("resource_traffic_baselines", [...columns], rows.map((row) => columns.map((c) => (c === "resetAt" ? resetAt : row[c]))));
-    return { success: true, ruleCount: new Set(rows.map((row) => row.ruleId)).size };
+    const resetAt = nowSec(), cols = ["groupId", "ruleId", "hostId", "bytesIn", "bytesOut", "dailyIn", "dailyOut", "resetDay", "resetAt"] as const, rows = Array.from(snap.values());
+    await bulkInsertRows("resource_traffic_baselines", cols, rows.map((r) => cols.map((c) => (c === "resetAt" ? resetAt : r[c]))));
+    return { success: true, ruleCount: new Set(rows.map((r) => r.ruleId)).size };
   });
 }
 
-async function getResourceTrafficSummaries(kind: "group" | "tunnel", resourceIds: number[], userId?: number, snapshot?: Map<string, ResourceTrafficBaseline>) {
-  const ids = uniquePositiveIds(resourceIds);
-  const totals = new Map(ids.map((id) => [id, { bytesIn: 0, bytesOut: 0, totalBytes: 0, ruleCount: 0, daily: { bytesIn: 0, bytesOut: 0, totalBytes: 0 } }]));
-  if (!await getDb() || ids.length === 0) return totals;
-  const q = quoteIdentifier;
-  const ph = sqlPlaceholders(ids.length);
-  const baselineKey = (groupId: number, ruleId: number, hostId: number) => `${groupId}:${ruleId}:${hostId}`;
-  const baselineRows = kind === "group" && !snapshot
-    ? await queryRaw<ResourceTrafficBaseline>(`SELECT * FROM ${q("resource_traffic_baselines")} WHERE ${q("groupId")} IN (${ph})`, ids)
-    : [];
-  const baselines = new Map(baselineRows.map((row) => [baselineKey(Number(row.groupId), Number(row.ruleId), Number(row.hostId)), row]));
-
-  const rules = await queryRaw<{
-    id: number; logicalRuleId: number; groupId: number | null; groupEntryId: number | null;
-    tunnelId: number | null; tunnelEntryId: number | null; tunnelExitId: number | null;
-  }>(
-    `SELECT r.${q("id")}, COALESCE(p.${q("id")}, r.${q("id")}) AS ${q("logicalRuleId")},
-            r.${q("forwardGroupId")} AS ${q("groupId")}, r.${q("tunnelId")} AS ${q("tunnelId")},
-            g.${q("entryGroupId")} AS ${q("groupEntryId")}, t.${q("entryGroupId")} AS ${q("tunnelEntryId")}, t.${q("exitGroupId")} AS ${q("tunnelExitId")}
-       FROM ${q("forward_rules")} r
-       LEFT JOIN ${q("forward_rules")} p ON p.${q("id")} = r.${q("forwardGroupRuleId")}
-         AND p.${q("forwardGroupId")} = r.${q("forwardGroupId")}
-         AND p.${q("isForwardGroupTemplate")} = ${boolLiteral(true)}
-         AND p.${q("pendingDelete")} = ${boolLiteral(false)}
-       LEFT JOIN ${q("forward_groups")} g ON g.${q("id")} = r.${q("forwardGroupId")}
-       LEFT JOIN ${q("forward_group_members")} m ON m.${q("id")} = r.${q("forwardGroupMemberId")}
-         AND m.${q("groupId")} = r.${q("forwardGroupId")} AND m.${q("memberType")} = 'tunnel' AND m.${q("tunnelId")} = r.${q("tunnelId")}
-       LEFT JOIN ${q("tunnels")} t ON t.${q("id")} = r.${q("tunnelId")}
-      WHERE r.${q("pendingDelete")} = ${boolLiteral(false)}
-        AND (r.${q("forwardGroupRuleId")} IS NULL OR (p.${q("id")} IS NOT NULL AND m.${q("id")} IS NOT NULL))
-        ${userId !== undefined ? `AND COALESCE(p.${q("userId")}, r.${q("userId")}) = ?` : ""}
-        AND ${kind === "tunnel" ? `r.${q("tunnelId")} IN (${ph})` : `((r.${q("forwardGroupRuleId")} IS NULL AND (r.${q("forwardGroupId")} IN (${ph}) OR g.${q("entryGroupId")} IN (${ph}))) OR t.${q("entryGroupId")} IN (${ph}) OR t.${q("exitGroupId")} IN (${ph}))`}`,
+async function getResourceTrafficSummaries(kind: "group" | "tunnel", resourceIds: number[], userId?: number, snapshot?: Map<string, ResourceBaseline>) {
+  const ids = uniquePositiveIds(resourceIds), totals = new Map(ids.map((id) => [id, { bytesIn: 0, bytesOut: 0, totalBytes: 0, ruleCount: 0, daily: { bytesIn: 0, bytesOut: 0, totalBytes: 0 } }]));
+  if (!await getDb() || !ids.length) return totals;
+  const ph = sqlPlaceholders(ids.length), bKey = (g: number, r: number, h: number) => `${g}:${r}:${h}`;
+  const baselines = new Map((kind === "group" && !snapshot ? await queryRaw<ResourceBaseline>(`SELECT * FROM ${q("resource_traffic_baselines")} WHERE ${q("groupId")} IN (${ph})`, ids) : []).map((r) => [bKey(Number(r.groupId), Number(r.ruleId), Number(r.hostId)), r]));
+  const rules = await queryRaw<any>(
+    `SELECT r.${q("id")}, COALESCE(p.${q("id")}, r.${q("id")}) AS ${q("logicalRuleId")}, r.${q("forwardGroupId")} AS ${q("groupId")}, r.${q("tunnelId")} AS ${q("tunnelId")}, g.${q("entryGroupId")} AS ${q("groupEntryId")}, t.${q("entryGroupId")} AS ${q("tunnelEntryId")}, t.${q("exitGroupId")} AS ${q("tunnelExitId")}
+     FROM ${q("forward_rules")} r LEFT JOIN ${q("forward_rules")} p ON p.${q("id")} = r.${q("forwardGroupRuleId")} AND p.${q("forwardGroupId")} = r.${q("forwardGroupId")} AND p.${q("isForwardGroupTemplate")} = ${boolLiteral(true)} AND p.${q("pendingDelete")} = ${boolLiteral(false)}
+     LEFT JOIN ${q("forward_groups")} g ON g.${q("id")} = r.${q("forwardGroupId")} LEFT JOIN ${q("forward_group_members")} m ON m.${q("id")} = r.${q("forwardGroupMemberId")} AND m.${q("groupId")} = r.${q("forwardGroupId")} AND m.${q("memberType")} = 'tunnel' AND m.${q("tunnelId")} = r.${q("tunnelId")}
+     LEFT JOIN ${q("tunnels")} t ON t.${q("id")} = r.${q("tunnelId")}
+     WHERE r.${q("pendingDelete")} = ${boolLiteral(false)} AND (r.${q("forwardGroupRuleId")} IS NULL OR (p.${q("id")} IS NOT NULL AND m.${q("id")} IS NOT NULL))${userId !== undefined ? ` AND COALESCE(p.${q("userId")}, r.${q("userId")}) = ?` : ""} AND ${kind === "tunnel" ? `r.${q("tunnelId")} IN (${ph})` : `((r.${q("forwardGroupRuleId")} IS NULL AND (r.${q("forwardGroupId")} IN (${ph}) OR g.${q("entryGroupId")} IN (${ph}))) OR t.${q("entryGroupId")} IN (${ph}) OR t.${q("exitGroupId")} IN (${ph}))`}`,
     [...(userId !== undefined ? [userId] : []), ...ids, ...(kind === "group" ? [...ids, ...ids, ...ids] : [])],
   );
-  const resourcesByRule = new Map<number, { logicalRuleId: number; resourceIds: number[] }>();
-  for (const rule of rules) {
-    const isRoot = Number(rule.id) === Number(rule.logicalRuleId);
-    const linkedIds = kind === "tunnel" ? [rule.tunnelId] : [...(isRoot ? [rule.groupId, rule.groupEntryId] : []), rule.tunnelEntryId, rule.tunnelExitId];
-    resourcesByRule.set(Number(rule.id), {
-      logicalRuleId: Number(rule.logicalRuleId),
-      resourceIds: uniquePositiveIds(linkedIds).filter((id) => totals.has(id)),
-    });
+  const resByRule = new Map<number, { logicalRuleId: number; resourceIds: number[] }>();
+  for (const r of rules) resByRule.set(Number(r.id), { logicalRuleId: Number(r.logicalRuleId), resourceIds: uniquePositiveIds(kind === "tunnel" ? [r.tunnelId] : [...(Number(r.id) === Number(r.logicalRuleId) ? [r.groupId, r.groupEntryId] : []), r.tunnelEntryId, r.tunnelExitId]).filter((id) => totals.has(id)) });
+  const logicalByRes = new Map(ids.map((id) => [id, new Set<number>()]));
+  for (const [rid, link] of resByRule) {
+    if (rid !== link.logicalRuleId) { const root = resByRule.get(link.logicalRuleId)?.resourceIds || []; link.resourceIds = link.resourceIds.filter((id) => !root.includes(id)); }
+    for (const id of link.resourceIds) logicalByRes.get(id)!.add(link.logicalRuleId);
   }
-  const logicalRulesByResource = new Map(ids.map((id) => [id, new Set<number>()]));
-  for (const [ruleId, link] of resourcesByRule) {
-    if (ruleId !== link.logicalRuleId) {
-      const rootResources = resourcesByRule.get(link.logicalRuleId)?.resourceIds || [];
-      link.resourceIds = link.resourceIds.filter((id) => !rootResources.includes(id));
-    }
-    for (const id of link.resourceIds) logicalRulesByResource.get(id)!.add(link.logicalRuleId);
-  }
-  const configuredReferences = await queryRaw<{ logicalRuleId: number; tunnelId: number; tunnelEntryId: number | null; tunnelExitId: number | null }>(
-    `SELECT DISTINCT r.${q("id")} AS ${q("logicalRuleId")}, t.${q("id")} AS ${q("tunnelId")},
-            t.${q("entryGroupId")} AS ${q("tunnelEntryId")}, t.${q("exitGroupId")} AS ${q("tunnelExitId")}
-       FROM ${q("forward_rules")} r
-       JOIN ${q("forward_group_members")} m ON m.${q("groupId")} = r.${q("forwardGroupId")} AND m.${q("memberType")} = 'tunnel'
-       JOIN ${q("tunnels")} t ON t.${q("id")} = m.${q("tunnelId")}
-      WHERE r.${q("pendingDelete")} = ${boolLiteral(false)} AND r.${q("forwardGroupRuleId")} IS NULL
-        AND r.${q("isForwardGroupTemplate")} = ${boolLiteral(true)}
-        ${userId !== undefined ? `AND r.${q("userId")} = ?` : ""}
-        AND ${kind === "tunnel" ? `t.${q("id")} IN (${ph})` : `(t.${q("entryGroupId")} IN (${ph}) OR t.${q("exitGroupId")} IN (${ph}))`}`,
-    [...(userId !== undefined ? [userId] : []), ...ids, ...(kind === "group" ? ids : [])],
-  );
-  for (const link of configuredReferences) {
-    for (const id of (kind === "tunnel" ? [link.tunnelId] : [link.tunnelEntryId, link.tunnelExitId]).map(Number)) {
-      logicalRulesByResource.get(id)?.add(Number(link.logicalRuleId));
-    }
-  }
-  for (const [id, logicalIds] of logicalRulesByResource) totals.get(id)!.ruleCount = logicalIds.size;
+  const refs = await queryRaw<any>(`SELECT DISTINCT r.${q("id")} AS ${q("logicalRuleId")}, t.${q("id")} AS ${q("tunnelId")}, t.${q("entryGroupId")} AS ${q("tunnelEntryId")}, t.${q("exitGroupId")} AS ${q("tunnelExitId")} FROM ${q("forward_rules")} r JOIN ${q("forward_group_members")} m ON m.${q("groupId")} = r.${q("forwardGroupId")} AND m.${q("memberType")} = 'tunnel' JOIN ${q("tunnels")} t ON t.${q("id")} = m.${q("tunnelId")} WHERE r.${q("pendingDelete")} = ${boolLiteral(false)} AND r.${q("forwardGroupRuleId")} IS NULL AND r.${q("isForwardGroupTemplate")} = ${boolLiteral(true)}${userId !== undefined ? ` AND r.${q("userId")} = ?` : ""} AND ${kind === "tunnel" ? `t.${q("id")} IN (${ph})` : `(t.${q("entryGroupId")} IN (${ph}) OR t.${q("exitGroupId")} IN (${ph}))`}`, [...(userId !== undefined ? [userId] : []), ...ids, ...(kind === "group" ? ids : [])]);
+  for (const l of refs) for (const id of (kind === "tunnel" ? [l.tunnelId] : [l.tunnelEntryId, l.tunnelExitId]).map(Number)) logicalByRes.get(id)?.add(Number(l.logicalRuleId));
+  for (const [id, set] of logicalByRes) totals.get(id)!.ruleCount = set.size;
 
-  const since = billingStartOfCalendarDay(nowDate());
-  const resetDay = epochSeconds(since);
-  const capture = (groupId: number, ruleId: number, hostId: number) => {
+  const since = billingStartOfCalendarDay(nowDate()), resetDay = epochSeconds(since);
+  const capture = (gid: number, rid: number, hid: number) => {
     if (!snapshot) return undefined;
-    const key = baselineKey(groupId, ruleId, hostId);
-    let row = snapshot.get(key);
-    if (!row) snapshot.set(key, (row = { groupId, ruleId, hostId, bytesIn: 0, bytesOut: 0, dailyIn: 0, dailyOut: 0, resetDay }));
-    return row;
+    const k = bKey(gid, rid, hid); let r = snapshot.get(k);
+    if (!r) snapshot.set(k, (r = { groupId: gid, ruleId: rid, hostId: hid, bytesIn: 0, bytesOut: 0, dailyIn: 0, dailyOut: 0, resetDay }));
+    return r;
   };
-  for (const managedChildren of [false, true]) {
-    const ruleIds = Array.from(resourcesByRule).filter(([id, link]) => (id !== link.logicalRuleId) === managedChildren && link.resourceIds.length > 0).map(([id]) => id);
-    for (const batch of inChunks(ruleIds, 200)) {
-      const opts = { ruleIds: batch, userId };
-      const [rows, dailyRows] = await Promise.all([
-        managedChildren ? getTrafficSummaryRowsFromCounters(opts) : getTrafficCounterSummaryByRule(opts),
-        managedChildren ? getTrafficSummaryRowsForPeriod({ ...opts, since }) : getTrafficSummaryByRule({ ...opts, since, includeLatency: false }),
-      ]);
-      for (const row of rows) {
-        for (const id of resourcesByRule.get(row.ruleId)?.resourceIds || []) {
-          const total = totals.get(id)!;
-          const captured = capture(id, row.ruleId, row.hostId);
-          if (captured) { captured.bytesIn += row.bytesIn; captured.bytesOut += row.bytesOut; }
-          const baseline = baselines.get(baselineKey(id, row.ruleId, row.hostId));
-          const bIn = Math.max(0, row.bytesIn - Number(baseline?.bytesIn || 0));
-          const bOut = Math.max(0, row.bytesOut - Number(baseline?.bytesOut || 0));
-          total.bytesIn += bIn; total.bytesOut += bOut; total.totalBytes += bIn + bOut;
-        }
+  for (const mgd of [false, true]) {
+    const rids = Array.from(resByRule).filter(([id, l]) => (id !== l.logicalRuleId) === mgd && l.resourceIds.length > 0).map(([id]) => id);
+    for (const b of inChunks(rids, 200)) {
+      const opts = { ruleIds: b, userId };
+      const [rows, dRows] = await Promise.all([mgd ? summaryFromCounters(opts) : getTrafficCounterSummaryByRule(opts), mgd ? summaryForPeriod({ ...opts, since }) : getTrafficSummaryByRule({ ...opts, since, includeLatency: false })]);
+      for (const r of rows) for (const id of resByRule.get(r.ruleId)?.resourceIds || []) {
+        const tot = totals.get(id)!, cap = capture(id, r.ruleId, r.hostId), bl = baselines.get(bKey(id, r.ruleId, r.hostId));
+        if (cap) { cap.bytesIn += r.bytesIn; cap.bytesOut += r.bytesOut; }
+        const bi = Math.max(0, r.bytesIn - Number(bl?.bytesIn || 0)), bo = Math.max(0, r.bytesOut - Number(bl?.bytesOut || 0));
+        tot.bytesIn += bi; tot.bytesOut += bo; tot.totalBytes += bi + bo;
       }
-      for (const row of dailyRows) {
-        for (const id of resourcesByRule.get(row.ruleId)?.resourceIds || []) {
-          const daily = totals.get(id)!.daily;
-          const captured = capture(id, row.ruleId, row.hostId);
-          if (captured) { captured.dailyIn += row.bytesIn; captured.dailyOut += row.bytesOut; }
-          const baseline = baselines.get(baselineKey(id, row.ruleId, row.hostId));
-          const sameDay = Number(baseline?.resetDay) === resetDay;
-          const bIn = Math.max(0, row.bytesIn - (sameDay ? Number(baseline?.dailyIn || 0) : 0));
-          const bOut = Math.max(0, row.bytesOut - (sameDay ? Number(baseline?.dailyOut || 0) : 0));
-          daily.bytesIn += bIn; daily.bytesOut += bOut; daily.totalBytes += bIn + bOut;
-        }
+      for (const r of dRows) for (const id of resByRule.get(r.ruleId)?.resourceIds || []) {
+        const d = totals.get(id)!.daily, cap = capture(id, r.ruleId, r.hostId), bl = baselines.get(bKey(id, r.ruleId, r.hostId)), same = Number(bl?.resetDay) === resetDay;
+        if (cap) { cap.dailyIn += r.bytesIn; cap.dailyOut += r.bytesOut; }
+        const bi = Math.max(0, r.bytesIn - (same ? Number(bl?.dailyIn || 0) : 0)), bo = Math.max(0, r.bytesOut - (same ? Number(bl?.dailyOut || 0) : 0));
+        d.bytesIn += bi; d.bytesOut += bo; d.totalBytes += bi + bo;
       }
     }
   }
@@ -954,632 +389,259 @@ async function getResourceTrafficSummaries(kind: "group" | "tunnel", resourceIds
 }
 
 export async function getTrafficCounterSummaryByRule(opts: { userId?: number; hostId?: number; ruleIds?: number[]; includeLatency?: boolean } = {}) {
-  if (!await getDb()) return withEmptyTrafficLatency([]);
-  const requestedRuleIds = uniquePositiveIds(opts.ruleIds);
-  const expandedRuleIds = requestedRuleIds.length > 0 ? (await expandTrafficQueryRuleIds(requestedRuleIds)).queryRuleIds : requestedRuleIds;
-  const rows = await getTrafficSummaryRowsFromCounters({ ...opts, ruleIds: expandedRuleIds });
-  const output = withEmptyTrafficLatency(await normalizeTrafficSummaryRowsForRules(rows, opts, requestedRuleIds));
-  if (!opts.includeLatency || output.length === 0) return output;
-  const latencyRuleIds = requestedRuleIds.length > 0 ? requestedRuleIds : uniquePositiveIds(output.map((r) => r.ruleId));
-  if (latencyRuleIds.length === 0) return output;
-  const latencyRows = await getTrafficSummaryByRule({ userId: opts.userId, hostId: opts.hostId, ruleIds: latencyRuleIds, includeLatency: true }).catch(() => [] as any[]);
-  const latestByRuleId = new Map<number, { latestLatencyMs: number | null; latestLatencyIsTimeout: boolean; latestLatencyAt: Date | string | null }>();
-  for (const row of latencyRows as any[]) {
-    const ruleId = Number(row.ruleId || 0);
-    if (ruleId <= 0) continue;
-    const prev = latestByRuleId.get(ruleId);
-    const prevAt = prev?.latestLatencyAt ? new Date(prev.latestLatencyAt).getTime() : 0;
-    const nextAt = row.latestLatencyAt ? new Date(row.latestLatencyAt).getTime() : 0;
-    if (!prev || nextAt >= prevAt) {
-      latestByRuleId.set(ruleId, {
-        latestLatencyMs: row.latestLatencyMs == null ? null : Number(row.latestLatencyMs),
-        latestLatencyIsTimeout: !!row.latestLatencyIsTimeout,
-        latestLatencyAt: row.latestLatencyAt || null,
-      });
+  if (!await getDb()) return emptyLat([]);
+  const req = uniquePositiveIds(opts.ruleIds), exp = req.length ? (await expandRuleIds(req)).queryRuleIds : req;
+  const out = emptyLat(await normalizeSummaryRows(await summaryFromCounters({ ...opts, ruleIds: exp }), opts, req));
+  if (!opts.includeLatency || !out.length) return out;
+  const latIds = req.length ? req : uniquePositiveIds(out.map((r) => r.ruleId));
+  if (!latIds.length) return out;
+  const latRows = await getTrafficSummaryByRule({ userId: opts.userId, hostId: opts.hostId, ruleIds: latIds, includeLatency: true }).catch(() => [] as any[]);
+  const latest = new Map<number, any>();
+  for (const r of latRows as any[]) {
+    const rid = Number(r.ruleId || 0); if (rid <= 0) continue;
+    const prev = latest.get(rid);
+    if (!prev || (r.latestLatencyAt ? new Date(r.latestLatencyAt).getTime() : 0) >= (prev.latestLatencyAt ? new Date(prev.latestLatencyAt).getTime() : 0)) {
+      latest.set(rid, { latestLatencyMs: r.latestLatencyMs == null ? null : Number(r.latestLatencyMs), latestLatencyIsTimeout: !!r.latestLatencyIsTimeout, latestLatencyAt: r.latestLatencyAt || null });
     }
   }
-  return output.map((row) => ({ ...row, ...(latestByRuleId.get(row.ruleId) || {}) }));
-}
-
-async function getTrafficSummaryRowsForPeriod(queryOpts: { userId?: number; hostId?: number; since: Date; ruleIds?: number[] }) {
-  const bucketRows = await getTrafficSummaryRowsFromBuckets(queryOpts);
-  if (!bucketRows) return getTrafficSummaryRowsFromStats(queryOpts);
-  const rawRows = await getTrafficSummaryRowsFromStats(queryOpts).catch(() => null);
-  return rawRows ? fillMissingTrafficSummaryRows(rawRows, bucketRows) : bucketRows;
+  return out.map((r) => ({ ...r, ...(latest.get(r.ruleId) || {}) }));
 }
 
 export async function getTrafficSummaryByRule(opts: { userId?: number; hostId?: number; since?: Date; ruleIds?: number[]; includeLatency?: boolean } = {}) {
-  const db = await getDb();
-  if (!db) return withEmptyTrafficLatency([]);
-  const requestedRuleIds = uniquePositiveIds(opts.ruleIds);
-  const expandedRuleIds = requestedRuleIds.length > 0 ? (await expandTrafficQueryRuleIds(requestedRuleIds)).queryRuleIds : requestedRuleIds;
-  const since = opts.since ?? new Date(Date.now() - TRAFFIC_BUCKET_RETENTION_HOURS * 3_600_000);
-  const result = await normalizeTrafficSummaryRowsForRules(await getTrafficSummaryRowsForPeriod({ ...opts, since, ruleIds: expandedRuleIds }), opts, requestedRuleIds);
-  if (result.length === 0 || opts.includeLatency === false) return withEmptyTrafficLatency(result);
+  const db = await getDb(); if (!db) return emptyLat([]);
+  const req = uniquePositiveIds(opts.ruleIds), exp = req.length ? (await expandRuleIds(req)).queryRuleIds : req;
+  const since = opts.since ?? new Date(Date.now() - BUCKET_RETENTION_H * 3_600_000);
+  const res = await normalizeSummaryRows(await summaryForPeriod({ ...opts, since, ruleIds: exp }), opts, req);
+  if (!res.length || opts.includeLatency === false) return emptyLat(res);
 
-  const ruleIds = uniquePositiveIds(result.map((r) => r.ruleId));
-  const [ruleLatencyRows, childLatencyRows] = ruleIds.length > 0
-    ? await Promise.all([
-      db.select({ id: forwardRules.id, tunnelId: forwardRules.tunnelId }).from(forwardRules)
-        .where(and(inArray(forwardRules.id, ruleIds), eq(forwardRules.pendingDelete, false))),
-      db.select({ id: forwardRules.id, groupId: forwardRules.forwardGroupId, parentId: forwardRules.forwardGroupRuleId, memberId: forwardRules.forwardGroupMemberId })
-        .from(forwardRules).where(and(inArray(forwardRules.forwardGroupRuleId, ruleIds), eq(forwardRules.pendingDelete, false))),
-    ])
-    : [[], []];
-  const tunnelRuleIds = new Set((ruleLatencyRows as any[]).filter((r) => Number(r.tunnelId || 0) > 0).map((r) => Number(r.id)));
-  const latencyGroupModeById = await getForwardGroupModeMap((childLatencyRows as any[]).map((r) => Number(r.groupId || 0)));
-  const parentChainChildren = new Map<number, number[]>();
-  const parentFailoverChildRows = new Map<number, ForwardGroupLatencyChildRow[]>();
-  const parentByChildRule = new Map<number, number>();
-  const chainParentRuleIds = new Set<number>();
-
-  for (const row of childLatencyRows as any[]) {
-    const childId = Number(row.id), parentId = Number(row.parentId), groupId = Number(row.groupId || 0), memberId = Number(row.memberId || 0);
-    if (childId <= 0 || parentId <= 0) continue;
-    if (latencyGroupModeById.get(groupId) === "chain") {
-      chainParentRuleIds.add(parentId);
-      const list = parentChainChildren.get(parentId);
-      if (list) list.push(childId); else parentChainChildren.set(parentId, [childId]);
-      continue;
+  const rids = uniquePositiveIds(res.map((r) => r.ruleId));
+  const [ruleLat, childLat] = rids.length ? await Promise.all([
+    db.select({ id: forwardRules.id, tunnelId: forwardRules.tunnelId }).from(forwardRules).where(and(inArray(forwardRules.id, rids), eq(forwardRules.pendingDelete, false))),
+    db.select({ id: forwardRules.id, groupId: forwardRules.forwardGroupId, parentId: forwardRules.forwardGroupRuleId, memberId: forwardRules.forwardGroupMemberId }).from(forwardRules).where(and(inArray(forwardRules.forwardGroupRuleId, rids), eq(forwardRules.pendingDelete, false))),
+  ]) : [[], []];
+  const tunIds = new Set((ruleLat as any[]).filter((r) => Number(r.tunnelId || 0) > 0).map((r) => Number(r.id)));
+  const modes = await groupModeMap((childLat as any[]).map((r) => Number(r.groupId || 0)));
+  const pChain = new Map<number, number[]>(), pFail = new Map<number, LatencyChild[]>(), pByChild = new Map<number, number>(), chainParents = new Set<number>();
+  for (const r of childLat as any[]) {
+    const cid = Number(r.id), pid = Number(r.parentId), gid = Number(r.groupId || 0), mid = Number(r.memberId || 0);
+    if (cid <= 0 || pid <= 0) continue;
+    if (modes.get(gid) === "chain") { chainParents.add(pid); const l = pChain.get(pid); if (l) l.push(cid); else pChain.set(pid, [cid]); }
+    else { pByChild.set(cid, pid); const l = pFail.get(pid); if (l) l.push({ id: cid, groupId: gid, memberId: mid }); else pFail.set(pid, [{ id: cid, groupId: gid, memberId: mid }]); }
+  }
+  const latRows = (await queryLatestHistoryRows("tcping_stats", "ruleId", uniquePositiveIds([...rids, ...pByChild.keys(), ...Array.from(pChain.values()).flat()]), { orderByTime: true })).sort((a, b) => Number(b.recordedAt) - Number(a.recordedAt));
+  const byRule = new Map<number, any>(), byRaw = new Map<number, any>();
+  for (const r of latRows as any[]) {
+    r.isTimeout = rowBool(r.isTimeout); r.recordedAt = rowDate(r.recordedAt);
+    const rid = Number(r.ruleId); if (!byRaw.has(rid)) byRaw.set(rid, r);
+    const pid = pByChild.get(rid) || 0;
+    if ((!pid && pFail.has(rid)) || (pid && pFail.has(pid))) continue;
+    if (!byRule.has(pid || rid)) byRule.set(pid || rid, r);
+  }
+  const failGids = uniquePositiveIds(Array.from(pFail.values()).flat().map((r) => r.groupId));
+  const [actByG, firstByG] = await Promise.all([activeMemberByGroup(failGids), firstEnabledByGroup(failGids)]);
+  for (const [pid, kids] of pFail) {
+    const gid = Number(kids.find((r) => r.groupId > 0)?.groupId || 0), sel = pickLatencyChild(kids, [Number(actByG.get(gid) || 0), Number(firstByG.get(gid)?.id || 0)], (r) => byRaw.has(r.id)), lat = sel ? byRaw.get(sel.id) : null;
+    if (lat) byRule.set(pid, { ruleId: pid, latencyMs: lat.isTimeout || lat.latencyMs == null ? null : Number(lat.latencyMs), isTimeout: !!lat.isTimeout, recordedAt: lat.recordedAt });
+    else byRule.delete(pid);
+  }
+  for (const [pid, cids] of pChain) {
+    let sum = 0, at: Date | null = null, to = !cids.length, has = false;
+    for (const cid of cids) {
+      const lat = byRaw.get(cid);
+      if (!lat) { to = true; continue; }
+      if (!at || new Date(lat.recordedAt).getTime() > new Date(at).getTime()) at = lat.recordedAt;
+      if (lat.isTimeout || lat.latencyMs == null) { to = true; continue; }
+      sum += Number(lat.latencyMs) || 0; has = true;
     }
-    parentByChildRule.set(childId, parentId);
-    const list = parentFailoverChildRows.get(parentId);
-    if (list) list.push({ id: childId, groupId, memberId }); else parentFailoverChildRows.set(parentId, [{ id: childId, groupId, memberId }]);
+    byRule.set(pid, { ruleId: pid, latencyMs: !to && has ? sum : null, isTimeout: to, recordedAt: at });
   }
-
-  const latencyRuleIds = uniquePositiveIds([...ruleIds, ...parentByChildRule.keys(), ...Array.from(parentChainChildren.values()).flat()]);
-  const latestRows = await queryLatestHistoryRows("tcping_stats", "ruleId", latencyRuleIds, { orderByTime: true });
-  latestRows.sort((a, b) => Number(b.recordedAt) - Number(a.recordedAt));
-  const latestByRule = new Map<number, any>();
-  const latestByRawRule = new Map<number, any>();
-  for (const row of latestRows as any[]) {
-    row.isTimeout = rowBool(row.isTimeout);
-    row.recordedAt = rowDate(row.recordedAt);
-    const rowRuleId = Number(row.ruleId);
-    if (!latestByRawRule.has(rowRuleId)) latestByRawRule.set(rowRuleId, row);
-    const parentId = parentByChildRule.get(rowRuleId) || 0;
-    if ((!parentId && parentFailoverChildRows.has(rowRuleId)) || (parentId && parentFailoverChildRows.has(parentId))) continue;
-    const ruleId = parentId || rowRuleId;
-    if (!latestByRule.has(ruleId)) latestByRule.set(ruleId, row);
-  }
-
-  const failoverGroupIds = uniquePositiveIds(Array.from(parentFailoverChildRows.values()).flat().map((r) => r.groupId));
-  const [activeMemberByGroup, firstMemberByGroup] = await Promise.all([getActiveMemberByGroup(failoverGroupIds), getFirstEnabledMemberByGroup(failoverGroupIds)]);
-  for (const [parentId, childRows] of parentFailoverChildRows) {
-    const groupId = Number(childRows.find((r) => r.groupId > 0)?.groupId || 0);
-    const selectedChild = selectPreferredForwardGroupLatencyChild(
-      childRows,
-      [Number(activeMemberByGroup.get(groupId) || 0), Number(firstMemberByGroup.get(groupId)?.id || 0)],
-      (row) => latestByRawRule.has(row.id),
-    );
-    const latest = selectedChild ? latestByRawRule.get(selectedChild.id) : null;
-    if (latest) {
-      latestByRule.set(parentId, {
-        ruleId: parentId,
-        latencyMs: latest.isTimeout || latest.latencyMs == null ? null : Number(latest.latencyMs),
-        isTimeout: !!latest.isTimeout,
-        recordedAt: latest.recordedAt,
-      });
-    } else {
-      latestByRule.delete(parentId);
-    }
-  }
-  for (const [parentId, childIds] of parentChainChildren) {
-    let latencySum = 0, recordedAt: Date | null = null, isTimeout = childIds.length === 0, hasLatency = false;
-    for (const childId of childIds) {
-      const latest = latestByRawRule.get(childId);
-      if (!latest) { isTimeout = true; continue; }
-      if (!recordedAt || new Date(latest.recordedAt).getTime() > new Date(recordedAt).getTime()) recordedAt = latest.recordedAt;
-      if (latest.isTimeout || latest.latencyMs == null) { isTimeout = true; continue; }
-      latencySum += Number(latest.latencyMs) || 0;
-      hasLatency = true;
-    }
-    latestByRule.set(parentId, { ruleId: parentId, latencyMs: !isTimeout && hasLatency ? latencySum : null, isTimeout, recordedAt });
-  }
-
-  const q = quoteIdentifier;
-  const mergeLatestForwardTests = async (targetSet: Set<number>, messageFilterSql: string, orderBySql: string) => {
-    const targetIds = Array.from(targetSet);
-    if (targetIds.length === 0) return;
-    const rows = await queryRaw<any>(
-      `SELECT ft.${q("ruleId")} AS ${q("ruleId")}, ft.${q("latencyMs")} AS ${q("latencyMs")},
-              ft.${q("status")} AS ${q("status")}, ft.${q("updatedAt")} AS ${q("updatedAt")}, ft.${q("createdAt")} AS ${q("createdAt")}
-         FROM ${q("forward_tests")} ft
-         INNER JOIN (
-           SELECT ${q("ruleId")}, MAX(${q("updatedAt")}) AS ${q("updatedAt")}
-             FROM ${q("forward_tests")}
-            WHERE ${q("ruleId")} IN (${sqlPlaceholders(targetIds.length)}) AND ${q("status")} IN ('success', 'failed', 'timeout')${messageFilterSql}
-            GROUP BY ${q("ruleId")}
-         ) latest ON latest.${q("ruleId")} = ft.${q("ruleId")} AND latest.${q("updatedAt")} = ft.${q("updatedAt")}
-        WHERE ft.${q("status")} IN ('success', 'failed', 'timeout')${messageFilterSql.replaceAll(q("message"), `ft.${q("message")}`)}
-        ORDER BY ${orderBySql}`,
-      targetIds,
-    );
-    for (const row of rows as any[]) {
-      const ruleId = Number(row.ruleId);
-      if (!targetSet.has(ruleId) || latestByRule.get(ruleId)?.source === "forward_test") continue;
-      const status = String(row.status || "").toLowerCase();
-      const candidate = {
-        ruleId,
-        latencyMs: status === "success" && row.latencyMs != null ? Number(row.latencyMs) : null,
-        isTimeout: status !== "success",
-        recordedAt: rowDate(row.updatedAt || row.createdAt),
-        source: "forward_test",
-      };
-      if (shouldUseLatencyCandidate(latestByRule.get(ruleId), candidate)) latestByRule.set(ruleId, candidate);
+  const mergeTests = async (set: Set<number>, msgFilter: string, orderBy: string) => {
+    const tids = Array.from(set); if (!tids.length) return;
+    const rows = await queryRaw<any>(`SELECT ft.${q("ruleId")} AS ${q("ruleId")}, ft.${q("latencyMs")} AS ${q("latencyMs")}, ft.${q("status")} AS ${q("status")}, ft.${q("updatedAt")} AS ${q("updatedAt")}, ft.${q("createdAt")} AS ${q("createdAt")} FROM ${q("forward_tests")} ft INNER JOIN (SELECT ${q("ruleId")}, MAX(${q("updatedAt")}) AS ${q("updatedAt")} FROM ${q("forward_tests")} WHERE ${q("ruleId")} IN (${sqlPlaceholders(tids.length)}) AND ${q("status")} IN ('success', 'failed', 'timeout')${msgFilter} GROUP BY ${q("ruleId")}) l ON l.${q("ruleId")} = ft.${q("ruleId")} AND l.${q("updatedAt")} = ft.${q("updatedAt")} WHERE ft.${q("status")} IN ('success', 'failed', 'timeout')${msgFilter.replaceAll(q("message"), `ft.${q("message")}`)} ORDER BY ${orderBy}`, tids);
+    for (const r of rows as any[]) {
+      const rid = Number(r.ruleId); if (!set.has(rid) || byRule.get(rid)?.source === "forward_test") continue;
+      const st = String(r.status || "").toLowerCase(), cand = { ruleId: rid, latencyMs: st === "success" && r.latencyMs != null ? Number(r.latencyMs) : null, isTimeout: st !== "success", recordedAt: rowDate(r.updatedAt || r.createdAt), source: "forward_test" };
+      if (shouldUseLatencyCandidate(byRule.get(rid), cand)) byRule.set(rid, cand);
     }
   };
-  await mergeLatestForwardTests(chainParentRuleIds, "", `ft.${q("updatedAt")} DESC, CASE WHEN ft.${q("message")} LIKE '%forward-chain-hop-summary%' THEN 0 ELSE 1 END, ft.${q("createdAt")} DESC, ft.${q("id")} DESC`);
-  await mergeLatestForwardTests(tunnelRuleIds, ` AND ${q("message")} LIKE '%"kind":"forward-via-tunnel"%'`, `ft.${q("updatedAt")} DESC, ft.${q("createdAt")} DESC`);
-
-  return result.map((item) => {
-    const latest = latestByRule.get(item.ruleId);
-    return { ...item, latestLatencyMs: latest && !latest.isTimeout ? (latest.latencyMs ?? null) : null, latestLatencyIsTimeout: !!latest?.isTimeout, latestLatencyAt: latest?.recordedAt ?? null };
-  });
+  await mergeTests(chainParents, "", `ft.${q("updatedAt")} DESC, CASE WHEN ft.${q("message")} LIKE '%forward-chain-hop-summary%' THEN 0 ELSE 1 END, ft.${q("createdAt")} DESC, ft.${q("id")} DESC`);
+  await mergeTests(tunIds, ` AND ${q("message")} LIKE '%"kind":"forward-via-tunnel"%'`, `ft.${q("updatedAt")} DESC, ft.${q("createdAt")} DESC`);
+  return res.map((it) => { const l = byRule.get(it.ruleId); return { ...it, latestLatencyMs: l && !l.isTimeout ? (l.latencyMs ?? null) : null, latestLatencyIsTimeout: !!l?.isTimeout, latestLatencyAt: l?.recordedAt ?? null }; });
 }
 
 export async function getTrafficSeriesByRule(ruleId: number, opts: { bucketMinutes?: number; since?: Date } = {}) {
   if (!await getDb()) return [] as Array<{ bucket: Date; bytesIn: number; bytesOut: number; connections: number }>;
-  const bucket = clampPositiveInt(opts.bucketMinutes, 1, 60);
-  const since = opts.since ?? new Date(Date.now() - 3_600_000);
-  const rule = await getRuleWithCreatedAt(ruleId);
-  const effectiveSince = rule?.createdAt && rule.createdAt > since ? rule.createdAt : since;
-  const sinceSec = Math.floor(effectiveSince.getTime() / 1000);
-  const bucketSec = bucket * 60;
-  const startBucketSec = trafficBucketFor(sinceSec, bucketSec);
-  const { queryRuleIds } = await expandTrafficQueryRuleIds([ruleId]);
-  const effectiveRuleIds = queryRuleIds.length > 0 ? queryRuleIds : [ruleId];
-  const q = quoteIdentifier;
-  const ph = sqlPlaceholders(effectiveRuleIds.length);
-  const useBuckets = bucket === TRAFFIC_BUCKET_MINUTES && await trafficBucketsReady() && canUseTrafficBuckets(since);
-  const bucketRows = useBuckets
-    ? await queryRaw<any>(
-      `SELECT b.${q("bucketStart")} AS ${q("bucket")}, COALESCE(SUM(b.${q("bytesIn")}), 0) AS ${q("bytesIn")},
-              COALESCE(SUM(b.${q("bytesOut")}), 0) AS ${q("bytesOut")}, COALESCE(SUM(b.${q("connections")}), 0) AS ${q("connections")}
-         FROM ${q("traffic_stat_buckets")} b
-        WHERE b.${q("bucketMinutes")} = ? AND b.${q("ruleId")} IN (${ph}) AND b.${q("bucketStart")} >= ?
-        GROUP BY b.${q("bucketStart")} ORDER BY b.${q("bucketStart")} ASC`,
-      [TRAFFIC_BUCKET_MINUTES, ...effectiveRuleIds, bucketStartFor(sinceSec)],
-    ).catch(() => null)
+  const bucket = clampPositiveInt(opts.bucketMinutes, 1, 60), since = opts.since ?? new Date(Date.now() - 3_600_000), rule = await getRuleCreatedAt(ruleId);
+  const sinceSec = epochSeconds(rule?.createdAt && rule.createdAt > since ? rule.createdAt : since), bSec = bucket * 60, startB = bucketOf(sinceSec, bSec);
+  const rids = (await expandRuleIds([ruleId])).queryRuleIds; const eff = rids.length ? rids : [ruleId], ph = sqlPlaceholders(eff.length);
+  const bRows = bucket === BUCKET_MIN && await bucketsReady() && canUseBuckets(since)
+    ? await queryRaw<any>(`SELECT b.${q("bucketStart")} AS ${q("bucket")}, COALESCE(SUM(b.${q("bytesIn")}), 0) AS ${q("bytesIn")}, COALESCE(SUM(b.${q("bytesOut")}), 0) AS ${q("bytesOut")}, COALESCE(SUM(b.${q("connections")}), 0) AS ${q("connections")} FROM ${q("traffic_stat_buckets")} b WHERE b.${q("bucketMinutes")} = ? AND b.${q("ruleId")} IN (${ph}) AND b.${q("bucketStart")} >= ? GROUP BY b.${q("bucketStart")} ORDER BY b.${q("bucketStart")} ASC`, [BUCKET_MIN, ...eff, bucketOf(sinceSec)]).catch(() => null)
     : null;
-  const rows = bucketRows?.length ? bucketRows : await queryRaw<any>(
-    `SELECT ${bucketExprSql("ts", bucketSec)} AS ${q("bucket")}, COALESCE(SUM(ts.${q("bytesIn")}), 0) AS ${q("bytesIn")},
-            COALESCE(SUM(ts.${q("bytesOut")}), 0) AS ${q("bytesOut")}, COALESCE(SUM(ts.${q("connections")}), 0) AS ${q("connections")}
-       FROM ${q("traffic_stats")} ts
-      WHERE ts.${q("ruleId")} IN (${ph}) AND ts.${q("recordedAt")} >= ?
-      GROUP BY ${bucketExprSql("ts", bucketSec)} ORDER BY ${q("bucket")} ASC`,
-    [...effectiveRuleIds, sinceSec],
-  );
-  return rows.map((r: any) => ({ bucket: new Date(Number(r.bucket) * 1000), bytesIn: numeric(r.bytesIn), bytesOut: numeric(r.bytesOut), connections: numeric(r.connections) }))
-    .filter((r) => r.bucket.getTime() / 1000 >= startBucketSec);
+  const rows = bRows?.length ? bRows : await queryRaw<any>(`SELECT ${bucketExpr("ts", bSec)} AS ${q("bucket")}, COALESCE(SUM(ts.${q("bytesIn")}), 0) AS ${q("bytesIn")}, COALESCE(SUM(ts.${q("bytesOut")}), 0) AS ${q("bytesOut")}, COALESCE(SUM(ts.${q("connections")}), 0) AS ${q("connections")} FROM ${q("traffic_stats")} ts WHERE ts.${q("ruleId")} IN (${ph}) AND ts.${q("recordedAt")} >= ? GROUP BY ${bucketExpr("ts", bSec)} ORDER BY ${q("bucket")} ASC`, [...eff, sinceSec]);
+  return rows.map((r: any) => ({ bucket: new Date(Number(r.bucket) * 1000), bytesIn: num(r.bytesIn), bytesOut: num(r.bytesOut), connections: num(r.connections) })).filter((r) => r.bucket.getTime() / 1000 >= startB);
 }
 
 export async function getGlobalTrafficSeries(opts: { bucketMinutes?: number; since?: Date; userId?: number } = {}) {
   if (!await getDb()) return [] as Array<{ bucket: Date; bytesIn: number; bytesOut: number }>;
-  const bucket = clampPositiveInt(opts.bucketMinutes, 5, 60);
-  const since = opts.since ?? new Date(Date.now() - 24 * 3_600_000);
-  const bucketSec = bucket * 60;
-  const sinceSec = epochSeconds(since);
-  const startBucketSec = trafficBucketFor(sinceSec, bucketSec);
-  const endBucketSec = trafficBucketFor(epochSeconds(nowDate()), bucketSec);
-  const q = quoteIdentifier;
-  const rulesTable = q("forward_rules");
-  const userRawSource = scopedTrafficSource("traffic_stats", "ts", opts.userId);
-  const userBucketSource = scopedTrafficSource("traffic_stat_buckets", "b", opts.userId, true);
-  const useBuckets = bucket === TRAFFIC_BUCKET_MINUTES && await trafficBucketsReady() && canUseTrafficBuckets(since);
-  const bucketRows = useBuckets
-    ? await queryRaw<any>(
-      `SELECT b.${q("bucketStart")} AS ${q("bucket")}, COALESCE(SUM(b.${q("bytesIn")}), 0) AS ${q("bytesIn")}, COALESCE(SUM(b.${q("bytesOut")}), 0) AS ${q("bytesOut")}
-         FROM ${userBucketSource.sql}
-         ${opts.userId ? `LEFT JOIN ${rulesTable} fr ON fr.${q("id")} = b.${q("ruleId")}\n       ${managedParentRuleJoin("fr")}` : ""}
-        WHERE b.${q("bucketMinutes")} = ? AND b.${q("bucketStart")} >= ?
-          ${opts.userId ? `AND COALESCE(parent.${q("userId")}, fr.${q("userId")}, b.${q("userId")}) = ?` : ""}
-        GROUP BY b.${q("bucketStart")} ORDER BY b.${q("bucketStart")} ASC`,
-      [...userBucketSource.params, TRAFFIC_BUCKET_MINUTES, startBucketSec, ...(opts.userId ? [opts.userId] : [])],
-    ).catch(() => null)
+  const bucket = clampPositiveInt(opts.bucketMinutes, 5, 60), since = opts.since ?? new Date(Date.now() - 86_400_000), bSec = bucket * 60;
+  const sinceSec = epochSeconds(since), startB = bucketOf(sinceSec, bSec), endB = bucketOf(nowSec(), bSec);
+  const rawSrc = scopedTrafficSource("traffic_stats", "ts", opts.userId), bktSrc = scopedTrafficSource("traffic_stat_buckets", "b", opts.userId, true);
+  const bRows = bucket === BUCKET_MIN && await bucketsReady() && canUseBuckets(since)
+    ? await queryRaw<any>(`SELECT b.${q("bucketStart")} AS ${q("bucket")}, COALESCE(SUM(b.${q("bytesIn")}), 0) AS ${q("bytesIn")}, COALESCE(SUM(b.${q("bytesOut")}), 0) AS ${q("bytesOut")} FROM ${bktSrc.sql}${opts.userId ? ` LEFT JOIN ${q("forward_rules")} fr ON fr.${q("id")} = b.${q("ruleId")} ${parentJoin("fr")}` : ""} WHERE b.${q("bucketMinutes")} = ? AND b.${q("bucketStart")} >= ?${opts.userId ? ` AND COALESCE(parent.${q("userId")}, fr.${q("userId")}, b.${q("userId")}) = ?` : ""} GROUP BY b.${q("bucketStart")} ORDER BY b.${q("bucketStart")} ASC`, [...bktSrc.params, BUCKET_MIN, startB, ...(opts.userId ? [opts.userId] : [])]).catch(() => null)
     : null;
-  const rows = bucketRows?.length ? bucketRows : await queryRaw<any>(
-    `SELECT ${bucketExprSql("ts", bucketSec)} AS ${q("bucket")}, COALESCE(SUM(ts.${q("bytesIn")}), 0) AS ${q("bytesIn")}, COALESCE(SUM(ts.${q("bytesOut")}), 0) AS ${q("bytesOut")}
-       FROM ${opts.userId ? userRawSource.sql : `${q("traffic_stats")} ts`}
-       ${opts.userId ? `INNER JOIN ${rulesTable} fr ON fr.${q("id")} = ts.${q("ruleId")}\n       ${managedParentRuleJoin("fr")}` : ""}
-      WHERE ts.${q("recordedAt")} >= ?${opts.userId ? ` AND COALESCE(parent.${q("userId")}, fr.${q("userId")}) = ?` : ""}
-      GROUP BY ${bucketExprSql("ts", bucketSec)} ORDER BY ${q("bucket")} ASC`,
-    opts.userId ? [...userRawSource.params, sinceSec, opts.userId] : [sinceSec],
-  );
-  if (rows.length === 0) return [];
-  const byBucket = new Map<number, { bytesIn: number; bytesOut: number }>();
-  for (const row of rows as any[]) {
-    const val = Number(row.bucket);
-    if (Number.isFinite(val)) byBucket.set(val, { bytesIn: numeric(row.bytesIn), bytesOut: numeric(row.bytesOut) });
-  }
-  const result: Array<{ bucket: Date; bytesIn: number; bytesOut: number }> = [];
-  for (let b = startBucketSec; b <= endBucketSec; b += bucketSec) {
-    const point = byBucket.get(b);
-    result.push({ bucket: new Date(b * 1000), bytesIn: point?.bytesIn ?? 0, bytesOut: point?.bytesOut ?? 0 });
-  }
-  return result;
+  const rows = bRows?.length ? bRows : await queryRaw<any>(`SELECT ${bucketExpr("ts", bSec)} AS ${q("bucket")}, COALESCE(SUM(ts.${q("bytesIn")}), 0) AS ${q("bytesIn")}, COALESCE(SUM(ts.${q("bytesOut")}), 0) AS ${q("bytesOut")} FROM ${opts.userId ? rawSrc.sql : `${q("traffic_stats")} ts`}${opts.userId ? ` INNER JOIN ${q("forward_rules")} fr ON fr.${q("id")} = ts.${q("ruleId")} ${parentJoin("fr")}` : ""} WHERE ts.${q("recordedAt")} >= ?${opts.userId ? ` AND COALESCE(parent.${q("userId")}, fr.${q("userId")}) = ?` : ""} GROUP BY ${bucketExpr("ts", bSec)} ORDER BY ${q("bucket")} ASC`, opts.userId ? [...rawSrc.params, sinceSec, opts.userId] : [sinceSec]);
+  if (!rows.length) return [];
+  const byB = new Map((rows as any[]).filter((r) => Number.isFinite(Number(r.bucket))).map((r) => [Number(r.bucket), { bytesIn: num(r.bytesIn), bytesOut: num(r.bytesOut) }]));
+  const out: Array<{ bucket: Date; bytesIn: number; bytesOut: number }> = [];
+  for (let b = startB; b <= endB; b += bSec) { const p = byB.get(b); out.push({ bucket: new Date(b * 1000), bytesIn: p?.bytesIn ?? 0, bytesOut: p?.bytesOut ?? 0 }); }
+  return out;
 }
 
-// ==================== TCPing & Latency Stats ====================
-
-export async function insertTcpingStat(stat: InsertTcpingStat) {
-  await insertTcpingStats([stat]);
-}
-
-export async function insertTcpingStats(stats: InsertTcpingStat[]) {
-  const db = await getDb();
-  if (db && stats.length > 0) await db.insert(tcpingStats).values(stats.map((s) => withProbeCounts(s)) as InsertTcpingStat[]);
-}
-
+export const insertTcpingStat = (stat: InsertTcpingStat) => insertTcpingStats([stat]);
+export async function insertTcpingStats(stats: InsertTcpingStat[]) { const db = await getDb(); if (db && stats.length) await db.insert(tcpingStats).values(stats.map(withProbeCounts) as InsertTcpingStat[]); }
 export async function updateTunnelAutoProbeMessage(tunnelId: number, message: string) {
   const db = await getDb();
-  if (!db) return;
-  await db.update(tunnels).set({ lastTestMessage: message }).where(and(
-    eq(tunnels.id, tunnelId),
-    or(isNull(tunnels.lastTestStatus), notInArray(tunnels.lastTestStatus, ["pending", "running"])),
-  ));
+  if (db) await db.update(tunnels).set({ lastTestMessage: message }).where(and(eq(tunnels.id, tunnelId), or(isNull(tunnels.lastTestStatus), notInArray(tunnels.lastTestStatus, ["pending", "running"]))));
 }
-
-export async function insertTunnelLatencyStat(
-  stat: InsertTunnelLatencyStat,
-  options: { message?: string | null; preserveMessage?: boolean; updateTunnel?: boolean } = {},
-) {
-  const db = await getDb();
-  if (!db) return;
-  const normalizedStat = withProbeCounts(stat) as InsertTunnelLatencyStat;
-  await db.insert(tunnelLatencyStats).values(normalizedStat);
-  const seriesKey = String((stat as any).seriesKey || "").trim().toLowerCase();
-  if (!seriesKey || seriesKey === "total") notifyTunnelLatencyRefresh(stat.tunnelId);
+export async function insertTunnelLatencyStat(stat: InsertTunnelLatencyStat, options: { message?: string | null; preserveMessage?: boolean; updateTunnel?: boolean } = {}) {
+  const db = await getDb(); if (!db) return;
+  const norm = withProbeCounts(stat) as InsertTunnelLatencyStat;
+  await db.insert(tunnelLatencyStats).values(norm);
+  const sk = String((stat as any).seriesKey || "").trim().toLowerCase();
+  if (!sk || sk === "total") notifyTunnelLatencyRefresh(stat.tunnelId);
   if (options.updateTunnel === false) return;
   const now = nowDate();
-  const updates: any = {
-    lastLatencyMs: normalizedStat.isTimeout ? null : (normalizedStat.latencyMs ?? null),
-    lastTestStatus: normalizedStat.isTimeout ? "failed" : "success",
-    lastTestAt: now, updatedAt: now,
-    ...(options.message !== undefined ? { lastTestMessage: options.message } : !options.preserveMessage ? { lastTestMessage: null } : {}),
-  };
-  await db.update(tunnels).set(updates).where(and(
-    eq(tunnels.id, stat.tunnelId),
-    ...(options.preserveMessage ? [or(isNull(tunnels.lastTestStatus), notInArray(tunnels.lastTestStatus, ["pending", "running"]))] : []),
-  ));
+  await db.update(tunnels).set({ lastLatencyMs: norm.isTimeout ? null : (norm.latencyMs ?? null), lastTestStatus: norm.isTimeout ? "failed" : "success", lastTestAt: now, updatedAt: now, ...(options.message !== undefined ? { lastTestMessage: options.message } : !options.preserveMessage ? { lastTestMessage: null } : {}) } as any)
+    .where(and(eq(tunnels.id, stat.tunnelId), ...(options.preserveMessage ? [or(isNull(tunnels.lastTestStatus), notInArray(tunnels.lastTestStatus, ["pending", "running"]))] : [])));
 }
 
-const mapLatencySampleRow = (row: any) => ({
-  latencyMs: row.latencyMs == null ? null : Number(row.latencyMs),
-  isTimeout: rowBool(row.isTimeout),
-  ...mappedProbeCounts(row),
-  recordedAt: rowDate(row.recordedAt),
-});
-
-const normalizeTunnelLatencySeriesKey = (value: unknown) =>
-  String(value || "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "total";
-
-function tunnelLatencySeriesSortRank(key: string) {
-  if (key === "total") return [0, 0];
-  if (key === "primary") return [1, 0];
-  const match = key.match(/^exit-(\d+)$/);
-  return match ? [2, Number(match[1]) || 0] : [3, 0];
-}
-
-const totalSeriesPredicate = (alias: string) => {
-  const col = `${alias ? `${alias}.` : ""}${quoteIdentifier("seriesKey")}`;
-  return `(${col} IS NULL OR ${col} = '' OR ${col} = 'total')`;
-};
+const mapLatSample = (r: any) => ({ latencyMs: r.latencyMs == null ? null : Number(r.latencyMs), isTimeout: rowBool(r.isTimeout), ...normalizeAgentProbeCounts({ ...r, isTimeout: rowBool(r.isTimeout) }), recordedAt: rowDate(r.recordedAt) });
+const normSeriesKey = (v: unknown) => String(v || "").trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "total";
+const totalPred = (a: string) => { const c = `${a ? `${a}.` : ""}${q("seriesKey")}`; return `(${c} IS NULL OR ${c} = '' OR ${c} = 'total')`; };
+const seriesRank = (k: string) => k === "total" ? [0, 0] : k === "primary" ? [1, 0] : k.match(/^exit-(\d+)$/) ? [2, Number(k.slice(5)) || 0] : [3, 0];
 
 export async function getLatestTunnelLatencies(tunnelIds: number[]) {
-  const ids = uniquePositiveIds(tunnelIds);
-  const latest = new Map<number, { latencyMs: number | null; isTimeout: boolean; probeCount: number; probeSuccesses: number; recordedAt: Date }>();
-  if (!await getDb() || ids.length === 0) return latest;
-  const q = quoteIdentifier;
-  const rows = await queryRaw<any>(
-    `SELECT s.${q("tunnelId")} AS ${q("tunnelId")}, s.${q("latencyMs")} AS ${q("latencyMs")}, s.${q("isTimeout")} AS ${q("isTimeout")},
-            s.${q("probeCount")} AS ${q("probeCount")}, s.${q("probeSuccesses")} AS ${q("probeSuccesses")}, s.${q("recordedAt")} AS ${q("recordedAt")}
-       FROM ${q("tunnel_latency_stats")} s
-       INNER JOIN (
-         SELECT ${q("tunnelId")}, MAX(CASE WHEN ${totalSeriesPredicate("")} THEN ${q("id")} ELSE NULL END) AS ${q("id")}
-           FROM ${q("tunnel_latency_stats")} WHERE ${q("tunnelId")} IN (${sqlPlaceholders(ids.length)}) GROUP BY ${q("tunnelId")}
-       ) latest ON latest.${q("tunnelId")} = s.${q("tunnelId")} AND latest.${q("id")} = s.${q("id")}`,
-    ids,
-  );
-  for (const row of rows) latest.set(Number(row.tunnelId), mapLatencySampleRow(row));
+  const ids = uniquePositiveIds(tunnelIds), latest = new Map<number, ReturnType<typeof mapLatSample>>(); if (!await getDb() || !ids.length) return latest;
+  for (const r of await queryRaw<any>(`SELECT s.${q("tunnelId")} AS ${q("tunnelId")}, s.${q("latencyMs")} AS ${q("latencyMs")}, s.${q("isTimeout")} AS ${q("isTimeout")}, s.${q("probeCount")} AS ${q("probeCount")}, s.${q("probeSuccesses")} AS ${q("probeSuccesses")}, s.${q("recordedAt")} AS ${q("recordedAt")} FROM ${q("tunnel_latency_stats")} s INNER JOIN (SELECT ${q("tunnelId")}, MAX(CASE WHEN ${totalPred("")} THEN ${q("id")} ELSE NULL END) AS ${q("id")} FROM ${q("tunnel_latency_stats")} WHERE ${q("tunnelId")} IN (${sqlPlaceholders(ids.length)}) GROUP BY ${q("tunnelId")}) l ON l.${q("tunnelId")} = s.${q("tunnelId")} AND l.${q("id")} = s.${q("id")}`, ids)) latest.set(Number(r.tunnelId), mapLatSample(r));
   return latest;
 }
-
 export async function getLatestTunnelLatencySeries(tunnelIds: number[]) {
-  const ids = uniquePositiveIds(tunnelIds);
-  const grouped = new Map<number, Array<{ seriesKey: string; seriesLabel: string | null; latencyMs: number | null; isTimeout: boolean; probeCount: number; probeSuccesses: number; recordedAt: Date }>>();
-  if (!await getDb() || ids.length === 0) return grouped;
-  const q = quoteIdentifier;
-  const rows = await queryRaw<any>(
-    `SELECT s.${q("tunnelId")} AS ${q("tunnelId")}, COALESCE(NULLIF(s.${q("seriesKey")}, ''), 'total') AS ${q("seriesKey")},
-            s.${q("seriesLabel")} AS ${q("seriesLabel")}, s.${q("latencyMs")} AS ${q("latencyMs")}, s.${q("isTimeout")} AS ${q("isTimeout")},
-            s.${q("probeCount")} AS ${q("probeCount")}, s.${q("probeSuccesses")} AS ${q("probeSuccesses")}, s.${q("recordedAt")} AS ${q("recordedAt")}
-       FROM ${q("tunnel_latency_stats")} s
-       INNER JOIN (
-         SELECT ${q("tunnelId")}, COALESCE(NULLIF(${q("seriesKey")}, ''), 'total') AS ${q("seriesKey")}, MAX(${q("id")}) AS ${q("id")}
-           FROM ${q("tunnel_latency_stats")} WHERE ${q("tunnelId")} IN (${sqlPlaceholders(ids.length)})
-          GROUP BY ${q("tunnelId")}, COALESCE(NULLIF(${q("seriesKey")}, ''), 'total')
-       ) latest ON latest.${q("tunnelId")} = s.${q("tunnelId")} AND latest.${q("id")} = s.${q("id")}`,
-    ids,
-  );
-  for (const row of rows) {
-    const tunnelId = Number(row.tunnelId);
-    if (!Number.isFinite(tunnelId) || tunnelId <= 0) continue;
-    const item = { seriesKey: normalizeTunnelLatencySeriesKey(row.seriesKey), seriesLabel: row.seriesLabel ? String(row.seriesLabel) : null, ...mapLatencySampleRow(row) };
-    const list = grouped.get(tunnelId);
-    if (list) list.push(item); else grouped.set(tunnelId, [item]);
+  const ids = uniquePositiveIds(tunnelIds), grouped = new Map<number, Array<{ seriesKey: string; seriesLabel: string | null } & ReturnType<typeof mapLatSample>>>(); if (!await getDb() || !ids.length) return grouped;
+  for (const r of await queryRaw<any>(`SELECT s.${q("tunnelId")} AS ${q("tunnelId")}, COALESCE(NULLIF(s.${q("seriesKey")}, ''), 'total') AS ${q("seriesKey")}, s.${q("seriesLabel")} AS ${q("seriesLabel")}, s.${q("latencyMs")} AS ${q("latencyMs")}, s.${q("isTimeout")} AS ${q("isTimeout")}, s.${q("probeCount")} AS ${q("probeCount")}, s.${q("probeSuccesses")} AS ${q("probeSuccesses")}, s.${q("recordedAt")} AS ${q("recordedAt")} FROM ${q("tunnel_latency_stats")} s INNER JOIN (SELECT ${q("tunnelId")}, COALESCE(NULLIF(${q("seriesKey")}, ''), 'total') AS ${q("seriesKey")}, MAX(${q("id")}) AS ${q("id")} FROM ${q("tunnel_latency_stats")} WHERE ${q("tunnelId")} IN (${sqlPlaceholders(ids.length)}) GROUP BY ${q("tunnelId")}, COALESCE(NULLIF(${q("seriesKey")}, ''), 'total')) l ON l.${q("tunnelId")} = s.${q("tunnelId")} AND l.${q("id")} = s.${q("id")}`, ids)) {
+    const tid = Number(r.tunnelId); if (!Number.isFinite(tid) || tid <= 0) continue;
+    const item = { seriesKey: normSeriesKey(r.seriesKey), seriesLabel: r.seriesLabel ? String(r.seriesLabel) : null, ...mapLatSample(r) }, list = grouped.get(tid);
+    if (list) list.push(item); else grouped.set(tid, [item]);
   }
-  for (const series of grouped.values()) {
-    series.sort((a, b) => {
-      const [rankA, tieA] = tunnelLatencySeriesSortRank(a.seriesKey);
-      const [rankB, tieB] = tunnelLatencySeriesSortRank(b.seriesKey);
-      return (rankA - rankB) || (tieA - tieB) || a.seriesKey.localeCompare(b.seriesKey, "en");
-    });
-  }
+  for (const s of grouped.values()) s.sort((a, b) => { const [ra, ta] = seriesRank(a.seriesKey), [rb, tb] = seriesRank(b.seriesKey); return (ra - rb) || (ta - tb) || a.seriesKey.localeCompare(b.seriesKey, "en"); });
   return grouped;
 }
-
 export async function getTunnelLatencyBranchSeriesForTotal(tunnelId: number, totalId: number) {
-  const tid = Number(tunnelId), totId = Number(totalId);
-  if (!await getDb() || !Number.isInteger(tid) || tid <= 0 || !Number.isInteger(totId) || totId <= 0) return [];
-  const q = quoteIdentifier;
-  const rows = await queryRaw<any>(
-    `SELECT s.${q("seriesKey")} AS ${q("seriesKey")}, s.${q("seriesLabel")} AS ${q("seriesLabel")}, s.${q("latencyMs")} AS ${q("latencyMs")},
-            s.${q("isTimeout")} AS ${q("isTimeout")}, s.${q("probeCount")} AS ${q("probeCount")}, s.${q("probeSuccesses")} AS ${q("probeSuccesses")}, s.${q("recordedAt")} AS ${q("recordedAt")}
-       FROM ${q("tunnel_latency_stats")} s
-      WHERE s.${q("tunnelId")} = ?
-        AND s.${q("id")} > COALESCE((SELECT MAX(previous.${q("id")}) FROM ${q("tunnel_latency_stats")} previous WHERE previous.${q("tunnelId")} = ? AND previous.${q("id")} < ? AND ${totalSeriesPredicate("previous")}), 0)
-        AND s.${q("id")} < ? AND NOT ${totalSeriesPredicate("s")}
-        AND EXISTS (SELECT 1 FROM ${q("tunnel_latency_stats")} current_total WHERE current_total.${q("id")} = ? AND current_total.${q("tunnelId")} = ? AND ${totalSeriesPredicate("current_total")})
-      ORDER BY s.${q("id")} ASC`,
-    [tid, tid, totId, totId, totId, tid],
-  );
-  return rows.map((row) => ({ ...mapLatencySampleRow(row), seriesKey: normalizeTunnelLatencySeriesKey(row.seriesKey), seriesLabel: row.seriesLabel ? String(row.seriesLabel) : null }));
+  const tid = Number(tunnelId), totId = Number(totalId); if (!await getDb() || !Number.isInteger(tid) || tid <= 0 || !Number.isInteger(totId) || totId <= 0) return [];
+  return (await queryRaw<any>(`SELECT ${["seriesKey", "seriesLabel", "latencyMs", "isTimeout", "probeCount", "probeSuccesses", "recordedAt"].map((c) => `s.${q(c)} AS ${q(c)}`).join(", ")} FROM ${q("tunnel_latency_stats")} s WHERE s.${q("tunnelId")} = ? AND s.${q("id")} > COALESCE((SELECT MAX(p.${q("id")}) FROM ${q("tunnel_latency_stats")} p WHERE p.${q("tunnelId")} = ? AND p.${q("id")} < ? AND ${totalPred("p")}), 0) AND s.${q("id")} < ? AND NOT ${totalPred("s")} AND EXISTS (SELECT 1 FROM ${q("tunnel_latency_stats")} ct WHERE ct.${q("id")} = ? AND ct.${q("tunnelId")} = ? AND ${totalPred("ct")}) ORDER BY s.${q("id")} ASC`, [tid, tid, totId, totId, totId, tid])).map((r) => ({ ...mapLatSample(r), seriesKey: normSeriesKey(r.seriesKey), seriesLabel: r.seriesLabel ? String(r.seriesLabel) : null }));
 }
-
-async function queryRawLatencySamples(table: string, idColumn: string, id: number, since: Date, limit: number, extraCols: string[] = [], slowLogLabel?: string) {
-  const q = quoteIdentifier;
-  const startedAt = Date.now();
-  const page = limitOffset(limit);
-  const cols = ["latencyMs", "isTimeout", "probeCount", "probeSuccesses", "recordedAt", ...extraCols].map(q).join(", ");
-  const rows = await queryRaw<any>(
-    `SELECT ${cols} FROM ${q(table)} WHERE ${q(idColumn)} = ? AND ${q("recordedAt")} >= ? ORDER BY ${q("recordedAt")} DESC, ${q("id")} DESC ${page.sql}`,
-    [id, epochSeconds(since), ...page.params],
-  );
-  const elapsedMs = Date.now() - startedAt;
-  if (slowLogLabel && elapsedMs > 800) console.warn(`${slowLogLabel}=${id} rows=${rows.length} elapsedMs=${elapsedMs}`);
+async function queryRawLat(table: string, idCol: string, id: number, since: Date, limit: number, extra: string[] = [], slowLabel?: string) {
+  const t0 = Date.now(), page = limitOffset(limit), rows = await queryRaw<any>(`SELECT ${["latencyMs", "isTimeout", "probeCount", "probeSuccesses", "recordedAt", ...extra].map(q).join(", ")} FROM ${q(table)} WHERE ${q(idCol)} = ? AND ${q("recordedAt")} >= ? ORDER BY ${q("recordedAt")} DESC, ${q("id")} DESC ${page.sql}`, [id, epochSeconds(since), ...page.params]);
+  if (slowLabel && Date.now() - t0 > 800) console.warn(`${slowLabel}=${id} rows=${rows.length} elapsedMs=${Date.now() - t0}`);
   return rows.reverse();
 }
-
-type LatencySeriesOpts = { since?: Date; until?: Date; limit?: number; bucketSeconds?: number; dayBoundaries?: Date[]; includeTrend?: boolean };
-
-export async function getTunnelLatencySeries(tunnelId: number, opts: LatencySeriesOpts = {}) {
+export async function getTunnelLatencySeries(tunnelId: number, opts: LatencyOpts = {}) {
   if (!await getDb()) return [];
-  const since = opts.since ?? new Date(Date.now() - 24 * 3_600_000);
-  if (opts.bucketSeconds) {
-    const rows = await queryLatencyChartBuckets("tunnel_latency_stats", "tunnelId", [tunnelId], since, opts.bucketSeconds, opts.until, opts.dayBoundaries, opts.includeTrend);
-    return rows.reverse().map((row) => ({ ...mapLatencyChartBucket(row), seriesKey: String(row.seriesKey || "total"), seriesLabel: row.seriesLabel ? String(row.seriesLabel) : null }));
-  }
-  const rows = await queryRawLatencySamples("tunnel_latency_stats", "tunnelId", tunnelId, since, clampPositiveInt(opts.limit, 20_000, 50_000), ["seriesKey", "seriesLabel"], "[TunnelLatency] slow tunnel");
-  return rows.map((row) => ({ ...mapLatencySampleRow(row), seriesKey: String(row.seriesKey || "").trim() || "total", seriesLabel: row.seriesLabel ? String(row.seriesLabel) : null }));
+  const since = opts.since ?? new Date(Date.now() - 86_400_000);
+  if (opts.bucketSeconds) return (await queryLatencyChartBuckets("tunnel_latency_stats", "tunnelId", [tunnelId], since, opts.bucketSeconds, opts.until, opts.dayBoundaries, opts.includeTrend)).reverse().map((r) => ({ ...mapLatencyChartBucket(r), seriesKey: String(r.seriesKey || "total"), seriesLabel: r.seriesLabel ? String(r.seriesLabel) : null }));
+  return (await queryRawLat("tunnel_latency_stats", "tunnelId", tunnelId, since, clampPositiveInt(opts.limit, 20_000, 50_000), ["seriesKey", "seriesLabel"], "[TunnelLatency] slow tunnel")).map((r) => ({ ...mapLatSample(r), seriesKey: String(r.seriesKey || "").trim() || "total", seriesLabel: r.seriesLabel ? String(r.seriesLabel) : null }));
 }
-
-export async function insertForwardGroupLatencyStat(stat: InsertForwardGroupLatencyStat) {
-  const db = await getDb();
-  if (db) await db.insert(forwardGroupLatencyStats).values(withProbeCounts(stat) as InsertForwardGroupLatencyStat);
-}
-
-export async function getForwardGroupLatencySeries(groupId: number, opts: LatencySeriesOpts = {}) {
+export async function insertForwardGroupLatencyStat(stat: InsertForwardGroupLatencyStat) { const db = await getDb(); if (db) await db.insert(forwardGroupLatencyStats).values(withProbeCounts(stat) as InsertForwardGroupLatencyStat); }
+export async function getForwardGroupLatencySeries(groupId: number, opts: LatencyOpts = {}) {
   if (!await getDb()) return [];
-  const since = opts.since ?? new Date(Date.now() - 24 * 3_600_000);
-  if (opts.bucketSeconds) {
-    return (await queryLatencyChartBuckets("forward_group_latency_stats", "groupId", [groupId], since, opts.bucketSeconds, opts.until, opts.dayBoundaries, opts.includeTrend)).reverse().map(mapLatencyChartBucket);
-  }
-  return (await queryRawLatencySamples("forward_group_latency_stats", "groupId", groupId, since, clampPositiveInt(opts.limit, 2880, 10_000), [], "[ForwardGroupLatency] slow group")).map(mapLatencySampleRow);
+  const since = opts.since ?? new Date(Date.now() - 86_400_000);
+  if (opts.bucketSeconds) return (await queryLatencyChartBuckets("forward_group_latency_stats", "groupId", [groupId], since, opts.bucketSeconds, opts.until, opts.dayBoundaries, opts.includeTrend)).reverse().map(mapLatencyChartBucket);
+  return (await queryRawLat("forward_group_latency_stats", "groupId", groupId, since, clampPositiveInt(opts.limit, 2880, 10_000), [], "[ForwardGroupLatency] slow group")).map(mapLatSample);
+}
+async function selectNonChainChildId(kids: LatencyChild[]) {
+  if (!kids.length) return null;
+  const gid = Number(kids[0].groupId || 0), [act, first] = await Promise.all([activeMemberByGroup([gid]), firstEnabledByGroup([gid])]);
+  return pickLatencyChild(kids.filter((r) => r.groupId === gid), [Number(act.get(gid) || 0), Number(first.get(gid)?.id || 0)])?.id ?? null;
 }
 
-async function selectNonChainLatencyChildId(children: ForwardGroupLatencyChildRow[]) {
-  if (children.length === 0) return null;
-  const groupId = Number(children[0].groupId || 0);
-  const groupChildren = children.filter((r) => r.groupId === groupId);
-  const [active, first] = await Promise.all([getActiveMemberByGroup([groupId]), getFirstEnabledMemberByGroup([groupId])]);
-  return selectPreferredForwardGroupLatencyChild(groupChildren, [Number(active.get(groupId) || 0), Number(first.get(groupId)?.id || 0)])?.id ?? null;
-}
-
-export async function getTcpingSeriesByRule(ruleId: number, opts: LatencySeriesOpts = {}) {
-  const db = await getDb();
-  if (!db) return [];
-  const since = opts.since ?? new Date(Date.now() - 24 * 3_600_000);
-  const limit = clampPositiveInt(opts.limit, 2880, 10_000);
-  const chainGroupId = await getChainGroupIdForTemplateRule(ruleId);
-  if (chainGroupId) {
-    const groupSeries = await getForwardGroupLatencySeries(chainGroupId, { ...opts, since, limit });
-    if (groupSeries.length > 0) return groupSeries;
-  }
-  let seriesRuleId = ruleId;
-  const childRows = await db.select({
-    id: forwardRules.id, groupId: forwardRules.forwardGroupId, memberId: forwardRules.forwardGroupMemberId,
-  }).from(forwardRules).where(and(eq(forwardRules.forwardGroupRuleId, ruleId), eq(forwardRules.pendingDelete, false))).orderBy(asc(forwardRules.id)) as any[];
-  if (childRows.length > 0) {
-    const groupModeById = await getForwardGroupModeMap(childRows.map((r) => Number(r.groupId || 0)));
-    const chainChildren = childRows.filter((r) => groupModeById.get(Number(r.groupId || 0)) === "chain");
-    if (chainChildren.length > 0) {
-      const childIds = uniquePositiveIds(chainChildren.map((r) => r.id));
-      const q = quoteIdentifier;
-      const page = limitOffset(Math.max(limit * childIds.length, limit));
-      const rawRows = opts.bucketSeconds
-        ? (await queryLatencyChartBuckets("tcping_stats", "ruleId", childIds, since, opts.bucketSeconds, opts.until, opts.dayBoundaries, opts.includeTrend))
-          .map((row) => ({ ...row, isTimeout: Number(row.probeSuccesses) <= 0 }))
-        : await queryRaw<any>(
-          `SELECT ${q("ruleId")}, ${q("latencyMs")}, ${q("isTimeout")}, ${q("probeCount")}, ${q("probeSuccesses")}, ${q("recordedAt")}
-             FROM ${q("tcping_stats")} WHERE ${q("ruleId")} IN (${sqlPlaceholders(childIds.length)}) AND ${q("recordedAt")} >= ?
-            ORDER BY ${q("recordedAt")} DESC, ${q("id")} DESC ${page.sql}`,
-          [...childIds, epochSeconds(since), ...page.params],
-        );
-      const bucketMs = opts.bucketSeconds ? opts.bucketSeconds * 1000 : 30_000;
-      const byBucket = new Map<number, { latencyMs: number; count: number; probeCount: number; probeSuccesses: number; recordedAt: Date; minLatencyMs: number | null; maxLatencyMs: number | null; dayStart?: number }>();
-      for (const row of (rawRows as any[]).reverse()) {
-        const at = rowDate(row.recordedAt);
-        const key = opts.bucketSeconds ? Number(row.bucketStart) * 1000 : Math.floor(at.getTime() / bucketMs) * bucketMs;
-        const prev = byBucket.get(key) || {
-          latencyMs: 0, count: 0, probeCount: 0, probeSuccesses: 0, recordedAt: at,
-          minLatencyMs: null, maxLatencyMs: null, dayStart: row.dayStart == null ? undefined : Number(row.dayStart) * 1000,
-        };
-        const rawProbeCount = Number(row.probeCount);
-        const probeCount = Number.isSafeInteger(rawProbeCount) && rawProbeCount >= 1 && rawProbeCount <= (opts.bucketSeconds ? 1_000_000_000 : 1024) ? rawProbeCount : 1;
-        const rawSuccesses = Number(row.probeSuccesses);
-        let probeSuccesses = Number.isInteger(rawSuccesses) ? Math.max(0, Math.min(probeCount, rawSuccesses)) : (rowBool(row.isTimeout) ? 0 : probeCount);
-        if (!rowBool(row.isTimeout) && probeSuccesses === 0) probeSuccesses = probeCount;
-        prev.probeCount += probeCount;
-        prev.probeSuccesses += probeSuccesses;
-        if (probeSuccesses > 0 && row.latencyMs != null) {
-          prev.latencyMs += Number(row.latencyMs) || 0;
-          prev.minLatencyMs = (prev.minLatencyMs ?? 0) + Number(row.minLatencyMs ?? row.latencyMs);
-          prev.maxLatencyMs = (prev.maxLatencyMs ?? 0) + Number(row.maxLatencyMs ?? row.latencyMs);
-        }
-        prev.count += 1;
-        if (at.getTime() > new Date(prev.recordedAt).getTime()) prev.recordedAt = at;
-        byBucket.set(key, prev);
+export async function getTcpingSeriesByRule(ruleId: number, opts: LatencyOpts = {}) {
+  const db = await getDb(); if (!db) return [];
+  const since = opts.since ?? new Date(Date.now() - 86_400_000), limit = clampPositiveInt(opts.limit, 2880, 10_000);
+  const chainGid = await chainGroupForTemplate(ruleId);
+  if (chainGid) { const gs = await getForwardGroupLatencySeries(chainGid, { ...opts, since, limit }); if (gs.length) return gs; }
+  let targetRuleId = ruleId;
+  const children = await db.select({ id: forwardRules.id, groupId: forwardRules.forwardGroupId, memberId: forwardRules.forwardGroupMemberId }).from(forwardRules).where(and(eq(forwardRules.forwardGroupRuleId, ruleId), eq(forwardRules.pendingDelete, false))).orderBy(asc(forwardRules.id)) as any[];
+  if (children.length) {
+    const modes = await groupModeMap(children.map((r) => Number(r.groupId || 0)));
+    const chainKids = children.filter((r) => modes.get(Number(r.groupId || 0)) === "chain");
+    if (chainKids.length) {
+      const cids = uniquePositiveIds(chainKids.map((r) => r.id)), page = limitOffset(Math.max(limit * cids.length, limit));
+      const raw = opts.bucketSeconds
+        ? (await queryLatencyChartBuckets("tcping_stats", "ruleId", cids, since, opts.bucketSeconds, opts.until, opts.dayBoundaries, opts.includeTrend)).map((r) => ({ ...r, isTimeout: Number(r.probeSuccesses) <= 0 }))
+        : await queryRaw<any>(`SELECT ${["ruleId", "latencyMs", "isTimeout", "probeCount", "probeSuccesses", "recordedAt"].map(q).join(", ")} FROM ${q("tcping_stats")} WHERE ${q("ruleId")} IN (${sqlPlaceholders(cids.length)}) AND ${q("recordedAt")} >= ? ORDER BY ${q("recordedAt")} DESC, ${q("id")} DESC ${page.sql}`, [...cids, epochSeconds(since), ...page.params]);
+      const bMs = opts.bucketSeconds ? opts.bucketSeconds * 1000 : 30_000, byB = new Map<number, any>();
+      for (const r of (raw as any[]).reverse()) {
+        const at = rowDate(r.recordedAt), k = opts.bucketSeconds ? Number(r.bucketStart) * 1000 : Math.floor(at.getTime() / bMs) * bMs;
+        const p = byB.get(k) || { latencyMs: 0, count: 0, probeCount: 0, probeSuccesses: 0, recordedAt: at, minLatencyMs: null, maxLatencyMs: null, dayStart: r.dayStart == null ? undefined : Number(r.dayStart) * 1000 };
+        const rpc = Number(r.probeCount), pc = Number.isSafeInteger(rpc) && rpc >= 1 && rpc <= (opts.bucketSeconds ? 1e9 : 1024) ? rpc : 1, rs = Number(r.probeSuccesses);
+        let ps = Number.isInteger(rs) ? Math.max(0, Math.min(pc, rs)) : (rowBool(r.isTimeout) ? 0 : pc);
+        if (!rowBool(r.isTimeout) && ps === 0) ps = pc;
+        p.probeCount += pc; p.probeSuccesses += ps; p.count++;
+        if (ps > 0 && r.latencyMs != null) { p.latencyMs += Number(r.latencyMs) || 0; p.minLatencyMs = (p.minLatencyMs ?? 0) + Number(r.minLatencyMs ?? r.latencyMs); p.maxLatencyMs = (p.maxLatencyMs ?? 0) + Number(r.maxLatencyMs ?? r.latencyMs); }
+        if (at.getTime() > new Date(p.recordedAt).getTime()) p.recordedAt = at;
+        byB.set(k, p);
       }
-      return Array.from(byBucket.entries()).sort((a, b) => a[0] - b[0]).slice(-limit).map(([key, b]) => {
-        const totalProbeCount = Math.max(1, b.probeCount + Math.max(0, childIds.length - b.count));
-        const probeSuccesses = Math.max(0, Math.min(totalProbeCount, b.probeSuccesses));
-        const isTimeout = probeSuccesses <= 0;
-        return {
-          latencyMs: isTimeout ? null : b.latencyMs, isTimeout, probeCount: totalProbeCount, probeSuccesses,
-          recordedAt: b.recordedAt, dayStart: opts.dayBoundaries ? b.dayStart ?? Number(key) : undefined,
-          minLatencyMs: b.minLatencyMs, maxLatencyMs: b.maxLatencyMs,
-        };
+      return Array.from(byB.entries()).sort((a, b) => a[0] - b[0]).slice(-limit).map(([k, b]) => {
+        const pc = Math.max(1, b.probeCount + Math.max(0, cids.length - b.count)), ps = Math.max(0, Math.min(pc, b.probeSuccesses)), to = ps <= 0;
+        return { latencyMs: to ? null : b.latencyMs, isTimeout: to, probeCount: pc, probeSuccesses: ps, recordedAt: b.recordedAt, dayStart: opts.dayBoundaries ? b.dayStart ?? Number(k) : undefined, minLatencyMs: b.minLatencyMs, maxLatencyMs: b.maxLatencyMs };
       });
     }
-    const nonChainChildren: ForwardGroupLatencyChildRow[] = childRows
-      .map((r) => ({ id: Number(r.id || 0), groupId: Number(r.groupId || 0), memberId: Number(r.memberId || 0) }))
-      .filter((r) => r.id > 0 && groupModeById.get(r.groupId) !== "chain");
-    const selectedId = await selectNonChainLatencyChildId(nonChainChildren);
-    if (selectedId) seriesRuleId = selectedId;
+    const sel = await selectNonChainChildId(children.map((r) => ({ id: Number(r.id || 0), groupId: Number(r.groupId || 0), memberId: Number(r.memberId || 0) })).filter((r) => r.id > 0 && modes.get(r.groupId) !== "chain"));
+    if (sel) targetRuleId = sel;
   }
-  if (opts.bucketSeconds) {
-    return (await queryLatencyChartBuckets("tcping_stats", "ruleId", [seriesRuleId], since, opts.bucketSeconds, opts.until, opts.dayBoundaries, opts.includeTrend)).reverse().map(mapLatencyChartBucket);
-  }
-  return (await queryRawLatencySamples("tcping_stats", "ruleId", seriesRuleId, since, limit)).map(mapLatencySampleRow);
+  if (opts.bucketSeconds) return (await queryLatencyChartBuckets("tcping_stats", "ruleId", [targetRuleId], since, opts.bucketSeconds, opts.until, opts.dayBoundaries, opts.includeTrend)).reverse().map(mapLatencyChartBucket);
+  return (await queryRawLat("tcping_stats", "ruleId", targetRuleId, since, limit)).map(mapLatSample);
 }
 
 export async function getGlobalTcpingSeries(opts: { bucketMinutes?: number; since?: Date; userId?: number } = {}) {
   if (!await getDb()) return [];
-  const bucketSec = clampPositiveInt(opts.bucketMinutes, 1, 60) * 60;
-  const since = opts.since ?? new Date(Date.now() - 24 * 3_600_000);
-  const q = quoteIdentifier;
-  const conditions = [`s.${q("recordedAt")} >= ?`];
-  const params: any[] = [epochSeconds(since)];
-  if (opts.userId) { conditions.push(`fr.${q("userId")} = ?`); params.push(opts.userId); }
-  const bucketExpr = bucketExprSql("s", bucketSec);
-  const cnt = `CASE WHEN s.${q("probeCount")} BETWEEN 1 AND 1024 THEN s.${q("probeCount")} ELSE 1 END`;
-  const succ = `CASE WHEN s.${q("isTimeout")} = ${boolLiteral(true)} AND (s.${q("probeSuccesses")} IS NULL OR s.${q("probeSuccesses")} <= 0) THEN 0
-    WHEN s.${q("probeSuccesses")} > 0 THEN CASE WHEN s.${q("probeSuccesses")} > (${cnt}) THEN (${cnt}) ELSE s.${q("probeSuccesses")} END
-    WHEN s.${q("isTimeout")} = ${boolLiteral(true)} THEN 0 ELSE (${cnt}) END`;
-  const okLatency = `CASE WHEN (${succ}) > 0 AND s.${q("latencyMs")} IS NOT NULL THEN s.${q("latencyMs")} END`;
-  const rows = await queryRaw<any>(
-    `SELECT ${bucketExpr} AS ${q("bucket")},
-            COALESCE(AVG(${okLatency}), 0) AS ${q("avgLatency")}, COALESCE(MAX(${okLatency}), 0) AS ${q("maxLatency")},
-            COALESCE(MIN(${okLatency}), 0) AS ${q("minLatency")}, SUM((${cnt}) - (${succ})) AS ${q("timeoutCount")}, SUM(${cnt}) AS ${q("totalCount")}
-       FROM ${q("tcping_stats")} s ${opts.userId ? `INNER JOIN ${q("forward_rules")} fr ON fr.${q("id")} = s.${q("ruleId")}` : ""}
-      WHERE ${conditions.join(" AND ")} GROUP BY ${bucketExpr} ORDER BY ${q("bucket")} ASC`,
-    params,
-  );
-  return rows.map((r: any) => ({
-    bucket: new Date(Number(r.bucket) * 1000), avgLatency: Math.round(numeric(r.avgLatency)),
-    maxLatency: numeric(r.maxLatency), minLatency: numeric(r.minLatency),
-    timeoutCount: numeric(r.timeoutCount), totalCount: numeric(r.totalCount),
-  }));
+  const bSec = clampPositiveInt(opts.bucketMinutes, 1, 60) * 60, since = opts.since ?? new Date(Date.now() - 86_400_000);
+  const bExpr = bucketExpr("s", bSec), cnt = `CASE WHEN s.${q("probeCount")} BETWEEN 1 AND 1024 THEN s.${q("probeCount")} ELSE 1 END`;
+  const succ = `CASE WHEN s.${q("isTimeout")} = ${boolLiteral(true)} AND (s.${q("probeSuccesses")} IS NULL OR s.${q("probeSuccesses")} <= 0) THEN 0 WHEN s.${q("probeSuccesses")} > 0 THEN CASE WHEN s.${q("probeSuccesses")} > (${cnt}) THEN (${cnt}) ELSE s.${q("probeSuccesses")} END WHEN s.${q("isTimeout")} = ${boolLiteral(true)} THEN 0 ELSE (${cnt}) END`;
+  const ok = `CASE WHEN (${succ}) > 0 AND s.${q("latencyMs")} IS NOT NULL THEN s.${q("latencyMs")} END`;
+  const rows = await queryRaw<any>(`SELECT ${bExpr} AS ${q("bucket")}, COALESCE(AVG(${ok}), 0) AS ${q("avgLatency")}, COALESCE(MAX(${ok}), 0) AS ${q("maxLatency")}, COALESCE(MIN(${ok}), 0) AS ${q("minLatency")}, SUM((${cnt}) - (${succ})) AS ${q("timeoutCount")}, SUM(${cnt}) AS ${q("totalCount")} FROM ${q("tcping_stats")} s${opts.userId ? ` INNER JOIN ${q("forward_rules")} fr ON fr.${q("id")} = s.${q("ruleId")}` : ""} WHERE s.${q("recordedAt")} >= ?${opts.userId ? ` AND fr.${q("userId")} = ?` : ""} GROUP BY ${bExpr} ORDER BY ${q("bucket")} ASC`, opts.userId ? [epochSeconds(since), opts.userId] : [epochSeconds(since)]);
+  return rows.map((r: any) => ({ bucket: new Date(Number(r.bucket) * 1000), avgLatency: Math.round(num(r.avgLatency)), maxLatency: num(r.maxLatency), minLatency: num(r.minLatency), timeoutCount: num(r.timeoutCount), totalCount: num(r.totalCount) }));
 }
 
 export async function getTcpingProbeStatisticsByRule(ruleId: number, since: Date, until?: Date) {
-  const db = await getDb();
-  if (!db) return getProbeCounterStatistics("rule", [], since, until);
-  const chainGroupId = await getChainGroupIdForTemplateRule(ruleId);
-  if (chainGroupId) return getProbeCounterStatistics("forwardGroup", chainGroupId, since, until);
-  const children = await db.select({
-    id: forwardRules.id, groupId: forwardRules.forwardGroupId, memberId: forwardRules.forwardGroupMemberId,
-  }).from(forwardRules).where(and(eq(forwardRules.forwardGroupRuleId, ruleId), eq(forwardRules.pendingDelete, false))).orderBy(asc(forwardRules.id)) as any[];
-  if (!children.length) return getProbeCounterStatistics("rule", ruleId, since, until);
-  const modes = await getForwardGroupModeMap(children.map((r) => Number(r.groupId || 0)));
-  const chain = children.filter((r) => modes.get(Number(r.groupId)) === "chain");
+  const db = await getDb(); if (!db) return getProbeCounterStatistics("rule", [], since, until);
+  const cg = await chainGroupForTemplate(ruleId); if (cg) return getProbeCounterStatistics("forwardGroup", cg, since, until);
+  const kids = await db.select({ id: forwardRules.id, groupId: forwardRules.forwardGroupId, memberId: forwardRules.forwardGroupMemberId }).from(forwardRules).where(and(eq(forwardRules.forwardGroupRuleId, ruleId), eq(forwardRules.pendingDelete, false))).orderBy(asc(forwardRules.id)) as any[];
+  if (!kids.length) return getProbeCounterStatistics("rule", ruleId, since, until);
+  const modes = await groupModeMap(kids.map((r) => Number(r.groupId || 0))), chain = kids.filter((r) => modes.get(Number(r.groupId)) === "chain");
   if (chain.length) return getProbeCounterStatistics("forwardGroup", Number(chain[0].groupId), since, until);
-  const selectedId = await selectNonChainLatencyChildId(children.map((r) => ({ id: Number(r.id), groupId: Number(r.groupId), memberId: Number(r.memberId) })));
-  return getProbeCounterStatistics("rule", selectedId || ruleId, since, until);
+  return getProbeCounterStatistics("rule", (await selectNonChainChildId(kids.map((r) => ({ id: Number(r.id), groupId: Number(r.groupId), memberId: Number(r.memberId) })))) || ruleId, since, until);
 }
 
-export async function cleanOldTcpingStats(retainHours: number = LATENCY_HISTORY_HOURS) {
+export async function cleanOldTcpingStats(retainHours = LATENCY_HISTORY_HOURS) {
   if (!await getDb()) return;
-  const cutoff = retentionCutoffSeconds(retainHours);
-  await deleteExpiredHistoryRows("tcping_stats", "recordedAt", cutoff);
-  await deleteExpiredHistoryRows("forward_group_latency_stats", "recordedAt", cutoff);
-  await deleteExpiredHistoryRows("probe_counter_snapshots", "recordedAt", cutoff);
+  const c = retentionCutoff(retainHours);
+  for (const t of ["tcping_stats", "forward_group_latency_stats", "probe_counter_snapshots"] as const) await deleteExpiredHistoryRows(t, "recordedAt", c);
 }
+export async function cleanOldTunnelLatencyStats(retainHours = LATENCY_HISTORY_HOURS) { if (await getDb()) await deleteExpiredHistoryRows("tunnel_latency_stats", "recordedAt", retentionCutoff(retainHours)); }
 
-export async function cleanOldTunnelLatencyStats(retainHours: number = LATENCY_HISTORY_HOURS) {
-  if (!await getDb()) return;
-  const cutoff = retentionCutoffSeconds(retainHours);
-  await deleteExpiredHistoryRows("tunnel_latency_stats", "recordedAt", cutoff);
-}
-
-export type TimedOutForwardTest = {
-  id: number; ruleId: number; hostId: number; message: string | null;
-  requestMessage?: string | null; batchId?: string | null; timeoutSeconds?: number;
-};
-
-type ActiveForwardTestCandidate = TimedOutForwardTest & {
-  status: string; createdAt: number; updatedAt: number; firstDispatchedAt?: number | null;
-};
-
-export async function timeoutStaleForwardTests(
-  ttlSeconds: number = 60,
-  timeoutForTest?: (test: TimedOutForwardTest) => number,
-): Promise<TimedOutForwardTest[]> {
+export async function timeoutStaleForwardTests(ttlSeconds = 60, timeoutForTest?: (test: TimedOutForwardTest) => number): Promise<TimedOutForwardTest[]> {
   if (!await getDb()) return [];
-  const baseTimeoutSeconds = Math.max(1, Math.floor(Number(ttlSeconds) || 60));
-  const nowMs = Date.now(), nowSec = Math.floor(nowMs / 1000);
-  const baseCutoffSec = Math.floor((nowMs - baseTimeoutSeconds * 1000) / 1000);
-  const maxLifetimeCutoff = nowSec - SELF_TEST_MAX_LIFETIME_SECONDS;
-  const q = quoteIdentifier;
-  const staleCond = `((${q("status")} = 'pending' AND ${q("createdAt")} < ?) OR (${q("status")} = 'running' AND COALESCE(${q("firstDispatchedAt")}, ${q("updatedAt")}) < ?) OR (${q("status")} IN ('pending', 'running') AND ${q("createdAt")} < ?))`;
-  const candidates = await queryRaw<ActiveForwardTestCandidate>(
-    `SELECT ${["id", "ruleId", "hostId", "message", "requestMessage", "batchId", "firstDispatchedAt", "status", "createdAt", "updatedAt"].map(q).join(", ")}
-       FROM ${q("forward_tests")} WHERE ${staleCond}`,
-    [baseCutoffSec, baseCutoffSec, maxLifetimeCutoff],
-  );
-  if (candidates.length === 0) return [];
-  const timeoutById = new Map<number, number>();
-  for (const c of candidates) {
-    const id = Number(c.id);
-    if (!Number.isFinite(id) || id <= 0) continue;
-    const req = Number(timeoutForTest?.(c));
-    const effectiveTimeout = Number.isFinite(req) && req > 0 ? Math.max(baseTimeoutSeconds, Math.floor(req)) : baseTimeoutSeconds;
-    const refSec = String(c.status) === "running" ? Number(c.firstDispatchedAt ?? c.updatedAt) : Number(c.createdAt);
-    const cutoffSec = Math.floor((nowMs - effectiveTimeout * 1000) / 1000);
-    const lifetimeExceeded = Number(c.createdAt) < maxLifetimeCutoff;
-    if (!lifetimeExceeded && (!Number.isFinite(refSec) || refSec >= cutoffSec)) continue;
-    timeoutById.set(id, effectiveTimeout);
+  const baseTtl = Math.max(1, Math.floor(Number(ttlSeconds) || 60)), nowMs = Date.now(), now = Math.floor(nowMs / 1000), baseCut = Math.floor((nowMs - baseTtl * 1000) / 1000), maxLife = now - SELF_TEST_MAX_LIFETIME_SECONDS;
+  const stale = `((${q("status")} = 'pending' AND ${q("createdAt")} < ?) OR (${q("status")} = 'running' AND COALESCE(${q("firstDispatchedAt")}, ${q("updatedAt")}) < ?) OR (${q("status")} IN ('pending', 'running') AND ${q("createdAt")} < ?))`;
+  const toById = new Map<number, number>();
+  for (const c of await queryRaw<any>(`SELECT ${["id", "ruleId", "hostId", "message", "requestMessage", "batchId", "firstDispatchedAt", "status", "createdAt", "updatedAt"].map(q).join(", ")} FROM ${q("forward_tests")} WHERE ${stale}`, [baseCut, baseCut, maxLife])) {
+    const id = Number(c.id); if (!Number.isFinite(id) || id <= 0) continue;
+    const req = Number(timeoutForTest?.(c)), eff = Number.isFinite(req) && req > 0 ? Math.max(baseTtl, Math.floor(req)) : baseTtl, ref = String(c.status) === "running" ? Number(c.firstDispatchedAt ?? c.updatedAt) : Number(c.createdAt);
+    if (Number(c.createdAt) < maxLife || (Number.isFinite(ref) && ref < Math.floor((nowMs - eff * 1000) / 1000))) toById.set(id, eff);
   }
-  if (timeoutById.size === 0) return [];
-  const messageExpr = getDatabaseKind() === "mysql"
-    ? "CONCAT('自测超时：Agent 未在', ?, '秒内上报结果，请检查 Agent 是否在线或已升级到最新版本')"
-    : "('自测超时：Agent 未在' || ? || '秒内上报结果，请检查 Agent 是否在线或已升级到最新版本')";
-  const changedIds: number[] = [];
-  for (const [id, effectiveTimeout] of timeoutById) {
-    const cutoffSec = Math.floor((nowMs - effectiveTimeout * 1000) / 1000);
-    const info = await executeRaw(
-      `UPDATE ${q("forward_tests")} SET ${q("status")} = 'timeout', ${q("message")} = COALESCE(NULLIF(${q("message")}, ''), ${messageExpr}), ${q("updatedAt")} = ?
-        WHERE ${q("id")} = ? AND ${staleCond}`,
-      [effectiveTimeout, nowSec, id, cutoffSec, cutoffSec, maxLifetimeCutoff],
-    );
-    if (rawAffectedRows(info) > 0) changedIds.push(id);
-  }
-  if (changedIds.length === 0) return [];
-  const timedOut = await queryRaw<TimedOutForwardTest>(
-    `SELECT ${["id", "ruleId", "hostId", "message", "requestMessage", "batchId"].map(q).join(", ")}
-       FROM ${q("forward_tests")} WHERE ${q("id")} IN (${sqlPlaceholders(changedIds.length)}) AND ${q("status")} = 'timeout' AND ${q("updatedAt")} = ?`,
-    [...changedIds, nowSec],
-  );
-  return timedOut.map((test) => ({ ...test, timeoutSeconds: timeoutById.get(Number(test.id)) || baseTimeoutSeconds }));
+  if (!toById.size) return [];
+  const msgExpr = getDatabaseKind() === "mysql" ? "CONCAT('自测超时：Agent 未在', ?, '秒内上报结果，请检查 Agent 是否在线或已升级到最新版本')" : "('自测超时：Agent 未在' || ? || '秒内上报结果，请检查 Agent 是否在线或已升级到最新版本')", changed: number[] = [];
+  for (const [id, eff] of toById) { const cut = Math.floor((nowMs - eff * 1000) / 1000); if (rawAffectedRows(await executeRaw(`UPDATE ${q("forward_tests")} SET ${q("status")} = 'timeout', ${q("message")} = COALESCE(NULLIF(${q("message")}, ''), ${msgExpr}), ${q("updatedAt")} = ? WHERE ${q("id")} = ? AND ${stale}`, [eff, now, id, cut, cut, maxLife])) > 0) changed.push(id); }
+  if (!changed.length) return [];
+  return (await queryRaw<TimedOutForwardTest>(`SELECT ${["id", "ruleId", "hostId", "message", "requestMessage", "batchId"].map(q).join(", ")} FROM ${q("forward_tests")} WHERE ${q("id")} IN (${sqlPlaceholders(changed.length)}) AND ${q("status")} = 'timeout' AND ${q("updatedAt")} = ?`, [...changed, now])).map((t) => ({ ...t, timeoutSeconds: toById.get(Number(t.id)) || baseTtl }));
 }

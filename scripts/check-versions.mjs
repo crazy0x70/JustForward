@@ -46,12 +46,12 @@ export function validateVersions({ pkgVersion, versionsTs, agentMain, env = proc
     || "",
   ).trim();
 
-  for (const [label, raw, norm] of [
-    ["JUSTFORWARD_APP_VERSION", rawApp, normApp],
-    ["JUSTFORWARD_VERSION", rawVer, normVer],
-    ["JUSTFORWARD_AGENT_VERSION", rawAgent, normAgent],
+  for (const [label, raw] of [
+    ["JUSTFORWARD_APP_VERSION", rawApp],
+    ["JUSTFORWARD_VERSION", rawVer],
+    ["JUSTFORWARD_AGENT_VERSION", rawAgent],
   ]) {
-    if (raw && !isReleaseSemver(norm)) errors.push(`${label} "${raw}" must use semver x.y.z[-prerelease] format`);
+    if (raw && !isReleaseSemver(raw)) errors.push(`${label} "${raw}" must use semver x.y.z[-prerelease] format`);
   }
   if (normApp && normVer && normApp !== normVer) {
     errors.push(`JUSTFORWARD_APP_VERSION (${normApp}) conflicts with JUSTFORWARD_VERSION (${normVer})`);
@@ -61,7 +61,7 @@ export function validateVersions({ pkgVersion, versionsTs, agentMain, env = proc
   let normalizedTagVersion = "";
   if (releaseTag) {
     normalizedTagVersion = normalizeVersion(releaseTag);
-    if (!releaseTag.startsWith("v") || !isReleaseSemver(normalizedTagVersion)) {
+    if (!releaseTag.startsWith("v") || !isReleaseSemver(releaseTag)) {
       errors.push(`release tag "${releaseTag}" must use vX.Y.Z[-prerelease] semver format`);
     } else if (injectedPanel && releaseTag !== `v${injectedPanel}`) {
       errors.push(`release tag ${releaseTag} does not match panel version v${injectedPanel}`);

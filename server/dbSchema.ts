@@ -7,8 +7,6 @@ export type ColumnType = "id" | "text" | "longtext" | "varchar" | "int" | "bigin
 export type ColumnDef = { name: string; type: ColumnType; notNull?: boolean; primaryKey?: boolean; default?: string | number | boolean | null | "now"; length?: number };
 export type TableDef = { name: string; columns: ColumnDef[]; unique?: string[][]; indexes?: string[][] };
 
-const c = (name: string, type: ColumnType, opts: Omit<ColumnDef, "name" | "type"> = {}): ColumnDef => ({ name, type, ...opts });
-
 export const MIGRATION_TABLES = [
   "users", "hosts", "agent_installations", "tunnels", "tunnel_exit_nodes", "tunnel_hops",
   "forward_rule_tunnel_exits", "forward_rules", "forward_groups", "forward_group_members", "forward_group_events",
@@ -21,490 +19,170 @@ export const MIGRATION_TABLES = [
   "system_settings", "config_audit_events",
 ] as const;
 
-const LAST_AUTO_TRAFFIC_RESET_BACKFILL_MARKER = "last-auto-traffic-reset-backfill-v1";
-
-function backfillSqliteLastAutoTrafficReset(sqlite: SqliteDatabase) {
-  sqlite.transaction(() => {
-    const claimed = sqlite.prepare("INSERT OR IGNORE INTO system_settings (key, value, updatedAt) VALUES (?, '1', unixepoch())")
-      .run(LAST_AUTO_TRAFFIC_RESET_BACKFILL_MARKER);
-    if (claimed.changes === 0) return;
-    sqlite.exec('UPDATE "users" SET "lastAutoTrafficReset" = "lastTrafficReset" WHERE "lastAutoTrafficReset" IS NULL AND "lastTrafficReset" IS NOT NULL');
-  })();
-}
-
-async function backfillMysqlLastAutoTrafficReset(pool: Pool) {
-  const [rows] = await pool.query<any[]>("SELECT `key` FROM `system_settings` WHERE `key` = ? LIMIT 1", [LAST_AUTO_TRAFFIC_RESET_BACKFILL_MARKER]);
-  if (rows.length > 0) return;
-  await pool.query('UPDATE `users` SET `lastAutoTrafficReset` = `lastTrafficReset` WHERE `lastAutoTrafficReset` IS NULL AND `lastTrafficReset` IS NOT NULL');
-  await pool.execute("INSERT INTO system_settings (`key`, value, updatedAt) VALUES (?, '1', UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE `key` = `key`", [LAST_AUTO_TRAFFIC_RESET_BACKFILL_MARKER]);
-}
-
-async function backfillPostgresqlLastAutoTrafficReset(pool: pg.Pool) {
-  await pool.query(
-    `WITH claimed AS (
-       INSERT INTO "system_settings" ("key", value, "updatedAt") VALUES ($1, '1', EXTRACT(EPOCH FROM NOW())::INT) ON CONFLICT ("key") DO NOTHING RETURNING "key"
-     )
-     UPDATE "users" SET "lastAutoTrafficReset" = "lastTrafficReset"
-     WHERE "lastAutoTrafficReset" IS NULL AND "lastTrafficReset" IS NOT NULL AND EXISTS (SELECT 1 FROM claimed)`,
-    [LAST_AUTO_TRAFFIC_RESET_BACKFILL_MARKER],
-  );
+const TYPE_MAP: Record<string, ColumnType> = { I: "id", t: "text", L: "longtext", v: "varchar", i: "int", b: "bigint", r: "real", B: "bool", e: "epoch" };
+function tbl(name: string, spec: string, unique?: string[][], indexes?: string[][]): TableDef {
+  const columns: ColumnDef[] = spec.split(",").map((tok) => {
+    if (tok === "id") return { name: "id", type: "id" };
+    const m = /^([^:]+):([ItLvibrBe])(\d+)?(!)?(\*)?(?:=(.*))?$/.exec(tok)!;
+    const def: ColumnDef = { name: m[1], type: TYPE_MAP[m[2]] };
+    if (m[3]) def.length = Number(m[3]);
+    if (m[4]) def.notNull = true;
+    if (m[5]) def.primaryKey = true;
+    if (m[6] !== undefined) {
+      const v = m[6];
+      def.default = v === "@" ? "now" : v === "T" ? true : v === "F" ? false : v.startsWith("\"") ? JSON.parse(v) : Number(v);
+    }
+    return def;
+  });
+  return { name, columns, ...(unique ? { unique } : {}), ...(indexes ? { indexes } : {}) };
 }
 
 const tables: TableDef[] = [
-  { name: "resource_traffic_baselines", columns: [
-    c("id", "id"), c("groupId", "int", { notNull: true }), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }),
-    c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }),
-    c("dailyIn", "bigint", { notNull: true, default: 0 }), c("dailyOut", "bigint", { notNull: true, default: 0 }),
-    c("resetDay", "epoch", { notNull: true }), c("resetAt", "epoch", { notNull: true }),
-  ], unique: [["groupId", "ruleId", "hostId"]], indexes: [["ruleId"]] },
-  { name: "operations_traffic_daily", columns: [c("id", "id"), c("dayStart", "epoch", { notNull: true }), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("userId", "int", { notNull: true }), c("logicalRuleId", "int", { notNull: true }), c("resourceKey", "varchar", { length: 64, notNull: true }), c("ruleName", "varchar", { length: 255, notNull: true }), c("hostName", "varchar", { length: 255, notNull: true }), c("resourceName", "varchar", { length: 255, notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "bigint", { notNull: true, default: 0 })], unique: [["dayStart", "ruleId", "hostId", "userId", "resourceKey"]], indexes: [["dayStart", "userId"], ["logicalRuleId", "dayStart"], ["hostId", "dayStart"], ["resourceKey", "dayStart"]] },
-  { name: "operations_source_daily", columns: [c("id", "id"), c("dayStart", "epoch", { notNull: true }), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("ip", "varchar", { length: 64, notNull: true }), c("userId", "int", { notNull: true }), c("logicalRuleId", "int", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("unknownSamples", "bigint", { notNull: true, default: 0 }), c("knownSamples", "bigint", { notNull: true, default: 0 }), c("lastSeen", "epoch", { notNull: true })], unique: [["dayStart", "ruleId", "hostId", "ip"]], indexes: [["dayStart", "ip"], ["userId", "dayStart"], ["hostId", "dayStart"]] },
-  { name: "operations_source_status", columns: [c("id", "id"), c("hostId", "int", { notNull: true }), c("status", "varchar", { length: 32, notNull: true }), c("lastSeen", "epoch", { notNull: true })], unique: [["hostId"]], indexes: [["lastSeen"]] },
-  { name: "operations_ip_geo", columns: [c("id", "id"), c("address", "varchar", { length: 64, notNull: true }), c("countryCode", "varchar", { length: 8, notNull: true }), c("countryName", "varchar", { length: 128 }), c("region", "varchar", { length: 128 }), c("city", "varchar", { length: 128 }), c("isp", "varchar", { length: 128 }), c("datasetVersion", "varchar", { length: 64, notNull: true }), c("expiresAt", "epoch", { notNull: true })], unique: [["address"]], indexes: [["expiresAt"]] },
-  {
-    name: "agent_installations",
-    columns: [c("id", "id"), c("hostId", "int", { notNull: true }), c("installationId", "varchar", { length: 64, notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })],
-    unique: [["hostId", "installationId"]],
-  },
-  {
-    name: "probe_counter_snapshots",
-    columns: [
-      c("id", "id"), c("kind", "varchar", { length: 16, notNull: true }),
-      c("refId", "int", { notNull: true }), c("hostId", "int", { notNull: true }),
-      c("probeKey", "varchar", { length: 64, notNull: true }), c("epoch", "varchar", { length: 64, notNull: true }),
-      c("totalCount", "int", { notNull: true }), c("totalSuccesses", "int", { notNull: true }),
-      c("batchCount", "int", { notNull: true }), c("batchSuccesses", "int", { notNull: true }),
-      c("recordedAt", "epoch", { notNull: true, default: "now" }),
-    ],
-    unique: [["hostId", "kind", "refId", "probeKey", "epoch", "totalCount"]],
-    indexes: [["kind", "refId", "recordedAt"], ["recordedAt"]],
-  },
-  {
-    name: "users",
-    columns: [
-      c("id", "id"), c("username", "text", { notNull: true }), c("password", "text", { notNull: true }),
-      c("googleSubject", "varchar", { length: 255 }), c("googleEmail", "varchar", { length: 254 }), c("googleLinkedAt", "epoch"),
-      c("name", "text"), c("email", "text"), c("emailVerified", "bool", { notNull: true, default: false }), c("emailVerifiedAt", "epoch"), c("displayRemark", "text"), c("avatar", "text"),
-      c("avatarChangeDay", "varchar", { length: 16 }), c("avatarChangeCount", "int", { notNull: true, default: 0 }), c("role", "varchar", { length: 32, notNull: true, default: "user" }), c("accountEnabled", "bool", { notNull: true, default: true }), c("mustChangePassword", "bool", { notNull: true, default: false }),
-      c("canAddRules", "bool", { notNull: true, default: false }), c("forwardAccessPauseReason", "varchar", { length: 64 }), c("maxRules", "int", { notNull: true, default: 0 }),
-      c("maxPorts", "int", { notNull: true, default: 0 }), c("allowedForwardTypes", "text"),
-      c("allowJustForwardTunnel", "bool", { notNull: true, default: false }), c("gostRateLimitIn", "int", { notNull: true, default: 0 }),
-      c("gostRateLimitOut", "int", { notNull: true, default: 0 }), c("maxConnections", "int", { notNull: true, default: 0 }),
-      c("maxIPs", "int", { notNull: true, default: 0 }), c("balanceCents", "bigint", { notNull: true, default: 0 }),
-      c("manualCanAddRules", "bool", { notNull: true, default: false }), c("manualMaxRules", "int", { notNull: true, default: 0 }),
-      c("manualMaxPorts", "int", { notNull: true, default: 0 }), c("manualMaxConnections", "int", { notNull: true, default: 0 }),
-      c("manualMaxIPs", "int", { notNull: true, default: 0 }), c("manualAllowJustForwardTunnel", "bool", { notNull: true, default: false }),
-      c("manualGostRateLimitIn", "int", { notNull: true, default: 0 }), c("manualGostRateLimitOut", "int", { notNull: true, default: 0 }),
-      c("manualTrafficLimit", "bigint", { notNull: true, default: 0 }), c("manualExpiresAt", "epoch"),
-      c("trafficLimit", "bigint", { notNull: true, default: 0 }), c("trafficUsed", "bigint", { notNull: true, default: 0 }),
-      c("trafficBillingResetBytes", "bigint", { notNull: true, default: 0 }),
-      c("expiresAt", "epoch"), c("trafficAutoReset", "bool", { notNull: true, default: false }),
-      c("trafficResetDay", "int", { notNull: true, default: 1 }), c("lastTrafficReset", "epoch"), c("lastAutoTrafficReset", "epoch"),
-      c("telegramId", "text"), c("telegramUsername", "text"), c("telegramFirstName", "text"), c("telegramLastName", "text"),
-      c("discordId", "varchar", { length: 32 }), c("discordUsername", "text"),
-      c("discordLinkedAt", "epoch"), c("discordLastSeenAt", "epoch"),
-      c("discordAnnouncementSubscribed", "bool", { notNull: true, default: false }),
-      c("ruleTableLayout", "text"),
-      c("hostTableLayout", "text"),
-      c("discordBindCode", "varchar", { length: 64 }), c("discordBindCodeExpiresAt", "epoch"),
-      c("discordLoginCode", "varchar", { length: 64 }), c("discordLoginCodeExpiresAt", "epoch"),
-      c("telegramLinkedAt", "epoch"), c("telegramLastSeenAt", "epoch"), c("telegramAnnouncementSubscribed", "bool", { notNull: true, default: false }), c("telegramBindCode", "text"),
-      c("telegramBindCodeExpiresAt", "epoch"), c("telegramLoginCode", "text"), c("telegramLoginCodeExpiresAt", "epoch"),
-      c("browserSessionToken", "text"), c("mobileSessionToken", "text"), c("telegramSessionToken", "text"),
-      c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" }),
-      c("lastSignedIn", "epoch", { notNull: true, default: "now" }),
-    ],
-    unique: [["username"], ["googleSubject"], ["telegramId"], ["telegramBindCode"], ["telegramLoginCode"], ["discordId"], ["discordBindCode"], ["discordLoginCode"]],
-  },
-  {
-    name: "auth_sessions",
-    columns: [
-      c("id", "id"), c("sid", "varchar", { length: 80, notNull: true }), c("userId", "int", { notNull: true }),
-      c("kind", "varchar", { length: 32, notNull: true, default: "browser" }), c("expiresAt", "epoch", { notNull: true }),
-      c("revokedAt", "epoch"), c("revokeReason", "varchar", { length: 64 }),
-      c("createdAt", "epoch", { notNull: true, default: "now" }), c("lastSeenAt", "epoch", { notNull: true, default: "now" }),
-    ],
-    unique: [["sid"]],
-    indexes: [["userId"], ["userId", "kind"], ["expiresAt"], ["revokedAt"]],
-  },
-  {
-    name: "hosts",
-    columns: [
-      c("id", "id"), c("name", "text", { notNull: true }), c("ip", "text", { notNull: true }),
-      c("ipv4", "text"), c("ipv6", "text"), c("hostType", "varchar", { length: 32, notNull: true, default: "slave" }),
-      c("ipv4Addresses", "text"), c("ipv6Addresses", "text"), c("preferredIpv4", "text"), c("preferredIpv6", "text"),
-      c("agentToken", "text"), c("agentInstallationId", "varchar", { length: 64 }), c("entryIp", "text"), c("tunnelEntryIp", "text"), c("osInfo", "text"), c("cpuInfo", "text"),
-      c("agentPanelUrlEnabled", "bool", { notNull: true, default: false }), c("agentPanelUrl", "text"),
-      c("memoryTotal", "bigint"), c("agentVersion", "text"),
-      c("mimicAvailable", "bool"), c("mimicVersion", "text"), c("mimicStatus", "varchar", { length: 64 }),
-      c("mimicMessage", "text"), c("mimicCheckedAt", "epoch"),
-      c("mimicRuntimeStatus", "varchar", { length: 32 }), c("mimicRuntimeMessage", "text"), c("mimicRuntimeCheckedAt", "epoch"),
-      c("agentBootId", "varchar", { length: 128 }), c("agentBootedAt", "epoch"), c("agentProcessId", "int"), c("agentProcessStartedAt", "epoch"),
-      c("agentLastReceivedRevision", "bigint", { notNull: true, default: 0 }), c("agentLastAppliedRevision", "bigint", { notNull: true, default: 0 }),
-      c("agentLastReceivedHash", "varchar", { length: 64 }), c("agentLastAppliedHash", "varchar", { length: 64 }),
-      c("agentRecoveryStartedAt", "epoch"), c("agentRecoveryCompletedAt", "epoch"),
-      c("agentRecoveryExpected", "int", { notNull: true, default: 0 }), c("agentRecoveryReady", "int", { notNull: true, default: 0 }),
-      c("agentUpgradeRequested", "bool", { notNull: true, default: false }),
-      c("agentUpgradeTargetVersion", "text"), c("agentUpgradeReleaseVersion", "text"), c("agentUpgradeRequestedAt", "epoch"), c("purchasedAt", "epoch"), c("stoppedAt", "epoch"),
-      c("renewalCostCents", "bigint"), c("renewalCurrency", "varchar", { length: 3 }),
-      c("billingCycleMonths", "int", { notNull: true, default: 1 }), c("billingMonth", "int", { notNull: true, default: 1 }),
-      c("billingDay", "int", { notNull: true, default: 1 }), c("expiryHandling", "varchar", { length: 24, notNull: true, default: "none" }),
-      c("trafficLimit", "bigint", { notNull: true, default: 0 }), c("trafficMeasureMode", "varchar", { length: 16, notNull: true, default: "both" }),
-      c("trafficFailoverEnabled", "bool", { notNull: true, default: false }), c("trafficFailoverThresholdPercent", "int", { notNull: true, default: 100 }),
-      c("trafficFailoverExcluded", "bool", { notNull: true, default: false }),
-      c("trafficShutdownEnabled", "bool", { notNull: true, default: false }), c("trafficShutdownThresholdPercent", "int", { notNull: true, default: 100 }),
-      c("trafficShutdownTriggered", "bool", { notNull: true, default: false }),
-      c("hostStatusNotifyEnabled", "bool", { notNull: true, default: true }),
-      c("resourceAlertConfig", "text"),
-      c("telegramTrafficAlertEnabled", "bool", { notNull: true, default: false }), c("trafficAlertThresholdPercent", "int", { notNull: true, default: 20 }),
-      c("telegramRenewalReminderEnabled", "bool", { notNull: true, default: false }), c("renewalReminderDays", "int", { notNull: true, default: 3 }),
-      c("trafficAutoReset", "bool", { notNull: true, default: false }), c("trafficResetDay", "int", { notNull: true, default: 1 }),
-      c("lastTrafficReset", "epoch"), c("ddnsEnabled", "bool", { notNull: true, default: false }), c("ddnsDomain", "text"),
-      c("ddnsRecordType", "varchar", { length: 8, notNull: true, default: "A" }), c("ddnsIpVersion", "varchar", { length: 8, notNull: true, default: "ipv4" }),
-      c("ddnsAddressMode", "varchar", { length: 16, notNull: true, default: "primary" }),
-      c("lastDdnsValue", "text"), c("lastDdnsAt", "epoch"), c("lastDdnsError", "text"), c("networkInterface", "text"), c("sortOrder", "int", { notNull: true, default: 0 }),
-      c("geoCountryCodeOverride", "varchar", { length: 2 }),
-      c("geoCountryCode", "varchar", { length: 8 }), c("geoCountryName", "text"), c("geoRegion", "text"), c("geoEmoji", "varchar", { length: 16 }),
-      c("geoLatitudeMicro", "int"), c("geoLongitudeMicro", "int"), c("geoUpdatedAt", "epoch"),
-      c("portRangeStart", "int"), c("portRangeEnd", "int"), c("portAllowlist", "text"),
-      c("blockHttp", "bool", { notNull: true, default: false }), c("blockSocks", "bool", { notNull: true, default: false }),
-      c("blockTls", "bool", { notNull: true, default: false }), c("isOnline", "bool", { notNull: true, default: false }),
-      c("lastHeartbeat", "epoch"), c("userId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }),
-      c("updatedAt", "epoch", { notNull: true, default: "now" }),
-    ],
-    indexes: [
-      ["userId"],
-      ["userId", "sortOrder"],
-      ["userId", "createdAt"],
-      ["agentToken"],
-      ["isOnline", "lastHeartbeat"],
-      ["trafficFailoverExcluded"],
-    ],
-  },
-  {
-    name: "forward_rules",
-    columns: [
-      c("id", "id"), c("hostId", "int", { notNull: true }), c("name", "text", { notNull: true }),
-      c("forwardType", "varchar", { length: 32, notNull: true, default: "iptables" }), c("protocol", "varchar", { length: 16, notNull: true, default: "both" }),
-      c("gostMode", "varchar", { length: 32, notNull: true, default: "direct" }), c("gostRelayHost", "text"), c("gostRelayPort", "int"),
-      c("tunnelId", "int"), c("tunnelExitPort", "int"),
-      c("forwardGroupId", "int"), c("forwardGroupRuleId", "int"), c("forwardGroupMemberId", "int"),
-      c("isForwardGroupTemplate", "bool", { notNull: true, default: false }),
-      c("sourcePort", "int", { notNull: true }), c("targetIp", "text", { notNull: true }),
-      c("targetPort", "int", { notNull: true }),
-      c("rateLimitMbps", "int", { notNull: true, default: 0 }),
-      c("trafficLimit", "bigint", { notNull: true, default: 0 }),
-      c("trafficMode", "varchar", { length: 16, notNull: true, default: "both" }),
-      c("expiresAt", "epoch"), c("ruleLimitReason", "varchar", { length: 32 }),
-      c("adminManaged", "bool", { notNull: true, default: false }),
-      c("quotaUsedIn", "bigint"), c("quotaUsedOut", "bigint"),
-      c("telegramErrorNotifyEnabled", "bool", { notNull: true, default: false }),
-      c("blockHttp", "bool", { notNull: true, default: false }), c("blockSocks", "bool", { notNull: true, default: false }),
-      c("blockTls", "bool", { notNull: true, default: false }),
-      c("proxyProtocolReceive", "bool", { notNull: true, default: false }), c("proxyProtocolSend", "bool", { notNull: true, default: false }),
-      c("proxyProtocolExitReceive", "bool", { notNull: true, default: false }), c("proxyProtocolExitSend", "bool", { notNull: true, default: false }),
-      c("proxyProtocolVersion", "int", { notNull: true, default: 1 }),
-      c("tcpFastOpen", "bool", { notNull: true, default: false }), c("zeroCopy", "bool", { notNull: true, default: false }),
-      c("udpOverTcp", "bool", { notNull: true, default: false }),
-      c("udpOverTcpPort", "int"),
-      c("protocolBlockReason", "text"), c("isEnabled", "bool", { notNull: true, default: true }),
-      c("failoverEnabled", "bool", { notNull: true, default: false }), c("failoverTargets", "text"),
-      c("failoverStrategy", "varchar", { length: 32, notNull: true, default: "fallback" }),
-      c("failoverSeconds", "int", { notNull: true, default: 60 }), c("recoverSeconds", "int", { notNull: true, default: 120 }),
-      c("autoFailback", "bool", { notNull: true, default: true }),
-      c("disabledByTunnel", "bool", { notNull: true, default: false }), c("disabledByGroup", "bool", { notNull: true, default: false }),
-      c("disabledByUser", "bool", { notNull: true, default: false }),
-      c("isRunning", "bool", { notNull: true, default: false }), c("pendingDelete", "bool", { notNull: true, default: false }),
-      c("runtimeDiagnostic", "text"),
-      c("sortOrder", "int", { notNull: true, default: 0 }),
-      c("userId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }),
-      c("updatedAt", "epoch", { notNull: true, default: "now" }),
-    ],
-    indexes: [["hostId"], ["hostId", "createdAt"], ["hostId", "sourcePort", "pendingDelete", "isEnabled"], ["userId"], ["userId", "sortOrder"], ["userId", "createdAt"], ["userId", "pendingDelete", "createdAt"], ["tunnelId"], ["forwardGroupId"], ["forwardGroupId", "isForwardGroupTemplate", "pendingDelete"], ["forwardGroupRuleId"], ["forwardGroupRuleId", "pendingDelete"], ["forwardGroupMemberId"], ["forwardGroupMemberId", "pendingDelete"]],
-  },
-  {
-    name: "forward_groups",
-    columns: [
-      c("id", "id"), c("name", "text", { notNull: true }), c("remark", "text"), c("groupType", "varchar", { length: 32, notNull: true, default: "host" }),
-      c("groupMode", "varchar", { length: 32, notNull: true, default: "failover" }), c("exitStrategy", "varchar", { length: 32, notNull: true, default: "round_robin" }), c("entryGroupId", "int"),
-      c("forwardType", "varchar", { length: 32, notNull: true, default: "iptables" }), c("failoverRuntimeInheritanceEnabled", "bool", { notNull: true, default: false }), c("domain", "text"),
-      c("recordType", "varchar", { length: 16, notNull: true, default: "A" }), c("sourcePort", "int", { notNull: true, default: 1 }),
-      c("protocol", "varchar", { length: 16, notNull: true, default: "both" }), c("targetIp", "text", { notNull: true }),
-      c("targetPort", "int", { notNull: true, default: 1 }), c("rateLimitMbps", "int", { notNull: true, default: 0 }),
-      c("trafficMultiplier", "int", { notNull: true, default: 100 }),
-      c("portRangeStart", "int"), c("portRangeEnd", "int"),
-      c("proxyProtocolReceive", "bool", { notNull: true, default: false }), c("proxyProtocolSend", "bool", { notNull: true, default: false }),
-      c("proxyProtocolExitReceive", "bool", { notNull: true, default: false }), c("proxyProtocolExitSend", "bool", { notNull: true, default: false }),
-      c("proxyProtocolVersion", "int", { notNull: true, default: 1 }),
-      c("tcpFastOpen", "bool", { notNull: true, default: false }), c("zeroCopy", "bool", { notNull: true, default: false }),
-      c("udpOverTcp", "bool", { notNull: true, default: false }), c("udpOverTcpPort", "int"),
-      c("failoverEnabled", "bool", { notNull: true, default: false }), c("failoverTargets", "text"),
-      c("failoverStrategy", "varchar", { length: 32, notNull: true, default: "fallback" }),
-      c("failoverSeconds", "int", { notNull: true, default: 60 }),
-      c("recoverSeconds", "int", { notNull: true, default: 120 }), c("chinaHealthCheckEnabled", "bool", { notNull: true, default: false }), c("chinaHealthCheckTarget", "text"),
-      c("telegramSwitchNotifyEnabled", "bool", { notNull: true, default: false }),
-      c("ddnsAutoResolveEnabled", "bool", { notNull: true, default: true }), c("autoFailback", "bool", { notNull: true, default: true }),
-      c("isEnabled", "bool", { notNull: true, default: true }), c("activeMemberId", "int"), c("lastDdnsValue", "text"),
-      c("lastDdnsAt", "epoch"), c("lastFailoverAt", "epoch"), c("lastStatus", "varchar", { length: 32, notNull: true, default: "unknown" }),
-      c("lastMessage", "text"), c("sortOrder", "int", { notNull: true, default: 0 }), c("userId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }),
-      c("updatedAt", "epoch", { notNull: true, default: "now" }),
-    ],
-    indexes: [["userId"], ["userId", "sortOrder"], ["userId", "createdAt"], ["isEnabled"], ["activeMemberId"], ["entryGroupId"]],
-  },
-  {
-    name: "forward_group_members",
-    columns: [
-      c("id", "id"), c("groupId", "int", { notNull: true }), c("memberType", "varchar", { length: 32, notNull: true }),
-      c("hostId", "int"), c("tunnelId", "int"), c("connectHost", "text"), c("priority", "int", { notNull: true, default: 0 }), c("ruleId", "int"),
-      c("syncDiagnostic", "text"),
-      c("isEnabled", "bool", { notNull: true, default: true }), c("healthStatus", "varchar", { length: 32, notNull: true, default: "unknown" }),
-      c("lastLatencyMs", "int"), c("chinaHealthStatus", "varchar", { length: 32, notNull: true, default: "unknown" }), c("chinaHealthLatencyMs", "int"), c("chinaHealthCheckedAt", "epoch"), c("failureSince", "epoch"), c("healthySince", "epoch"), c("lastCheckedAt", "epoch"),
-      c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" }),
-    ],
-    indexes: [["groupId", "priority"], ["ruleId"], ["hostId"], ["tunnelId"]],
-  },
-  {
-    name: "forward_group_events",
-    columns: [
-      c("id", "id"), c("groupId", "int", { notNull: true }), c("memberId", "int"),
-      c("type", "varchar", { length: 32, notNull: true }), c("message", "text"),
-      c("createdAt", "epoch", { notNull: true, default: "now" }),
-    ],
-    indexes: [["groupId", "createdAt"], ["createdAt", "groupId"], ["memberId"]],
-  },
-  {
-    name: "tunnels",
-    columns: [
-      c("id", "id"), c("name", "text", { notNull: true }), c("entryGroupId", "int"), c("exitGroupId", "int"), c("entryHostId", "int", { notNull: true }),
-      c("exitHostId", "int", { notNull: true }), c("mode", "varchar", { length: 32, notNull: true, default: "tls" }),
-      c("relayMode", "varchar", { length: 16, notNull: true, default: "chain" }),
-      c("protocolVersion", "varchar", { length: 8, notNull: true, default: "v1" }), c("certDomain", "text"),
-      c("connectionDirection", "varchar", { length: 8, notNull: true, default: "forward" }),
-      c("reverseConnectHost", "text"), c("reverseListenPort", "int", { notNull: true, default: 0 }),
-      c("reverseCertPem", "text"), c("reverseKeyPem", "text"),
-      // V3 outer-transport options (null for v1/v2 tunnels).
-      c("v3Transport", "varchar", { length: 8 }), c("v3Host", "text"), c("v3Path", "text"),
-      c("v3UserAgent", "text"), c("v3ServerName", "text"), c("v3Multiplex", "bool"),
-      c("certPem", "text"), c("certKeyPem", "text"),
-      c("secret", "text"), c("listenPort", "int", { notNull: true }), c("mimicPort", "int", { notNull: true, default: 0 }),
-      c("rateLimitMbps", "int", { notNull: true, default: 0 }),
-      c("trafficMultiplier", "int", { notNull: true, default: 100 }),
-      // Legacy columns retained for migration compatibility; runtime ignores them.
-      c("trafficPaddingEnabled", "bool", { notNull: true, default: false }),
-      c("trafficPaddingRatio", "int", { notNull: true, default: 0 }),
-      c("trafficPaddingMaxMbps", "int", { notNull: true, default: 0 }),
-      c("portRangeStart", "int"), c("portRangeEnd", "int"),
-      c("networkType", "varchar", { length: 32, notNull: true, default: "public" }), c("connectHost", "text"),
-      c("proxyProtocolReceive", "bool", { notNull: true, default: false }), c("proxyProtocolSend", "bool", { notNull: true, default: false }),
-      c("proxyProtocolExitReceive", "bool", { notNull: true, default: false }), c("proxyProtocolExitSend", "bool", { notNull: true, default: false }),
-      c("proxyProtocolVersion", "int", { notNull: true, default: 1 }),
-      c("tcpFastOpen", "bool", { notNull: true, default: false }), c("udpOverTcp", "bool", { notNull: true, default: false }),
-      c("blockHttp", "bool", { notNull: true, default: false }), c("blockSocks", "bool", { notNull: true, default: false }),
-      c("blockTls", "bool", { notNull: true, default: false }), c("loadBalanceEnabled", "bool", { notNull: true, default: false }),
-      c("loadBalanceStrategy", "varchar", { length: 32, notNull: true, default: "round_robin" }),
-      c("isEnabled", "bool", { notNull: true, default: true }), c("disabledByGroup", "bool", { notNull: true, default: false }),
-      c("isRunning", "bool", { notNull: true, default: false }),
-      c("lastLatencyMs", "int"), c("lastTestStatus", "text"), c("lastTestMessage", "longtext"), c("lastTestAt", "epoch"),
-      c("sortOrder", "int", { notNull: true, default: 0 }), c("userId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }),
-      c("updatedAt", "epoch", { notNull: true, default: "now" }),
-    ],
-    indexes: [["entryGroupId"], ["exitGroupId"], ["entryHostId"], ["exitHostId"], ["userId"], ["userId", "sortOrder"], ["userId", "createdAt"]],
-  },
-  { name: "tunnel_exit_nodes", columns: [c("id", "id"), c("tunnelId", "int", { notNull: true }), c("seq", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("listenPort", "int", { notNull: true }), c("mimicPort", "int", { notNull: true, default: 0 }), c("connectHost", "text"), c("isEnabled", "bool", { notNull: true, default: true }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["tunnelId", "seq"]], indexes: [["tunnelId"], ["hostId"], ["hostId", "listenPort"]] },
-  { name: "tunnel_hops", columns: [c("id", "id"), c("tunnelId", "int", { notNull: true }), c("seq", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("listenPort", "int", { notNull: true, default: 0 }), c("mimicPort", "int", { notNull: true, default: 0 }), c("connectHost", "text")], unique: [["tunnelId", "seq"]], indexes: [["tunnelId"], ["hostId"]] },
-  { name: "forward_rule_tunnel_exits", columns: [c("id", "id"), c("ruleId", "int", { notNull: true }), c("tunnelId", "int", { notNull: true }), c("exitNodeId", "int", { notNull: true }), c("exitSeq", "int", { notNull: true }), c("exitHostId", "int", { notNull: true }), c("tunnelExitPort", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["ruleId", "exitNodeId"], ["ruleId", "exitSeq"]], indexes: [["ruleId"], ["tunnelId"], ["exitHostId"], ["exitHostId", "tunnelExitPort"]] },
-  { name: "host_metrics", columns: [c("id", "id"), c("hostId", "int", { notNull: true }), c("cpuUsage", "int"), c("load1", "real"), c("load5", "real"), c("load15", "real"), c("memoryUsage", "int"), c("memoryUsed", "bigint"), c("swapUsage", "int"), c("swapUsed", "bigint"), c("swapTotal", "bigint"), c("networkIn", "bigint"), c("networkOut", "bigint"), c("diskUsage", "int"), c("diskUsed", "bigint"), c("diskTotal", "bigint"), c("uptime", "bigint"), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["hostId", "recordedAt"], ["recordedAt", "hostId"]] },
-  { name: "host_traffic_counters", columns: [c("id", "id"), c("hostId", "int", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("lastSystemIn", "bigint"), c("lastSystemOut", "bigint"), c("lastDeltaIn", "bigint", { notNull: true, default: 0 }), c("lastDeltaOut", "bigint", { notNull: true, default: 0 }), c("lastReportedAt", "epoch"), c("resetAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["hostId"]], indexes: [["updatedAt"], ["lastReportedAt"]] },
-  { name: "user_traffic_counters", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "int", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["userId"]], indexes: [["updatedAt"]] },
-  { name: "forward_rule_traffic_counters", columns: [c("id", "id"), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("userId", "int", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "int", { notNull: true, default: 0 }), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["ruleId", "hostId"]], indexes: [["userId"], ["ruleId"], ["hostId"], ["updatedAt"]] },
-  { name: "traffic_stats", columns: [c("id", "id"), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "int", { notNull: true, default: 0 }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["ruleId", "recordedAt"], ["hostId", "recordedAt"], ["recordedAt", "ruleId"], ["recordedAt", "hostId"]] },
-  { name: "traffic_stat_buckets", columns: [c("id", "id"), c("bucketStart", "epoch", { notNull: true }), c("bucketMinutes", "int", { notNull: true, default: 30 }), c("userId", "int", { notNull: true }), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("bytesIn", "bigint", { notNull: true, default: 0 }), c("bytesOut", "bigint", { notNull: true, default: 0 }), c("connections", "int", { notNull: true, default: 0 }), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["bucketStart", "bucketMinutes", "ruleId", "hostId"]], indexes: [["userId", "bucketStart"], ["bucketStart", "userId"], ["bucketMinutes", "bucketStart"], ["bucketMinutes", "userId", "bucketStart"], ["bucketMinutes", "ruleId", "bucketStart"], ["bucketMinutes", "hostId", "bucketStart"], ["ruleId", "bucketStart"], ["hostId", "bucketStart"]] },
-  { name: "agent_traffic_reports", columns: [c("id", "id"), c("hostId", "int", { notNull: true }), c("producerId", "varchar", { length: 128 }), c("reportId", "varchar", { length: 128, notNull: true }), c("receivedAt", "epoch", { notNull: true, default: "now" })], unique: [["hostId", "reportId"], ["hostId", "producerId"]], indexes: [["receivedAt"]] },
-  { name: "tunnel_latency_stats", columns: [c("id", "id"), c("tunnelId", "int", { notNull: true }), c("seriesKey", "varchar", { length: 64 }), c("seriesLabel", "text"), c("latencyMs", "int"), c("isTimeout", "bool", { notNull: true, default: false }), c("probeCount", "int", { notNull: true, default: 1 }), c("probeSuccesses", "int", { notNull: true, default: 0 }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["tunnelId", "recordedAt"], ["tunnelId", "seriesKey", "recordedAt"], ["recordedAt", "tunnelId"]] },
-  { name: "forward_group_latency_stats", columns: [c("id", "id"), c("groupId", "int", { notNull: true }), c("latencyMs", "int"), c("isTimeout", "bool", { notNull: true, default: false }), c("probeCount", "int", { notNull: true, default: 1 }), c("probeSuccesses", "int", { notNull: true, default: 0 }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["groupId", "recordedAt"], ["recordedAt", "groupId"]] },
-  { name: "ip_geo_cache", columns: [c("id", "id"), c("address", "varchar", { length: 253, notNull: true }), c("resolvedAddress", "varchar", { length: 64, notNull: true }), c("geoCountryCode", "varchar", { length: 8, notNull: true }), c("geoCountryName", "text"), c("geoRegion", "text"), c("geoEmoji", "varchar", { length: 16 }), c("geoLatitudeMicro", "int"), c("geoLongitudeMicro", "int"), c("provider", "varchar", { length: 32, notNull: true, default: "ipapi.co" }), c("fetchedAt", "epoch", { notNull: true, default: "now" }), c("expiresAt", "epoch", { notNull: true })], unique: [["address"]], indexes: [["resolvedAddress"], ["expiresAt"]] },
-  { name: "tcping_stats", columns: [c("id", "id"), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("latencyMs", "int"), c("isTimeout", "bool", { notNull: true, default: false }), c("probeCount", "int", { notNull: true, default: 1 }), c("probeSuccesses", "int", { notNull: true, default: 0 }), c("healthStatus", "varchar", { length: 16 }), c("healthPending", "bool", { notNull: true, default: false }), c("recordedAt", "epoch", { notNull: true, default: "now" })], indexes: [["ruleId", "recordedAt"], ["hostId", "recordedAt"], ["recordedAt", "ruleId"], ["recordedAt", "hostId"]] },
-  { name: "forward_tests", columns: [c("id", "id"), c("ruleId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("userId", "int", { notNull: true }), c("status", "varchar", { length: 32, notNull: true, default: "pending" }), c("listenOk", "bool", { notNull: true, default: false }), c("targetReachable", "bool", { notNull: true, default: false }), c("forwardOk", "bool", { notNull: true, default: false }), c("latencyMs", "int"), c("message", "longtext"), c("requestMessage", "text"), c("batchId", "varchar", { length: 96 }), c("batchSettled", "bool", { notNull: true, default: false }), c("firstDispatchedAt", "epoch"), c("createdAt", "epoch", { notNull: true, default: "now" }), c("updatedAt", "epoch", { notNull: true, default: "now" })], indexes: [["ruleId", "createdAt"], ["hostId", "status"], ["batchId"], ["batchSettled", "batchId"], ["status", "createdAt"], ["status", "updatedAt"], ["updatedAt"]] },
-  { name: "user_host_permissions", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "hostId"]], indexes: [["hostId"]] },
-  { name: "user_tunnel_permissions", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("tunnelId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "tunnelId"]], indexes: [["tunnelId"]] },
-  { name: "user_forward_group_permissions", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("forwardGroupId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "forwardGroupId"]], indexes: [["forwardGroupId"]] },
-  { name: "system_settings", columns: [c("key", "varchar", { length: 191, notNull: true, primaryKey: true }), c("value", "longtext"), c("updatedAt", "epoch", { notNull: true, default: "now" })] },
-  { name: "config_audit_events", columns: [c("id", "id"), c("resourceType", "varchar", { length: 32, notNull: true }), c("resourceId", "int", { notNull: true }), c("hostId", "int"), c("action", "varchar", { length: 32, notNull: true }), c("source", "varchar", { length: 64, notNull: true, default: "system" }), c("actorUserId", "int"), c("actorName", "text"), c("requestId", "varchar", { length: 64 }), c("requestPath", "text"), c("beforeJson", "text"), c("afterJson", "text"), c("diffJson", "text"), c("configHash", "varchar", { length: 64, notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], indexes: [["resourceType", "resourceId", "id"], ["hostId", "id"], ["actorUserId", "id"]] },
+  tbl("resource_traffic_baselines", "id,groupId:i!,ruleId:i!,hostId:i!,bytesIn:b!=0,bytesOut:b!=0,dailyIn:b!=0,dailyOut:b!=0,resetDay:e!,resetAt:e!", [["groupId","ruleId","hostId"]], [["ruleId"]]),
+  tbl("operations_traffic_daily", "id,dayStart:e!,ruleId:i!,hostId:i!,userId:i!,logicalRuleId:i!,resourceKey:v64!,ruleName:v255!,hostName:v255!,resourceName:v255!,bytesIn:b!=0,bytesOut:b!=0,connections:b!=0", [["dayStart","ruleId","hostId","userId","resourceKey"]], [["dayStart","userId"],["logicalRuleId","dayStart"],["hostId","dayStart"],["resourceKey","dayStart"]]),
+  tbl("operations_source_daily", "id,dayStart:e!,ruleId:i!,hostId:i!,ip:v64!,userId:i!,logicalRuleId:i!,bytesIn:b!=0,bytesOut:b!=0,unknownSamples:b!=0,knownSamples:b!=0,lastSeen:e!", [["dayStart","ruleId","hostId","ip"]], [["dayStart","ip"],["userId","dayStart"],["hostId","dayStart"]]),
+  tbl("operations_source_status", "id,hostId:i!,status:v32!,lastSeen:e!", [["hostId"]], [["lastSeen"]]),
+  tbl("operations_ip_geo", "id,address:v64!,countryCode:v8!,countryName:v128,region:v128,city:v128,isp:v128,datasetVersion:v64!,expiresAt:e!", [["address"]], [["expiresAt"]]),
+  tbl("agent_installations", "id,hostId:i!,installationId:v64!,createdAt:e!=@", [["hostId","installationId"]]),
+  tbl("probe_counter_snapshots", "id,kind:v16!,refId:i!,hostId:i!,probeKey:v64!,epoch:v64!,totalCount:i!,totalSuccesses:i!,batchCount:i!,batchSuccesses:i!,recordedAt:e!=@", [["hostId","kind","refId","probeKey","epoch","totalCount"]], [["kind","refId","recordedAt"],["recordedAt"]]),
+  tbl("users", "id,username:t!,password:t!,googleSubject:v255,googleEmail:v254,googleLinkedAt:e,name:t,email:t,emailVerified:B!=F,emailVerifiedAt:e,displayRemark:t,avatar:t,avatarChangeDay:v16,avatarChangeCount:i!=0,role:v32!=\"user\",accountEnabled:B!=T,mustChangePassword:B!=F,canAddRules:B!=F,forwardAccessPauseReason:v64,maxRules:i!=0,maxPorts:i!=0,allowedForwardTypes:t,allowJustForwardTunnel:B!=F,gostRateLimitIn:i!=0,gostRateLimitOut:i!=0,maxConnections:i!=0,maxIPs:i!=0,balanceCents:b!=0,manualCanAddRules:B!=F,manualMaxRules:i!=0,manualMaxPorts:i!=0,manualMaxConnections:i!=0,manualMaxIPs:i!=0,manualAllowJustForwardTunnel:B!=F,manualGostRateLimitIn:i!=0,manualGostRateLimitOut:i!=0,manualTrafficLimit:b!=0,manualExpiresAt:e,trafficLimit:b!=0,trafficUsed:b!=0,trafficBillingResetBytes:b!=0,expiresAt:e,trafficAutoReset:B!=F,trafficResetDay:i!=1,lastTrafficReset:e,lastAutoTrafficReset:e,telegramId:t,telegramUsername:t,telegramFirstName:t,telegramLastName:t,discordId:v32,discordUsername:t,discordLinkedAt:e,discordLastSeenAt:e,discordAnnouncementSubscribed:B!=F,ruleTableLayout:t,hostTableLayout:t,discordBindCode:v64,discordBindCodeExpiresAt:e,discordLoginCode:v64,discordLoginCodeExpiresAt:e,telegramLinkedAt:e,telegramLastSeenAt:e,telegramAnnouncementSubscribed:B!=F,telegramBindCode:t,telegramBindCodeExpiresAt:e,telegramLoginCode:t,telegramLoginCodeExpiresAt:e,browserSessionToken:t,mobileSessionToken:t,telegramSessionToken:t,createdAt:e!=@,updatedAt:e!=@,lastSignedIn:e!=@", [["username"],["googleSubject"],["telegramId"],["telegramBindCode"],["telegramLoginCode"],["discordId"],["discordBindCode"],["discordLoginCode"]]),
+  tbl("auth_sessions", "id,sid:v80!,userId:i!,kind:v32!=\"browser\",expiresAt:e!,revokedAt:e,revokeReason:v64,createdAt:e!=@,lastSeenAt:e!=@", [["sid"]], [["userId"],["userId","kind"],["expiresAt"],["revokedAt"]]),
+  tbl("hosts", "id,name:t!,ip:t!,ipv4:t,ipv6:t,hostType:v32!=\"slave\",ipv4Addresses:t,ipv6Addresses:t,preferredIpv4:t,preferredIpv6:t,agentToken:t,agentInstallationId:v64,entryIp:t,tunnelEntryIp:t,osInfo:t,cpuInfo:t,agentPanelUrlEnabled:B!=F,agentPanelUrl:t,memoryTotal:b,agentVersion:t,mimicAvailable:B,mimicVersion:t,mimicStatus:v64,mimicMessage:t,mimicCheckedAt:e,mimicRuntimeStatus:v32,mimicRuntimeMessage:t,mimicRuntimeCheckedAt:e,agentBootId:v128,agentBootedAt:e,agentProcessId:i,agentProcessStartedAt:e,agentLastReceivedRevision:b!=0,agentLastAppliedRevision:b!=0,agentLastReceivedHash:v64,agentLastAppliedHash:v64,agentRecoveryStartedAt:e,agentRecoveryCompletedAt:e,agentRecoveryExpected:i!=0,agentRecoveryReady:i!=0,agentUpgradeRequested:B!=F,agentUpgradeTargetVersion:t,agentUpgradeReleaseVersion:t,agentUpgradeRequestedAt:e,purchasedAt:e,stoppedAt:e,renewalCostCents:b,renewalCurrency:v3,billingCycleMonths:i!=1,billingMonth:i!=1,billingDay:i!=1,expiryHandling:v24!=\"none\",trafficLimit:b!=0,trafficMeasureMode:v16!=\"both\",trafficFailoverEnabled:B!=F,trafficFailoverThresholdPercent:i!=100,trafficFailoverExcluded:B!=F,trafficShutdownEnabled:B!=F,trafficShutdownThresholdPercent:i!=100,trafficShutdownTriggered:B!=F,hostStatusNotifyEnabled:B!=T,resourceAlertConfig:t,telegramTrafficAlertEnabled:B!=F,trafficAlertThresholdPercent:i!=20,telegramRenewalReminderEnabled:B!=F,renewalReminderDays:i!=3,trafficAutoReset:B!=F,trafficResetDay:i!=1,lastTrafficReset:e,ddnsEnabled:B!=F,ddnsDomain:t,ddnsRecordType:v8!=\"A\",ddnsIpVersion:v8!=\"ipv4\",ddnsAddressMode:v16!=\"primary\",lastDdnsValue:t,lastDdnsAt:e,lastDdnsError:t,networkInterface:t,sortOrder:i!=0,geoCountryCodeOverride:v2,geoCountryCode:v8,geoCountryName:t,geoRegion:t,geoEmoji:v16,geoLatitudeMicro:i,geoLongitudeMicro:i,geoUpdatedAt:e,portRangeStart:i,portRangeEnd:i,portAllowlist:t,blockHttp:B!=F,blockSocks:B!=F,blockTls:B!=F,isOnline:B!=F,lastHeartbeat:e,userId:i!,createdAt:e!=@,updatedAt:e!=@", undefined, [["userId"],["userId","sortOrder"],["userId","createdAt"],["agentToken"],["isOnline","lastHeartbeat"],["trafficFailoverExcluded"]]),
+  tbl("forward_rules", "id,hostId:i!,name:t!,forwardType:v32!=\"iptables\",protocol:v16!=\"both\",gostMode:v32!=\"direct\",gostRelayHost:t,gostRelayPort:i,tunnelId:i,tunnelExitPort:i,forwardGroupId:i,forwardGroupRuleId:i,forwardGroupMemberId:i,isForwardGroupTemplate:B!=F,sourcePort:i!,targetIp:t!,targetPort:i!,rateLimitMbps:i!=0,trafficLimit:b!=0,trafficMode:v16!=\"both\",expiresAt:e,ruleLimitReason:v32,adminManaged:B!=F,quotaUsedIn:b,quotaUsedOut:b,telegramErrorNotifyEnabled:B!=F,blockHttp:B!=F,blockSocks:B!=F,blockTls:B!=F,proxyProtocolReceive:B!=F,proxyProtocolSend:B!=F,proxyProtocolExitReceive:B!=F,proxyProtocolExitSend:B!=F,proxyProtocolVersion:i!=1,tcpFastOpen:B!=F,zeroCopy:B!=F,udpOverTcp:B!=F,udpOverTcpPort:i,protocolBlockReason:t,isEnabled:B!=T,failoverEnabled:B!=F,failoverTargets:t,failoverStrategy:v32!=\"fallback\",failoverSeconds:i!=60,recoverSeconds:i!=120,autoFailback:B!=T,disabledByTunnel:B!=F,disabledByGroup:B!=F,disabledByUser:B!=F,isRunning:B!=F,pendingDelete:B!=F,runtimeDiagnostic:t,sortOrder:i!=0,userId:i!,createdAt:e!=@,updatedAt:e!=@", undefined, [["hostId"],["hostId","createdAt"],["hostId","sourcePort","pendingDelete","isEnabled"],["userId"],["userId","sortOrder"],["userId","createdAt"],["userId","pendingDelete","createdAt"],["tunnelId"],["forwardGroupId"],["forwardGroupId","isForwardGroupTemplate","pendingDelete"],["forwardGroupRuleId"],["forwardGroupRuleId","pendingDelete"],["forwardGroupMemberId"],["forwardGroupMemberId","pendingDelete"]]),
+  tbl("forward_groups", "id,name:t!,remark:t,groupType:v32!=\"host\",groupMode:v32!=\"failover\",exitStrategy:v32!=\"round_robin\",entryGroupId:i,forwardType:v32!=\"iptables\",failoverRuntimeInheritanceEnabled:B!=F,domain:t,recordType:v16!=\"A\",sourcePort:i!=1,protocol:v16!=\"both\",targetIp:t!,targetPort:i!=1,rateLimitMbps:i!=0,trafficMultiplier:i!=100,portRangeStart:i,portRangeEnd:i,proxyProtocolReceive:B!=F,proxyProtocolSend:B!=F,proxyProtocolExitReceive:B!=F,proxyProtocolExitSend:B!=F,proxyProtocolVersion:i!=1,tcpFastOpen:B!=F,zeroCopy:B!=F,udpOverTcp:B!=F,udpOverTcpPort:i,failoverEnabled:B!=F,failoverTargets:t,failoverStrategy:v32!=\"fallback\",failoverSeconds:i!=60,recoverSeconds:i!=120,chinaHealthCheckEnabled:B!=F,chinaHealthCheckTarget:t,telegramSwitchNotifyEnabled:B!=F,ddnsAutoResolveEnabled:B!=T,autoFailback:B!=T,isEnabled:B!=T,activeMemberId:i,lastDdnsValue:t,lastDdnsAt:e,lastFailoverAt:e,lastStatus:v32!=\"unknown\",lastMessage:t,sortOrder:i!=0,userId:i!,createdAt:e!=@,updatedAt:e!=@", undefined, [["userId"],["userId","sortOrder"],["userId","createdAt"],["isEnabled"],["activeMemberId"],["entryGroupId"]]),
+  tbl("forward_group_members", "id,groupId:i!,memberType:v32!,hostId:i,tunnelId:i,connectHost:t,priority:i!=0,ruleId:i,syncDiagnostic:t,isEnabled:B!=T,healthStatus:v32!=\"unknown\",lastLatencyMs:i,chinaHealthStatus:v32!=\"unknown\",chinaHealthLatencyMs:i,chinaHealthCheckedAt:e,failureSince:e,healthySince:e,lastCheckedAt:e,createdAt:e!=@,updatedAt:e!=@", undefined, [["groupId","priority"],["ruleId"],["hostId"],["tunnelId"]]),
+  tbl("forward_group_events", "id,groupId:i!,memberId:i,type:v32!,message:t,createdAt:e!=@", undefined, [["groupId","createdAt"],["createdAt","groupId"],["memberId"]]),
+  tbl("tunnels", "id,name:t!,entryGroupId:i,exitGroupId:i,entryHostId:i!,exitHostId:i!,mode:v32!=\"tls\",relayMode:v16!=\"chain\",protocolVersion:v8!=\"v1\",certDomain:t,connectionDirection:v8!=\"forward\",reverseConnectHost:t,reverseListenPort:i!=0,reverseCertPem:t,reverseKeyPem:t,v3Transport:v8,v3Host:t,v3Path:t,v3UserAgent:t,v3ServerName:t,v3Multiplex:B,certPem:t,certKeyPem:t,secret:t,listenPort:i!,mimicPort:i!=0,rateLimitMbps:i!=0,trafficMultiplier:i!=100,trafficPaddingEnabled:B!=F,trafficPaddingRatio:i!=0,trafficPaddingMaxMbps:i!=0,portRangeStart:i,portRangeEnd:i,networkType:v32!=\"public\",connectHost:t,proxyProtocolReceive:B!=F,proxyProtocolSend:B!=F,proxyProtocolExitReceive:B!=F,proxyProtocolExitSend:B!=F,proxyProtocolVersion:i!=1,tcpFastOpen:B!=F,udpOverTcp:B!=F,blockHttp:B!=F,blockSocks:B!=F,blockTls:B!=F,loadBalanceEnabled:B!=F,loadBalanceStrategy:v32!=\"round_robin\",isEnabled:B!=T,disabledByGroup:B!=F,isRunning:B!=F,lastLatencyMs:i,lastTestStatus:t,lastTestMessage:L,lastTestAt:e,sortOrder:i!=0,userId:i!,createdAt:e!=@,updatedAt:e!=@", undefined, [["entryGroupId"],["exitGroupId"],["entryHostId"],["exitHostId"],["userId"],["userId","sortOrder"],["userId","createdAt"]]),
+  tbl("tunnel_exit_nodes", "id,tunnelId:i!,seq:i!,hostId:i!,listenPort:i!,mimicPort:i!=0,connectHost:t,isEnabled:B!=T,createdAt:e!=@,updatedAt:e!=@", [["tunnelId","seq"]], [["tunnelId"],["hostId"],["hostId","listenPort"]]),
+  tbl("tunnel_hops", "id,tunnelId:i!,seq:i!,hostId:i!,listenPort:i!=0,mimicPort:i!=0,connectHost:t", [["tunnelId","seq"]], [["tunnelId"],["hostId"]]),
+  tbl("forward_rule_tunnel_exits", "id,ruleId:i!,tunnelId:i!,exitNodeId:i!,exitSeq:i!,exitHostId:i!,tunnelExitPort:i!,createdAt:e!=@,updatedAt:e!=@", [["ruleId","exitNodeId"],["ruleId","exitSeq"]], [["ruleId"],["tunnelId"],["exitHostId"],["exitHostId","tunnelExitPort"]]),
+  tbl("host_metrics", "id,hostId:i!,cpuUsage:i,load1:r,load5:r,load15:r,memoryUsage:i,memoryUsed:b,swapUsage:i,swapUsed:b,swapTotal:b,networkIn:b,networkOut:b,diskUsage:i,diskUsed:b,diskTotal:b,uptime:b,recordedAt:e!=@", undefined, [["hostId","recordedAt"],["recordedAt","hostId"]]),
+  tbl("host_traffic_counters", "id,hostId:i!,bytesIn:b!=0,bytesOut:b!=0,lastSystemIn:b,lastSystemOut:b,lastDeltaIn:b!=0,lastDeltaOut:b!=0,lastReportedAt:e,resetAt:e,createdAt:e!=@,updatedAt:e!=@", [["hostId"]], [["updatedAt"],["lastReportedAt"]]),
+  tbl("user_traffic_counters", "id,userId:i!,bytesIn:b!=0,bytesOut:b!=0,connections:i!=0,createdAt:e!=@,updatedAt:e!=@", [["userId"]], [["updatedAt"]]),
+  tbl("forward_rule_traffic_counters", "id,ruleId:i!,hostId:i!,userId:i!,bytesIn:b!=0,bytesOut:b!=0,connections:i!=0,createdAt:e!=@,updatedAt:e!=@", [["ruleId","hostId"]], [["userId"],["ruleId"],["hostId"],["updatedAt"]]),
+  tbl("traffic_stats", "id,ruleId:i!,hostId:i!,bytesIn:b!=0,bytesOut:b!=0,connections:i!=0,recordedAt:e!=@", undefined, [["ruleId","recordedAt"],["hostId","recordedAt"],["recordedAt","ruleId"],["recordedAt","hostId"]]),
+  tbl("traffic_stat_buckets", "id,bucketStart:e!,bucketMinutes:i!=30,userId:i!,ruleId:i!,hostId:i!,bytesIn:b!=0,bytesOut:b!=0,connections:i!=0,updatedAt:e!=@", [["bucketStart","bucketMinutes","ruleId","hostId"]], [["userId","bucketStart"],["bucketStart","userId"],["bucketMinutes","bucketStart"],["bucketMinutes","userId","bucketStart"],["bucketMinutes","ruleId","bucketStart"],["bucketMinutes","hostId","bucketStart"],["ruleId","bucketStart"],["hostId","bucketStart"]]),
+  tbl("agent_traffic_reports", "id,hostId:i!,producerId:v128,reportId:v128!,receivedAt:e!=@", [["hostId","reportId"],["hostId","producerId"]], [["receivedAt"]]),
+  tbl("tunnel_latency_stats", "id,tunnelId:i!,seriesKey:v64,seriesLabel:t,latencyMs:i,isTimeout:B!=F,probeCount:i!=1,probeSuccesses:i!=0,recordedAt:e!=@", undefined, [["tunnelId","recordedAt"],["tunnelId","seriesKey","recordedAt"],["recordedAt","tunnelId"]]),
+  tbl("forward_group_latency_stats", "id,groupId:i!,latencyMs:i,isTimeout:B!=F,probeCount:i!=1,probeSuccesses:i!=0,recordedAt:e!=@", undefined, [["groupId","recordedAt"],["recordedAt","groupId"]]),
+  tbl("ip_geo_cache", "id,address:v253!,resolvedAddress:v64!,geoCountryCode:v8!,geoCountryName:t,geoRegion:t,geoEmoji:v16,geoLatitudeMicro:i,geoLongitudeMicro:i,provider:v32!=\"ipapi.co\",fetchedAt:e!=@,expiresAt:e!", [["address"]], [["resolvedAddress"],["expiresAt"]]),
+  tbl("tcping_stats", "id,ruleId:i!,hostId:i!,latencyMs:i,isTimeout:B!=F,probeCount:i!=1,probeSuccesses:i!=0,healthStatus:v16,healthPending:B!=F,recordedAt:e!=@", undefined, [["ruleId","recordedAt"],["hostId","recordedAt"],["recordedAt","ruleId"],["recordedAt","hostId"]]),
+  tbl("forward_tests", "id,ruleId:i!,hostId:i!,userId:i!,status:v32!=\"pending\",listenOk:B!=F,targetReachable:B!=F,forwardOk:B!=F,latencyMs:i,message:L,requestMessage:t,batchId:v96,batchSettled:B!=F,firstDispatchedAt:e,createdAt:e!=@,updatedAt:e!=@", undefined, [["ruleId","createdAt"],["hostId","status"],["batchId"],["batchSettled","batchId"],["status","createdAt"],["status","updatedAt"],["updatedAt"]]),
+  tbl("user_host_permissions", "id,userId:i!,hostId:i!,createdAt:e!=@", [["userId","hostId"]], [["hostId"]]),
+  tbl("user_tunnel_permissions", "id,userId:i!,tunnelId:i!,createdAt:e!=@", [["userId","tunnelId"]], [["tunnelId"]]),
+  tbl("user_forward_group_permissions", "id,userId:i!,forwardGroupId:i!,createdAt:e!=@", [["userId","forwardGroupId"]], [["forwardGroupId"]]),
+  tbl("system_settings", "key:v191!*,value:L,updatedAt:e!=@"),
+  tbl("config_audit_events", "id,resourceType:v32!,resourceId:i!,hostId:i,action:v32!,source:v64!=\"system\",actorUserId:i,actorName:t,requestId:v64,requestPath:t,beforeJson:t,afterJson:t,diffJson:t,configHash:v64!,createdAt:e!=@", undefined, [["resourceType","resourceId","id"],["hostId","id"],["actorUserId","id"]]),
 ];
 
-const seedSettings = [
-  ["authCaptchaEnabled", "true"], ["authCaptchaProvider", "random"],
-  ["allowPrivateRuleTargets", "false"], ["sequentialPortAllocation", "true"],
-] as const;
-
+const SEED_SETTINGS = [["authCaptchaEnabled", "true"], ["authCaptchaProvider", "random"], ["allowPrivateRuleTargets", "false"], ["sequentialPortAllocation", "true"]] as const;
+const BACKFILL_MARKER = "last-auto-traffic-reset-backfill-v1";
 export const getDatabaseTableDefs = (): readonly TableDef[] => tables;
 
 type SchemaKind = "mysql" | "sqlite" | "postgresql";
-const quote = (kind: SchemaKind, id: string) => (kind === "mysql" ? `\`${id.replace(/`/g, "``")}\`` : `"${id.replace(/"/g, "\"\"")}"`);
-const indexName = (prefix: string, table: string, cols: string[]) => `${prefix}_${table}_${cols.join("_")}`.slice(0, 60);
+const q = (k: SchemaKind, id: string) => (k === "mysql" ? `\`${id.replace(/`/g, "``")}\`` : `"${id.replace(/"/g, "\"\"")}"`);
+const idxName = (pre: string, t: string, cols: string[]) => `${pre}_${t}_${cols.join("_")}`.slice(0, 60);
 
-function defaultSql(kind: SchemaKind, value: ColumnDef["default"], columnType?: ColumnType) {
-  if (value === undefined || value === null || (kind === "mysql" && (columnType === "text" || columnType === "longtext"))) return "";
-  if (value === "now") {
-    return kind === "mysql" ? " DEFAULT (UNIX_TIMESTAMP())" : kind === "postgresql" ? " DEFAULT (EXTRACT(EPOCH FROM NOW())::INT)" : " DEFAULT (unixepoch())";
-  }
-  if (typeof value === "boolean") return kind === "postgresql" ? ` DEFAULT ${value ? "TRUE" : "FALSE"}` : ` DEFAULT ${value ? 1 : 0}`;
-  return typeof value === "number" ? ` DEFAULT ${value}` : ` DEFAULT '${String(value).replace(/'/g, "''")}'`;
+function defSql(k: SchemaKind, v: ColumnDef["default"], t?: ColumnType) {
+  if (v === undefined || v === null || (k === "mysql" && (t === "text" || t === "longtext"))) return "";
+  if (v === "now") return k === "mysql" ? " DEFAULT (UNIX_TIMESTAMP())" : k === "postgresql" ? " DEFAULT (EXTRACT(EPOCH FROM NOW())::INT)" : " DEFAULT (unixepoch())";
+  if (typeof v === "boolean") return k === "postgresql" ? ` DEFAULT ${v ? "TRUE" : "FALSE"}` : ` DEFAULT ${v ? 1 : 0}`;
+  return typeof v === "number" ? ` DEFAULT ${v}` : ` DEFAULT '${String(v).replace(/'/g, "''")}'`;
 }
 
-function columnSql(kind: SchemaKind, column: ColumnDef, forAlter = false) {
-  const name = quote(kind, column.name);
-  if (column.type === "id") {
-    if (forAlter) return "";
-    return kind === "mysql" ? `${name} BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY`
-      : kind === "postgresql" ? `${name} BIGSERIAL PRIMARY KEY`
-      : `${name} INTEGER PRIMARY KEY AUTOINCREMENT`;
-  }
-  const varchar = `VARCHAR(${column.length || 191})`;
-  const type = kind === "sqlite"
-    ? (column.type === "varchar" || column.type === "text" || column.type === "longtext" ? "TEXT" : column.type === "real" ? "REAL" : "INTEGER")
-    : kind === "postgresql"
-      ? ({ text: "TEXT", longtext: "TEXT", varchar, int: "INTEGER", bigint: "BIGINT", real: "DOUBLE PRECISION", bool: "BOOLEAN", epoch: "INTEGER" } as Record<ColumnType, string>)[column.type]
-      : ({ text: "TEXT", longtext: "LONGTEXT", varchar, int: "INT", bigint: "BIGINT", real: "DOUBLE", bool: "BOOLEAN", epoch: "INT" } as Record<ColumnType, string>)[column.type];
-  return `${name} ${type}${column.notNull ? " NOT NULL" : ""}${defaultSql(kind, column.default, column.type)}${!forAlter && column.primaryKey ? " PRIMARY KEY" : ""}`;
+function colSql(k: SchemaKind, col: ColumnDef, forAlter = false) {
+  const n = q(k, col.name);
+  if (col.type === "id") return forAlter ? "" : k === "mysql" ? `${n} BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY` : k === "postgresql" ? `${n} BIGSERIAL PRIMARY KEY` : `${n} INTEGER PRIMARY KEY AUTOINCREMENT`;
+  const vc = `VARCHAR(${col.length || 191})`;
+  const t = k === "sqlite" ? (col.type === "varchar" || col.type === "text" || col.type === "longtext" ? "TEXT" : col.type === "real" ? "REAL" : "INTEGER")
+    : k === "postgresql" ? ({ text: "TEXT", longtext: "TEXT", varchar: vc, int: "INTEGER", bigint: "BIGINT", real: "DOUBLE PRECISION", bool: "BOOLEAN", epoch: "INTEGER" } as Record<ColumnType, string>)[col.type]
+    : ({ text: "TEXT", longtext: "LONGTEXT", varchar: vc, int: "INT", bigint: "BIGINT", real: "DOUBLE", bool: "BOOLEAN", epoch: "INT" } as Record<ColumnType, string>)[col.type];
+  return `${n} ${t}${col.notNull ? " NOT NULL" : ""}${defSql(k, col.default, col.type)}${!forAlter && col.primaryKey ? " PRIMARY KEY" : ""}`;
 }
 
-function mysqlKey(table: string, prefix: string, cols: string[]) {
-  const rawName = indexName(prefix, table, cols);
-  const expr = cols.map((col) => {
-    const def = tables.find((t) => t.name === table)?.columns.find((c) => c.name === col);
-    const q = quote("mysql", col);
-    return def?.type === "text" || def?.type === "longtext" ? `${q}(191)` : q;
-  }).join(", ");
-  return { name: quote("mysql", rawName), expr, rawName };
+function mysqlKey(table: string, pre: string, cols: string[]) {
+  const rawName = idxName(pre, table, cols);
+  const expr = cols.map((c) => { const d = tables.find((t) => t.name === table)?.columns.find((x) => x.name === c); const qi = q("mysql", c); return d?.type === "text" || d?.type === "longtext" ? `${qi}(191)` : qi; }).join(", ");
+  return { name: q("mysql", rawName), expr, rawName };
 }
 
-async function mysqlSchemaQuery(pool: Pool, sql: string, context: string, duplicateCode?: string) {
-  try {
-    return await pool.query(sql);
-  } catch (error) {
-    const code = String((error as { code?: unknown })?.code || "");
-    const errno = Number((error as { errno?: unknown })?.errno);
-    if (duplicateCode && (code === duplicateCode || errno === (duplicateCode === "ER_DUP_FIELDNAME" ? 1060 : 1061))) return;
-    console.error(`[DatabaseSchema] MySQL migration failed ${context} code=${/^[A-Z0-9_]+$/.test(code) ? code : "UNKNOWN"}`);
-    throw error;
+async function myQ(pool: Pool, sql: string, ctx: string, dupCode?: string) {
+  try { return await pool.query(sql); } catch (e: any) {
+    const code = String(e?.code || ""), errno = Number(e?.errno);
+    if (dupCode && (code === dupCode || errno === (dupCode === "ER_DUP_FIELDNAME" ? 1060 : 1061))) return;
+    console.error(`[DatabaseSchema] MySQL migration failed ${ctx} code=${/^[A-Z0-9_]+$/.test(code) ? code : "UNKNOWN"}`);
+    throw e;
   }
 }
 
 async function ensureMysqlSchema(pool: Pool) {
-  let addedColumns = 0, addedIndexes = 0, widenedColumns = 0;
-  for (const table of tables) {
-    const columns = table.columns.map((column) => columnSql("mysql", column)).filter(Boolean);
-    const unique = (table.unique || []).map((cols) => { const k = mysqlKey(table.name, "uniq", cols); return `UNIQUE KEY ${k.name} (${k.expr})`; });
-    const indexes = (table.indexes || []).map((cols) => { const k = mysqlKey(table.name, "idx", cols); return `KEY ${k.name} (${k.expr})`; });
-    await mysqlSchemaQuery(pool, `CREATE TABLE IF NOT EXISTS ${quote("mysql", table.name)} (${[...columns, ...unique, ...indexes].join(", ")}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`, `operation=create-table table=${table.name}`);
-    const columnResult = await mysqlSchemaQuery(pool, `SHOW COLUMNS FROM ${quote("mysql", table.name)}`, `operation=inspect-columns table=${table.name}`);
-    const existingColumns = new Map((columnResult![0] as Array<{ Field: string; Type: string }>).map((row) => [row.Field, row.Type]));
-    const indexResult = await mysqlSchemaQuery(pool, `SHOW INDEX FROM ${quote("mysql", table.name)}`, `operation=inspect-indexes table=${table.name}`);
-    const existingIndexes = new Set((indexResult![0] as Array<{ Key_name: string }>).map((row) => row.Key_name));
-    for (const column of table.columns) {
-      if (column.type === "id") continue;
-      if (!existingColumns.has(column.name)) {
-        await mysqlSchemaQuery(pool, `ALTER TABLE ${quote("mysql", table.name)} ADD COLUMN ${columnSql("mysql", column, true)}`, `operation=add-column table=${table.name} column=${column.name}`, "ER_DUP_FIELDNAME");
-        addedColumns++;
-      } else if (column.type === "longtext" && existingColumns.get(column.name)?.toLowerCase() !== "longtext") {
-        await mysqlSchemaQuery(pool, `ALTER TABLE ${quote("mysql", table.name)} MODIFY COLUMN ${columnSql("mysql", column, true)}${column.notNull ? "" : " NULL"}`, `operation=widen-column table=${table.name} column=${column.name}`);
-        widenedColumns++;
-      }
+  let addCol = 0, addIdx = 0, wide = 0;
+  for (const t of tables) {
+    const cols = t.columns.map((c) => colSql("mysql", c)).filter(Boolean);
+    const uniq = (t.unique || []).map((cs) => { const k = mysqlKey(t.name, "uniq", cs); return `UNIQUE KEY ${k.name} (${k.expr})`; });
+    const idxs = (t.indexes || []).map((cs) => { const k = mysqlKey(t.name, "idx", cs); return `KEY ${k.name} (${k.expr})`; });
+    await myQ(pool, `CREATE TABLE IF NOT EXISTS ${q("mysql", t.name)} (${[...cols, ...uniq, ...idxs].join(", ")}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`, `create ${t.name}`);
+    const exCols = new Map(((await myQ(pool, `SHOW COLUMNS FROM ${q("mysql", t.name)}`, `cols ${t.name}`))![0] as Array<{ Field: string; Type: string }>).map((r) => [r.Field, r.Type]));
+    const exIdxs = new Set(((await myQ(pool, `SHOW INDEX FROM ${q("mysql", t.name)}`, `idxs ${t.name}`))![0] as Array<{ Key_name: string }>).map((r) => r.Key_name));
+    for (const c of t.columns) {
+      if (c.type === "id") continue;
+      if (!exCols.has(c.name)) { await myQ(pool, `ALTER TABLE ${q("mysql", t.name)} ADD COLUMN ${colSql("mysql", c, true)}`, `add ${t.name}.${c.name}`, "ER_DUP_FIELDNAME"); addCol++; }
+      else if (c.type === "longtext" && exCols.get(c.name)?.toLowerCase() !== "longtext") { await myQ(pool, `ALTER TABLE ${q("mysql", t.name)} MODIFY COLUMN ${colSql("mysql", c, true)}${c.notNull ? "" : " NULL"}`, `widen ${t.name}.${c.name}`); wide++; }
     }
-    for (const [prefix, groups] of [["idx", table.indexes || []], ["uniq", table.unique || []]] as const) {
-      for (const cols of groups) {
-        const key = mysqlKey(table.name, prefix, cols);
-        if (existingIndexes.has(key.rawName)) continue;
-        await mysqlSchemaQuery(pool, `ALTER TABLE ${quote("mysql", table.name)} ADD ${prefix === "uniq" ? "UNIQUE " : ""}INDEX ${key.name} (${key.expr})`, `operation=add-index table=${table.name} index=${key.rawName}`, "ER_DUP_KEYNAME");
-        addedIndexes++;
-        existingIndexes.add(key.rawName);
+    for (const [pre, groups] of [["idx", t.indexes || []], ["uniq", t.unique || []]] as const) {
+      for (const cs of groups) {
+        const k = mysqlKey(t.name, pre, cs); if (exIdxs.has(k.rawName)) continue;
+        await myQ(pool, `ALTER TABLE ${q("mysql", t.name)} ADD ${pre === "uniq" ? "UNIQUE " : ""}INDEX ${k.name} (${k.expr})`, `idx ${t.name}.${k.rawName}`, "ER_DUP_KEYNAME");
+        addIdx++; exIdxs.add(k.rawName);
       }
     }
   }
-  if (addedColumns || addedIndexes || widenedColumns) {
-    console.info(`[DatabaseSchema] MySQL schema updated columns=${addedColumns} indexes=${addedIndexes} widened=${widenedColumns}`);
+  if (addCol || addIdx || wide) console.info(`[DatabaseSchema] MySQL schema updated columns=${addCol} indexes=${addIdx} widened=${wide}`);
+  for (const [k, v] of SEED_SETTINGS) await pool.execute("INSERT INTO system_settings (`key`, value, updatedAt) VALUES (?, ?, UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE `key` = `key`", [k, v]);
+  const [rows] = await pool.query<any[]>("SELECT `key` FROM `system_settings` WHERE `key` = ? LIMIT 1", [BACKFILL_MARKER]);
+  if (!rows.length) {
+    await pool.query("UPDATE `users` SET `lastAutoTrafficReset` = `lastTrafficReset` WHERE `lastAutoTrafficReset` IS NULL AND `lastTrafficReset` IS NOT NULL");
+    await pool.execute("INSERT INTO system_settings (`key`, value, updatedAt) VALUES (?, '1', UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE `key` = `key`", [BACKFILL_MARKER]);
   }
-  for (const [key, value] of seedSettings) {
-    await pool.execute("INSERT INTO system_settings (`key`, value, updatedAt) VALUES (?, ?, UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE `key` = `key`", [key, value]);
-  }
-  await backfillMysqlLastAutoTrafficReset(pool);
 }
 
 async function ensurePostgresqlSchema(pool: pg.Pool) {
-  const names = tables.map((table) => table.name);
-  const readColumns = async (tableNames: string[]) => (await pool.query<{ table_name: string; column_name: string }>(
-    `SELECT t.table_name, a.attname AS column_name FROM unnest($1::text[]) AS t(table_name)
-     JOIN pg_catalog.pg_attribute a ON a.attrelid = pg_catalog.to_regclass(pg_catalog.quote_ident(t.table_name))
-     WHERE a.attnum > 0 AND NOT a.attisdropped`, [tableNames],
-  )).rows;
-  const groupByTable = <T extends { table_name: string }>(rows: T[], pick: (r: T) => string) => {
-    const map = new Map<string, Set<string>>();
-    for (const row of rows) {
-      let set = map.get(row.table_name);
-      if (!set) { set = new Set(); map.set(row.table_name, set); }
-      set.add(pick(row));
-    }
-    return map;
-  };
-  const existingColumns = groupByTable(await readColumns(names), (r) => r.column_name);
-  const existingIndexes = groupByTable((await pool.query<{ table_name: string; index_name: string }>(
-    `SELECT t.table_name, c.relname AS index_name FROM unnest($1::text[]) AS t(table_name)
-     JOIN pg_catalog.pg_index i ON i.indrelid = pg_catalog.to_regclass(pg_catalog.quote_ident(t.table_name))
-     JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid`, [names],
-  )).rows, (r) => r.index_name);
-
-  let addedTables = 0, addedColumns = 0, addedIndexes = 0;
-  for (const table of tables) {
-    if (!existingColumns.has(table.name)) {
-      await pool.query(`CREATE TABLE IF NOT EXISTS ${quote("postgresql", table.name)} (${table.columns.map((col) => columnSql("postgresql", col)).filter(Boolean).join(", ")})`);
-      existingColumns.set(table.name, new Set((await readColumns([table.name])).map((row) => row.column_name)));
-      addedTables++;
-    }
-    for (const column of table.columns) {
-      if (column.type === "id" || existingColumns.get(table.name)!.has(column.name)) continue;
-      await pool.query(`ALTER TABLE ${quote("postgresql", table.name)} ADD COLUMN IF NOT EXISTS ${columnSql("postgresql", column, true)}`);
-      existingColumns.get(table.name)!.add(column.name);
-      addedColumns++;
-    }
-    for (const [prefix, groups] of [["idx", table.indexes || []], ["uniq", table.unique || []]] as const) {
-      for (const cols of groups) {
-        const name = indexName(prefix, table.name, cols);
-        if (existingIndexes.get(table.name)?.has(name)) continue;
-        await pool.query(`CREATE ${prefix === "uniq" ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quote("postgresql", name)} ON ${quote("postgresql", table.name)} (${cols.map((col) => quote("postgresql", col)).join(", ")})`);
-        addedIndexes++;
+  const names = tables.map((t) => t.name);
+  const readCols = async (ns: string[]) => (await pool.query<{ table_name: string; column_name: string }>(`SELECT t.table_name, a.attname AS column_name FROM unnest($1::text[]) AS t(table_name) JOIN pg_catalog.pg_attribute a ON a.attrelid = pg_catalog.to_regclass(pg_catalog.quote_ident(t.table_name)) WHERE a.attnum > 0 AND NOT a.attisdropped`, [ns])).rows;
+  const grp = <T extends { table_name: string }>(rows: T[], pick: (r: T) => string) => { const m = new Map<string, Set<string>>(); for (const r of rows) { let s = m.get(r.table_name); if (!s) { s = new Set(); m.set(r.table_name, s); } s.add(pick(r)); } return m; };
+  const exCols = grp(await readCols(names), (r) => r.column_name);
+  const exIdxs = grp((await pool.query<{ table_name: string; index_name: string }>(`SELECT t.table_name, c.relname AS index_name FROM unnest($1::text[]) AS t(table_name) JOIN pg_catalog.pg_index i ON i.indrelid = pg_catalog.to_regclass(pg_catalog.quote_ident(t.table_name)) JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid`, [names])).rows, (r) => r.index_name);
+  let addT = 0, addC = 0, addI = 0;
+  for (const t of tables) {
+    if (!exCols.has(t.name)) { await pool.query(`CREATE TABLE IF NOT EXISTS ${q("postgresql", t.name)} (${t.columns.map((c) => colSql("postgresql", c)).filter(Boolean).join(", ")})`); exCols.set(t.name, new Set((await readCols([t.name])).map((r) => r.column_name))); addT++; }
+    for (const c of t.columns) { if (c.type === "id" || exCols.get(t.name)!.has(c.name)) continue; await pool.query(`ALTER TABLE ${q("postgresql", t.name)} ADD COLUMN IF NOT EXISTS ${colSql("postgresql", c, true)}`); exCols.get(t.name)!.add(c.name); addC++; }
+    for (const [pre, groups] of [["idx", t.indexes || []], ["uniq", t.unique || []]] as const) {
+      for (const cs of groups) {
+        const n = idxName(pre, t.name, cs); if (exIdxs.get(t.name)?.has(n)) continue;
+        await pool.query(`CREATE ${pre === "uniq" ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${q("postgresql", n)} ON ${q("postgresql", t.name)} (${cs.map((c) => q("postgresql", c)).join(", ")})`); addI++;
       }
     }
   }
-  if (addedTables || addedColumns || addedIndexes) {
-    console.info(`[DatabaseSchema] PostgreSQL schema updated tables=${addedTables} columns=${addedColumns} indexes=${addedIndexes}`);
-  }
-  if (seedSettings.length) {
-    const values = seedSettings.map((_, index) => `($${index * 2 + 1}, $${index * 2 + 2}, EXTRACT(EPOCH FROM NOW())::INT)`).join(", ");
-    await pool.query(`INSERT INTO system_settings ("key", value, "updatedAt") VALUES ${values} ON CONFLICT ("key") DO NOTHING`, seedSettings.flatMap(([k, v]) => [k, v]));
-  }
-  await backfillPostgresqlLastAutoTrafficReset(pool);
+  if (addT || addC || addI) console.info(`[DatabaseSchema] PostgreSQL schema updated tables=${addT} columns=${addC} indexes=${addI}`);
+  await pool.query(`INSERT INTO system_settings ("key", value, "updatedAt") VALUES ${SEED_SETTINGS.map((_, i) => `($${i * 2 + 1}, $${i * 2 + 2}, EXTRACT(EPOCH FROM NOW())::INT)`).join(", ")} ON CONFLICT ("key") DO NOTHING`, SEED_SETTINGS.flatMap(([k, v]) => [k, v]));
+  await pool.query(`WITH claimed AS (INSERT INTO "system_settings" ("key", value, "updatedAt") VALUES ($1, '1', EXTRACT(EPOCH FROM NOW())::INT) ON CONFLICT ("key") DO NOTHING RETURNING "key") UPDATE "users" SET "lastAutoTrafficReset" = "lastTrafficReset" WHERE "lastAutoTrafficReset" IS NULL AND "lastTrafficReset" IS NOT NULL AND EXISTS (SELECT 1 FROM claimed)`, [BACKFILL_MARKER]);
 }
 
 function ensureSqliteSchema(sqlite: SqliteDatabase) {
-  for (const table of tables) {
-    sqlite.exec(`CREATE TABLE IF NOT EXISTS ${quote("sqlite", table.name)} (${table.columns.map((col) => columnSql("sqlite", col)).filter(Boolean).join(", ")})`);
-    const existingColumns = new Set((sqlite.prepare(`PRAGMA table_info(${quote("sqlite", table.name)})`).all() as Array<{ name?: string }>).map((row) => String(row?.name || "")));
-    for (const column of table.columns) {
-      if (column.type === "id" || existingColumns.has(column.name)) continue;
-      sqlite.exec(`ALTER TABLE ${quote("sqlite", table.name)} ADD COLUMN ${columnSql("sqlite", column, true)}`);
-      existingColumns.add(column.name);
-    }
-    for (const [prefix, groups] of [["idx", table.indexes || []], ["uniq", table.unique || []]] as const) {
-      for (const cols of groups) {
-        sqlite.exec(`CREATE ${prefix === "uniq" ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quote("sqlite", indexName(prefix, table.name, cols))} ON ${quote("sqlite", table.name)} (${cols.map((col) => quote("sqlite", col)).join(", ")})`);
-      }
+  for (const t of tables) {
+    sqlite.exec(`CREATE TABLE IF NOT EXISTS ${q("sqlite", t.name)} (${t.columns.map((c) => colSql("sqlite", c)).filter(Boolean).join(", ")})`);
+    const ex = new Set((sqlite.prepare(`PRAGMA table_info(${q("sqlite", t.name)})`).all() as Array<{ name?: string }>).map((r) => String(r?.name || "")));
+    for (const c of t.columns) { if (c.type === "id" || ex.has(c.name)) continue; sqlite.exec(`ALTER TABLE ${q("sqlite", t.name)} ADD COLUMN ${colSql("sqlite", c, true)}`); ex.add(c.name); }
+    for (const [pre, groups] of [["idx", t.indexes || []], ["uniq", t.unique || []]] as const) {
+      for (const cs of groups) sqlite.exec(`CREATE ${pre === "uniq" ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${q("sqlite", idxName(pre, t.name, cs))} ON ${q("sqlite", t.name)} (${cs.map((c) => q("sqlite", c)).join(", ")})`);
     }
   }
-  for (const [key, value] of seedSettings) {
-    sqlite.prepare("INSERT OR IGNORE INTO system_settings (key, value, updatedAt) VALUES (?, ?, unixepoch())").run(key, value);
-  }
-  backfillSqliteLastAutoTrafficReset(sqlite);
+  const ins = sqlite.prepare("INSERT OR IGNORE INTO system_settings (key, value, updatedAt) VALUES (?, ?, unixepoch())");
+  for (const [k, v] of SEED_SETTINGS) ins.run(k, v);
+  sqlite.transaction(() => {
+    if (sqlite.prepare("INSERT OR IGNORE INTO system_settings (key, value, updatedAt) VALUES (?, '1', unixepoch())").run(BACKFILL_MARKER).changes === 0) return;
+    sqlite.exec('UPDATE "users" SET "lastAutoTrafficReset" = "lastTrafficReset" WHERE "lastAutoTrafficReset" IS NULL AND "lastTrafficReset" IS NOT NULL');
+  })();
 }
 
 export async function ensureDatabaseSchema(target?: Pool | pg.Pool | SqliteDatabase) {
@@ -515,17 +193,7 @@ export async function ensureDatabaseSchema(target?: Pool | pg.Pool | SqliteDatab
     return;
   }
   const kind = getDatabaseKind();
-  if (kind === "sqlite") {
-    const sqlite = getSqlite();
-    if (!sqlite) throw new Error("SQLite database is not connected");
-    ensureSqliteSchema(sqlite);
-  } else if (kind === "postgresql") {
-    const pool = getPostgresPool();
-    if (!pool) throw new Error("PostgreSQL database is not connected");
-    await ensurePostgresqlSchema(pool);
-  } else {
-    const pool = getPool();
-    if (!pool) throw new Error("MySQL database is not connected");
-    await ensureMysqlSchema(pool);
-  }
+  if (kind === "sqlite") { const s = getSqlite(); if (!s) throw new Error("SQLite database is not connected"); ensureSqliteSchema(s); }
+  else if (kind === "postgresql") { const p = getPostgresPool(); if (!p) throw new Error("PostgreSQL database is not connected"); await ensurePostgresqlSchema(p); }
+  else { const p = getPool(); if (!p) throw new Error("MySQL database is not connected"); await ensureMysqlSchema(p); }
 }

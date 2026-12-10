@@ -7,46 +7,32 @@ import { databaseRequestErrorHandler, databaseUnavailableApiGuard, registerDatab
 import { createBoundedBodyParser } from "./requestBodyParser";
 import { agentRouter } from "./agentRoutes";
 
-export const DEFAULT_WEB_PORT = 54321;
-export const DEFAULT_BACKEND_PORT = 54322;
-export const DOCKER_CONTAINER_WEB_PORT = DEFAULT_WEB_PORT;
-export const DOCKER_CONTAINER_BACKEND_PORT = DEFAULT_BACKEND_PORT;
+export const DEFAULT_WEB_PORT = 54321, DEFAULT_BACKEND_PORT = 54322;
+export const DOCKER_CONTAINER_WEB_PORT = DEFAULT_WEB_PORT, DOCKER_CONTAINER_BACKEND_PORT = DEFAULT_BACKEND_PORT;
 export { isDockerRuntime } from "./runtimeEnv";
 
 const AGENT_PREFIXES = ["/api/agent", "/api/sync", "/api/stream"] as const;
-export const isAgentRoutePath = (pathname: string): boolean => AGENT_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
-
-function normalizeValidPort(value: unknown): number {
-  const num = Math.floor(Number(value));
-  return Number.isFinite(num) && num >= 1 && num <= 65535 ? num : 0;
-}
-
+export const isAgentRoutePath = (p: string) => AGENT_PREFIXES.some((pre) => p === pre || p.startsWith(`${pre}/`));
+const normPort = (v: unknown) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n >= 1 && n <= 65535 ? n : 0; };
 export const canManageListenPorts = () => !(portManagementMode() === "docker" || isDockerRuntime()) && process.platform !== "win32";
 
-let activeWebPort = normalizeValidPort(ENV.port) || 54321;
-let activeListenHost: string | undefined;
-let configuredBackendPort = normalizeValidPort(ENV.backendPort);
-let activeBackendServer: HttpServer | null = null;
-let activeBackendPort = 0;
-let listenerOperationChain: Promise<unknown> = Promise.resolve();
-
-const hasHeaderValue = (value: unknown) => String((Array.isArray(value) ? value[0] : value) || "").trim().length > 0;
+let activeWebPort = normPort(ENV.port) || 54321, activeListenHost: string | undefined, configuredBackendPort = normPort(ENV.backendPort);
+let activeBackendServer: HttpServer | null = null, activeBackendPort = 0, listenerChain: Promise<unknown> = Promise.resolve();
+const hasHdr = (v: unknown) => String((Array.isArray(v) ? v[0] : v) || "").trim().length > 0;
 
 export function extractDirectRequestPort(req?: Pick<Request, "headers">): number {
-  const headers = req?.headers;
-  if (!headers || hasHeaderValue(headers["x-forwarded-host"]) || hasHeaderValue(headers["x-forwarded-proto"]) || hasHeaderValue(headers["x-forwarded-port"])) {
-    return 0;
-  }
-  const host = String((Array.isArray(headers.host) ? headers.host[0] : headers.host) || "").split(",")[0].trim();
-  const match = host.match(/^\[[^\]]+\]:(\d{1,5})$/) || host.match(/^[^:]+:(\d{1,5})$/);
-  return match ? normalizeValidPort(match[1]) : 0;
+  const h = req?.headers;
+  if (!h || hasHdr(h["x-forwarded-host"]) || hasHdr(h["x-forwarded-proto"]) || hasHdr(h["x-forwarded-port"])) return 0;
+  const host = String((Array.isArray(h.host) ? h.host[0] : h.host) || "").split(",")[0].trim();
+  const m = host.match(/^\[[^\]]+\]:(\d{1,5})$/) || host.match(/^[^:]+:(\d{1,5})$/);
+  return m ? normPort(m[1]) : 0;
 }
 
 export function getPublicWebPort(req?: Pick<Request, "headers">) {
   if (isDockerRuntime()) {
     if (ENV.publicPort > 0) return ENV.publicPort;
-    const directPort = extractDirectRequestPort(req);
-    if (directPort > 0) return directPort;
+    const dp = extractDirectRequestPort(req);
+    if (dp > 0) return dp;
     if (ENV.port === 54321 || ENV.port === 3000) return 54321;
   }
   return activeWebPort || ENV.port || 54321;
@@ -56,41 +42,27 @@ export const getConfiguredBackendPort = () => configuredBackendPort;
 export const getActiveDedicatedBackendPort = () => activeBackendPort;
 export const getPublicBackendPort = () => (isDockerRuntime() ? (ENV.publicBackendPort > 0 ? ENV.publicBackendPort : ENV.backendPort > 0 ? ENV.backendPort : 0) : configuredBackendPort);
 
-export function getWebPortManagement(options?: { publicView?: boolean; req?: Pick<Request, "headers"> }) {
-  const docker = isDockerRuntime();
-  const publicPort = getPublicWebPort(options?.req);
-  return { enabled: options?.publicView ? false : canManageListenPorts(), docker, publicPort, containerPort: docker ? ENV.port : publicPort };
+export function getWebPortManagement(opts?: { publicView?: boolean; req?: Pick<Request, "headers"> }) {
+  const docker = isDockerRuntime(), publicPort = getPublicWebPort(opts?.req);
+  return { enabled: opts?.publicView ? false : canManageListenPorts(), docker, publicPort, containerPort: docker ? ENV.port : publicPort };
 }
 
-export function getBackendPortManagement(options?: { publicView?: boolean; req?: Pick<Request, "headers"> }) {
-  const docker = isDockerRuntime();
-  const publicPort = getPublicBackendPort();
-  return {
-    enabled: options?.publicView ? false : canManageListenPorts(),
-    docker,
-    publicPort,
-    containerPort: docker ? normalizeValidPort(ENV.backendPort) : publicPort,
-    sharedWithWebPort: publicPort === 0 || publicPort === getPublicWebPort(options?.req),
-  };
+export function getBackendPortManagement(opts?: { publicView?: boolean; req?: Pick<Request, "headers"> }) {
+  const docker = isDockerRuntime(), publicPort = getPublicBackendPort();
+  return { enabled: opts?.publicView ? false : canManageListenPorts(), docker, publicPort, containerPort: docker ? normPort(ENV.backendPort) : publicPort, sharedWithWebPort: publicPort === 0 || publicPort === getPublicWebPort(opts?.req) };
 }
 
 export function createBackendExpressApp(): express.Express {
   const app = express();
-  app.set("trust proxy", DEFAULT_TRUST_PROXY);
-  app.disable("x-powered-by");
+  app.set("trust proxy", DEFAULT_TRUST_PROXY); app.disable("x-powered-by");
   app.use((req, res, next) => {
-    res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("X-Frame-Options", "DENY");
-    res.setHeader("Referrer-Policy", "no-referrer");
-    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    res.setHeader("X-Content-Type-Options", "nosniff"); res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "no-referrer"); res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
     if (req.secure) res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
     next();
   });
   registerDatabaseHealthRoutes(app);
-  app.use((req, res, next) => {
-    if (!isAgentRoutePath(req.path)) { res.status(404).json({ error: "Not Found" }); return; }
-    next();
-  });
+  app.use((req, res, next) => { if (!isAgentRoutePath(req.path)) { res.status(404).json({ error: "Not Found" }); return; } next(); });
   app.use(databaseUnavailableApiGuard);
   app.use(createBoundedBodyParser());
   app.use(agentRouter);
@@ -99,72 +71,40 @@ export function createBackendExpressApp(): express.Express {
   return app;
 }
 
-function closeHttpServer(server: HttpServer | null): Promise<void> {
-  if (!server) return Promise.resolve();
-  return new Promise((resolve) => { server.close(() => resolve()); server.closeIdleConnections?.(); });
+const closeHttp = (s: HttpServer | null) => (!s ? Promise.resolve() : new Promise<void>((r) => { s.close(() => r()); s.closeIdleConnections?.(); }));
+const listenOn = (s: HttpServer, port: number, host?: string) => new Promise<void>((resolve, reject) => {
+  const onErr = (e: NodeJS.ErrnoException) => { s.off("listening", onOk); reject(e?.code === "EADDRINUSE" ? new Error(`端口 ${port} 已被占用，请更换端口`) : e); };
+  const onOk = () => { s.off("error", onErr); resolve(); };
+  s.once("error", onErr); s.once("listening", onOk);
+  if (host) s.listen(port, host); else s.listen(port);
+});
+const runSerialized = <T>(work: () => Promise<T>): Promise<T> => { const n = listenerChain.then(work, work); listenerChain = n.then(() => undefined, () => undefined); return n; };
+
+export function configureBackendListenerRuntime(opts: { webPort: number; listenHost?: string }) {
+  const vp = normPort(opts.webPort);
+  if (vp > 0) activeWebPort = vp;
+  activeListenHost = opts.listenHost;
 }
 
-function listenOnPort(server: HttpServer, port: number, host?: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const onError = (error: NodeJS.ErrnoException) => {
-      server.off("listening", onListening);
-      reject(error?.code === "EADDRINUSE" ? new Error(`端口 ${port} 已被占用，请更换端口`) : error);
-    };
-    const onListening = () => { server.off("error", onError); resolve(); };
-    server.once("error", onError);
-    server.once("listening", onListening);
-    if (host) server.listen(port, host); else server.listen(port);
-  });
-}
-
-function runSerialized<T>(work: () => Promise<T>): Promise<T> {
-  const next = listenerOperationChain.then(work, work);
-  listenerOperationChain = next.then(() => undefined, () => undefined);
-  return next;
-}
-
-export function configureBackendListenerRuntime(options: { webPort: number; listenHost?: string }) {
-  const validWebPort = normalizeValidPort(options.webPort);
-  if (validWebPort > 0) activeWebPort = validWebPort;
-  activeListenHost = options.listenHost;
-}
-
-export function syncBackendListener(nextPort: number | null): Promise<{ configuredPort: number; activePort: number; sharedWithWebPort: boolean }> {
+export function syncBackendListener(nextPort: number | null) {
   return runSerialized(async () => {
-    const normalized = nextPort === null ? 0 : normalizeValidPort(nextPort);
-    if (nextPort !== null && normalized === 0) throw new Error("端口范围应为 1-65535");
-    if (normalized === 0 || normalized === activeWebPort) {
-      const previous = activeBackendServer, previousPort = activeBackendPort;
-      activeBackendServer = null;
-      activeBackendPort = 0;
-      configuredBackendPort = normalized;
-      if (previous) {
-        await closeHttpServer(previous);
-        console.info(`[Server] Closed dedicated agent backend listener on port ${previousPort}; sharing Web port ${activeWebPort}`);
-      }
+    const norm = nextPort === null ? 0 : normPort(nextPort);
+    if (nextPort !== null && norm === 0) throw new Error("端口范围应为 1-65535");
+    if (norm === 0 || norm === activeWebPort) {
+      const prev = activeBackendServer, prevPort = activeBackendPort;
+      activeBackendServer = null; activeBackendPort = 0; configuredBackendPort = norm;
+      if (prev) { await closeHttp(prev); console.info(`[Server] Closed dedicated agent backend listener on port ${prevPort}; sharing Web port ${activeWebPort}`); }
       return { configuredPort: configuredBackendPort, activePort: activeBackendPort, sharedWithWebPort: true };
     }
-    if (activeBackendServer && activeBackendPort === normalized) {
-      configuredBackendPort = normalized;
-      return { configuredPort: configuredBackendPort, activePort: activeBackendPort, sharedWithWebPort: false };
-    }
+    if (activeBackendServer && activeBackendPort === norm) { configuredBackendPort = norm; return { configuredPort: configuredBackendPort, activePort: activeBackendPort, sharedWithWebPort: false }; }
     const nextServer = createHttpServer(createBackendExpressApp());
-    await listenOnPort(nextServer, normalized, activeListenHost);
-    const previous = activeBackendServer;
-    activeBackendServer = nextServer;
-    activeBackendPort = normalized;
-    configuredBackendPort = normalized;
-    console.info(`[Server] JustForward agent backend listening on HTTP port ${normalized}`);
-    if (previous) await closeHttpServer(previous);
+    await listenOn(nextServer, norm, activeListenHost);
+    const prev = activeBackendServer;
+    activeBackendServer = nextServer; activeBackendPort = norm; configuredBackendPort = norm;
+    console.info(`[Server] JustForward agent backend listening on HTTP port ${norm}`);
+    if (prev) await closeHttp(prev);
     return { configuredPort: configuredBackendPort, activePort: activeBackendPort, sharedWithWebPort: false };
   });
 }
 
-export function closeBackendListener(): Promise<void> {
-  return runSerialized(async () => {
-    const previous = activeBackendServer;
-    activeBackendServer = null;
-    activeBackendPort = 0;
-    await closeHttpServer(previous);
-  });
-}
+export const closeBackendListener = () => runSerialized(async () => { const p = activeBackendServer; activeBackendServer = null; activeBackendPort = 0; await closeHttp(p); });

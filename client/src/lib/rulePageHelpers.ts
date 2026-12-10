@@ -4,6 +4,9 @@ import { getTunnelHopIds, getTunnelRouteText } from "@/lib/tunnelDisplay";
 import { FORWARD_TYPES, FORWARD_TYPE_LABELS, formatForwardRuleProtocol, type ForwardType } from "@shared/forwardTypes";
 import { trafficMultiplierToInputValue } from "@shared/trafficMultiplier";
 
+const lsGet = (k: string) => { if (typeof window === "undefined") return null; try { return window.localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k: string, v: string) => { if (typeof window !== "undefined") try { window.localStorage.setItem(k, v); } catch {} };
+
 export type RuleProtocol = "tcp" | "udp" | "both";
 export type RuleViewMode = "card" | "table";
 export type RuleCardSize = "standard" | "compact";
@@ -17,11 +20,9 @@ export type RuleTransferScopeType = Exclude<RuleCategory, "all">;
 export type RuleResourceFilter = "all" | `${RuleTransferScopeType}` | `${RuleTransferScopeType}:${number}`;
 export type RuleEntryAddress = { label: string; value: string };
 export type RuleFilterState = {
-  filterUser: string; filterResource: RuleResourceFilter; ruleCategory: RuleCategory; searchQuery: string;
-  isAdmin: boolean; userId?: number | null;
+  filterUser: string; filterResource: RuleResourceFilter; ruleCategory: RuleCategory; searchQuery: string; isAdmin: boolean; userId?: number | null;
   hostById: Map<number, any>; tunnelById: Map<number, any>; userById: Map<number, any>; forwardGroupById: Map<number, any>;
-  getRuleEntryHostId: (rule: any) => number;
-  getHostEntryAddresses: (host: any | null | undefined) => RuleEntryAddress[];
+  getRuleEntryHostId: (rule: any) => number; getHostEntryAddresses: (host: any | null | undefined) => RuleEntryAddress[];
   getRuleCategory: (rule: any, forwardGroupById: Map<number, any>) => Exclude<RuleCategory, "all">;
   getRuleForwardGroupKind: (rule: any, forwardGroupById: Map<number, any>) => "local" | "chain" | "group" | null;
   getForwardGroupKindLabel: (group: any | null | undefined) => string;
@@ -45,17 +46,11 @@ const RULE_TRANSFER_SCOPE_VALUES = new Set<string>(["tunnel", "local"]);
 export const getDesktopRuleTypeLabels = () => ({ local: translateText("端口转发"), tunnel: translateText("隧道转发"), chain: translateText("端口转发"), group: translateText("端口转发") } as const);
 export const getRuleTypeDescriptions = () => ({ local: translateText("使用已保存端口转发"), tunnel: translateText("通过隧道出口转发"), chain: translateText("使用已保存端口转发"), group: translateText("使用已保存端口转发") } as const);
 
-const lsGet = (key: string) => { if (typeof window === "undefined") return null; try { return window.localStorage.getItem(key); } catch { return null; } };
-const lsSet = (key: string, val: string) => { if (typeof window !== "undefined") try { window.localStorage.setItem(key, val); } catch {} };
-
 export function clearRuleTrafficStatCaches() {
   if (typeof window === "undefined") return;
   try { Object.keys(window.localStorage).filter((k) => /^justforward\.stat\.(?:[^.]+\.)?rules\.traffic\./.test(k)).forEach((k) => window.localStorage.removeItem(k)); } catch {}
 }
-export function localizePortPolicyRangeText(rangeText?: string | null): string {
-  if (!rangeText) return "";
-  return rangeText === "不限制" || rangeText === "无可用端口" ? translateText(rangeText) : rangeText;
-}
+export const localizePortPolicyRangeText = (r?: string | null) => (!r ? "" : r === "不限制" || r === "无可用端口" ? translateText(r) : r);
 export function parseRuleResourceFilter(value: unknown): { type: RuleTransferScopeType | null; id: number | null } {
   const raw = String(value || "").trim();
   if (!raw || raw === "all") return { type: null, id: null };
@@ -64,71 +59,56 @@ export function parseRuleResourceFilter(value: unknown): { type: RuleTransferSco
   const id = idText ? Number(idText) : 0;
   return { type: type as RuleTransferScopeType, id: Number.isInteger(id) && id > 0 ? id : null };
 }
-export function normalizeRuleResourceFilter(value: unknown): RuleResourceFilter {
-  const p = parseRuleResourceFilter(value);
-  return !p.type ? "all" : p.id ? `${p.type}:${p.id}` : p.type;
-}
+export const normalizeRuleResourceFilter = (v: unknown): RuleResourceFilter => { const p = parseRuleResourceFilter(v); return !p.type ? "all" : p.id ? `${p.type}:${p.id}` : p.type; };
 export function normalizeRuleCategoryCounts(value: unknown): RuleCategoryCounts {
-  const src = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
-  const count = (k: RuleCategory) => Math.max(0, Math.floor(Number(src[k]) || 0));
-  const local = count("local"), tunnel = count("tunnel"), chain = count("chain"), group = count("group");
+  const src = value && typeof value === "object" ? (value as Record<string, unknown>) : {}, cnt = (k: RuleCategory) => Math.max(0, Math.floor(Number(src[k]) || 0));
+  const local = cnt("local"), tunnel = cnt("tunnel"), chain = cnt("chain"), group = cnt("group");
   return { all: Math.max(0, Math.floor(Number(src.all) || local + tunnel + chain + group)), local, tunnel, chain, group };
 }
-export const readCachedRuleCategoryCounts = (cacheKey: string): RuleCategoryCounts | null => {
-  const raw = lsGet(`${RULE_CATEGORY_COUNTS_CACHE_PREFIX}${cacheKey}`);
-  if (!raw) return null;
-  try { return normalizeRuleCategoryCounts(JSON.parse(raw)); } catch { return null; }
-};
-export const writeCachedRuleCategoryCounts = (cacheKey: string, counts: RuleCategoryCounts) => lsSet(`${RULE_CATEGORY_COUNTS_CACHE_PREFIX}${cacheKey}`, JSON.stringify(counts));
+export const readCachedRuleCategoryCounts = (k: string): RuleCategoryCounts | null => { const r = lsGet(`${RULE_CATEGORY_COUNTS_CACHE_PREFIX}${k}`); if (!r) return null; try { return normalizeRuleCategoryCounts(JSON.parse(r)); } catch { return null; } };
+export const writeCachedRuleCategoryCounts = (k: string, c: RuleCategoryCounts) => lsSet(`${RULE_CATEGORY_COUNTS_CACHE_PREFIX}${k}`, JSON.stringify(c));
 export const ruleCategoryCountsEqual = (a: RuleCategoryCounts, b: RuleCategoryCounts) => RULE_CATEGORIES.every((c) => a[c] === b[c]);
 export const getStoredRuleViewMode = (): RuleViewMode => (lsGet(RULE_VIEW_MODE_STORAGE_KEY) === "table" ? "table" : "card");
 export const storeRuleViewMode = (m: RuleViewMode) => lsSet(RULE_VIEW_MODE_STORAGE_KEY, m);
 export const getStoredRuleCardSize = (): RuleCardSize => "standard";
 export const storeRuleCardSize = (s: RuleCardSize) => lsSet(RULE_CARD_SIZE_STORAGE_KEY, s);
-export const getStoredRulePageSize = (fallback: RulePageSize = 12): RulePageSize => {
-  const v = Number(lsGet(RULE_PAGE_SIZE_STORAGE_KEY)) as RulePageSize;
-  return VALID_RULE_PAGE_SIZES.includes(v) ? v : fallback;
-};
+export const getStoredRulePageSize = (fb: RulePageSize = 12): RulePageSize => { const v = Number(lsGet(RULE_PAGE_SIZE_STORAGE_KEY)) as RulePageSize; return VALID_RULE_PAGE_SIZES.includes(v) ? v : fb; };
 export const storeRulePageSize = (s: RulePageSize) => lsSet(RULE_PAGE_SIZE_STORAGE_KEY, String(s));
 export function getStoredRuleGroupCollapsed(): RuleGroupCollapsedState {
   const raw = lsGet(RULE_GROUP_COLLAPSED_STORAGE_KEY);
   if (!raw) return {};
   try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return {};
-    const next: RuleGroupCollapsedState = {};
-    (["local", "tunnel", "chain", "group"] as RuleGroupType[]).forEach((t) => { if (typeof parsed[t] === "boolean") next[t] = parsed[t]; });
+    const p = JSON.parse(raw), next: RuleGroupCollapsedState = {};
+    if (p && typeof p === "object") (["local", "tunnel", "chain", "group"] as RuleGroupType[]).forEach((t) => { if (typeof p[t] === "boolean") next[t] = p[t]; });
     return next;
   } catch { return {}; }
 }
 export const storeRuleGroupCollapsed = (s: RuleGroupCollapsedState) => lsSet(RULE_GROUP_COLLAPSED_STORAGE_KEY, JSON.stringify(s));
-export const getStoredString = (key: string, fallback: string) => lsGet(key) || fallback;
-export const storeString = (key: string, value: string) => lsSet(key, value);
-export const ruleFilterStorageKey = (key: string, user: { id?: number; role?: string } | null | undefined) => `${key}.${user?.id ? `${String(user.role || "user")}-${Number(user.id)}` : "guest"}`;
-export const isValidPort = (port: number, allowZero = false) => Number.isInteger(port) && port >= (allowZero ? 0 : 1) && port <= 65535;
+export const getStoredString = (k: string, fb: string) => lsGet(k) || fb;
+export const storeString = (k: string, v: string) => lsSet(k, v);
+export const ruleFilterStorageKey = (k: string, u: { id?: number; role?: string } | null | undefined) => `${k}.${u?.id ? `${String(u.role || "user")}-${Number(u.id)}` : "guest"}`;
+export const isValidPort = (p: number, allowZero = false) => Number.isInteger(p) && p >= (allowZero ? 0 : 1) && p <= 65535;
 export const normalizeRuleProtocol = (v: unknown): RuleProtocol => (v === "tcp" || v === "udp" || v === "both" ? v : "both");
 export const normalizeRuleForwardType = (v: unknown): ForwardType => (FORWARD_TYPES.includes(v as ForwardType) ? (v as ForwardType) : "iptables");
-export const normalizePositiveRuleNumber = (v: unknown, fallback: number) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : fallback; };
+export const normalizePositiveRuleNumber = (v: unknown, fb: number) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : fb; };
 export const sanitizeRuleTransferFilePart = (v: string) => v.trim().replace(/[\\/:*?"<>|]+/g, "-").replace(/\s+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "").slice(0, 48) || "rules";
 
 export function parseRuleFailoverTargets(raw: unknown) {
   if (!raw) return [];
   try {
-    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-    if (!Array.isArray(parsed)) return [];
-    return parsed.map((t: any) => ({ targetIp: String(t?.targetIp || "").trim(), targetPort: Number(t?.targetPort || 0) }))
-      .filter((t) => t.targetIp && isValidPort(t.targetPort)).slice(0, 20);
+    const p = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return Array.isArray(p) ? p.map((t: any) => ({ targetIp: String(t?.targetIp || "").trim(), targetPort: Number(t?.targetPort || 0) })).filter((t) => t.targetIp && isValidPort(t.targetPort)).slice(0, 20) : [];
   } catch { return []; }
 }
-const formatHostPortLine = (ip: string, port: number) => `${ip.includes(":") ? `[${ip}]` : ip}:${port}`;
-export const formatFailoverTargetsText = (raw: unknown) => parseRuleFailoverTargets(raw).map((t) => formatHostPortLine(t.targetIp, t.targetPort)).join("\n");
+const fmtHostPort = (ip: string, port: number) => `${ip.includes(":") ? `[${ip}]` : ip}:${port}`;
+export const formatFailoverTargetsText = (raw: unknown) => parseRuleFailoverTargets(raw).map((t) => fmtHostPort(t.targetIp, t.targetPort)).join("\n");
 
 export function parseRemoteAddressesInput(text: string): { targets: Array<{ targetIp: string; targetPort: number }>; error?: string } {
   const lines = String(text || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (!lines.length) return { targets: [] };
   if (lines.length > 21) return { targets: [], error: translateText("远程地址最多支持 21 个（1 个主地址 + 20 个扩展地址）") };
   const targets: Array<{ targetIp: string; targetPort: number }> = [];
-  for (let i = 0; i < lines.length; i += 1) {
+  for (let i = 0; i < lines.length; i++) {
     const p = splitFailoverTargetLine(lines[i]);
     if (!p) continue;
     if ("error" in p) return { targets: [], error: translateText("第 {0} 行：{1}", [i + 1, p.error]) };
@@ -138,35 +118,30 @@ export function parseRemoteAddressesInput(text: string): { targets: Array<{ targ
   }
   return { targets };
 }
-
 export function formatRuleRemoteAddressesText(targetIp: unknown, targetPort: unknown, failoverTargetsRaw: unknown): string {
   const lines: string[] = [], ip = String(targetIp || "").trim(), port = Number(targetPort || 0);
-  if (ip && port > 0) lines.push(formatHostPortLine(ip, port));
-  for (const extra of parseRuleFailoverTargets(failoverTargetsRaw)) lines.push(formatHostPortLine(extra.targetIp, extra.targetPort));
+  if (ip && port > 0) lines.push(fmtHostPort(ip, port));
+  for (const extra of parseRuleFailoverTargets(failoverTargetsRaw)) lines.push(fmtHostPort(extra.targetIp, extra.targetPort));
   return lines.join("\n");
 }
 
-const addParts = (parts: string[], ...values: unknown[]) => { for (const v of values) { const s = String(v ?? "").trim(); if (s) parts.push(s); } };
+const addParts = (parts: string[], ...vals: unknown[]) => { for (const v of vals) { const s = String(v ?? "").trim(); if (s) parts.push(s); } };
 const addPort = (parts: string[], port: unknown, label: string) => { const s = String(port ?? "").trim(); if (s && s !== "0") addParts(parts, s, `${label}${s}`, `:${s}`); };
-
 function addHostParts(parts: string[], host: any | null | undefined, filters: RuleFilterState, port?: number | string) {
   if (!host) return;
   addParts(parts, host.name, host.displayRemark, host.remark, host.description, host.hostname, host.ip, host.ipv4, host.ipv6, host.entryIp, host.tunnelEntryIp, host.ddnsDomain, host.geoCountryName, host.geoRegion);
-  filters.getHostEntryAddresses(host).forEach((e) => {
-    addParts(parts, e.label, e.value, port !== undefined ? formatAddressWithPort(e.value, port) : "");
-  });
+  filters.getHostEntryAddresses(host).forEach((e) => addParts(parts, e.label, e.value, port !== undefined ? formatAddressWithPort(e.value, port) : ""));
 }
 function addTunnelParts(parts: string[], tunnel: any | null | undefined, filters: RuleFilterState) {
   if (!tunnel) return;
   addParts(parts, tunnel.name, tunnel.mode, tunnel.id ? `隧道 #${tunnel.id}` : "");
-  try { addParts(parts, getTunnelRouteText(tunnel, Array.from(filters.hostById.values()))); } catch {}
+  try { addParts(parts, getTunnelRouteText(tunnel, filters.hostById)); } catch {}
   getTunnelHopIds(tunnel).forEach((id: number) => addHostParts(parts, filters.hostById.get(Number(id)), filters));
 }
 function addGroupParts(parts: string[], group: any | null | undefined, filters: RuleFilterState, port?: number | string) {
   if (!group) return;
   const kindLabel = filters.getForwardGroupKindLabel(group);
-  const desktopLabels = getDesktopRuleTypeLabels();
-  addParts(parts, group.name, group.domain, group.remark, group.displayRemark, group.description, group.id ? `${kindLabel} #${group.id}` : "", kindLabel, desktopLabels[filters.getRuleForwardGroupKind({ forwardGroupId: group.id }, filters.forwardGroupById) || "group"], group.domain && port !== undefined ? formatAddressWithPort(group.domain, port) : "");
+  addParts(parts, group.name, group.domain, group.remark, group.displayRemark, group.description, group.id ? `${kindLabel} #${group.id}` : "", kindLabel, getDesktopRuleTypeLabels()[filters.getRuleForwardGroupKind({ forwardGroupId: group.id }, filters.forwardGroupById) || "group"], group.domain && port !== undefined ? formatAddressWithPort(group.domain, port) : "");
   const entryGroup = (filters.isForwardChainGroup(group) || filters.normalizeForwardGroupModeForRule(group) === "port") && Number(group.entryGroupId || 0) > 0 ? filters.forwardGroupById.get(Number(group.entryGroupId)) : null;
   if (entryGroup) addGroupParts(parts, entryGroup, filters, port);
   (group.members || []).forEach((m: any) => {
@@ -178,52 +153,33 @@ function addGroupParts(parts: string[], group: any | null | undefined, filters: 
 
 type RuleSearchCacheEntry = { language: Language; hostById: Map<number, any>; tunnelById: Map<number, any>; forwardGroupById: Map<number, any>; userById: Map<number, any>; updatedAt: unknown; text: string };
 const ruleSearchTextCache = new WeakMap<object, RuleSearchCacheEntry>();
-
 export function buildRuleSearchText(rule: any, filters: RuleFilterState): string {
-  const language = getLanguage();
-  const cacheable = rule !== null && typeof rule === "object";
+  const language = getLanguage(), cacheable = rule !== null && typeof rule === "object";
   if (cacheable) {
     const c = ruleSearchTextCache.get(rule);
     if (c && c.language === language && c.hostById === filters.hostById && c.tunnelById === filters.tunnelById && c.forwardGroupById === filters.forwardGroupById && c.userById === filters.userById && c.updatedAt === rule?.updatedAt) return c.text;
   }
-  const parts: string[] = [];
-  const sourcePort = Number(rule?.sourcePort || 0), targetPort = Number(rule?.targetPort || 0), targetIp = String(rule?.targetIp || "").trim();
-  const category = filters.getRuleCategory(rule, filters.forwardGroupById);
-  const group = rule?.forwardGroupId ? filters.forwardGroupById.get(Number(rule.forwardGroupId)) : null;
-  const tunnel = rule?.tunnelId ? filters.tunnelById.get(Number(rule.tunnelId)) : null;
-  const entryHostId = filters.getRuleEntryHostId(rule), storedHostId = Number(rule?.hostId || 0);
-  const desktopLabels = getDesktopRuleTypeLabels();
-  const descriptions = getRuleTypeDescriptions();
-
-  addParts(parts, rule?.name, rule?.id ? `规则 #${rule.id}` : "", desktopLabels[category], descriptions[category], rule?.forwardType, FORWARD_TYPE_LABELS[rule?.forwardType as ForwardType], formatForwardRuleProtocol(rule?.protocol), rule?.protocol, targetIp);
-  addPort(parts, sourcePort, "入口端口");
-  addPort(parts, targetPort, "目标端口");
-  if (targetIp && targetPort > 0) {
-    const targetAddr = formatAddressWithPort(targetIp, targetPort);
-    addParts(parts, targetAddr, sourcePort > 0 ? `${sourcePort}->${targetAddr}` : "");
-  }
-  addHostParts(parts, filters.hostById.get(!entryHostId || entryHostId === storedHostId ? storedHostId : entryHostId), filters, sourcePort);
-  addTunnelParts(parts, tunnel, filters);
-  addGroupParts(parts, group, filters, sourcePort);
+  const parts: string[] = [], sp = Number(rule?.sourcePort || 0), tp = Number(rule?.targetPort || 0), tip = String(rule?.targetIp || "").trim();
+  const cat = filters.getRuleCategory(rule, filters.forwardGroupById), grp = rule?.forwardGroupId ? filters.forwardGroupById.get(Number(rule.forwardGroupId)) : null, tun = rule?.tunnelId ? filters.tunnelById.get(Number(rule.tunnelId)) : null;
+  const entryId = filters.getRuleEntryHostId(rule), storedId = Number(rule?.hostId || 0);
+  addParts(parts, rule?.name, rule?.id ? `规则 #${rule.id}` : "", getDesktopRuleTypeLabels()[cat], getRuleTypeDescriptions()[cat], rule?.forwardType, FORWARD_TYPE_LABELS[rule?.forwardType as ForwardType], formatForwardRuleProtocol(rule?.protocol), rule?.protocol, tip);
+  addPort(parts, sp, "入口端口"); addPort(parts, tp, "目标端口");
+  if (tip && tp > 0) { const ta = formatAddressWithPort(tip, tp); addParts(parts, ta, sp > 0 ? `${sp}->${ta}` : ""); }
+  addHostParts(parts, filters.hostById.get(!entryId || entryId === storedId ? storedId : entryId), filters, sp);
+  addTunnelParts(parts, tun, filters); addGroupParts(parts, grp, filters, sp);
   const owner = filters.userById.get(Number(rule?.userId || 0));
   if (owner) addParts(parts, owner.name, owner.username, owner.displayRemark, owner.email, owner.id ? `用户 #${owner.id}` : "");
-  parseRuleFailoverTargets(rule?.failoverTargets).forEach((t) => {
-    addParts(parts, t.targetIp, t.targetIp && t.targetPort > 0 ? formatAddressWithPort(t.targetIp, t.targetPort) : "");
-    addPort(parts, t.targetPort, "备用端口");
-  });
-
+  parseRuleFailoverTargets(rule?.failoverTargets).forEach((t) => { addParts(parts, t.targetIp, t.targetIp && t.targetPort > 0 ? formatAddressWithPort(t.targetIp, t.targetPort) : ""); addPort(parts, t.targetPort, "备用端口"); });
   const text = parts.join("\n").toLowerCase();
   if (cacheable) ruleSearchTextCache.set(rule, { language, hostById: filters.hostById, tunnelById: filters.tunnelById, forwardGroupById: filters.forwardGroupById, userById: filters.userById, updatedAt: rule?.updatedAt, text });
   return text;
 }
-
 export function isRuleSearchMatch(rule: any, filters: RuleFilterState): boolean {
   const tokens = String(filters.searchQuery || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (!tokens.length) return true;
   const text = buildRuleSearchText(rule, filters);
   return tokens.every((tok) => text.includes(tok));
 }
-
 export function isForwardRuleVisibleByFilters(rule: any, filters: RuleFilterState): boolean {
   if (filters.isAdmin) {
     if (filters.filterUser === "self" && Number(rule.userId) !== Number(filters.userId)) return false;
@@ -231,13 +187,11 @@ export function isForwardRuleVisibleByFilters(rule: any, filters: RuleFilterStat
   }
   const rf = parseRuleResourceFilter(filters.filterResource);
   if (rf.type) {
-    const group = rule?.forwardGroupId ? filters.forwardGroupById.get(Number(rule.forwardGroupId)) : null;
-    const rt = filters.getRuleCategory(rule, filters.forwardGroupById);
+    const grp = rule?.forwardGroupId ? filters.forwardGroupById.get(Number(rule.forwardGroupId)) : null, rt = filters.getRuleCategory(rule, filters.forwardGroupById);
     if (rt !== rf.type) return false;
-    if (rf.id && ((rt === "tunnel" ? Number(rule?.tunnelId || 0) : Number(rule?.forwardGroupId || 0)) !== rf.id || (rt !== "tunnel" && !group))) return false;
+    if (rf.id && ((rt === "tunnel" ? Number(rule?.tunnelId || 0) : Number(rule?.forwardGroupId || 0)) !== rf.id || (rt !== "tunnel" && !grp))) return false;
   }
-  if (filters.ruleCategory !== "all" && filters.getRuleCategory(rule, filters.forwardGroupById) !== filters.ruleCategory) return false;
-  return isRuleSearchMatch(rule, filters);
+  return (filters.ruleCategory === "all" || filters.getRuleCategory(rule, filters.forwardGroupById) === filters.ruleCategory) && isRuleSearchMatch(rule, filters);
 }
 
 export const tunnelRuleForwardType = (_tunnel?: unknown): ForwardType => "gost";
@@ -247,43 +201,30 @@ export function resolveAllowedForwardTypes(user: { role?: string | null; allowed
   const set = new Set(user.allowedForwardTypes.split(",").map((s) => s.trim()).filter(Boolean));
   return all.filter((t) => set.has(t));
 }
-export const formatTrafficMultiplierInput = (v: unknown): string => trafficMultiplierToInputValue(v).toFixed(2).replace(/\.?0+$/, "") || "1";
-
+export const formatTrafficMultiplierInput = (v: unknown) => trafficMultiplierToInputValue(v).toFixed(2).replace(/\.?0+$/, "") || "1";
 export function isTunnelRuleProtocolSupported<TKey>(
   rule: { forwardType?: string | null; tunnelId?: number | null } | null | undefined,
-  tunnels: Array<{ id?: number | string | null; mode?: string | null }> | null | undefined,
-  getTunnelProtocolKey: (tunnel: any | null | undefined) => TKey | null,
-  isProtocolEnabled: (key: TKey | null | undefined) => boolean,
+  tunnels: ReadonlyMap<number, { id?: number | string | null; mode?: string | null }> | Array<{ id?: number | string | null; mode?: string | null }> | null | undefined,
+  getTunnelProtocolKey: (tunnel: any | null | undefined) => TKey | null, isProtocolEnabled: (key: TKey | null | undefined) => boolean,
 ): boolean {
   if ((rule?.forwardType === "gost" || rule?.forwardType === "realm") && Number(rule?.tunnelId || 0) > 0) {
-    const tunnel = tunnels?.find((t) => Number(t.id) === Number(rule?.tunnelId));
-    return !tunnel || isProtocolEnabled(getTunnelProtocolKey(tunnel));
+    const tid = Number(rule?.tunnelId), tun = Array.isArray(tunnels) ? tunnels.find((t) => Number(t.id) === tid) : tunnels?.get(tid);
+    return !tun || isProtocolEnabled(getTunnelProtocolKey(tun));
   }
   return isProtocolEnabled((rule?.forwardType || null) as TKey | null);
 }
-
-export function resolveEditRuleRouteState(
-  rule: { forwardGroupId?: number | null; forwardType?: string | null; tunnelId?: number | null; resourceAccessAllowed?: boolean | null },
-  editForwardGroup: { groupMode?: string | null } | null | undefined,
-  forwardGroupsFetched: boolean,
-): { routeMode: "local" | "tunnel" | "chain" | "group"; forwardGroupId: number | null } {
-  const groupId = Number(rule?.forwardGroupId || 0);
-  if (groupId > 0) {
-    if (!editForwardGroup) return { routeMode: "local", forwardGroupId: rule?.resourceAccessAllowed === false || forwardGroupsFetched ? null : groupId };
+export function resolveEditRuleRouteState(rule: { forwardGroupId?: number | null; forwardType?: string | null; tunnelId?: number | null; resourceAccessAllowed?: boolean | null }, editForwardGroup: { groupMode?: string | null } | null | undefined, forwardGroupsFetched: boolean): { routeMode: "local" | "tunnel" | "chain" | "group"; forwardGroupId: number | null } {
+  const gid = Number(rule?.forwardGroupId || 0);
+  if (gid > 0) {
+    if (!editForwardGroup) return { routeMode: "local", forwardGroupId: rule?.resourceAccessAllowed === false || forwardGroupsFetched ? null : gid };
     const mode = String(editForwardGroup.groupMode || "failover");
-    return { routeMode: mode === "port" ? "local" : mode === "chain" ? "chain" : "group", forwardGroupId: groupId };
+    return { routeMode: mode === "port" ? "local" : mode === "chain" ? "chain" : "group", forwardGroupId: gid };
   }
   return { routeMode: (rule?.forwardType === "gost" || rule?.forwardType === "realm") && Number(rule?.tunnelId || 0) > 0 ? "tunnel" : "local", forwardGroupId: null };
 }
-
-export function resolveResetTrafficAffectedRuleIds(
-  data: { clearedRuleIds?: number[] | null; requestedRuleIds?: number[] | null } | null | undefined,
-  variables: { scope?: string; ruleId?: number | null; ruleIds?: number[] | null },
-  fallbackRuleIds: number[],
-): number[] {
-  if (Array.isArray(data?.clearedRuleIds) && data.clearedRuleIds.length > 0) return data.clearedRuleIds;
-  if (Array.isArray(data?.requestedRuleIds) && data.requestedRuleIds.length > 0) return data.requestedRuleIds;
+export function resolveResetTrafficAffectedRuleIds(data: { clearedRuleIds?: number[] | null; requestedRuleIds?: number[] | null } | null | undefined, variables: { scope?: string; ruleId?: number | null; ruleIds?: number[] | null }, fallbackRuleIds: number[]): number[] {
+  if (Array.isArray(data?.clearedRuleIds) && data.clearedRuleIds.length) return data.clearedRuleIds;
+  if (Array.isArray(data?.requestedRuleIds) && data.requestedRuleIds.length) return data.requestedRuleIds;
   if (variables.scope === "rule" && variables.ruleId) return [Number(variables.ruleId)];
-  if (Array.isArray(variables.ruleIds) && variables.ruleIds.length > 0) return variables.ruleIds;
-  return fallbackRuleIds;
+  return Array.isArray(variables.ruleIds) && variables.ruleIds.length ? variables.ruleIds : fallbackRuleIds;
 }

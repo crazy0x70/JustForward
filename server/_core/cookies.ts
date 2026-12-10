@@ -9,89 +9,54 @@ type CookieRequest = Partial<Pick<Request, "headers" | "protocol" | "secure" | "
   get?: (name: string) => string | undefined;
 };
 
-function firstHeaderValue(value: unknown): string {
-  const raw = Array.isArray(value) ? value[0] : value;
-  return String(raw ?? "").split(",")[0]?.trim() || "";
-}
+const firstHeader = (v: unknown) => String((Array.isArray(v) ? v[0] : v) ?? "").split(",")[0]?.trim() || "";
 
 function normalizeAuthorityHost(rawHost: string, isHttps: boolean): string {
   const host = rawHost.trim().toLowerCase();
   if (!host || /[\s/?#\\@]/.test(host)) return "";
-  if (isHttps && host.endsWith(":443")) {
-    return host.slice(0, -4);
-  }
-  if (!isHttps && host.endsWith(":80")) {
-    return host.slice(0, -3);
-  }
-  return host;
+  if (isHttps && host.endsWith(":443")) return host.slice(0, -4);
+  return !isHttps && host.endsWith(":80") ? host.slice(0, -3) : host;
 }
 
 export function resolveCookieAuthority(req?: CookieRequest): string {
   const trustedProxy = Boolean(req && isProxyTrustedForRequest(req as Pick<Request, "app" | "ips" | "socket">));
-  const forwardedProto = trustedProxy ? firstHeaderValue(req?.headers?.["x-forwarded-proto"]).toLowerCase() : "";
+  const forwardedProto = trustedProxy ? firstHeader(req?.headers?.["x-forwarded-proto"]).toLowerCase() : "";
   const isHttps = req?.secure === true || req?.protocol === "https" || forwardedProto === "https";
-
   let rawHost = "";
   if (trustedProxy) {
-    const forwardedHost = firstHeaderValue(req?.headers?.["x-forwarded-host"]);
-    if (forwardedHost) {
-      const hasPort = /^\[[^\]]+\]:\d+$/.test(forwardedHost) || /^[^:]+:\d+$/.test(forwardedHost);
-      const forwardedPort = firstHeaderValue(req?.headers?.["x-forwarded-port"]);
-      const validPort = /^\d{1,5}$/.test(forwardedPort) && Number(forwardedPort) >= 1 && Number(forwardedPort) <= 65535
-        ? forwardedPort
-        : "";
-      const isDefaultPort = (isHttps && validPort === "443") || (!isHttps && validPort === "80");
-      rawHost = !hasPort && validPort && !isDefaultPort ? `${forwardedHost}:${validPort}` : forwardedHost;
+    const fHost = firstHeader(req?.headers?.["x-forwarded-host"]);
+    if (fHost) {
+      const hasPort = /^\[[^\]]+\]:\d+$/.test(fHost) || /^[^:]+:\d+$/.test(fHost);
+      const fPort = firstHeader(req?.headers?.["x-forwarded-port"]);
+      const port = /^\d{1,5}$/.test(fPort) && +fPort >= 1 && +fPort <= 65535 ? fPort : "";
+      const isDefault = (isHttps && port === "443") || (!isHttps && port === "80");
+      rawHost = !hasPort && port && !isDefault ? `${fHost}:${port}` : fHost;
     }
   }
-  if (!rawHost) {
-    rawHost = firstHeaderValue(req?.headers?.host) || (typeof req?.get === "function" ? firstHeaderValue(req.get("host")) : "");
-  }
-
-  const normalized = normalizeAuthorityHost(rawHost, isHttps);
-  return normalized || `local:${ENV.port || 54321}`;
+  if (!rawHost) rawHost = firstHeader(req?.headers?.host) || (typeof req?.get === "function" ? firstHeader(req.get("host")) : "");
+  return normalizeAuthorityHost(rawHost, isHttps) || `local:${ENV.port || 54321}`;
 }
 
 export function getSessionCookieName(req?: CookieRequest): string {
   const dataScope = path.resolve(String(ENV.databaseConfigPath || ENV.sqlitePath || process.cwd()));
-  const authority = resolveCookieAuthority(req);
-  const hash = crypto
-    .createHmac("sha256", ENV.cookieSecret || "justforward-session")
-    .update(`${dataScope}|${authority}`)
-    .digest("hex")
-    .slice(0, 12);
+  const hash = crypto.createHmac("sha256", ENV.cookieSecret || "justforward-session")
+    .update(`${dataScope}|${resolveCookieAuthority(req)}`).digest("hex").slice(0, 12);
   return `${COOKIE_NAME}_${hash}`;
 }
 
 export function resolveRequestSessionCookie(req?: CookieRequest): { token: string; cookieName: string; isLegacy: boolean } | null {
   const cookies = req?.cookies;
   if (!cookies || typeof cookies !== "object") return null;
-
   const scopedName = getSessionCookieName(req);
-  const scopedToken = cookies[scopedName];
-  if (typeof scopedToken === "string" && scopedToken.trim()) {
-    return { token: scopedToken.trim(), cookieName: scopedName, isLegacy: false };
+  for (const [cookieName, isLegacy] of [[scopedName, false], [COOKIE_NAME, true]] as const) {
+    const token = cookies[cookieName];
+    if (typeof token === "string" && token.trim()) return { token: token.trim(), cookieName, isLegacy };
   }
-
-  const legacyToken = cookies[COOKIE_NAME];
-  if (typeof legacyToken === "string" && legacyToken.trim()) {
-    return { token: legacyToken.trim(), cookieName: COOKIE_NAME, isLegacy: true };
-  }
-
   return null;
 }
 
 export function getSessionCookieOptions(req: Request): CookieOptions {
-  // `req.secure`/`req.protocol` already apply Express's configured trust proxy
-  // policy. Never trust a client-supplied X-Forwarded-Proto header directly.
-  const isSecure = req.secure === true || req.protocol === "https";
-  return {
-    httpOnly: true,
-    secure: isSecure,
-    sameSite: "lax",
-    maxAge: TEN_DAYS_MS,
-    path: "/",
-  };
+  return { httpOnly: true, secure: req.secure === true || req.protocol === "https", sameSite: "lax", maxAge: TEN_DAYS_MS, path: "/" };
 }
 
 export function setSessionCookie(res: Pick<Response, "cookie">, req: Request, token: string): string {

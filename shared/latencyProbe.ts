@@ -3,42 +3,25 @@ import { normalizeForwardRuleProtocol } from "./forwardTypes";
 export type LinkProbeMethod = "tcp" | "connect" | "ping";
 export type RuleLatencyProbeMethod = "tcping" | "connect" | "ping";
 
-export function isUdpOnlyProtocol(protocol: unknown) {
-  return normalizeForwardRuleProtocol(protocol) === "udp";
-}
-
-export function linkProbeMethodForProtocol(protocol: unknown): LinkProbeMethod {
-  return isUdpOnlyProtocol(protocol) ? "connect" : "tcp";
-}
-
-export function ruleLatencyProbeMethodForProtocol(protocol: unknown): RuleLatencyProbeMethod {
-  return isUdpOnlyProtocol(protocol) ? "connect" : "tcping";
-}
-
-export function linkProbeMethodForRule(rule: any): LinkProbeMethod {
-  return linkProbeMethodForProtocol(rule?.protocol);
-}
-
-export function ruleLatencyProbeMethodForRule(rule: any): RuleLatencyProbeMethod {
-  return ruleLatencyProbeMethodForProtocol(rule?.protocol);
-}
+export const isUdpOnlyProtocol = (protocol: unknown) => normalizeForwardRuleProtocol(protocol) === "udp";
+export const linkProbeMethodForProtocol = (protocol: unknown): LinkProbeMethod => (isUdpOnlyProtocol(protocol) ? "connect" : "tcp");
+export const ruleLatencyProbeMethodForProtocol = (protocol: unknown): RuleLatencyProbeMethod => (isUdpOnlyProtocol(protocol) ? "connect" : "tcping");
+export const linkProbeMethodForRule = (rule: any): LinkProbeMethod => linkProbeMethodForProtocol(rule?.protocol);
+export const ruleLatencyProbeMethodForRule = (rule: any): RuleLatencyProbeMethod => ruleLatencyProbeMethodForProtocol(rule?.protocol);
 
 export function isRuleLatencyReportMethodCompatible(protocol: unknown, method: unknown) {
   const actual = String(method || "").trim().toLowerCase();
-  if (isUdpOnlyProtocol(protocol)) return actual === "connect" || actual === "udp" || actual === "ping";
-  return !actual || actual === "tcping" || actual === "tcp" || actual === "connect" || actual === "ping";
+  return isUdpOnlyProtocol(protocol)
+    ? actual === "connect" || actual === "udp" || actual === "ping"
+    : !actual || actual === "tcping" || actual === "tcp" || actual === "connect" || actual === "ping";
 }
 
 export function normalizeLinkProbeMethod(method: unknown): LinkProbeMethod {
-  const normalized = String(method || "").trim().toLowerCase();
-  if (normalized === "ping") return "ping";
-  if (normalized === "connect" || normalized === "udp") return "connect";
-  return "tcp";
+  const n = String(method || "").trim().toLowerCase();
+  return n === "ping" ? "ping" : n === "connect" || n === "udp" ? "connect" : "tcp";
 }
 
 export function normalizeRuleLatencyProbeMethod(method: unknown): RuleLatencyProbeMethod {
-  const normalized = String(method || "").trim().toLowerCase();
-  if (normalized === "ping") return "ping";
-  if (normalized === "connect" || normalized === "udp") return "connect";
-  return "tcping";
+  const n = String(method || "").trim().toLowerCase();
+  return n === "ping" ? "ping" : n === "connect" || n === "udp" ? "connect" : "tcping";
 }

@@ -1,113 +1,49 @@
-/**
- * In-process authentication attempt limits for password login flows.
- */
-
 import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
 import { normalizeClientIp } from "./trustProxy";
 
-export type AuthRateLimitState = {
-  limited: boolean;
-  retryAfterSeconds: number;
-};
-
+export type AuthRateLimitState = { limited: boolean; retryAfterSeconds: number };
 type FailureEntry = { count: number; lastFailAt: number };
 
-export const LOGIN_FAIL_WINDOW_MS = 30 * 60 * 1000;
-export const LOGIN_BLOCK_MS = 15 * 60 * 1000;
-export const LOGIN_BLOCK_THRESHOLD_PER_ACCOUNT = 8;
-export const LOGIN_BLOCK_THRESHOLD_PER_IP = 40;
+export const LOGIN_FAIL_WINDOW_MS = 30 * 60 * 1000, LOGIN_BLOCK_MS = 15 * 60 * 1000;
+export const LOGIN_BLOCK_THRESHOLD_PER_ACCOUNT = 8, LOGIN_BLOCK_THRESHOLD_PER_IP = 40;
 
-const loginFailStore = new Map<string, FailureEntry>();
-const loginAccountFailStore = new Map<string, FailureEntry>();
-const loginIpFailStore = new Map<string, FailureEntry>();
-const AUTH_RATE_LIMIT_MAX_KEYS = 50_000;
+const pairStore = new Map<string, FailureEntry>(), accountStore = new Map<string, FailureEntry>(), ipStore = new Map<string, FailureEntry>(), MAX_KEYS = 50_000;
+const normUser = (u: string) => String(u || "").trim().toLowerCase();
+export const getAuthAttemptKey = (ip: string, user: string) => `${normalizeClientIp(ip)}:${normUser(user)}`;
 
-function normalizeUsername(username: string) {
-  return String(username || "").trim().toLowerCase();
-}
-
-export function getAuthAttemptKey(ip: string, username: string) {
-  return `${normalizeClientIp(ip)}:${normalizeUsername(username)}`;
-}
-
-function activeFailureEntry(store: Map<string, FailureEntry>, key: string, now = Date.now()) {
-  const entry = store.get(key);
-  if (!entry) return null;
-  if (now - entry.lastFailAt < LOGIN_FAIL_WINDOW_MS) return entry;
+function activeEntry(store: Map<string, FailureEntry>, key: string, now = Date.now()) {
+  const e = store.get(key);
+  if (!e) return null;
+  if (now - e.lastFailAt < LOGIN_FAIL_WINDOW_MS) return e;
   store.delete(key);
   return null;
 }
-
-function recordFailure(store: Map<string, FailureEntry>, key: string, now = Date.now()) {
-  const entry = activeFailureEntry(store, key, now);
-  if (entry) {
-    entry.count += 1;
-    entry.lastFailAt = now;
-    setBoundedMapValue(store, key, entry, AUTH_RATE_LIMIT_MAX_KEYS);
-  } else {
-    setBoundedMapValue(store, key, { count: 1, lastFailAt: now }, AUTH_RATE_LIMIT_MAX_KEYS);
-  }
+function record(store: Map<string, FailureEntry>, key: string, now = Date.now()) {
+  const e = activeEntry(store, key, now);
+  setBoundedMapValue(store, key, e ? (e.count += 1, e.lastFailAt = now, e) : { count: 1, lastFailAt: now }, MAX_KEYS);
 }
 
-/** Record an authentication failure for pair, account, and IP scopes. */
-export function recordAuthFailure(ip: string, username: string, now = Date.now()) {
-  recordFailure(loginFailStore, getAuthAttemptKey(ip, username), now);
-  recordFailure(loginAccountFailStore, normalizeUsername(username), now);
-  recordFailure(loginIpFailStore, normalizeClientIp(ip), now);
+export function recordAuthFailure(ip: string, user: string, now = Date.now()) {
+  record(pairStore, getAuthAttemptKey(ip, user), now);
+  record(accountStore, normUser(user), now);
+  record(ipStore, normalizeClientIp(ip), now);
+}
+export function recordPasswordFailure(ip: string, user: string, now = Date.now()) {
+  record(pairStore, getAuthAttemptKey(ip, user), now);
+  record(ipStore, normalizeClientIp(ip), now);
 }
 
-/** Password failures remain scoped to the source IP to avoid account lockout DoS. */
-export function recordPasswordFailure(ip: string, username: string, now = Date.now()) {
-  recordFailure(loginFailStore, getAuthAttemptKey(ip, username), now);
-  recordFailure(loginIpFailStore, normalizeClientIp(ip), now);
-}
-
-/** Return the block state for the password login endpoint. */
-export function authRateLimitState(ip: string, username: string, now = Date.now()): AuthRateLimitState {
-  const checks = [
-    { entry: activeFailureEntry(loginFailStore, getAuthAttemptKey(ip, username), now), threshold: LOGIN_BLOCK_THRESHOLD_PER_ACCOUNT },
-    { entry: activeFailureEntry(loginAccountFailStore, normalizeUsername(username), now), threshold: LOGIN_BLOCK_THRESHOLD_PER_ACCOUNT },
-    { entry: activeFailureEntry(loginIpFailStore, normalizeClientIp(ip), now), threshold: LOGIN_BLOCK_THRESHOLD_PER_IP },
-  ];
-  for (const check of checks) {
-    const entry = check.entry;
-    if (!entry || entry.count < check.threshold) continue;
-    const retryAt = entry.lastFailAt + LOGIN_BLOCK_MS;
-    if (retryAt > now) {
-      return {
-        limited: true,
-        retryAfterSeconds: Math.max(1, Math.ceil((retryAt - now) / 1000)),
-      };
-    }
+export function authRateLimitState(ip: string, user: string, now = Date.now()): AuthRateLimitState {
+  for (const [store, key, threshold] of [[pairStore, getAuthAttemptKey(ip, user), LOGIN_BLOCK_THRESHOLD_PER_ACCOUNT], [accountStore, normUser(user), LOGIN_BLOCK_THRESHOLD_PER_ACCOUNT], [ipStore, normalizeClientIp(ip), LOGIN_BLOCK_THRESHOLD_PER_IP]] as const) {
+    const e = activeEntry(store, key, now);
+    if (e && e.count >= threshold && e.lastFailAt + LOGIN_BLOCK_MS > now) return { limited: true, retryAfterSeconds: Math.max(1, Math.ceil((e.lastFailAt + LOGIN_BLOCK_MS - now) / 1000)) };
   }
   return { limited: false, retryAfterSeconds: 0 };
 }
 
-/** Clear the target account's failures after a successful authentication. */
-export function clearAuthAccountFailures(ip: string, username: string) {
-  loginFailStore.delete(getAuthAttemptKey(ip, username));
-  loginAccountFailStore.delete(normalizeUsername(username));
-}
+export function clearAuthAccountFailures(ip: string, user: string) { pairStore.delete(getAuthAttemptKey(ip, user)); accountStore.delete(normUser(user)); }
+export function pruneAuthRateLimitState(now = Date.now()) { const exp = (e: FailureEntry) => now - e.lastFailAt >= LOGIN_FAIL_WINDOW_MS; pruneMapEntries(pairStore, exp); pruneMapEntries(accountStore, exp); pruneMapEntries(ipStore, exp); }
+export function clearAuthRateLimitStateForTests() { pairStore.clear(); accountStore.clear(); ipStore.clear(); }
+export const authRateLimitStoreSizesForTests = () => ({ failures: pairStore.size + accountStore.size + ipStore.size });
 
-export function pruneAuthRateLimitState(now = Date.now()) {
-  const failureExpired = (entry: FailureEntry) => now - entry.lastFailAt >= LOGIN_FAIL_WINDOW_MS;
-  pruneMapEntries(loginFailStore, failureExpired);
-  pruneMapEntries(loginAccountFailStore, failureExpired);
-  pruneMapEntries(loginIpFailStore, failureExpired);
-}
-
-/** Test-only reset hook; no production code calls this. */
-export function clearAuthRateLimitStateForTests() {
-  loginFailStore.clear();
-  loginAccountFailStore.clear();
-  loginIpFailStore.clear();
-}
-
-export function authRateLimitStoreSizesForTests() {
-  return {
-    failures: loginFailStore.size + loginAccountFailStore.size + loginIpFailStore.size,
-  };
-}
-
-const authRateLimitCleanupTimer = setInterval(() => pruneAuthRateLimitState(), 5 * 60 * 1000);
-authRateLimitCleanupTimer.unref?.();
+setInterval(() => pruneAuthRateLimitState(), 5 * 60 * 1000).unref?.();

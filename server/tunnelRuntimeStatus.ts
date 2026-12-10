@@ -1,101 +1,48 @@
 const tunnelRuntimeStatus = new Map<number, Map<number, boolean>>();
 const tunnelRuntimeGeneration = new Map<number, number>();
-
-function normalizeTunnelId(tunnelId: unknown) {
-  const id = Number(tunnelId);
-  return Number.isFinite(id) && id > 0 ? id : 0;
-}
+const normId = (v: unknown) => { const id = Number(v); return Number.isFinite(id) && id > 0 ? id : 0; };
 
 export function bumpTunnelRuntimeGeneration(tunnelId: number) {
-  const tid = normalizeTunnelId(tunnelId);
-  if (!tid) return 0;
-  const current = tunnelRuntimeGeneration.get(tid) || 0;
-  const next = current >= Number.MAX_SAFE_INTEGER ? 1 : current + 1;
-  tunnelRuntimeGeneration.set(tid, next);
-  return next;
+  const tid = normId(tunnelId); if (!tid) return 0;
+  const cur = tunnelRuntimeGeneration.get(tid) || 0, next = cur >= Number.MAX_SAFE_INTEGER ? 1 : cur + 1;
+  tunnelRuntimeGeneration.set(tid, next); return next;
 }
-
-export function getTunnelRuntimeGeneration(tunnelId: number) {
-  const tid = normalizeTunnelId(tunnelId);
-  return tid ? tunnelRuntimeGeneration.get(tid) || 0 : 0;
-}
+export const getTunnelRuntimeGeneration = (tunnelId: number) => { const tid = normId(tunnelId); return tid ? tunnelRuntimeGeneration.get(tid) || 0 : 0; };
 
 export function recordTunnelRuntimeHostStatus(tunnelId: number, hostId: number, running: boolean) {
-  const tid = normalizeTunnelId(tunnelId);
-  const hid = Number(hostId);
-  if (!tid || !Number.isFinite(hid) || hid <= 0) return;
+  const tid = normId(tunnelId), hid = normId(hostId); if (!tid || !hid) return;
   let hosts = tunnelRuntimeStatus.get(tid);
-  if (!hosts) {
-    hosts = new Map<number, boolean>();
-    tunnelRuntimeStatus.set(tid, hosts);
-  }
+  if (!hosts) tunnelRuntimeStatus.set(tid, (hosts = new Map()));
   hosts.set(hid, !!running);
 }
+export const isTunnelRuntimeHostReady = (tunnelId: number, hostId: number) => tunnelRuntimeStatus.get(Number(tunnelId))?.get(Number(hostId)) === true;
+export const getTunnelRuntimeHostStatus = (tunnelId: number, hostId: number) => tunnelRuntimeStatus.get(Number(tunnelId))?.get(Number(hostId));
 
-export function isTunnelRuntimeHostReady(tunnelId: number, hostId: number) {
-  return tunnelRuntimeStatus.get(Number(tunnelId))?.get(Number(hostId)) === true;
-}
-
-export function getTunnelRuntimeHostStatus(tunnelId: number, hostId: number) {
-  return tunnelRuntimeStatus.get(Number(tunnelId))?.get(Number(hostId));
-}
-
-export type TunnelRuntimeTopology = {
-  entryHostIds?: number[];
-  hopHostIds?: number[];
-  primaryExitHostId?: number;
-  extraExitHostIds?: number[];
-  relayMode?: string;
-  loadBalanceEnabled?: boolean;
-  loadBalanceStrategy?: string;
-};
+export type TunnelRuntimeTopology = { entryHostIds?: number[]; hopHostIds?: number[]; primaryExitHostId?: number; extraExitHostIds?: number[]; relayMode?: string; loadBalanceEnabled?: boolean; loadBalanceStrategy?: string };
 
 export function getTunnelRuntimeTopologyStatus(tunnelId: number, topology: TunnelRuntimeTopology) {
-  const unique = (values: Array<number | undefined>) => Array.from(new Set(values
-    .map(Number)
-    .filter((id) => Number.isFinite(id) && id > 0)));
-  const hops = unique(topology.hopHostIds || []);
-  const entryCandidates = unique(topology.entryHostIds?.length ? topology.entryHostIds : [hops[0]]);
-  const useExtraExits = topology.loadBalanceEnabled === true && String(topology.loadBalanceStrategy || "").toLowerCase() !== "none";
-  const exitCandidates = unique([
-    Number(topology.primaryExitHostId || hops[hops.length - 1] || 0),
-    ...(useExtraExits ? topology.extraExitHostIds || [] : []),
-  ]);
-  const ready = (hostId: number) => isTunnelRuntimeHostReady(tunnelId, hostId);
-  const relayCandidates = hops.length >= 3 ? hops.slice(1, -1) : [];
-  const entryReady = hops.length < 3 || entryCandidates.some(ready);
-  const exitReady = exitCandidates.some(ready);
-  const relayReady = relayCandidates.length === 0
-    || (String(topology.relayMode || "chain").toLowerCase() === "failover"
-      ? relayCandidates.some(ready)
-      : relayCandidates.every(ready));
-  const observedHostIds = unique([...entryCandidates, ...relayCandidates, ...exitCandidates]);
-  return {
-    running: entryReady && relayReady && exitReady,
-    readyCount: observedHostIds.filter(ready).length,
-    hostCount: observedHostIds.length,
-    missingHostIds: observedHostIds.filter((hostId) => !ready(hostId)),
-  };
+  const unique = (vals: Array<number | undefined>) => Array.from(new Set(vals.map(Number).filter((id) => Number.isFinite(id) && id > 0)));
+  const hops = unique(topology.hopHostIds || []), entry = unique(topology.entryHostIds?.length ? topology.entryHostIds : [hops[0]]);
+  const useExtra = topology.loadBalanceEnabled === true && String(topology.loadBalanceStrategy || "").toLowerCase() !== "none";
+  const exits = unique([Number(topology.primaryExitHostId || hops[hops.length - 1] || 0), ...(useExtra ? topology.extraExitHostIds || [] : [])]);
+  const ready = (hid: number) => isTunnelRuntimeHostReady(tunnelId, hid), relays = hops.length >= 3 ? hops.slice(1, -1) : [];
+  const entryReady = hops.length < 3 || entry.some(ready), exitReady = exits.some(ready);
+  const relayReady = !relays.length || (String(topology.relayMode || "chain").toLowerCase() === "failover" ? relays.some(ready) : relays.every(ready));
+  const observed = unique([...entry, ...relays, ...exits]);
+  return { running: entryReady && relayReady && exitReady, readyCount: observed.filter(ready).length, hostCount: observed.length, missingHostIds: observed.filter((id) => !ready(id)) };
 }
 
 export function clearTunnelRuntimeStatusForHost(hostId: number) {
-  const hid = Number(hostId);
-  if (!Number.isFinite(hid) || hid <= 0) return [];
-  const affectedTunnelIds: number[] = [];
-  for (const [tunnelId, hosts] of tunnelRuntimeStatus.entries()) {
-    const deleted = hosts.delete(hid);
-    if (deleted) {
-      affectedTunnelIds.push(tunnelId);
-      bumpTunnelRuntimeGeneration(tunnelId);
-    }
-    if (hosts.size === 0) tunnelRuntimeStatus.delete(tunnelId);
+  const hid = normId(hostId); if (!hid) return [];
+  const affected: number[] = [];
+  for (const [tid, hosts] of tunnelRuntimeStatus) {
+    if (hosts.delete(hid)) { affected.push(tid); bumpTunnelRuntimeGeneration(tid); }
+    if (!hosts.size) tunnelRuntimeStatus.delete(tid);
   }
-  return affectedTunnelIds;
+  return affected;
 }
 
 export function clearTunnelRuntimeStatus(tunnelId: number) {
-  const tid = normalizeTunnelId(tunnelId);
-  if (!tid) return;
-  tunnelRuntimeStatus.delete(tid);
-  bumpTunnelRuntimeGeneration(tid);
+  const tid = normId(tunnelId); if (!tid) return;
+  tunnelRuntimeStatus.delete(tid); bumpTunnelRuntimeGeneration(tid);
 }

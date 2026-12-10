@@ -1,18 +1,6 @@
-import * as React from "react"
+import type * as React from "react"
 import { Checkbox as KumoCheckbox } from "@cloudflare/kumo/components/checkbox"
-import { cn } from "@/lib/utils"
+import { slot } from "./overlay-root"
 
-export type CheckboxProps = React.ComponentPropsWithoutRef<typeof KumoCheckbox>
-
-const Checkbox = React.forwardRef<HTMLButtonElement, CheckboxProps>(
-  ({ className, ...props }, ref) => (
-    <KumoCheckbox
-      ref={ref}
-      className={cn("shrink-0", className)}
-      {...props}
-    />
-  ),
-)
-Checkbox.displayName = "Checkbox"
-
-export { Checkbox }
+export type CheckboxProps = React.ComponentProps<typeof KumoCheckbox>
+export const Checkbox = slot(KumoCheckbox, "shrink-0")

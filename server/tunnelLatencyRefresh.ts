@@ -1,107 +1,50 @@
 import { setBoundedMapValue } from "./boundedCache";
 
 type TunnelLatencyWaiter = (version: number) => void;
-const MAX_VERSION_ENTRIES = 20_000;
+const MAX_VERSION_ENTRIES = 20_000, posInt = (v: unknown) => { const n = Number(v); return Number.isInteger(n) && n > 0 ? n : 0; };
 
 export class TunnelLatencyRefreshSignals {
-  private readonly versions = new Map<number, number>();
-  private readonly waiters = new Map<number, Set<TunnelLatencyWaiter>>();
-
-  version(tunnelIdValue: unknown) {
-    const tunnelId = Number(tunnelIdValue);
-    return Number.isInteger(tunnelId) && tunnelId > 0 ? this.versions.get(tunnelId) || 0 : 0;
+  private readonly versions = new Map<number, number>(); private readonly waiters = new Map<number, Set<TunnelLatencyWaiter>>();
+  version(tidVal: unknown) { const id = posInt(tidVal); return id ? this.versions.get(id) || 0 : 0; }
+  notify(tidVal: unknown) {
+    const id = posInt(tidVal); if (!id) return 0;
+    const v = (this.versions.get(id) || 0) + 1; setBoundedMapValue(this.versions, id, v, MAX_VERSION_ENTRIES);
+    const pending = this.waiters.get(id); if (!pending) return v;
+    this.waiters.delete(id); for (const r of pending) r(v); return v;
   }
-
-  notify(tunnelIdValue: unknown) {
-    const tunnelId = Number(tunnelIdValue);
-    if (!Number.isInteger(tunnelId) || tunnelId <= 0) return 0;
-    const version = (this.versions.get(tunnelId) || 0) + 1;
-    setBoundedMapValue(this.versions, tunnelId, version, MAX_VERSION_ENTRIES);
-    const pending = this.waiters.get(tunnelId);
-    if (!pending) return version;
-    this.waiters.delete(tunnelId);
-    for (const resolve of pending) resolve(version);
-    return version;
-  }
-
-  waitForChange(tunnelIdValue: unknown, afterVersion: number, waitMs: number) {
-    const tunnelId = Number(tunnelIdValue);
-    if (!Number.isInteger(tunnelId) || tunnelId <= 0) return Promise.resolve<number | null>(null);
-    const current = this.version(tunnelId);
-    if (current !== afterVersion) return Promise.resolve(current);
-    const timeoutMs = Math.max(0, Math.floor(Number(waitMs) || 0));
-    if (timeoutMs <= 0) return Promise.resolve<number | null>(null);
-
+  waitForChange(tidVal: unknown, afterVersion: number, waitMs: number) {
+    const id = posInt(tidVal); if (!id) return Promise.resolve<number | null>(null);
+    const cur = this.version(id); if (cur !== afterVersion) return Promise.resolve(cur);
+    const ms = Math.max(0, Math.floor(Number(waitMs) || 0)); if (ms <= 0) return Promise.resolve<number | null>(null);
     return new Promise<number | null>((resolve) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const complete = (version: number | null) => {
-        if (settled) return;
-        settled = true;
-        if (timer) clearTimeout(timer);
-        const pending = this.waiters.get(tunnelId);
-        pending?.delete(onChange);
-        if (pending?.size === 0) this.waiters.delete(tunnelId);
-        resolve(version);
+      let settled = false, timer: ReturnType<typeof setTimeout> | undefined;
+      const onChange: TunnelLatencyWaiter = (v) => complete(v);
+      const complete = (v: number | null) => {
+        if (settled) return; settled = true; if (timer) clearTimeout(timer);
+        const p = this.waiters.get(id); p?.delete(onChange); if (p?.size === 0) this.waiters.delete(id);
+        resolve(v);
       };
-      const onChange: TunnelLatencyWaiter = (version) => complete(version);
-      const pending = this.waiters.get(tunnelId) || new Set<TunnelLatencyWaiter>();
-      pending.add(onChange);
-      this.waiters.set(tunnelId, pending);
-      timer = setTimeout(() => complete(null), timeoutMs);
-      timer.unref?.();
+      const p = this.waiters.get(id) || new Set<TunnelLatencyWaiter>(); p.add(onChange); this.waiters.set(id, p);
+      timer = setTimeout(() => complete(null), ms); timer.unref?.();
     });
   }
-
-  pendingWaiterCount(tunnelIdValue: unknown) {
-    return this.waiters.get(Number(tunnelIdValue))?.size || 0;
-  }
+  pendingWaiterCount(tidVal: unknown) { return this.waiters.get(Number(tidVal))?.size || 0; }
 }
 
 export const tunnelLatencyRefreshSignals = new TunnelLatencyRefreshSignals();
+export const notifyTunnelLatencyRefresh = (tunnelId: unknown) => { tunnelLatencyRefreshSignals.notify(tunnelId); };
+const isNewLat = (row: any, baseId: number) => { const id = Number(row?.id || 0); return id > 0 && (baseId <= 0 || id > baseId); };
 
-export function notifyTunnelLatencyRefresh(tunnelId: unknown) {
-  tunnelLatencyRefreshSignals.notify(tunnelId);
-}
-
-function isNewTunnelLatency(row: any, baselineId: number) {
-  const latestId = Number(row?.id || 0);
-  return latestId > 0 && (baselineId <= 0 || latestId > baselineId);
-}
-
-export async function waitForTunnelLatencyRefresh<T>(input: {
-  tunnelId: number;
-  baselineId: number;
-  loadLatest: (tunnelId: number) => Promise<T>;
-  waitMs?: number;
-  crossProcessPollMs?: number;
-  signals?: TunnelLatencyRefreshSignals;
-}) {
-  const waitMs = Math.max(0, Number(input.waitMs ?? 4500));
-  const requestedPollMs = Number(input.crossProcessPollMs ?? 1000);
-  const crossProcessPollMs = Number.isFinite(requestedPollMs)
-    ? Math.max(1, requestedPollMs)
-    : 1000;
-  const deadline = Date.now() + waitMs;
-  const signals = input.signals || tunnelLatencyRefreshSignals;
-  let observedVersion = signals.version(input.tunnelId);
-  let latest = await input.loadLatest(input.tunnelId);
-  if (isNewTunnelLatency(latest, input.baselineId)) return latest;
-
+export async function waitForTunnelLatencyRefresh<T>(input: { tunnelId: number; baselineId: number; loadLatest: (tunnelId: number) => Promise<T>; waitMs?: number; crossProcessPollMs?: number; signals?: TunnelLatencyRefreshSignals }) {
+  const waitMs = Math.max(0, Number(input.waitMs ?? 4500)), reqPoll = Number(input.crossProcessPollMs ?? 1000);
+  const pollMs = Number.isFinite(reqPoll) ? Math.max(1, reqPoll) : 1000, deadline = Date.now() + waitMs, signals = input.signals || tunnelLatencyRefreshSignals;
+  let observed = signals.version(input.tunnelId), latest = await input.loadLatest(input.tunnelId);
+  if (isNewLat(latest, input.baselineId)) return latest;
   while (Date.now() < deadline) {
-    const remainingMs = deadline - Date.now();
-    const waitDurationMs = Math.min(crossProcessPollMs, remainingMs);
-    const isFinalWait = waitDurationMs >= remainingMs;
-    const nextVersion = await signals.waitForChange(
-      input.tunnelId,
-      observedVersion,
-      waitDurationMs,
-    );
-    if (nextVersion !== null) observedVersion = nextVersion;
+    const rem = deadline - Date.now(), dur = Math.min(pollMs, rem), next = await signals.waitForChange(input.tunnelId, observed, dur);
+    if (next !== null) observed = next;
     latest = await input.loadLatest(input.tunnelId);
-    if (isNewTunnelLatency(latest, input.baselineId)) return latest;
-    if (nextVersion === null && isFinalWait) return latest;
+    if (isNewLat(latest, input.baselineId) || (next === null && dur >= rem)) return latest;
   }
-
   return latest;
 }

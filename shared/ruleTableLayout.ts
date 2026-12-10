@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { TableColumn } from "./tableLayout";
+import { createTableLayoutSchema, normalizeTableLayout, selectTableColumns, type TableColumn } from "./tableLayout";
 
 export const RULE_TABLE_COLUMNS = [
   { id: "status", label: "状态", width: 92, min: 76, max: 120 },
@@ -17,62 +17,30 @@ export const RULE_TABLE_COLUMNS = [
   { id: "enabled", label: "开关", width: 70, min: 64, max: 160, autoMax: 100 },
   { id: "actions", label: "操作", width: 210, min: 180, max: 1200, autoMax: 240, required: true },
 ] as const;
+
 export type RuleTableColumnId = typeof RULE_TABLE_COLUMNS[number]["id"];
 export type RuleTableColumn = TableColumn<RuleTableColumnId>;
-const columnId = z.enum(RULE_TABLE_COLUMNS.map(column => column.id) as [RuleTableColumnId, ...RuleTableColumnId[]]);
-export const ruleTableLayoutSchema = z.object({
-  order: z.array(columnId).max(RULE_TABLE_COLUMNS.length),
-  hidden: z.array(columnId).max(RULE_TABLE_COLUMNS.length),
-  widths: z.record(columnId, z.number().int().min(48).max(1200)),
-}).strict();
+export const ruleTableLayoutSchema = createTableLayoutSchema(RULE_TABLE_COLUMNS.map((c) => c.id) as [RuleTableColumnId, ...RuleTableColumnId[]]);
 export type RuleTableLayout = z.infer<typeof ruleTableLayoutSchema>;
 
-export function defaultRuleTableLayout(): RuleTableLayout {
-  return { order: RULE_TABLE_COLUMNS.map(column => column.id), hidden: [], widths: {} };
-}
+export const defaultRuleTableLayout = (): RuleTableLayout => ({ order: RULE_TABLE_COLUMNS.map((c) => c.id), hidden: [], widths: {} });
 
-const RETIRED_RULE_TABLE_COLUMNS = new Set(["groups"]);
-
-function stripRetiredRuleTableColumns(input: unknown): unknown {
+const RETIRED = new Set(["groups"]);
+function stripRetired(input: unknown): unknown {
   if (!input || typeof input !== "object" || Array.isArray(input)) return input;
-  const record = input as Record<string, unknown>;
-  if (Object.keys(record).some(key => key !== "order" && key !== "hidden" && key !== "widths")) return input;
-  const next: Record<string, unknown> = { ...record };
-  if (Array.isArray(record.order)) {
-    next.order = record.order.filter(id => !(typeof id === "string" && RETIRED_RULE_TABLE_COLUMNS.has(id)));
-  }
-  if (Array.isArray(record.hidden)) {
-    next.hidden = record.hidden.filter(id => !(typeof id === "string" && RETIRED_RULE_TABLE_COLUMNS.has(id)));
-  }
-  if (record.widths && typeof record.widths === "object" && !Array.isArray(record.widths)) {
-    const widths: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(record.widths as Record<string, unknown>)) {
-      if (!RETIRED_RULE_TABLE_COLUMNS.has(key)) widths[key] = value;
-    }
-    next.widths = widths;
+  const r = input as Record<string, unknown>;
+  if (Object.keys(r).some((k) => k !== "order" && k !== "hidden" && k !== "widths")) return input;
+  const next: Record<string, unknown> = { ...r };
+  if (Array.isArray(r.order)) next.order = r.order.filter((id) => !(typeof id === "string" && RETIRED.has(id)));
+  if (Array.isArray(r.hidden)) next.hidden = r.hidden.filter((id) => !(typeof id === "string" && RETIRED.has(id)));
+  if (r.widths && typeof r.widths === "object" && !Array.isArray(r.widths)) {
+    next.widths = Object.fromEntries(Object.entries(r.widths as Record<string, unknown>).filter(([k]) => !RETIRED.has(k)));
   }
   return next;
 }
 
-export function normalizeRuleTableLayout(input: unknown): RuleTableLayout {
-  if (typeof input === "string") {
-    try { input = input.length <= 16_384 ? JSON.parse(input) : null; } catch { input = null; }
-  }
-  const parsed = ruleTableLayoutSchema.safeParse(stripRetiredRuleTableColumns(input));
-  if (!parsed.success) return defaultRuleTableLayout();
-  const order = [...new Set([...parsed.data.order, ...RULE_TABLE_COLUMNS.map(column => column.id)])];
-  const required = new Set<RuleTableColumnId>(RULE_TABLE_COLUMNS.filter(column => "required" in column).map(column => column.id));
-  const widths: RuleTableLayout["widths"] = {};
-  for (const column of RULE_TABLE_COLUMNS) {
-    const width = parsed.data.widths[column.id];
-    if (width !== undefined) widths[column.id] = Math.max(column.min, Math.min(column.max, width));
-  }
-  return { order, hidden: [...new Set(parsed.data.hidden)].filter(id => !required.has(id)), widths };
-}
+export const normalizeRuleTableLayout = (input: unknown): RuleTableLayout =>
+  normalizeTableLayout(input, RULE_TABLE_COLUMNS, ruleTableLayoutSchema, defaultRuleTableLayout, stripRetired);
 
-export function ruleTableColumns(layout: RuleTableLayout, isAdmin: boolean, includeHidden = false): RuleTableColumn[] {
-  return layout.order.flatMap(id => {
-    const column: RuleTableColumn | undefined = RULE_TABLE_COLUMNS.find(column => column.id === id);
-    return !column || column.adminOnly && !isAdmin || !includeHidden && layout.hidden.includes(id) ? [] : [{ ...column, width: layout.widths[id] ?? column.width }];
-  });
-}
+export const ruleTableColumns = (layout: RuleTableLayout, isAdmin: boolean, includeHidden = false): RuleTableColumn[] =>
+  selectTableColumns(RULE_TABLE_COLUMNS, layout, isAdmin, includeHidden);

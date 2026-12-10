@@ -4,22 +4,10 @@ import { applySiteFavicon } from "@/lib/siteFavicon";
 import { saveSiteBranding } from "@/lib/siteBranding";
 
 export default function PersonalizationLayer() {
-  const { data } = trpc.system.publicInfo.useQuery(undefined, {
-    refetchOnWindowFocus: false,
-    retry: false,
-    staleTime: 5 * 60_000,
-    refetchInterval: false,
-  });
-
+  const { data } = trpc.system.publicInfo.useQuery(undefined, { refetchOnWindowFocus: false, retry: false, staleTime: 5 * 60_000, refetchInterval: false });
   const siteTitle = (data as any)?.siteTitle || (data as any)?.siteName || "";
   const siteLogoDataUrl = (data as any)?.siteLogoDataUrl || "";
-
-  useEffect(() => {
-    if (!data) return;
-    const branding = saveSiteBranding({ siteTitle, siteLogoDataUrl });
-    document.title = branding.siteTitle;
-  }, [siteTitle, siteLogoDataUrl, !!data]);
-
+  useEffect(() => { if (data) document.title = saveSiteBranding({ siteTitle, siteLogoDataUrl }).siteTitle; }, [siteTitle, siteLogoDataUrl, !!data]);
   useLayoutEffect(() => {
     if (!data) return;
     const root = document.documentElement;
@@ -29,6 +17,5 @@ export default function PersonalizationLayer() {
     observer.observe(root, { attributes: true, attributeFilter: ["class", "data-mode"] });
     return () => observer.disconnect();
   }, [siteLogoDataUrl, !!data]);
-
   return null;
 }

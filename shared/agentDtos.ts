@@ -4,34 +4,16 @@ export type AgentProbeCounter = { probeCounterEpoch?: string; probeTotalCount?: 
 export type AgentProbeCounts = { probeCount: number; probeSuccesses: number };
 export type AgentProbeCountNormalizationOptions = { legacyZeroAsSuccess?: boolean };
 
-type AgentProbeBase = {
-  targetIp?: string; targetPort?: number; probeKey?: string; topologyKey?: string;
-  latencyMs?: number | null; isTimeout?: boolean; probeCount?: number; probeSuccesses?: number;
-};
-
+type AgentProbeBase = { targetIp?: string; targetPort?: number; probeKey?: string; topologyKey?: string; latencyMs?: number | null; isTimeout?: boolean; probeCount?: number; probeSuccesses?: number };
 type AgentHealthFields = { healthStatus?: "unknown" | "healthy" | "unhealthy"; healthPending?: boolean };
 
-export type AgentTcpingResult = AgentProbeCounter & AgentProbeBase & AgentHealthFields & {
-  ruleId: number; tunnelId?: number; sourcePort?: number; method?: "tcping" | "connect" | "ping" | string;
-};
-
-export type AgentTunnelTcpingResult = AgentProbeCounter & AgentProbeBase & {
-  tunnelId: number; method?: "tcp" | "tcping" | "connect" | "ping" | string;
-  hopIndex?: number; hopCount?: number; seriesKey?: string | null; seriesLabel?: string | null;
-};
-
-export type AgentHostProbeServiceResult = AgentProbeBase & {
-  serviceId: number; method?: "tcping" | "connect" | "ping" | string;
-};
-
-export type AgentForwardGroupLatencyResult = AgentProbeCounter & AgentProbeBase & AgentHealthFields & {
-  groupId: number; memberId?: number; probeType?: "chain" | "china" | string;
-  hopIndex?: number; hopCount?: number; method?: "tcp" | "connect" | "ping" | string;
-};
+export type AgentTcpingResult = AgentProbeCounter & AgentProbeBase & AgentHealthFields & { ruleId: number; tunnelId?: number; sourcePort?: number; method?: "tcping" | "connect" | "ping" | string };
+export type AgentTunnelTcpingResult = AgentProbeCounter & AgentProbeBase & { tunnelId: number; method?: "tcp" | "tcping" | "connect" | "ping" | string; hopIndex?: number; hopCount?: number; seriesKey?: string | null; seriesLabel?: string | null };
+export type AgentHostProbeServiceResult = AgentProbeBase & { serviceId: number; method?: "tcping" | "connect" | "ping" | string };
+export type AgentForwardGroupLatencyResult = AgentProbeCounter & AgentProbeBase & AgentHealthFields & { groupId: number; memberId?: number; probeType?: "chain" | "china" | string; hopIndex?: number; hopCount?: number; method?: "tcp" | "connect" | "ping" | string };
 
 export function hasAgentProbeCounter(value: AgentProbeCounter | null | undefined): boolean {
-  return !!value && typeof value.probeCounterEpoch === "string"
-    && /^[a-zA-Z0-9_-]{1,64}$/.test(value.probeCounterEpoch)
+  return !!value && typeof value.probeCounterEpoch === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(value.probeCounterEpoch)
     && Number.isSafeInteger(value.probeTotalCount) && Number(value.probeTotalCount) >= 1 && Number(value.probeTotalCount) <= 1_000_000_000
     && Number.isSafeInteger(value.probeTotalSuccesses) && Number(value.probeTotalSuccesses) >= 0 && Number(value.probeTotalSuccesses) <= Number(value.probeTotalCount);
 }
@@ -45,9 +27,7 @@ export function normalizeAgentProbeCounts(
   const rawSuccesses = Number(value?.probeSuccesses);
   const hasSuccesses = value?.probeSuccesses !== undefined && value?.probeSuccesses !== null && Number.isInteger(rawSuccesses);
   let probeSuccesses = Math.max(0, Math.min(probeCount, hasSuccesses ? rawSuccesses : (value?.isTimeout === true ? 0 : probeCount)));
-  if (probeSuccesses === 0 && value?.isTimeout !== true && (!hasSuccesses || options.legacyZeroAsSuccess !== false)) {
-    probeSuccesses = probeCount;
-  }
+  if (probeSuccesses === 0 && value?.isTimeout !== true && (!hasSuccesses || options.legacyZeroAsSuccess !== false)) probeSuccesses = probeCount;
   return { probeCount, probeSuccesses };
 }
 
@@ -56,15 +36,14 @@ export function combineAgentProbeCounts(
   options: AgentProbeCountNormalizationOptions = { legacyZeroAsSuccess: false },
 ): AgentProbeCounts {
   if (!samples.length) return { probeCount: 1, probeSuccesses: 0 };
-  const normalized = samples.map((s) => normalizeAgentProbeCounts(s, options));
-  const probeCount = Math.max(...normalized.map((i) => i.probeCount), 1);
-  const ratio = Math.min(...normalized.map((i) => i.probeSuccesses / i.probeCount));
+  const norm = samples.map((s) => normalizeAgentProbeCounts(s, options));
+  const probeCount = Math.max(...norm.map((i) => i.probeCount), 1);
+  const ratio = Math.min(...norm.map((i) => i.probeSuccesses / i.probeCount));
   return { probeCount, probeSuccesses: Math.max(0, Math.min(probeCount, Math.floor(ratio * probeCount + 1e-9))) };
 }
 
-export function optionalAgentProbeCounts(counts: AgentProbeCounts, succeeded: boolean): Partial<AgentProbeCounts> {
-  return counts.probeCount === 1 && counts.probeSuccesses === (succeeded ? 1 : 0) ? {} : { probeCount: counts.probeCount, probeSuccesses: counts.probeSuccesses };
-}
+export const optionalAgentProbeCounts = (counts: AgentProbeCounts, succeeded: boolean): Partial<AgentProbeCounts> =>
+  counts.probeCount === 1 && counts.probeSuccesses === (succeeded ? 1 : 0) ? {} : { probeCount: counts.probeCount, probeSuccesses: counts.probeSuccesses };
 
 type ProbeMethod = "tcp" | "connect" | "ping";
 export type SelfTestMeta =
@@ -76,65 +55,51 @@ export type SelfTestMeta =
   | { kind: "forward-chain"; groupId: number; entryIp?: string; entrySourcePort?: number; targetIp?: string; targetPort?: number; method?: ProbeMethod; hopLabel?: string; routeLabel?: string; batchId?: string; groupKey?: string; groupLabel?: string; latencyMode?: "sum" | "max" | "multi-source" | "remaining-path" | "multi-source-remaining-path"; runtimeDependent?: boolean };
 
 export const isAgentTrafficStat = (value: unknown): value is AgentTrafficStat => Boolean(value && Number.isFinite(Number((value as any).ruleId)));
-
 export function isAgentHostTrafficStat(value: unknown): value is AgentHostTrafficStat {
-  const item = value as Partial<AgentHostTrafficStat>;
-  if (!item || typeof item !== "object") return false;
-  return (item.bytesIn === undefined || Number.isFinite(Number(item.bytesIn)))
-    && (item.bytesOut === undefined || Number.isFinite(Number(item.bytesOut)))
-    && (item.bytesIn !== undefined || item.bytesOut !== undefined);
+  const i = value as Partial<AgentHostTrafficStat>;
+  return !!i && typeof i === "object" && (i.bytesIn === undefined || Number.isFinite(Number(i.bytesIn)))
+    && (i.bytesOut === undefined || Number.isFinite(Number(i.bytesOut))) && (i.bytesIn !== undefined || i.bytesOut !== undefined);
 }
 
-const validShortString = (v: unknown, max: number) => typeof v === "string" && v.length <= max;
-const validOptInt = (v: unknown, min: number, max = Number.MAX_SAFE_INTEGER) =>
-  v === undefined || v === null || (Number.isInteger(Number(v)) && Number(v) >= min && Number(v) <= max);
-const validOptionalHealthDecision = (item: { healthStatus?: unknown; healthPending?: unknown }) =>
-  (item.healthStatus === undefined || item.healthStatus === "unknown" || item.healthStatus === "healthy" || item.healthStatus === "unhealthy")
-  && (item.healthPending === undefined || typeof item.healthPending === "boolean");
+const optStr = (v: unknown, max: number) => v === undefined || (typeof v === "string" && v.length <= max);
+const optInt = (v: unknown, min: number, max = Number.MAX_SAFE_INTEGER) => v === undefined || v === null || (Number.isInteger(Number(v)) && Number(v) >= min && Number(v) <= max);
+const optStrictInt = (v: unknown, min: number, max: number) => v === undefined || (Number.isInteger(Number(v)) && Number(v) >= min && Number(v) <= max);
+const optHealth = (i: { healthStatus?: unknown; healthPending?: unknown }) =>
+  (i.healthStatus === undefined || i.healthStatus === "unknown" || i.healthStatus === "healthy" || i.healthStatus === "unhealthy") && (i.healthPending === undefined || typeof i.healthPending === "boolean");
 
-export const isAgentTcpingResult = (value: unknown): value is AgentTcpingResult =>
-  validAgentProbeResult(value, "ruleId") && validOptInt((value as any).tunnelId, 0) && validOptionalHealthDecision(value as any);
-
-export const isAgentTunnelTcpingResult = (value: unknown): value is AgentTunnelTcpingResult => {
-  const item = value as Partial<AgentTunnelTcpingResult>;
-  return validAgentProbeResult(item, "tunnelId") && validOptInt(item.hopIndex, 0) && validOptInt(item.hopCount, 1)
-    && (item.seriesKey === undefined || item.seriesKey === null || validShortString(item.seriesKey, 64));
+export const isAgentTcpingResult = (v: unknown): v is AgentTcpingResult => validProbe(v, "ruleId") && optInt((v as any).tunnelId, 0) && optHealth(v as any);
+export const isAgentTunnelTcpingResult = (v: unknown): v is AgentTunnelTcpingResult => {
+  const i = v as Partial<AgentTunnelTcpingResult>;
+  return validProbe(i, "tunnelId") && optInt(i.hopIndex, 0) && optInt(i.hopCount, 1) && (i.seriesKey === undefined || i.seriesKey === null || (typeof i.seriesKey === "string" && i.seriesKey.length <= 64));
+};
+export const isAgentForwardGroupLatencyResult = (v: unknown): v is AgentForwardGroupLatencyResult => {
+  const i = v as Partial<AgentForwardGroupLatencyResult>;
+  return validProbe(i, "groupId") && optInt(i.memberId, 1) && optInt(i.hopIndex, 0) && optInt(i.hopCount, 1) && optHealth(i);
 };
 
-export const isAgentForwardGroupLatencyResult = (value: unknown): value is AgentForwardGroupLatencyResult => {
-  const item = value as Partial<AgentForwardGroupLatencyResult>;
-  return validAgentProbeResult(item, "groupId") && validOptInt(item.memberId, 1) && validOptInt(item.hopIndex, 0)
-    && validOptInt(item.hopCount, 1) && validOptionalHealthDecision(item);
-};
-
-function validAgentProbeResult(item: any, idKey: string) {
-  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
-  const id = Number(item[idKey]);
+function validProbe(i: any, idKey: string) {
+  if (!i || typeof i !== "object" || Array.isArray(i)) return false;
+  const id = Number(i[idKey]);
   if (!Number.isInteger(id) || id <= 0) return false;
-  if (item.latencyMs !== undefined && item.latencyMs !== null && !Number.isFinite(Number(item.latencyMs))) return false;
-  if (item.isTimeout !== undefined && typeof item.isTimeout !== "boolean") return false;
-  if (item.probeCount !== undefined && (!Number.isInteger(Number(item.probeCount)) || Number(item.probeCount) < 1 || Number(item.probeCount) > 1024)) return false;
-  if (item.probeSuccesses !== undefined && (!Number.isInteger(Number(item.probeSuccesses)) || Number(item.probeSuccesses) < 0 || Number(item.probeSuccesses) > 1024)) return false;
-  if (item.probeCount !== undefined && item.probeSuccesses !== undefined && Number(item.probeSuccesses) > Number(item.probeCount)) return false;
-  if (item.targetPort !== undefined && (!Number.isInteger(Number(item.targetPort)) || Number(item.targetPort) < 0 || Number(item.targetPort) > 65535)) return false;
-  if (item.sourcePort !== undefined && (!Number.isInteger(Number(item.sourcePort)) || Number(item.sourcePort) < 0 || Number(item.sourcePort) > 65535)) return false;
-  if (item.targetIp !== undefined && !validShortString(item.targetIp, 512)) return false;
-  if (item.method !== undefined && !validShortString(item.method, 32)) return false;
-  if (item.probeKey !== undefined && !validShortString(item.probeKey, 1024)) return false;
-  if (item.topologyKey !== undefined && !validShortString(item.topologyKey, 2048)) return false;
-  if ((item.probeCounterEpoch !== undefined || item.probeTotalCount !== undefined || item.probeTotalSuccesses !== undefined) && !hasAgentProbeCounter(item)) return false;
-  if (hasAgentProbeCounter(item)) {
-    const counts = normalizeAgentProbeCounts(item, { legacyZeroAsSuccess: false });
-    if (item.probeTotalCount < counts.probeCount || item.probeTotalSuccesses < counts.probeSuccesses || item.probeTotalCount - item.probeTotalSuccesses < counts.probeCount - counts.probeSuccesses) return false;
+  if (i.latencyMs !== undefined && i.latencyMs !== null && !Number.isFinite(Number(i.latencyMs))) return false;
+  if (i.isTimeout !== undefined && typeof i.isTimeout !== "boolean") return false;
+  if (!optStrictInt(i.probeCount, 1, 1024) || !optStrictInt(i.probeSuccesses, 0, 1024)) return false;
+  if (i.probeCount !== undefined && i.probeSuccesses !== undefined && Number(i.probeSuccesses) > Number(i.probeCount)) return false;
+  if (!optStrictInt(i.targetPort, 0, 65535) || !optStrictInt(i.sourcePort, 0, 65535)) return false;
+  if (!optStr(i.targetIp, 512) || !optStr(i.method, 32) || !optStr(i.probeKey, 1024) || !optStr(i.topologyKey, 2048)) return false;
+  if ((i.probeCounterEpoch !== undefined || i.probeTotalCount !== undefined || i.probeTotalSuccesses !== undefined) && !hasAgentProbeCounter(i)) return false;
+  if (hasAgentProbeCounter(i)) {
+    const c = normalizeAgentProbeCounts(i, { legacyZeroAsSuccess: false });
+    if (i.probeTotalCount < c.probeCount || i.probeTotalSuccesses < c.probeSuccesses || i.probeTotalCount - i.probeTotalSuccesses < c.probeCount - c.probeSuccesses) return false;
   }
   return true;
 }
 
 const TUNNEL_META_KINDS = new Set(["tunnel", "tunnel-hop", "forward-via-tunnel", "forward-via-tunnel-entry"]);
-
 export function isSelfTestMeta(value: unknown): value is SelfTestMeta {
-  const meta = value as Partial<SelfTestMeta>;
-  if (!meta || typeof meta !== "object" || typeof meta.kind !== "string") return false;
-  if (meta.kind === "forward-chain" || meta.kind === "forward-group") return Number.isFinite(Number((meta as any).groupId));
-  return TUNNEL_META_KINDS.has(meta.kind) && Number.isFinite(Number((meta as any).tunnelId));
+  const m = value as Partial<SelfTestMeta>;
+  if (!m || typeof m !== "object" || typeof m.kind !== "string") return false;
+  return m.kind === "forward-chain" || m.kind === "forward-group"
+    ? Number.isFinite(Number((m as any).groupId))
+    : TUNNEL_META_KINDS.has(m.kind) && Number.isFinite(Number((m as any).tunnelId));
 }

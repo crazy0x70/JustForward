@@ -10,729 +10,339 @@ import { hostGeoForDisplay } from "./hostGeoDisplay";
 import { hostAddressOptions, normalizeHostIp } from "../shared/hostAddresses";
 import { linkProbeMethodForRule, normalizeLinkProbeMethod, type LinkProbeMethod } from "../shared/latencyProbe";
 
-const MAX_CHAIN_DEPTH = 8;
-const MAX_PATHS = 32;
-const PERIODIC_CHAIN_CACHE_TTL_MS = 5_000;
-const PERIODIC_CHAIN_CACHE_MAX = 1024;
-
 export type RuleChainedRouteType = "tunnel" | "port" | "chain" | "group";
 export type RuleChainedHopItem = { ruleId: number; ruleName: string; routeType: RuleChainedRouteType; sourcePort: number; targetIp: string; targetPort: number };
 export type ChainedNodeMeta = { label?: string | null; emoji?: string | null; countryCode?: string | null; region?: string | null; address?: string | null };
 export type ChainedNodeTooltipItem = { kind: "cross" | "same-virtual" | "same-dnat"; routeType: RuleChainedRouteType; ruleName: string; sourcePort: number; targetAddr: string; hostLabel?: string };
 export type ChainedNodeTooltip = { title: string; lines: string[]; items?: ChainedNodeTooltipItem[] };
-export type ChainedPlannedSegment = {
-  from: string; to: string; fromHostId: number | null; toHostId: number | null;
-  hopIndex: number | null; hopCount: number | null; fromMeta?: ChainedNodeMeta; toMeta?: ChainedNodeMeta; method?: LinkProbeMethod | null;
-};
-export type ChainedProbeRequest = {
-  edgeKey: string; kind: "tunnel-hop" | "forward-via-tunnel"; dispatchHostId: number;
-  fromHostId: number | null; toHostId: number | null; from: string; to: string;
-  targetIp: string; targetPort: number; method: LinkProbeMethod;
-  hopIndex: number; hopCount: number; hopLabel: string; routeLabel: string; pathKeys: string[];
-  dnatPassthrough?: boolean; nextEdgeKeys?: string[]; preFailedError?: string | null;
-  downstreamRuleId?: number | null; probeTunnelId?: number | null;
-};
+export type ChainedPlannedSegment = { from: string; to: string; fromHostId: number | null; toHostId: number | null; hopIndex: number | null; hopCount: number | null; fromMeta?: ChainedNodeMeta; toMeta?: ChainedNodeMeta; method?: LinkProbeMethod | null };
+export type ChainedProbeRequest = { edgeKey: string; kind: "tunnel-hop" | "forward-via-tunnel"; dispatchHostId: number; fromHostId: number | null; toHostId: number | null; from: string; to: string; targetIp: string; targetPort: number; method: LinkProbeMethod; hopIndex: number; hopCount: number; hopLabel: string; routeLabel: string; pathKeys: string[]; dnatPassthrough?: boolean; nextEdgeKeys?: string[]; preFailedError?: string | null; downstreamRuleId?: number | null; probeTunnelId?: number | null };
 export type ChainedPeriodicLeg = { ruleId: number; childRuleIds: number[]; isDnatPassthrough: boolean };
-export type ResolvedRuleChainedPlan = {
-  isChained: boolean; chainItems: RuleChainedHopItem[]; finalTarget: string; finalTargetIp: string;
-  sourceLabel: string; targetLabel: string; nodeMeta: Record<string, ChainedNodeMeta>;
-  nodeTooltips: Record<string, ChainedNodeTooltip>; plannedSegments: ChainedPlannedSegment[];
-  probes: ChainedProbeRequest[]; downstreamPeriodicLegs: ChainedPeriodicLeg[];
-};
+export type ResolvedRuleChainedPlan = { isChained: boolean; chainItems: RuleChainedHopItem[]; finalTarget: string; finalTargetIp: string; sourceLabel: string; targetLabel: string; nodeMeta: Record<string, ChainedNodeMeta>; nodeTooltips: Record<string, ChainedNodeTooltip>; plannedSegments: ChainedPlannedSegment[]; probes: ChainedProbeRequest[]; downstreamPeriodicLegs: ChainedPeriodicLeg[] };
 export type ViewerContext = { id: number; role: string } | null | undefined;
 
-type CandidateRuleDescriptor = {
-  rule: any; routeType: RuleChainedRouteType; sourcePort: number; isActive: boolean; entryHostIds: number[];
-  domainTokens: string[]; group: any | null; entryGroup: any | null; tunnel: any | null; effectiveForwardType: string; runtimeRule: any | null;
-};
-type PathEdgeDraft = {
-  kind: "tunnel-hop" | "forward-via-tunnel"; dispatchHostId: number; fromHostId: number | null; toHostId: number | null;
-  from: string; to: string; targetIp: string; targetPort: number; method: LinkProbeMethod;
-  dnatPassthrough?: boolean; preFailedError?: string | null; downstreamRuleId?: number | null; probeTunnelId?: number | null;
-};
-type CompletePathDraft = { key: string; edges: PathEdgeDraft[]; chainItems: RuleChainedHopItem[]; finalTarget: string; finalTargetIp: string; finalTargetLabel: string; periodicLegs: ChainedPeriodicLeg[] };
-type TopologyContext = {
-  hostById: Map<number, any>; hostTokensById: Map<number, Set<string>>; viewerVisibleHostIds: Set<number> | null;
-  tunnelById: Map<number, any>; groupById: Map<number, any>;
-  tunnelHopsById: Map<number, any[]>; tunnelExitsById: Map<number, any[]>; childRulesByTemplateId: Map<number, any[]>;
-  candidates: CandidateRuleDescriptor[]; nodeMeta: Record<string, ChainedNodeMeta>; nodeTooltips: Record<string, ChainedNodeTooltip>;
-};
+type Candidate = { rule: any; routeType: RuleChainedRouteType; sourcePort: number; isActive: boolean; entryHostIds: number[]; domainTokens: string[]; group: any | null; entryGroup: any | null; tunnel: any | null; effectiveForwardType: string; runtimeRule: any | null };
+type EdgeDraft = { kind: "tunnel-hop" | "forward-via-tunnel"; dispatchHostId: number; fromHostId: number | null; toHostId: number | null; from: string; to: string; targetIp: string; targetPort: number; method: LinkProbeMethod; dnatPassthrough?: boolean; preFailedError?: string | null; downstreamRuleId?: number | null; probeTunnelId?: number | null };
+type CompletePath = { key: string; edges: EdgeDraft[]; chainItems: RuleChainedHopItem[]; finalTarget: string; finalTargetIp: string; finalTargetLabel: string; periodicLegs: ChainedPeriodicLeg[] };
+type TopoCtx = { hostById: Map<number, any>; hostTokensById: Map<number, Set<string>>; viewerVisibleHostIds: Set<number> | null; tunnelById: Map<number, any>; groupById: Map<number, any>; tunnelHopsById: Map<number, any[]>; tunnelExitsById: Map<number, any[]>; childRulesByTemplateId: Map<number, any[]>; candidates: Candidate[]; nodeMeta: Record<string, ChainedNodeMeta>; nodeTooltips: Record<string, ChainedNodeTooltip> };
 
-const periodicChainCache = new Map<string, { expiresAt: number; value: { isChained: boolean; legs: ChainedPeriodicLeg[] } }>();
-registerDatabaseCloseHook(() => periodicChainCache.clear());
+const periodicCache = new Map<string, { expiresAt: number; value: { isChained: boolean; legs: ChainedPeriodicLeg[] } }>();
+registerDatabaseCloseHook(() => periodicCache.clear());
 
-const positiveId = (value: unknown): number => { const n = Number(value || 0); return Number.isInteger(n) && n > 0 ? n : 0; };
-
-export function normalizeAddressToken(value: unknown): string {
-  const raw = String(value || "").trim().replace(/^tcp:\/\//i, "").replace(/^\[(.*)\]$/, "$1").replace(/\.$/, "").toLowerCase();
+const posId = (v: unknown) => { const n = Number(v || 0); return Number.isInteger(n) && n > 0 ? n : 0; };
+export function normalizeAddressToken(v: unknown): string {
+  const raw = String(v || "").trim().replace(/^tcp:\/\//i, "").replace(/^\[(.*)\]$/, "$1").replace(/\.$/, "").toLowerCase();
   return raw ? (normalizeHostIp(raw, "ipv6") || normalizeHostIp(raw, "ipv4") || raw) : "";
 }
-
-export function isLoopbackAddressToken(token: string): boolean {
-  if (!token) return false;
-  if (["localhost", "ip6-localhost", "::1", "0:0:0:0:0:0:0:1", "127.0.0.1"].includes(token)) return true;
-  return /^\d{1,3}(?:\.\d{1,3}){3}$/.test(token) && token.startsWith("127.");
+export function isLoopbackAddressToken(t: string): boolean {
+  return !!t && (["localhost", "ip6-localhost", "::1", "0:0:0:0:0:0:0:1", "127.0.0.1"].includes(t) || (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(t) && t.startsWith("127.")));
 }
+const fmtAddrPort = (addr: string, port: number) => { const c = String(addr || "").trim().replace(/^\[|\]$/g, ""); if (!c) return port > 0 ? `:${port}` : ""; const h = c.includes(":") ? `[${c}]` : c; return port > 0 ? `${h}:${port}` : h; };
+const protoOverlap = (a: unknown, b: unknown) => { const x = String(a || "both").trim().toLowerCase(), y = String(b || "both").trim().toLowerCase(); return !x || x === "both" || !y || y === "both" || x === y; };
+const hostLabel = (h: any, id?: number) => { const hid = posId(h?.id ?? id); return String(h?.name || (hid > 0 ? `主机 #${hid}` : "")).trim() || "节点"; };
+const normCC = (v: unknown) => { const c = String(v || "").trim().toUpperCase(); return /^[A-Z]{2}$/.test(c) ? c : ""; };
+const ccEmoji = (v: unknown) => { const c = normCC(v); return c ? String.fromCodePoint(...[...c].map((ch) => 127397 + ch.charCodeAt(0))) : ""; };
+const safeAddrs = (h: any) => h ? Array.from(new Set([h.entryIp, h.ipv4, h.ipv6, h.ip, h.tunnelEntryIp].map((v) => String(v || "").trim()).filter(Boolean))) : [];
 
-function formatAddressWithPort(address: string, port: number): string {
-  const clean = String(address || "").trim().replace(/^\[|\]$/g, "");
-  if (!clean) return port > 0 ? `:${port}` : "";
-  const formattedHost = clean.includes(":") ? `[${clean}]` : clean;
-  return port > 0 ? `${formattedHost}:${port}` : formattedHost;
-}
-
-function protocolsOverlap(upstream: unknown, candidate: unknown): boolean {
-  const a = String(upstream || "both").trim().toLowerCase();
-  const b = String(candidate || "both").trim().toLowerCase();
-  return !a || a === "both" || !b || b === "both" || a === b;
-}
-
-const hostDisplayLabel = (host: any | null | undefined, hostId?: number) => {
-  const id = positiveId(host?.id ?? hostId);
-  return String(host?.name || (id > 0 ? `主机 #${id}` : "")).trim() || "节点";
-};
-const normalizeCountryCode = (value: unknown) => { const c = String(value || "").trim().toUpperCase(); return /^[A-Z]{2}$/.test(c) ? c : ""; };
-const countryCodeToEmoji = (countryCode: unknown) => { const c = normalizeCountryCode(countryCode); return c ? String.fromCodePoint(...[...c].map((ch) => 127397 + ch.charCodeAt(0))) : ""; };
-const safeHostAddresses = (host: any | null | undefined) => host ? Array.from(new Set([host.entryIp, host.ipv4, host.ipv6, host.ip, host.tunnelEntryIp].map((v) => String(v || "").trim()).filter(Boolean))) : [];
-
-function buildSafeHostNodeMeta(host: any | null | undefined, fallbackLabel?: string): ChainedNodeMeta | undefined {
-  const label = host ? hostDisplayLabel(host) : String(fallbackLabel || "").trim();
+function buildMeta(host: any, fb?: string): ChainedNodeMeta | undefined {
+  const label = host ? hostLabel(host) : String(fb || "").trim();
   if (!label) return undefined;
-  const countryCode = normalizeCountryCode(host?.geoCountryCodeOverride || host?.geoCountryCode);
-  const region = [host?.geoCountryName || countryCode, host?.geoRegion].map((v) => String(v || "").trim()).filter(Boolean).join(" / ");
-  return {
-    label, emoji: String(host?.geoEmoji || "").trim() || countryCodeToEmoji(countryCode) || null,
-    countryCode: countryCode || null, region: region || null, address: safeHostAddresses(host).join(" / ") || null,
-  };
+  const cc = normCC(host?.geoCountryCodeOverride || host?.geoCountryCode);
+  return { label, emoji: String(host?.geoEmoji || "").trim() || ccEmoji(cc) || null, countryCode: cc || null, region: [host?.geoCountryName || cc, host?.geoRegion].map((v) => String(v || "").trim()).filter(Boolean).join(" / ") || null, address: safeAddrs(host).join(" / ") || null };
 }
-
 function addMetaAliases(target: Record<string, ChainedNodeMeta>, aliases: Array<unknown>, meta: ChainedNodeMeta | undefined) {
   if (!meta) return;
-  for (const raw of [...aliases, meta.label]) {
-    const text = String(raw || "").trim();
-    if (!text) continue;
-    target[text] = meta;
-    target[text.toLowerCase()] = meta;
-  }
+  for (const raw of [...aliases, meta.label]) { const t = String(raw || "").trim(); if (t) { target[t] = meta; target[t.toLowerCase()] = meta; } }
 }
-
-function recordHostMeta(target: Record<string, ChainedNodeMeta>, host: any | null | undefined, hostId?: number) {
-  const id = positiveId(host?.id ?? hostId);
-  const meta = buildSafeHostNodeMeta(host, id > 0 ? `主机 #${id}` : undefined);
-  if (meta) addMetaAliases(target, [id > 0 ? String(id) : "", id > 0 ? `主机 #${id}` : "", id > 0 ? `主机${id}` : "", ...safeHostAddresses(host)], meta);
+function recHostMeta(target: Record<string, ChainedNodeMeta>, host: any, hostId?: number) {
+  const id = posId(host?.id ?? hostId), meta = buildMeta(host, id > 0 ? `主机 #${id}` : undefined);
+  if (meta) addMetaAliases(target, [id > 0 ? String(id) : "", id > 0 ? `主机 #${id}` : "", id > 0 ? `主机${id}` : "", ...safeAddrs(host)], meta);
   return meta;
 }
-
-function addTooltipLine(tooltips: Record<string, ChainedNodeTooltip>, label: string, title: string, line: string, item?: ChainedNodeTooltipItem) {
-  const key = String(label || "").trim();
-  if (!key || !line) return;
-  const existing = tooltips[key];
-  if (!existing) { tooltips[key] = { title, lines: [line], ...(item ? { items: [item] } : {}) }; return; }
-  if (!existing.lines.includes(line)) {
-    existing.lines.push(line);
-    if (item) (existing.items ||= []).push(item);
-  }
+function addTip(tips: Record<string, ChainedNodeTooltip>, label: string, title: string, line: string, item?: ChainedNodeTooltipItem) {
+  const k = String(label || "").trim(); if (!k || !line) return;
+  const ex = tips[k];
+  if (!ex) tips[k] = { title, lines: [line], ...(item ? { items: [item] } : {}) };
+  else if (!ex.lines.includes(line)) { ex.lines.push(line); if (item) (ex.items ||= []).push(item); }
 }
-
-function addTokenList(tokens: Set<string>, values: Iterable<unknown>) {
-  for (const value of values) {
-    const token = normalizeAddressToken(value);
-    if (token) tokens.add(token);
-  }
-}
-
-function collectHostAddressTokens(host: any | null | undefined): Set<string> {
-  const tokens = new Set<string>();
-  if (!host) return tokens;
-  addTokenList(tokens, [host.ip, ...hostAddressOptions(host, "ipv4"), ...hostAddressOptions(host, "ipv6"), host.entryIp, host.tunnelEntryIp, host.ddnsDomain]);
-  addTokenList(tokens, String(host.lastDdnsValue || "").split(/[,\s]+/));
-  return tokens;
-}
-
-function collectGroupDomainTokens(group: any | null | undefined, entryGroup?: any | null): string[] {
-  const tokens = new Set<string>();
-  addTokenList(tokens, [group?.domain, entryGroup?.domain]);
-  for (const source of [group?.lastDdnsValue, entryGroup?.lastDdnsValue]) addTokenList(tokens, String(source || "").split(/[,\s]+/));
-  return Array.from(tokens);
-}
-
-function enabledHostMemberIds(group: any | null | undefined): number[] {
-  if (!group || !Array.isArray(group.members)) return [];
-  const seen = new Set<number>();
-  const ids: number[] = [];
-  for (const member of [...group.members].sort((a, b) => Number(a?.priority || 0) - Number(b?.priority || 0))) {
-    if (member?.memberType !== "host" || (member?.isEnabled != null && !dbBool(member.isEnabled, true))) continue;
-    const hostId = positiveId(member?.hostId);
-    if (hostId > 0 && !seen.has(hostId)) { seen.add(hostId); ids.push(hostId); }
+const addTokens = (set: Set<string>, vals: Iterable<unknown>) => { for (const v of vals) { const t = normalizeAddressToken(v); if (t) set.add(t); } };
+const hostTokens = (h: any) => { const s = new Set<string>(); if (h) { addTokens(s, [h.ip, ...hostAddressOptions(h, "ipv4"), ...hostAddressOptions(h, "ipv6"), h.entryIp, h.tunnelEntryIp, h.ddnsDomain]); addTokens(s, String(h.lastDdnsValue || "").split(/[,\s]+/)); } return s; };
+const groupTokens = (g: any, eg?: any) => { const s = new Set<string>(); addTokens(s, [g?.domain, eg?.domain]); for (const src of [g?.lastDdnsValue, eg?.lastDdnsValue]) addTokens(s, String(src || "").split(/[,\s]+/)); return Array.from(s); };
+const enabledHostIds = (g: any) => {
+  if (!g || !Array.isArray(g.members)) return [] as number[];
+  const seen = new Set<number>(), ids: number[] = [];
+  for (const m of [...g.members].sort((a, b) => Number(a?.priority || 0) - Number(b?.priority || 0))) {
+    if (m?.memberType !== "host" || (m?.isEnabled != null && !dbBool(m.isEnabled, true))) continue;
+    const hid = posId(m?.hostId); if (hid > 0 && !seen.has(hid)) { seen.add(hid); ids.push(hid); }
   }
   return ids;
+};
+const tunnelEntryIds = (t: any, gMap: Map<number, any>) => {
+  if (!t) return [] as number[];
+  const eg = posId(t.entryGroupId) > 0 ? gMap.get(posId(t.entryGroupId)) : null;
+  if (eg && dbBool(eg.isEnabled, true) && String(eg.groupMode || "") === "entry") { const ids = enabledHostIds(eg); if (ids.length) return ids; }
+  const p = posId(t.entryHostId); return p > 0 ? [p] : [];
+};
+const isActiveRule = (r: any, g?: any, t?: any) => !!r && !dbBool(r.pendingDelete) && dbBool(r.isEnabled, true) && !dbBool(r.disabledByTunnel) && !dbBool(r.disabledByGroup) && !dbBool(r.disabledByUser) && (!g || dbBool(g.isEnabled, true)) && (!t || dbBool(t.isEnabled, true));
+const isDnatType = (ft: unknown) => ["iptables", "nftables"].includes(String(ft || "").trim().toLowerCase());
+const RT_LABELS: Record<RuleChainedRouteType, string> = { tunnel: "隧道转发", chain: "转发链", group: "转发组", port: "端口转发" };
+const cachedRows = async (m: Map<number, any[]>, id: number, fn: () => Promise<any>) => { let r = m.get(id); if (!r) { r = (await fn().catch(() => [])) as any[]; m.set(id, r); } return r; };
+
+function buildTunnelSeqs(tunnel: any, probes: ManualTunnelProbe[], hostById: Map<number, any>) {
+  const method = tunnelProbeMethod(tunnel), order: string[] = [], byPath = new Map<string, ManualTunnelProbe[]>();
+  for (const p of probes) for (const pk of p.pathKeys || ["default"]) { const l = byPath.get(pk); if (l) l.push(p); else { byPath.set(pk, [p]); order.push(pk); } }
+  return order.map((key) => {
+    const ord = [...(byPath.get(key) || [])].sort((a, b) => a.hopIndex - b.hopIndex);
+    if (!ord.length) return null;
+    const edges: EdgeDraft[] = ord.map((p) => ({ kind: "tunnel-hop", dispatchHostId: p.fromHostId, fromHostId: p.fromHostId, toHostId: p.toHostId, from: hostLabel(hostById.get(p.fromHostId), p.fromHostId), to: hostLabel(hostById.get(p.toHostId), p.toHostId), targetIp: p.targetIp, targetPort: p.targetPort, method, probeTunnelId: Number(tunnel.id) }));
+    return { key, exitHostId: Number(ord[ord.length - 1].toHostId), edges };
+  }).filter((x): x is NonNullable<typeof x> => !!x);
 }
 
-function resolveTunnelEntryHostIds(tunnel: any, groupById: Map<number, any>): number[] {
-  if (!tunnel) return [];
-  const entryGroup = positiveId(tunnel.entryGroupId) > 0 ? groupById.get(positiveId(tunnel.entryGroupId)) : null;
-  if (entryGroup && dbBool(entryGroup.isEnabled, true) && String(entryGroup.groupMode || "") === "entry") {
-    const ids = enabledHostMemberIds(entryGroup);
-    if (ids.length > 0) return ids;
-  }
-  const primary = positiveId(tunnel.entryHostId);
-  return primary > 0 ? [primary] : [];
-}
+async function buildTopoCtx(viewer: ViewerContext): Promise<TopoCtx> {
+  const isAdmin = !viewer || viewer.role === "admin", scope: LinkAccessScope | null = isAdmin ? null : await getLinkAccessScope(viewer);
+  const [rawRules, hostRows, tunnelRows, groupRows] = await Promise.all([db.getForwardRules(isAdmin ? undefined : viewer.id), db.getHosts(), db.getTunnels(), db.getForwardGroups()]);
+  const visRules = isAdmin ? (rawRules as any[]) : (rawRules as any[]).filter((r) => Number(r?.userId) === Number(viewer.id) && canUseForwardRuleResource(r, scope!));
+  const hostById = new Map<number, any>(), hostTokensById = new Map<number, Set<string>>();
+  for (const rh of hostRows as any[]) { const id = posId(rh?.id); if (id > 0) { const h = hostGeoForDisplay(rh); hostById.set(id, h); hostTokensById.set(id, hostTokens(h)); } }
+  let visHosts: Set<number> | null = null;
+  if (!isAdmin && scope) { visHosts = new Set<number>(scope.hostIds); for (const gh of scope.groupHostIds?.values() || []) for (const hid of gh) visHosts.add(hid); }
+  const idxMap = (rows: any[]) => new Map<number, any>(rows.map((r) => [posId(r?.id), r]).filter(([id]) => id > 0) as Array<[number, any]>);
+  const tunnelById = idxMap(tunnelRows as any[]), groupById = idxMap(groupRows as any[]), candidates: Candidate[] = [];
 
-function isRuleEnabledActive(rule: any, group?: any | null, tunnel?: any | null): boolean {
-  return !!rule && !dbBool(rule.pendingDelete) && dbBool(rule.isEnabled, true)
-    && !dbBool(rule.disabledByTunnel) && !dbBool(rule.disabledByGroup) && !dbBool(rule.disabledByUser)
-    && (!group || dbBool(group.isEnabled, true)) && (!tunnel || dbBool(tunnel.isEnabled, true));
-}
-
-const isDnatForwardType = (ft: unknown) => ["iptables", "nftables"].includes(String(ft || "").trim().toLowerCase());
-const ROUTE_TYPE_LABELS: Record<RuleChainedRouteType, string> = { tunnel: "隧道转发", chain: "转发链", group: "转发组", port: "端口转发" };
-const ruleRouteTypeLabel = (rt: RuleChainedRouteType) => ROUTE_TYPE_LABELS[rt];
-
-async function cachedRows(map: Map<number, any[]>, id: number, loader: () => Promise<any>): Promise<any[]> {
-  let rows = map.get(id);
-  if (!rows) { rows = (await loader().catch(() => [])) as any[]; map.set(id, rows); }
-  return rows;
-}
-
-function buildTunnelPathSequences(tunnel: any, probes: ManualTunnelProbe[], hostById: Map<number, any>) {
-  const hopMethod = tunnelProbeMethod(tunnel);
-  const pathKeysOrder: string[] = [];
-  const probesByPath = new Map<string, ManualTunnelProbe[]>();
-  for (const probe of probes) {
-    for (const pathKey of probe.pathKeys || ["default"]) {
-      const list = probesByPath.get(pathKey);
-      if (list) list.push(probe);
-      else { probesByPath.set(pathKey, [probe]); pathKeysOrder.push(pathKey); }
-    }
-  }
-  const sequences: Array<{ key: string; exitHostId: number; edges: PathEdgeDraft[] }> = [];
-  for (const pathKey of pathKeysOrder) {
-    const ordered = [...(probesByPath.get(pathKey) || [])].sort((a, b) => a.hopIndex - b.hopIndex);
-    if (!ordered.length) continue;
-    const edges: PathEdgeDraft[] = ordered.map((probe) => ({
-      kind: "tunnel-hop", dispatchHostId: probe.fromHostId, fromHostId: probe.fromHostId, toHostId: probe.toHostId,
-      from: hostDisplayLabel(hostById.get(probe.fromHostId), probe.fromHostId),
-      to: hostDisplayLabel(hostById.get(probe.toHostId), probe.toHostId),
-      targetIp: probe.targetIp, targetPort: probe.targetPort, method: hopMethod, probeTunnelId: Number(tunnel.id),
-    }));
-    sequences.push({ key: pathKey, exitHostId: Number(ordered[ordered.length - 1].toHostId), edges });
-  }
-  return sequences;
-}
-
-async function buildTopologyContext(viewer: ViewerContext): Promise<TopologyContext> {
-  const isAdmin = !viewer || viewer.role === "admin";
-  const scope: LinkAccessScope | null = isAdmin ? null : await getLinkAccessScope(viewer);
-  const [rawRules, hostRows, tunnelRows, groupRows] = await Promise.all([
-    db.getForwardRules(isAdmin ? undefined : viewer.id), db.getHosts(), db.getTunnels(), db.getForwardGroups(),
-  ]);
-  const visibleRules = isAdmin
-    ? (rawRules as any[])
-    : (rawRules as any[]).filter((rule) => Number(rule?.userId) === Number(viewer.id) && canUseForwardRuleResource(rule, scope!));
-
-  const hostById = new Map<number, any>();
-  const hostTokensById = new Map<number, Set<string>>();
-  for (const rawHost of hostRows as any[]) {
-    const id = positiveId(rawHost?.id);
-    if (id <= 0) continue;
-    const host = hostGeoForDisplay(rawHost);
-    hostById.set(id, host);
-    hostTokensById.set(id, collectHostAddressTokens(host));
-  }
-  let viewerVisibleHostIds: Set<number> | null = null;
-  if (!isAdmin && scope) {
-    viewerVisibleHostIds = new Set<number>(scope.hostIds);
-    for (const groupHosts of scope.groupHostIds?.values() || []) for (const hid of groupHosts) viewerVisibleHostIds.add(hid);
-  }
-  const indexById = (rows: any[]) => new Map<number, any>(rows.map((r) => [positiveId(r?.id), r]).filter(([id]) => id > 0) as Array<[number, any]>);
-  const tunnelById = indexById(tunnelRows as any[]);
-  const groupById = indexById(groupRows as any[]);
-
-  const candidates: CandidateRuleDescriptor[] = [];
-  for (const rule of visibleRules) {
-    const sourcePort = Number(rule?.sourcePort || 0);
-    if (!Number.isInteger(sourcePort) || sourcePort <= 0 || sourcePort > 65535) continue;
-
-    if (dbBool(rule?.isForwardGroupTemplate) && positiveId(rule?.forwardGroupId) > 0) {
-      const group = groupById.get(positiveId(rule.forwardGroupId)) || null;
-      if (!group) continue;
-      const mode = String(group.groupMode || "failover").trim().toLowerCase();
-      const entryGroup = positiveId(group.entryGroupId) > 0 ? groupById.get(positiveId(group.entryGroupId)) || null : null;
-      const groupForwardType = String(group.forwardType || rule.forwardType || "").trim().toLowerCase();
-
+  for (const rule of visRules) {
+    const sp = Number(rule?.sourcePort || 0); if (!Number.isInteger(sp) || sp <= 0 || sp > 65535) continue;
+    if (dbBool(rule?.isForwardGroupTemplate) && posId(rule?.forwardGroupId) > 0) {
+      const g = groupById.get(posId(rule.forwardGroupId)) || null; if (!g) continue;
+      const mode = String(g.groupMode || "failover").trim().toLowerCase(), eg = posId(g.entryGroupId) > 0 ? groupById.get(posId(g.entryGroupId)) || null : null;
+      const gft = String(g.forwardType || rule.forwardType || "").trim().toLowerCase();
       if (mode === "port" || mode === "chain") {
-        const memberIds = enabledHostMemberIds(group);
-        const externalEntryIds = mode === "chain" && entryGroup && dbBool(entryGroup.isEnabled, true) && String(entryGroup.groupMode || "") === "entry"
-          ? enabledHostMemberIds(entryGroup) : [];
-        const entryHostIds = mode === "chain" ? (externalEntryIds.length > 0 ? externalEntryIds : memberIds.slice(0, 1)) : memberIds;
-        if (!entryHostIds.length || !memberIds.length) continue;
-        candidates.push({
-          rule, routeType: mode, sourcePort, isActive: isRuleEnabledActive(rule, group),
-          entryHostIds, domainTokens: collectGroupDomainTokens(group, entryGroup),
-          group, entryGroup, tunnel: null, effectiveForwardType: groupForwardType, runtimeRule: null,
-        });
+        const mIds = enabledHostIds(g), extIds = mode === "chain" && eg && dbBool(eg.isEnabled, true) && String(eg.groupMode || "") === "entry" ? enabledHostIds(eg) : [];
+        const eIds = mode === "chain" ? (extIds.length ? extIds : mIds.slice(0, 1)) : mIds;
+        if (eIds.length && mIds.length) candidates.push({ rule, routeType: mode, sourcePort: sp, isActive: isActiveRule(rule, g), entryHostIds: eIds, domainTokens: groupTokens(g, eg), group: g, entryGroup: eg, tunnel: null, effectiveForwardType: gft, runtimeRule: null });
       } else if (mode === "failover") {
-        const runtimeRule = (await db.getForwardGroupRuleForSelfTest(rule, group).catch(() => null))?.rule || null;
-        const activeTunnelId = positiveId(runtimeRule?.tunnelId);
-        if (activeTunnelId > 0) {
-          const tunnel = tunnelById.get(activeTunnelId) || null;
-          if (!tunnel) continue;
-          const tunnelEntryGroup = positiveId(tunnel.entryGroupId) > 0 ? groupById.get(positiveId(tunnel.entryGroupId)) || null : null;
-          candidates.push({
-            rule, routeType: "group", sourcePort, isActive: isRuleEnabledActive(rule, group, tunnel),
-            entryHostIds: resolveTunnelEntryHostIds(tunnel, groupById), domainTokens: collectGroupDomainTokens(group, tunnelEntryGroup),
-            group, entryGroup: tunnelEntryGroup, tunnel, effectiveForwardType: "gost-tunnel", runtimeRule,
-          });
+        const rr = (await db.getForwardGroupRuleForSelfTest(rule, g).catch(() => null))?.rule || null, tid = posId(rr?.tunnelId);
+        if (tid > 0) {
+          const t = tunnelById.get(tid) || null; if (!t) continue;
+          const teg = posId(t.entryGroupId) > 0 ? groupById.get(posId(t.entryGroupId)) || null : null;
+          candidates.push({ rule, routeType: "group", sourcePort: sp, isActive: isActiveRule(rule, g, t), entryHostIds: tunnelEntryIds(t, groupById), domainTokens: groupTokens(g, teg), group: g, entryGroup: teg, tunnel: t, effectiveForwardType: "gost-tunnel", runtimeRule: rr });
         } else {
-          const fallbackMember = Array.isArray(group.members) ? group.members.find((m: any) => m?.isEnabled !== false && positiveId(m?.hostId) > 0) : null;
-          const hostId = positiveId(runtimeRule?.hostId ?? fallbackMember?.hostId ?? rule.hostId);
-          if (hostId <= 0) continue;
-          candidates.push({
-            rule, routeType: "group", sourcePort, isActive: isRuleEnabledActive(rule, group),
-            entryHostIds: [hostId], domainTokens: collectGroupDomainTokens(group, entryGroup),
-            group, entryGroup, tunnel: null, effectiveForwardType: String(runtimeRule?.forwardType || groupForwardType).trim().toLowerCase(), runtimeRule,
-          });
+          const fb = Array.isArray(g.members) ? g.members.find((m: any) => m?.isEnabled !== false && posId(m?.hostId) > 0) : null;
+          const hid = posId(rr?.hostId ?? fb?.hostId ?? rule.hostId);
+          if (hid > 0) candidates.push({ rule, routeType: "group", sourcePort: sp, isActive: isActiveRule(rule, g), entryHostIds: [hid], domainTokens: groupTokens(g, eg), group: g, entryGroup: eg, tunnel: null, effectiveForwardType: String(rr?.forwardType || gft).trim().toLowerCase(), runtimeRule: rr });
         }
       }
       continue;
     }
-
-    const tunnelId = positiveId(rule?.tunnelId);
-    if (tunnelId > 0) {
-      const tunnel = tunnelById.get(tunnelId) || null;
-      if (!tunnel) continue;
-      const entryGroup = positiveId(tunnel.entryGroupId) > 0 ? groupById.get(positiveId(tunnel.entryGroupId)) || null : null;
-      const entryHostIds = resolveTunnelEntryHostIds(tunnel, groupById);
-      if (!entryHostIds.length) continue;
-      candidates.push({
-        rule, routeType: "tunnel", sourcePort, isActive: isRuleEnabledActive(rule, null, tunnel),
-        entryHostIds, domainTokens: collectGroupDomainTokens(null, entryGroup),
-        group: null, entryGroup, tunnel, effectiveForwardType: "gost-tunnel", runtimeRule: rule,
-      });
+    const tid = posId(rule?.tunnelId);
+    if (tid > 0) {
+      const t = tunnelById.get(tid) || null; if (!t) continue;
+      const eg = posId(t.entryGroupId) > 0 ? groupById.get(posId(t.entryGroupId)) || null : null, eIds = tunnelEntryIds(t, groupById);
+      if (eIds.length) candidates.push({ rule, routeType: "tunnel", sourcePort: sp, isActive: isActiveRule(rule, null, t), entryHostIds: eIds, domainTokens: groupTokens(null, eg), group: null, entryGroup: eg, tunnel: t, effectiveForwardType: "gost-tunnel", runtimeRule: rule });
       continue;
     }
-
-    const hostId = positiveId(rule?.hostId);
-    if (hostId > 0) {
-      candidates.push({
-        rule, routeType: "port", sourcePort, isActive: isRuleEnabledActive(rule),
-        entryHostIds: [hostId], domainTokens: [], group: null, entryGroup: null, tunnel: null,
-        effectiveForwardType: String(rule.forwardType || "").trim().toLowerCase(), runtimeRule: rule,
-      });
-    }
+    const hid = posId(rule?.hostId);
+    if (hid > 0) candidates.push({ rule, routeType: "port", sourcePort: sp, isActive: isActiveRule(rule), entryHostIds: [hid], domainTokens: [], group: null, entryGroup: null, tunnel: null, effectiveForwardType: String(rule.forwardType || "").trim().toLowerCase(), runtimeRule: rule });
   }
-
   candidates.sort((a, b) => (a.isActive !== b.isActive ? (a.isActive ? -1 : 1) : Number(a.rule.id) - Number(b.rule.id)));
-  return {
-    hostById, hostTokensById, viewerVisibleHostIds, tunnelById, groupById,
-    tunnelHopsById: new Map(), tunnelExitsById: new Map(), childRulesByTemplateId: new Map(),
-    candidates, nodeMeta: {}, nodeTooltips: {},
-  };
+  return { hostById, hostTokensById, viewerVisibleHostIds: visHosts, tunnelById, groupById, tunnelHopsById: new Map(), tunnelExitsById: new Map(), childRulesByTemplateId: new Map(), candidates, nodeMeta: {}, nodeTooltips: {} };
 }
 
-function matchDownstreamRule(
-  ctx: TopologyContext, fromHostId: number, targetIp: unknown, targetPort: unknown, upstreamProtocol: unknown, visitedRuleIds: Set<number>,
-): { descriptor: CandidateRuleDescriptor; matchedEntryHostIds: number[]; matchedViaDomain: boolean } | null {
-  const port = Number(targetPort || 0);
-  const token = normalizeAddressToken(targetIp);
+function matchDownstream(ctx: TopoCtx, fromHid: number, targetIp: unknown, targetPort: unknown, upProto: unknown, visited: Set<number>) {
+  const port = Number(targetPort || 0), token = normalizeAddressToken(targetIp);
   if (!Number.isInteger(port) || port <= 0 || port > 65535 || !token) return null;
-  const loopback = isLoopbackAddressToken(token);
-  for (const descriptor of ctx.candidates) {
-    const candidateId = positiveId(descriptor.rule?.id);
-    if (candidateId <= 0 || visitedRuleIds.has(candidateId) || descriptor.sourcePort !== port || !protocolsOverlap(upstreamProtocol, descriptor.rule?.protocol)) continue;
-    if (loopback) {
-      if (fromHostId > 0 && descriptor.entryHostIds.includes(fromHostId)) return { descriptor, matchedEntryHostIds: [fromHostId], matchedViaDomain: false };
-      continue;
-    }
-    const hostMatchedIds = descriptor.entryHostIds.filter((hostId) => ctx.hostTokensById.get(hostId)?.has(token));
-    if (hostMatchedIds.length > 0) return { descriptor, matchedEntryHostIds: hostMatchedIds, matchedViaDomain: false };
-    if (descriptor.domainTokens.includes(token)) return { descriptor, matchedEntryHostIds: descriptor.entryHostIds, matchedViaDomain: true };
+  const lo = isLoopbackAddressToken(token);
+  for (const d of ctx.candidates) {
+    const cid = posId(d.rule?.id);
+    if (cid <= 0 || visited.has(cid) || d.sourcePort !== port || !protoOverlap(upProto, d.rule?.protocol)) continue;
+    if (lo) { if (fromHid > 0 && d.entryHostIds.includes(fromHid)) return { descriptor: d, matchedEntryHostIds: [fromHid] }; continue; }
+    const mIds = d.entryHostIds.filter((hid) => ctx.hostTokensById.get(hid)?.has(token));
+    if (mIds.length) return { descriptor: d, matchedEntryHostIds: mIds };
+    if (d.domainTokens.includes(token)) return { descriptor: d, matchedEntryHostIds: d.entryHostIds };
   }
   return null;
 }
 
-function findHostByAddressToken(ctx: TopologyContext, targetIp: unknown): any | null {
-  const token = normalizeAddressToken(targetIp);
-  if (!token || isLoopbackAddressToken(token)) return null;
-  for (const [hostId, tokens] of ctx.hostTokensById.entries()) {
-    if (ctx.viewerVisibleHostIds !== null && !ctx.viewerVisibleHostIds.has(hostId)) continue;
-    if (tokens.has(token)) return ctx.hostById.get(hostId) || null;
-  }
-  return null;
-}
-
-const buildEdgeKey = (e: PathEdgeDraft) => [e.kind, e.dispatchHostId, e.fromHostId ?? e.from, e.toHostId ?? e.to, e.targetIp, e.targetPort, e.method, e.preFailedError || ""].join("|");
-const toHopItem = (rule: any, routeType: RuleChainedRouteType): RuleChainedHopItem => ({
-  ruleId: Number(rule.id), ruleName: String(rule.name || `规则 #${rule.id}`), routeType,
-  sourcePort: Number(rule.sourcePort || 0), targetIp: String(rule.targetIp || "").trim(), targetPort: Number(rule.targetPort || 0),
-});
-const emptyUnchainedPlan = (): ResolvedRuleChainedPlan => ({
-  isChained: false, chainItems: [], finalTarget: "", finalTargetIp: "", sourceLabel: "", targetLabel: "",
-  nodeMeta: {}, nodeTooltips: {}, plannedSegments: [], probes: [], downstreamPeriodicLegs: [],
-});
+const edgeKey = (e: EdgeDraft) => [e.kind, e.dispatchHostId, e.fromHostId ?? e.from, e.toHostId ?? e.to, e.targetIp, e.targetPort, e.method, e.preFailedError || ""].join("|");
+const toHopItem = (r: any, rt: RuleChainedRouteType): RuleChainedHopItem => ({ ruleId: Number(r.id), ruleName: String(r.name || `规则 #${r.id}`), routeType: rt, sourcePort: Number(r.sourcePort || 0), targetIp: String(r.targetIp || "").trim(), targetPort: Number(r.targetPort || 0) });
+const emptyPlan = (): ResolvedRuleChainedPlan => ({ isChained: false, chainItems: [], finalTarget: "", finalTargetIp: "", sourceLabel: "", targetLabel: "", nodeMeta: {}, nodeTooltips: {}, plannedSegments: [], probes: [], downstreamPeriodicLegs: [] });
 
 export async function resolveRuleChainedPlan(rootRule: any, viewer: ViewerContext, options: { runtimeRule?: any } = {}): Promise<ResolvedRuleChainedPlan> {
-  if (!rootRule) return emptyUnchainedPlan();
-  let runtimeRule = options.runtimeRule || rootRule;
-  if (!positiveId(runtimeRule?.tunnelId) && dbBool(rootRule?.isForwardGroupTemplate) && positiveId(rootRule?.forwardGroupId) > 0) {
-    const group = await db.getForwardGroupById(positiveId(rootRule.forwardGroupId)).catch(() => null) as any;
-    if (group && String(group.groupMode || "failover") === "failover") {
-      try {
-        const selected = await db.getForwardGroupRuleForSelfTest(rootRule, group);
-        if (selected?.rule) runtimeRule = selected.rule;
-      } catch { return emptyUnchainedPlan(); }
+  if (!rootRule) return emptyPlan();
+  let rtRule = options.runtimeRule || rootRule;
+  if (!posId(rtRule?.tunnelId) && dbBool(rootRule?.isForwardGroupTemplate) && posId(rootRule?.forwardGroupId) > 0) {
+    const g = await db.getForwardGroupById(posId(rootRule.forwardGroupId)).catch(() => null) as any;
+    if (g && String(g.groupMode || "failover") === "failover") {
+      try { const sel = await db.getForwardGroupRuleForSelfTest(rootRule, g); if (sel?.rule) rtRule = sel.rule; } catch { return emptyPlan(); }
     }
   }
-  const rootTunnelId = positiveId(runtimeRule?.tunnelId);
-  if (rootTunnelId <= 0) return emptyUnchainedPlan();
+  const rootTid = posId(rtRule?.tunnelId); if (rootTid <= 0) return emptyPlan();
+  const ctx = await buildTopoCtx(viewer), rootTun = ctx.tunnelById.get(rootTid) || await db.getTunnelById(rootTid).catch(() => null);
+  if (!rootTun) return emptyPlan();
+  const [rootHops, rootExits] = await Promise.all([cachedRows(ctx.tunnelHopsById, rootTid, () => db.getTunnelHops(rootTid)), cachedRows(ctx.tunnelExitsById, rootTid, () => db.getTunnelExitNodes(rootTid))]);
+  let rootProbes: ManualTunnelProbe[];
+  try { rootProbes = planManualTunnelProbes({ tunnel: rootTun, hops: rootHops, exits: rootExits, entryHostIds: tunnelEntryIds(rootTun, ctx.groupById), hosts: ctx.hostById }); } catch { return emptyPlan(); }
+  const rootSeqs = buildTunnelSeqs(rootTun, rootProbes, ctx.hostById);
+  if (!rootSeqs.length) return emptyPlan();
 
-  const ctx = await buildTopologyContext(viewer);
-  const rootTunnel = ctx.tunnelById.get(rootTunnelId) || await db.getTunnelById(rootTunnelId).catch(() => null);
-  if (!rootTunnel) return emptyUnchainedPlan();
+  const rootItem = toHopItem(rootRule, posId(rootRule.forwardGroupId) > 0 ? "group" : "tunnel");
+  const complete: CompletePath[] = []; let matchedAny = false, pSeq = 0;
+  const pushPath = (d: Omit<CompletePath, "key">) => { if (complete.length < 32) complete.push({ key: `cp-${++pSeq}`, ...d }); };
+  const addCross = (lbl: string, rt: RuleChainedRouteType, item: RuleChainedHopItem, tAddr: string) =>
+    addTip(ctx.nodeTooltips, lbl, lbl, `${RT_LABELS[rt]}：${item.ruleName} (:${item.sourcePort} → ${tAddr})`, { kind: "cross", routeType: rt, ruleName: item.ruleName, sourcePort: item.sourcePort, targetAddr: tAddr });
 
-  const rootEntryHostIds = resolveTunnelEntryHostIds(rootTunnel, ctx.groupById);
-  const [rootHops, rootExits] = await Promise.all([
-    cachedRows(ctx.tunnelHopsById, rootTunnelId, () => db.getTunnelHops(rootTunnelId)),
-    cachedRows(ctx.tunnelExitsById, rootTunnelId, () => db.getTunnelExitNodes(rootTunnelId)),
-  ]);
-  let rootTunnelProbes: ManualTunnelProbe[];
-  try { rootTunnelProbes = planManualTunnelProbes({ tunnel: rootTunnel, hops: rootHops, exits: rootExits, entryHostIds: rootEntryHostIds, hosts: ctx.hostById }); }
-  catch { return emptyUnchainedPlan(); }
+  type St = { curHid: number; curLbl: string; curUiHid: number | null; curRule: any; edges: EdgeDraft[]; items: RuleChainedHopItem[]; visited: Set<number>; legs: ChainedPeriodicLeg[]; collectLegs: boolean; depth: number };
 
-  const rootSequences = buildTunnelPathSequences(rootTunnel, rootTunnelProbes, ctx.hostById);
-  if (!rootSequences.length) return emptyUnchainedPlan();
-
-  const rootHopItem = toHopItem(rootRule, positiveId(rootRule.forwardGroupId) > 0 ? "group" : "tunnel");
-  const completePaths: CompletePathDraft[] = [];
-  let matchedAnyDownstream = false;
-  let pathCounter = 0;
-
-  const pushCompletePath = (draft: Omit<CompletePathDraft, "key">) => {
-    if (completePaths.length >= MAX_PATHS) return;
-    completePaths.push({ key: `cp-${++pathCounter}`, ...draft });
-  };
-  const addCrossTooltip = (entryLabel: string, routeType: RuleChainedRouteType, item: RuleChainedHopItem, targetAddr: string) => {
-    addTooltipLine(ctx.nodeTooltips, entryLabel, entryLabel, `${ruleRouteTypeLabel(routeType)}：${item.ruleName} (:${item.sourcePort} → ${targetAddr})`, {
-      kind: "cross", routeType, ruleName: item.ruleName, sourcePort: item.sourcePort, targetAddr,
-    });
-  };
-
-  type ExpandState = {
-    currentHostId: number; currentNodeLabel: string; currentUiFromHostId: number | null; currentRule: any;
-    edges: PathEdgeDraft[]; chainItems: RuleChainedHopItem[]; visitedRuleIds: Set<number>;
-    periodicLegs: ChainedPeriodicLeg[]; collectPeriodicLegs: boolean; depth: number;
-  };
-
-  const expandFromTail = async (state: ExpandState): Promise<void> => {
-    if (completePaths.length >= MAX_PATHS) return;
-    const targetIp = String(state.currentRule?.targetIp || "").trim().replace(/^\[(.*)\]$/, "$1");
-    const targetPort = Number(state.currentRule?.targetPort || 0);
-    const currentMethod = linkProbeMethodForRule(state.currentRule);
-    const matched = state.depth < MAX_CHAIN_DEPTH
-      ? matchDownstreamRule(ctx, state.currentHostId, targetIp, targetPort, state.currentRule?.protocol, state.visitedRuleIds) : null;
-
-    const makeForwardEdge = (to: string, toHostId: number | null, extra?: Partial<PathEdgeDraft>): PathEdgeDraft => ({
-      kind: "forward-via-tunnel", dispatchHostId: state.currentHostId, fromHostId: state.currentUiFromHostId,
-      toHostId, from: state.currentNodeLabel, to, targetIp, targetPort, method: currentMethod, probeTunnelId: rootTunnelId, ...extra,
-    });
+  const expand = async (st: St): Promise<void> => {
+    if (complete.length >= 32) return;
+    const tip = String(st.curRule?.targetIp || "").trim().replace(/^\[(.*)\]$/, "$1"), tport = Number(st.curRule?.targetPort || 0), curM = linkProbeMethodForRule(st.curRule);
+    const matched = st.depth < 8 ? matchDownstream(ctx, st.curHid, tip, tport, st.curRule?.protocol, st.visited) : null;
+    const mkEdge = (to: string, toHid: number | null, ex?: Partial<EdgeDraft>): EdgeDraft => ({ kind: "forward-via-tunnel", dispatchHostId: st.curHid, fromHostId: st.curUiHid, toHostId: toHid, from: st.curLbl, to, targetIp: tip, targetPort: tport, method: curM, probeTunnelId: rootTid, ...ex });
 
     if (!matched) {
-      const targetHost = findHostByAddressToken(ctx, targetIp);
-      const targetAddr = formatAddressWithPort(targetIp, targetPort);
-      const targetLabel = targetHost ? hostDisplayLabel(targetHost) : targetAddr ? `目标 ${targetAddr}` : "目标";
-      if (targetHost) recordHostMeta(ctx.nodeMeta, targetHost);
-      else addMetaAliases(ctx.nodeMeta, [targetLabel, targetAddr, targetIp, `目标 ${targetAddr}`], { label: targetLabel, address: targetAddr || targetIp || null });
-      pushCompletePath({
-        edges: [...state.edges, makeForwardEdge(targetLabel, targetHost ? Number(targetHost.id) : null)],
-        chainItems: state.chainItems, finalTarget: targetAddr || targetIp, finalTargetIp: targetIp,
-        finalTargetLabel: targetLabel, periodicLegs: state.periodicLegs,
-      });
+      const tok = normalizeAddressToken(tip);
+      let tHost: any = null;
+      if (tok && !isLoopbackAddressToken(tok)) for (const [hid, toks] of ctx.hostTokensById) if ((ctx.viewerVisibleHostIds === null || ctx.viewerVisibleHostIds.has(hid)) && toks.has(tok)) { tHost = ctx.hostById.get(hid) || null; break; }
+      const tAddr = fmtAddrPort(tip, tport), tLbl = tHost ? hostLabel(tHost) : tAddr ? `目标 ${tAddr}` : "目标";
+      if (tHost) recHostMeta(ctx.nodeMeta, tHost); else addMetaAliases(ctx.nodeMeta, [tLbl, tAddr, tip, `目标 ${tAddr}`], { label: tLbl, address: tAddr || tip || null });
+      pushPath({ edges: [...st.edges, mkEdge(tLbl, tHost ? Number(tHost.id) : null)], chainItems: st.items, finalTarget: tAddr || tip, finalTargetIp: tip, finalTargetLabel: tLbl, periodicLegs: st.legs });
       return;
     }
 
-    matchedAnyDownstream = true;
-    const { descriptor, matchedEntryHostIds } = matched;
-    const downstreamRule = descriptor.rule;
-    const downstreamRuleId = Number(downstreamRule.id);
-    const downstreamItem = toHopItem(downstreamRule, descriptor.routeType);
-    const nextChainItems = [...state.chainItems, downstreamItem];
-    const nextVisited = new Set(state.visitedRuleIds).add(downstreamRuleId);
-    const downstreamMethod = linkProbeMethodForRule(downstreamRule);
-    const downstreamTargetAddr = formatAddressWithPort(String(downstreamRule.targetIp || "").trim(), Number(downstreamRule.targetPort || 0));
-    const nextPeriodic = (leg: ChainedPeriodicLeg) => (state.collectPeriodicLegs ? [...state.periodicLegs, leg] : state.periodicLegs);
+    matchedAny = true;
+    const { descriptor: desc, matchedEntryHostIds: mEids } = matched, dRule = desc.rule, dRid = Number(dRule.id), dItem = toHopItem(dRule, desc.routeType);
+    const nextItems = [...st.items, dItem], nextVis = new Set(st.visited).add(dRid), dM = linkProbeMethodForRule(dRule);
+    const dAddr = fmtAddrPort(String(dRule.targetIp || "").trim(), Number(dRule.targetPort || 0));
+    const nextLegs = (leg: ChainedPeriodicLeg) => (st.collectLegs ? [...st.legs, leg] : st.legs);
 
-    // Case C: Another Tunnel Forward
-    if (descriptor.tunnel) {
-      const nextTunnel = descriptor.tunnel;
-      const nextTunnelId = Number(nextTunnel.id);
-      const [nextHops, nextExits] = await Promise.all([
-        cachedRows(ctx.tunnelHopsById, nextTunnelId, () => db.getTunnelHops(nextTunnelId)),
-        cachedRows(ctx.tunnelExitsById, nextTunnelId, () => db.getTunnelExitNodes(nextTunnelId)),
-      ]);
-      const disabledError = !descriptor.isActive ? "下游隧道转发规则已停用" : null;
-      let tunnelProbes: ManualTunnelProbe[] = [];
-      try { tunnelProbes = planManualTunnelProbes({ tunnel: nextTunnel, hops: nextHops, exits: nextExits, entryHostIds: matchedEntryHostIds, hosts: ctx.hostById }); }
-      catch { tunnelProbes = []; }
-      const tunnelSeqs = buildTunnelPathSequences(nextTunnel, tunnelProbes, ctx.hostById);
-      if (!tunnelSeqs.length) {
-        const entryHostId = matchedEntryHostIds[0];
-        const entryHost = ctx.hostById.get(entryHostId);
-        const entryLabel = hostDisplayLabel(entryHost, entryHostId);
-        recordHostMeta(ctx.nodeMeta, entryHost, entryHostId);
-        pushCompletePath({
-          edges: [...state.edges, makeForwardEdge(entryLabel, entryHostId, { preFailedError: disabledError || "下游隧道没有可测试的有效链路", downstreamRuleId })],
-          chainItems: nextChainItems, finalTarget: downstreamTargetAddr, finalTargetIp: String(downstreamRule.targetIp || "").trim(),
-          finalTargetLabel: entryLabel, periodicLegs: [...state.periodicLegs, { ruleId: downstreamRuleId, childRuleIds: [], isDnatPassthrough: false }],
-        });
+    if (desc.tunnel) {
+      const nt = desc.tunnel, ntid = Number(nt.id), disErr = !desc.isActive ? "下游隧道转发规则已停用" : null;
+      const [nh, ne] = await Promise.all([cachedRows(ctx.tunnelHopsById, ntid, () => db.getTunnelHops(ntid)), cachedRows(ctx.tunnelExitsById, ntid, () => db.getTunnelExitNodes(ntid))]);
+      let tp: ManualTunnelProbe[] = []; try { tp = planManualTunnelProbes({ tunnel: nt, hops: nh, exits: ne, entryHostIds: mEids, hosts: ctx.hostById }); } catch {}
+      const seqs = buildTunnelSeqs(nt, tp, ctx.hostById);
+      if (!seqs.length) {
+        const ehid = mEids[0], eh = ctx.hostById.get(ehid), el = hostLabel(eh, ehid); recHostMeta(ctx.nodeMeta, eh, ehid);
+        pushPath({ edges: [...st.edges, mkEdge(el, ehid, { preFailedError: disErr || "下游隧道没有可测试的有效链路", downstreamRuleId: dRid })], chainItems: nextItems, finalTarget: dAddr, finalTargetIp: String(dRule.targetIp || "").trim(), finalTargetLabel: el, periodicLegs: [...st.legs, { ruleId: dRid, childRuleIds: [], isDnatPassthrough: false }] });
         return;
       }
-
-      for (const seq of tunnelSeqs) {
-        if (completePaths.length >= MAX_PATHS) break;
-        const firstEntryHostId = Number(seq.edges[0].fromHostId || matchedEntryHostIds[0]);
-        const entryHost = ctx.hostById.get(firstEntryHostId);
-        const entryLabel = hostDisplayLabel(entryHost, firstEntryHostId);
-        recordHostMeta(ctx.nodeMeta, entryHost, firstEntryHostId);
-        addCrossTooltip(entryLabel, descriptor.routeType, downstreamItem, downstreamTargetAddr);
-
-        const nextEdges = [...state.edges];
-        if (state.currentHostId !== firstEntryHostId) nextEdges.push(makeForwardEdge(entryLabel, firstEntryHostId, { preFailedError: disabledError, downstreamRuleId }));
-        for (const hopEdge of seq.edges) {
-          const toHost = hopEdge.toHostId ? ctx.hostById.get(hopEdge.toHostId) : null;
-          if (toHost) recordHostMeta(ctx.nodeMeta, toHost, hopEdge.toHostId || undefined);
-          nextEdges.push({ ...hopEdge, preFailedError: disabledError, downstreamRuleId });
-        }
-        const exitHost = ctx.hostById.get(seq.exitHostId);
-        const exitLabel = hostDisplayLabel(exitHost, seq.exitHostId);
-        recordHostMeta(ctx.nodeMeta, exitHost, seq.exitHostId);
-        await expandFromTail({
-          currentHostId: seq.exitHostId, currentNodeLabel: exitLabel, currentUiFromHostId: seq.exitHostId,
-          currentRule: downstreamRule, edges: nextEdges, chainItems: nextChainItems, visitedRuleIds: nextVisited,
-          periodicLegs: nextPeriodic({ ruleId: downstreamRuleId, childRuleIds: [], isDnatPassthrough: false }),
-          collectPeriodicLegs: false, depth: state.depth + 1,
-        });
+      for (const seq of seqs) {
+        if (complete.length >= 32) break;
+        const feHid = Number(seq.edges[0].fromHostId || mEids[0]), eh = ctx.hostById.get(feHid), el = hostLabel(eh, feHid);
+        recHostMeta(ctx.nodeMeta, eh, feHid); addCross(el, desc.routeType, dItem, dAddr);
+        const nEdges = [...st.edges];
+        if (st.curHid !== feHid) nEdges.push(mkEdge(el, feHid, { preFailedError: disErr, downstreamRuleId: dRid }));
+        for (const he of seq.edges) { if (he.toHostId) recHostMeta(ctx.nodeMeta, ctx.hostById.get(he.toHostId), he.toHostId); nEdges.push({ ...he, preFailedError: disErr, downstreamRuleId: dRid }); }
+        const exH = ctx.hostById.get(seq.exitHostId), exL = hostLabel(exH, seq.exitHostId); recHostMeta(ctx.nodeMeta, exH, seq.exitHostId);
+        await expand({ curHid: seq.exitHostId, curLbl: exL, curUiHid: seq.exitHostId, curRule: dRule, edges: nEdges, items: nextItems, visited: nextVis, legs: nextLegs({ ruleId: dRid, childRuleIds: [], isDnatPassthrough: false }), collectLegs: false, depth: st.depth + 1 });
       }
       return;
     }
 
-    // Case B: Forward Chain (`groupMode === "chain"`)
-    if (descriptor.routeType === "chain" && descriptor.group) {
-      const chainProbes = await db.getForwardGroupChainProbes(Number(descriptor.group.id), { includeFinalTarget: false, templateRule: downstreamRule }).catch(() => [] as any[]);
-      const disabledError = !descriptor.isActive ? "下游端口转发规则已停用" : null;
-      const isDnat = isDnatForwardType(descriptor.effectiveForwardType) && currentMethod === "tcp" && downstreamMethod === "tcp";
-      const childRules = await cachedRows(ctx.childRulesByTemplateId, downstreamRuleId, () => db.getForwardGroupChildRulesForTemplate(downstreamRuleId));
-      const activeChildIds = childRules.filter((c: any) => !dbBool(c?.pendingDelete) && dbBool(c?.isEnabled, true)).map((c: any) => Number(c.id));
-
-      for (const entryHostId of matchedEntryHostIds) {
-        if (completePaths.length >= MAX_PATHS) break;
-        const entryHost = ctx.hostById.get(entryHostId);
-        const entryLabel = hostDisplayLabel(entryHost, entryHostId);
-        recordHostMeta(ctx.nodeMeta, entryHost, entryHostId);
-        addCrossTooltip(entryLabel, "chain", downstreamItem, downstreamTargetAddr);
-
-        const nextEdges = [...state.edges];
-        let tailHostId = entryHostId, tailLabel = entryLabel, tailUiHostId: number | null = entryHostId;
-        if (state.currentHostId !== entryHostId) {
-          nextEdges.push(makeForwardEdge(entryLabel, entryHostId, { dnatPassthrough: isDnat, preFailedError: disabledError, downstreamRuleId }));
+    if (desc.routeType === "chain" && desc.group) {
+      const cProbes = await db.getForwardGroupChainProbes(Number(desc.group.id), { includeFinalTarget: false, templateRule: dRule }).catch(() => [] as any[]);
+      const disErr = !desc.isActive ? "下游端口转发规则已停用" : null, isDnat = isDnatType(desc.effectiveForwardType) && curM === "tcp" && dM === "tcp";
+      const childIds = (await cachedRows(ctx.childRulesByTemplateId, dRid, () => db.getForwardGroupChildRulesForTemplate(dRid))).filter((c: any) => !dbBool(c?.pendingDelete) && dbBool(c?.isEnabled, true)).map((c: any) => Number(c.id));
+      for (const ehid of mEids) {
+        if (complete.length >= 32) break;
+        const eh = ctx.hostById.get(ehid), el = hostLabel(eh, ehid); recHostMeta(ctx.nodeMeta, eh, ehid); addCross(el, "chain", dItem, dAddr);
+        const nEdges = [...st.edges]; let tHid = ehid, tLbl = el, tUiHid: number | null = ehid;
+        if (st.curHid !== ehid) nEdges.push(mkEdge(el, ehid, { dnatPassthrough: isDnat, preFailedError: disErr, downstreamRuleId: dRid }));
+        for (const p of cProbes) {
+          const pf = posId(p.fromHostId), m = String(p.hopLabel || "").match(/(\d+)\s*->\s*(\d+)/), pt = m ? posId(m[2]) : 0;
+          if (pf <= 0 || pt <= 0 || (p.hopIndex === 0 && pf !== ehid)) continue;
+          const pfh = ctx.hostById.get(pf), pth = ctx.hostById.get(pt); recHostMeta(ctx.nodeMeta, pfh, pf); recHostMeta(ctx.nodeMeta, pth, pt);
+          nEdges.push({ kind: "forward-via-tunnel", dispatchHostId: pf, fromHostId: pf, toHostId: pt, from: hostLabel(pfh, pf), to: hostLabel(pth, pt), targetIp: String(p.targetIp || ""), targetPort: Number(p.targetPort || 0), method: normalizeLinkProbeMethod(p.method), dnatPassthrough: isDnat, preFailedError: disErr, downstreamRuleId: dRid, probeTunnelId: rootTid });
+          tHid = pt; tLbl = hostLabel(pth, pt); tUiHid = pt;
         }
-        for (const probe of chainProbes) {
-          const pFrom = positiveId(probe.fromHostId);
-          const matchEdge = String(probe.hopLabel || "").match(/(\d+)\s*->\s*(\d+)/);
-          const pTo = matchEdge ? positiveId(matchEdge[2]) : 0;
-          if (pFrom <= 0 || pTo <= 0 || (probe.hopIndex === 0 && pFrom !== entryHostId)) continue;
-          const pFromHost = ctx.hostById.get(pFrom), pToHost = ctx.hostById.get(pTo);
-          recordHostMeta(ctx.nodeMeta, pFromHost, pFrom);
-          recordHostMeta(ctx.nodeMeta, pToHost, pTo);
-          nextEdges.push({
-            kind: "forward-via-tunnel", dispatchHostId: pFrom, fromHostId: pFrom, toHostId: pTo,
-            from: hostDisplayLabel(pFromHost, pFrom), to: hostDisplayLabel(pToHost, pTo),
-            targetIp: String(probe.targetIp || ""), targetPort: Number(probe.targetPort || 0),
-            method: normalizeLinkProbeMethod(probe.method), dnatPassthrough: isDnat,
-            preFailedError: disabledError, downstreamRuleId, probeTunnelId: rootTunnelId,
-          });
-          tailHostId = pTo;
-          tailLabel = hostDisplayLabel(pToHost, pTo);
-          tailUiHostId = pTo;
-        }
-        await expandFromTail({
-          currentHostId: tailHostId, currentNodeLabel: tailLabel, currentUiFromHostId: tailUiHostId,
-          currentRule: downstreamRule, edges: nextEdges, chainItems: nextChainItems, visitedRuleIds: nextVisited,
-          periodicLegs: nextPeriodic({ ruleId: downstreamRuleId, childRuleIds: activeChildIds, isDnatPassthrough: isDnat && state.currentHostId !== entryHostId }),
-          collectPeriodicLegs: state.collectPeriodicLegs, depth: state.depth + 1,
-        });
+        await expand({ curHid: tHid, curLbl: tLbl, curUiHid: tUiHid, curRule: dRule, edges: nEdges, items: nextItems, visited: nextVis, legs: nextLegs({ ruleId: dRid, childRuleIds: childIds, isDnatPassthrough: isDnat && st.curHid !== ehid }), collectLegs: st.collectLegs, depth: st.depth + 1 });
       }
       return;
     }
 
-    // Case A: Port Forward
-    const isPortGroup = descriptor.group && String(descriptor.group.groupMode || "") === "port";
-    const childRules = isPortGroup ? await cachedRows(ctx.childRulesByTemplateId, downstreamRuleId, () => db.getForwardGroupChildRulesForTemplate(downstreamRuleId)) : [];
-
-    for (const entryHostId of matchedEntryHostIds) {
-      if (completePaths.length >= MAX_PATHS) break;
-      const entryHost = ctx.hostById.get(entryHostId);
-      const entryLabel = hostDisplayLabel(entryHost, entryHostId);
-      recordHostMeta(ctx.nodeMeta, entryHost, entryHostId);
-
-      let preFailedError: string | null = !descriptor.isActive ? "下游端口转发规则已停用" : null;
-      let matchedChildId = 0;
-      if (!preFailedError && isPortGroup) {
-        const child = childRules.find((r: any) => Number(r?.hostId) === entryHostId && !dbBool(r?.pendingDelete) && dbBool(r?.isEnabled, true));
-        if (!child) preFailedError = "下游端口转发规则尚未同步";
-        else matchedChildId = Number(child.id);
-      }
-      const isDnat = isDnatForwardType(descriptor.effectiveForwardType) && currentMethod === "tcp" && downstreamMethod === "tcp";
-      const childIdsForPeriodic = matchedChildId > 0 ? [matchedChildId]
-        : descriptor.runtimeRule && Number(descriptor.runtimeRule.id) !== downstreamRuleId ? [Number(descriptor.runtimeRule.id)] : [];
-
-      if (state.currentHostId !== entryHostId) {
-        addCrossTooltip(entryLabel, descriptor.routeType, downstreamItem, downstreamTargetAddr);
-        await expandFromTail({
-          currentHostId: entryHostId, currentNodeLabel: entryLabel, currentUiFromHostId: entryHostId,
-          currentRule: downstreamRule,
-          edges: [...state.edges, makeForwardEdge(entryLabel, entryHostId, { dnatPassthrough: isDnat, preFailedError, downstreamRuleId })],
-          chainItems: nextChainItems, visitedRuleIds: nextVisited,
-          periodicLegs: nextPeriodic({ ruleId: downstreamRuleId, childRuleIds: childIdsForPeriodic, isDnatPassthrough: isDnat }),
-          collectPeriodicLegs: state.collectPeriodicLegs, depth: state.depth + 1,
-        });
+    const isPortG = desc.group && String(desc.group.groupMode || "") === "port";
+    const children = isPortG ? await cachedRows(ctx.childRulesByTemplateId, dRid, () => db.getForwardGroupChildRulesForTemplate(dRid)) : [];
+    for (const ehid of mEids) {
+      if (complete.length >= 32) break;
+      const eh = ctx.hostById.get(ehid), el = hostLabel(eh, ehid); recHostMeta(ctx.nodeMeta, eh, ehid);
+      let preErr: string | null = !desc.isActive ? "下游端口转发规则已停用" : null, matchChild = 0;
+      if (!preErr && isPortG) { const ch = children.find((r: any) => Number(r?.hostId) === ehid && !dbBool(r?.pendingDelete) && dbBool(r?.isEnabled, true)); if (!ch) preErr = "下游端口转发规则尚未同步"; else matchChild = Number(ch.id); }
+      const isDnat = isDnatType(desc.effectiveForwardType) && curM === "tcp" && dM === "tcp";
+      const cIds = matchChild > 0 ? [matchChild] : desc.runtimeRule && Number(desc.runtimeRule.id) !== dRid ? [Number(desc.runtimeRule.id)] : [];
+      if (st.curHid !== ehid) {
+        addCross(el, desc.routeType, dItem, dAddr);
+        await expand({ curHid: ehid, curLbl: el, curUiHid: ehid, curRule: dRule, edges: [...st.edges, mkEdge(el, ehid, { dnatPassthrough: isDnat, preFailedError: preErr, downstreamRuleId: dRid })], items: nextItems, visited: nextVis, legs: nextLegs({ ruleId: dRid, childRuleIds: cIds, isDnatPassthrough: isDnat }), collectLegs: st.collectLegs, depth: st.depth + 1 });
       } else if (!isDnat) {
-        const virtualLabel = `${downstreamItem.ruleName} (:${downstreamItem.sourcePort})`;
-        addMetaAliases(ctx.nodeMeta, [virtualLabel], { ...(buildSafeHostNodeMeta(entryHost, entryLabel) || {}), label: virtualLabel, address: formatAddressWithPort(targetIp, downstreamItem.sourcePort) });
-        addTooltipLine(ctx.nodeTooltips, virtualLabel, downstreamItem.ruleName, `${entryLabel} · ${ruleRouteTypeLabel(descriptor.routeType)} :${downstreamItem.sourcePort} → ${downstreamTargetAddr}`, {
-          kind: "same-virtual", routeType: descriptor.routeType, ruleName: downstreamItem.ruleName, sourcePort: downstreamItem.sourcePort, targetAddr: downstreamTargetAddr, hostLabel: entryLabel,
-        });
-        await expandFromTail({
-          currentHostId: entryHostId, currentNodeLabel: virtualLabel, currentUiFromHostId: null,
-          currentRule: downstreamRule, edges: [...state.edges, makeForwardEdge(virtualLabel, null, { preFailedError, downstreamRuleId })],
-          chainItems: nextChainItems, visitedRuleIds: nextVisited,
-          periodicLegs: nextPeriodic({ ruleId: downstreamRuleId, childRuleIds: childIdsForPeriodic, isDnatPassthrough: false }),
-          collectPeriodicLegs: state.collectPeriodicLegs, depth: state.depth + 1,
-        });
+        const vl = `${dItem.ruleName} (:${dItem.sourcePort})`;
+        addMetaAliases(ctx.nodeMeta, [vl], { ...(buildMeta(eh, el) || {}), label: vl, address: fmtAddrPort(tip, dItem.sourcePort) });
+        addTip(ctx.nodeTooltips, vl, dItem.ruleName, `${el} · ${RT_LABELS[desc.routeType]} :${dItem.sourcePort} → ${dAddr}`, { kind: "same-virtual", routeType: desc.routeType, ruleName: dItem.ruleName, sourcePort: dItem.sourcePort, targetAddr: dAddr, hostLabel: el });
+        await expand({ curHid: ehid, curLbl: vl, curUiHid: null, curRule: dRule, edges: [...st.edges, mkEdge(vl, null, { preFailedError: preErr, downstreamRuleId: dRid })], items: nextItems, visited: nextVis, legs: nextLegs({ ruleId: dRid, childRuleIds: cIds, isDnatPassthrough: false }), collectLegs: st.collectLegs, depth: st.depth + 1 });
       } else {
-        addTooltipLine(ctx.nodeTooltips, state.currentNodeLabel, state.currentNodeLabel, `本机串联 ${ruleRouteTypeLabel(descriptor.routeType)}：${downstreamItem.ruleName} (:${downstreamItem.sourcePort} → ${downstreamTargetAddr})`, {
-          kind: "same-dnat", routeType: descriptor.routeType, ruleName: downstreamItem.ruleName, sourcePort: downstreamItem.sourcePort, targetAddr: downstreamTargetAddr,
-        });
-        await expandFromTail({
-          currentHostId: entryHostId, currentNodeLabel: state.currentNodeLabel, currentUiFromHostId: state.currentUiFromHostId,
-          currentRule: downstreamRule, edges: [...state.edges], chainItems: nextChainItems, visitedRuleIds: nextVisited,
-          periodicLegs: nextPeriodic({ ruleId: downstreamRuleId, childRuleIds: childIdsForPeriodic, isDnatPassthrough: false }),
-          collectPeriodicLegs: state.collectPeriodicLegs, depth: state.depth + 1,
-        });
+        addTip(ctx.nodeTooltips, st.curLbl, st.curLbl, `本机串联 ${RT_LABELS[desc.routeType]}：${dItem.ruleName} (:${dItem.sourcePort} → ${dAddr})`, { kind: "same-dnat", routeType: desc.routeType, ruleName: dItem.ruleName, sourcePort: dItem.sourcePort, targetAddr: dAddr });
+        await expand({ curHid: ehid, curLbl: st.curLbl, curUiHid: st.curUiHid, curRule: dRule, edges: [...st.edges], items: nextItems, visited: nextVis, legs: nextLegs({ ruleId: dRid, childRuleIds: cIds, isDnatPassthrough: false }), collectLegs: st.collectLegs, depth: st.depth + 1 });
       }
     }
   };
 
-  for (const rootSeq of rootSequences) {
-    if (completePaths.length >= MAX_PATHS) break;
-    for (const edge of rootSeq.edges) {
-      if (edge.fromHostId) recordHostMeta(ctx.nodeMeta, ctx.hostById.get(edge.fromHostId), edge.fromHostId);
-      if (edge.toHostId) recordHostMeta(ctx.nodeMeta, ctx.hostById.get(edge.toHostId), edge.toHostId);
-    }
-    const exitHost = ctx.hostById.get(rootSeq.exitHostId);
-    const exitLabel = hostDisplayLabel(exitHost, rootSeq.exitHostId);
-    recordHostMeta(ctx.nodeMeta, exitHost, rootSeq.exitHostId);
-    await expandFromTail({
-      currentHostId: rootSeq.exitHostId, currentNodeLabel: exitLabel, currentUiFromHostId: rootSeq.exitHostId,
-      currentRule: rootRule, edges: [...rootSeq.edges], chainItems: [rootHopItem],
-      visitedRuleIds: new Set<number>([Number(rootRule.id)]), periodicLegs: [], collectPeriodicLegs: true, depth: 0,
-    });
+  for (const seq of rootSeqs) {
+    if (complete.length >= 32) break;
+    for (const e of seq.edges) { if (e.fromHostId) recHostMeta(ctx.nodeMeta, ctx.hostById.get(e.fromHostId), e.fromHostId); if (e.toHostId) recHostMeta(ctx.nodeMeta, ctx.hostById.get(e.toHostId), e.toHostId); }
+    const exH = ctx.hostById.get(seq.exitHostId), exL = hostLabel(exH, seq.exitHostId); recHostMeta(ctx.nodeMeta, exH, seq.exitHostId);
+    await expand({ curHid: seq.exitHostId, curLbl: exL, curUiHid: seq.exitHostId, curRule: rootRule, edges: [...seq.edges], items: [rootItem], visited: new Set([Number(rootRule.id)]), legs: [], collectLegs: true, depth: 0 });
   }
+  if (!matchedAny || !complete.length) return emptyPlan();
 
-  if (!matchedAnyDownstream || !completePaths.length) return emptyUnchainedPlan();
-
-  const edgeMap = new Map<string, { draft: PathEdgeDraft; hopIndex: number; hopCount: number; pathKeys: Set<string>; nextEdgeKeys: Set<string>; order: number }>();
-  let insertOrder = 0;
-  for (const path of completePaths) {
-    const keysInPath = path.edges.map(buildEdgeKey);
-    for (let index = 0; index < path.edges.length; index += 1) {
-      const edge = path.edges[index];
-      const key = keysInPath[index];
-      let record = edgeMap.get(key);
-      if (!record) {
-        record = { draft: edge, hopIndex: index, hopCount: path.edges.length, pathKeys: new Set(), nextEdgeKeys: new Set(), order: insertOrder++ };
-        edgeMap.set(key, record);
-      }
-      record.pathKeys.add(path.key);
-      if (edge.dnatPassthrough && index + 1 < keysInPath.length) record.nextEdgeKeys.add(keysInPath[index + 1]);
+  const edgeMap = new Map<string, { draft: EdgeDraft; hi: number; hc: number; pKeys: Set<string>; next: Set<string>; ord: number }>();
+  let ordSeq = 0;
+  for (const p of complete) {
+    const keys = p.edges.map(edgeKey);
+    for (let i = 0; i < p.edges.length; i += 1) {
+      const e = p.edges[i], k = keys[i];
+      let rec = edgeMap.get(k);
+      if (!rec) { rec = { draft: e, hi: i, hc: p.edges.length, pKeys: new Set(), next: new Set(), ord: ordSeq++ }; edgeMap.set(k, rec); }
+      rec.pKeys.add(p.key);
+      if (e.dnatPassthrough && i + 1 < keys.length) rec.next.add(keys[i + 1]);
     }
   }
-
-  const orderedRecords = Array.from(edgeMap.values()).sort((a, b) => a.hopIndex - b.hopIndex || a.order - b.order);
-  const probes: ChainedProbeRequest[] = orderedRecords.map(({ draft, hopIndex, hopCount, pathKeys, nextEdgeKeys }) => ({
-    edgeKey: buildEdgeKey(draft), kind: draft.kind, dispatchHostId: draft.dispatchHostId,
-    fromHostId: draft.fromHostId, toHostId: draft.toHostId, from: draft.from, to: draft.to,
-    targetIp: draft.targetIp, targetPort: draft.targetPort, method: draft.method,
-    hopIndex, hopCount, hopLabel: `${hopIndex + 1}/${hopCount} ${draft.fromHostId ?? "rule"}->${draft.toHostId ?? "target"}`,
-    routeLabel: `${draft.from} -> ${draft.to}`, pathKeys: Array.from(pathKeys),
-    ...(draft.dnatPassthrough ? { dnatPassthrough: true, nextEdgeKeys: Array.from(nextEdgeKeys) } : {}),
-    ...(draft.preFailedError ? { preFailedError: draft.preFailedError } : {}),
-    ...(draft.downstreamRuleId ? { downstreamRuleId: draft.downstreamRuleId } : {}),
-    ...(draft.probeTunnelId ? { probeTunnelId: draft.probeTunnelId } : {}),
+  const probes: ChainedProbeRequest[] = Array.from(edgeMap.values()).sort((a, b) => a.hi - b.hi || a.ord - b.ord).map(({ draft: d, hi, hc, pKeys, next }) => ({
+    edgeKey: edgeKey(d), kind: d.kind, dispatchHostId: d.dispatchHostId, fromHostId: d.fromHostId, toHostId: d.toHostId, from: d.from, to: d.to, targetIp: d.targetIp, targetPort: d.targetPort, method: d.method,
+    hopIndex: hi, hopCount: hc, hopLabel: `${hi + 1}/${hc} ${d.fromHostId ?? "rule"}->${d.toHostId ?? "target"}`, routeLabel: `${d.from} -> ${d.to}`, pathKeys: Array.from(pKeys),
+    ...(d.dnatPassthrough ? { dnatPassthrough: true, nextEdgeKeys: Array.from(next) } : {}), ...(d.preFailedError ? { preFailedError: d.preFailedError } : {}), ...(d.downstreamRuleId ? { downstreamRuleId: d.downstreamRuleId } : {}), ...(d.probeTunnelId ? { probeTunnelId: d.probeTunnelId } : {}),
   }));
-  const lookupMeta = (hostId: number | null, label: string) => (hostId ? ctx.nodeMeta[String(hostId)] : undefined) || ctx.nodeMeta[label] || ctx.nodeMeta[label.toLowerCase()];
-  const plannedSegments: ChainedPlannedSegment[] = probes.map((p) => ({
-    from: p.from, to: p.to, fromHostId: p.fromHostId, toHostId: p.toHostId, hopIndex: p.hopIndex, hopCount: p.hopCount,
-    fromMeta: lookupMeta(p.fromHostId, p.from), toMeta: lookupMeta(p.toHostId, p.to), method: p.method,
-  }));
-
-  const primaryPath = completePaths[0];
-  const uniqueSources = Array.from(new Set(probes.filter((p) => p.hopIndex === 0).map((p) => p.from).filter(Boolean)));
-  const periodicLegByRuleId = new Map<number, ChainedPeriodicLeg>();
-  for (const path of completePaths) {
-    for (const leg of path.periodicLegs) {
-      const existing = periodicLegByRuleId.get(leg.ruleId);
-      if (!existing) periodicLegByRuleId.set(leg.ruleId, { ruleId: leg.ruleId, childRuleIds: [...leg.childRuleIds], isDnatPassthrough: leg.isDnatPassthrough });
-      else {
-        existing.childRuleIds = Array.from(new Set([...existing.childRuleIds, ...leg.childRuleIds]));
-        existing.isDnatPassthrough = existing.isDnatPassthrough && leg.isDnatPassthrough;
-      }
-    }
+  const findMeta = (hid: number | null, l: string) => (hid ? ctx.nodeMeta[String(hid)] : undefined) || ctx.nodeMeta[l] || ctx.nodeMeta[l.toLowerCase()];
+  const plannedSegments: ChainedPlannedSegment[] = probes.map((p) => ({ from: p.from, to: p.to, fromHostId: p.fromHostId, toHostId: p.toHostId, hopIndex: p.hopIndex, hopCount: p.hopCount, fromMeta: findMeta(p.fromHostId, p.from), toMeta: findMeta(p.toHostId, p.to), method: p.method }));
+  const legByRid = new Map<number, ChainedPeriodicLeg>();
+  for (const p of complete) for (const leg of p.periodicLegs) {
+    const ex = legByRid.get(leg.ruleId);
+    if (!ex) legByRid.set(leg.ruleId, { ruleId: leg.ruleId, childRuleIds: [...leg.childRuleIds], isDnatPassthrough: leg.isDnatPassthrough });
+    else { ex.childRuleIds = Array.from(new Set([...ex.childRuleIds, ...leg.childRuleIds])); ex.isDnatPassthrough = ex.isDnatPassthrough && leg.isDnatPassthrough; }
   }
-
-  return {
-    isChained: true, chainItems: primaryPath.chainItems, finalTarget: primaryPath.finalTarget, finalTargetIp: primaryPath.finalTargetIp,
-    sourceLabel: uniqueSources.join(" / ") || primaryPath.edges[0]?.from || "", targetLabel: primaryPath.finalTargetLabel,
-    nodeMeta: ctx.nodeMeta, nodeTooltips: ctx.nodeTooltips, plannedSegments, probes,
-    downstreamPeriodicLegs: Array.from(periodicLegByRuleId.values()),
-  };
+  const primary = complete[0], sources = Array.from(new Set(probes.filter((p) => p.hopIndex === 0).map((p) => p.from).filter(Boolean)));
+  return { isChained: true, chainItems: primary.chainItems, finalTarget: primary.finalTarget, finalTargetIp: primary.finalTargetIp, sourceLabel: sources.join(" / ") || primary.edges[0]?.from || "", targetLabel: primary.finalTargetLabel, nodeMeta: ctx.nodeMeta, nodeTooltips: ctx.nodeTooltips, plannedSegments, probes, downstreamPeriodicLegs: Array.from(legByRid.values()) };
 }
 
 export async function resolveChainedPeriodicDownstreamLatency(rule: any, nowMs = Date.now()): Promise<{ latencyMs: number | null; isTimeout: boolean } | null> {
-  const ruleId = positiveId(rule?.id), tunnelId = positiveId(rule?.tunnelId);
-  if (ruleId <= 0 || tunnelId <= 0) return null;
-
-  const cacheKey = `${ruleId}:${tunnelId}:${String(rule.targetIp || "").trim().toLowerCase()}:${Number(rule.targetPort || 0)}`;
-  let cached = periodicChainCache.get(cacheKey);
+  const rid = posId(rule?.id), tid = posId(rule?.tunnelId); if (rid <= 0 || tid <= 0) return null;
+  const k = `${rid}:${tid}:${String(rule.targetIp || "").trim().toLowerCase()}:${Number(rule.targetPort || 0)}`;
+  let cached = periodicCache.get(k);
   if (!cached || cached.expiresAt <= nowMs) {
-    const owner = positiveId(rule?.userId) > 0 ? await db.getUserById(positiveId(rule.userId)).catch(() => null) : null;
-    const viewer: ViewerContext = owner ? { id: Number(owner.id), role: String(owner.role || "user") } : { id: Number(rule.userId || 0), role: "user" };
-    const plan = await resolveRuleChainedPlan(rule, viewer).catch(() => emptyUnchainedPlan());
-    if (periodicChainCache.size >= PERIODIC_CHAIN_CACHE_MAX) periodicChainCache.clear();
-    cached = { expiresAt: nowMs + PERIODIC_CHAIN_CACHE_TTL_MS, value: { isChained: plan.isChained, legs: plan.downstreamPeriodicLegs } };
-    periodicChainCache.set(cacheKey, cached);
+    const owner = posId(rule?.userId) > 0 ? await db.getUserById(posId(rule.userId)).catch(() => null) : null;
+    const plan = await resolveRuleChainedPlan(rule, owner ? { id: Number(owner.id), role: String(owner.role || "user") } : { id: Number(rule.userId || 0), role: "user" }).catch(() => emptyPlan());
+    if (periodicCache.size >= 1024) periodicCache.clear();
+    cached = { expiresAt: nowMs + 5_000, value: { isChained: plan.isChained, legs: plan.downstreamPeriodicLegs } };
+    periodicCache.set(k, cached);
   }
   if (!cached.value.isChained) return null;
-  const nonDnatLegs = cached.value.legs.filter((leg) => !leg.isDnatPassthrough);
-  const lookupIds = Array.from(new Set(nonDnatLegs.flatMap((leg) => [leg.ruleId, ...leg.childRuleIds]).filter((id) => id > 0)));
-  if (!lookupIds.length) return null;
-
-  const latestRows = await queryLatestHistoryRows("tcping_stats", "ruleId", lookupIds, { orderByTime: true }).catch(() => [] as any[]);
-  const latestByRuleId = new Map<number, any>(latestRows.map((row) => [positiveId(row?.ruleId), row]).filter(([id]) => id > 0) as Array<[number, any]>);
-
-  let extraLatencyMs = 0;
-  let hasAnyFreshSample = false;
-  for (const leg of nonDnatLegs) {
-    const candidates = [leg.ruleId, ...leg.childRuleIds]
-      .map((id) => latestByRuleId.get(id))
-      .filter((row) => { const ts = row ? parseLatencyEpochMs(row.recordedAt) : 0; return ts > 0 && nowMs - ts <= TUNNEL_RULE_LATENCY_FRESH_MS; })
-      .sort((a, b) => parseLatencyEpochMs(b.recordedAt) - parseLatencyEpochMs(a.recordedAt));
-    if (!candidates.length) continue;
-    hasAnyFreshSample = true;
-    const fresh = candidates[0];
-    if (dbBool(fresh.isTimeout) || fresh.latencyMs == null) return { latencyMs: null, isTimeout: true };
-    const latency = Number(fresh.latencyMs);
-    if (Number.isFinite(latency) && latency >= 0) extraLatencyMs += latency;
+  const legs = cached.value.legs.filter((l) => !l.isDnatPassthrough);
+  const ids = Array.from(new Set(legs.flatMap((l) => [l.ruleId, ...l.childRuleIds]).filter((id) => id > 0)));
+  if (!ids.length) return null;
+  const latest = new Map<number, any>((await queryLatestHistoryRows("tcping_stats", "ruleId", ids, { orderByTime: true }).catch(() => [] as any[])).map((r) => [posId(r?.ruleId), r]).filter(([id]) => id > 0) as Array<[number, any]>);
+  let extra = 0, anyFresh = false;
+  for (const leg of legs) {
+    const cands = [leg.ruleId, ...leg.childRuleIds].map((id) => latest.get(id)).filter((r) => { const ts = r ? parseLatencyEpochMs(r.recordedAt) : 0; return ts > 0 && nowMs - ts <= TUNNEL_RULE_LATENCY_FRESH_MS; }).sort((a, b) => parseLatencyEpochMs(b.recordedAt) - parseLatencyEpochMs(a.recordedAt));
+    if (!cands.length) continue;
+    anyFresh = true;
+    if (dbBool(cands[0].isTimeout) || cands[0].latencyMs == null) return { latencyMs: null, isTimeout: true };
+    const lat = Number(cands[0].latencyMs); if (Number.isFinite(lat) && lat >= 0) extra += lat;
   }
-  return hasAnyFreshSample ? { latencyMs: Math.round(extraLatencyMs), isTimeout: false } : null;
+  return anyFresh ? { latencyMs: Math.round(extra), isTimeout: false } : null;
 }

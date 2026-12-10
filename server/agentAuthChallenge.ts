@@ -1,90 +1,67 @@
 import crypto from "node:crypto";
 import { performance } from "node:perf_hooks";
 
-const CHALLENGE_RANDOM_BYTES = 24;
-const CHALLENGE_MAC_BYTES = 32;
-const CHALLENGE_PAYLOAD_BYTES = 8 + CHALLENGE_RANDOM_BYTES;
-const CHALLENGE_BYTES = CHALLENGE_PAYLOAD_BYTES + CHALLENGE_MAC_BYTES;
-const CHALLENGE_VALIDITY_MS = 10 * 60 * 1000;
-const CHALLENGE_FUTURE_TOLERANCE_MS = 1_000;
-const CONSUMED_CACHE_CLEANUP_INTERVAL_MS = 10_000;
-const CONSUMED_CACHE_MAX_ENTRIES = 100_000;
-const challengeSecret = crypto.randomBytes(32);
-const consumedChallenges = new Map<string, number>();
-let consumedCacheCleanupAt = 0;
+const PAYLOAD_BYTES = 32;
+const CHALLENGE_BYTES = 64;
+const VALIDITY_MS = 10 * 60 * 1000;
+const FUTURE_TOLERANCE_MS = 1_000;
+const CLEANUP_INTERVAL_MS = 10_000;
+const MAX_ENTRIES = 100_000;
+const MAC_PREFIX = Buffer.from("justforward-agent-challenge-v2\n");
+const challengeSecret = crypto.createSecretKey(crypto.randomBytes(32));
+const consumed = new Map<string, number>();
+let cleanupAt = 0;
 
-function pruneExpiredConsumedChallenges(nowMs: number) {
-  for (const [challenge, expiresAt] of consumedChallenges) {
-    if (expiresAt <= nowMs) consumedChallenges.delete(challenge);
-  }
-}
+const pruneExpired = (nowMs: number) => { for (const [k, exp] of consumed) if (exp <= nowMs) consumed.delete(k); };
+setInterval(() => pruneExpired(performance.now()), 60_000).unref?.();
 
-const consumedChallengesCleanupTimer = setInterval(() => {
-  pruneExpiredConsumedChallenges(performance.now());
-}, 60_000);
-consumedChallengesCleanupTimer.unref?.();
-
-function challengeMac(payload: Buffer) {
-  return crypto.createHmac("sha256", challengeSecret).update("justforward-agent-challenge-v2\n").update(payload).digest();
-}
+const challengeMac = (payload: Buffer) => crypto.createHmac("sha256", challengeSecret).update(MAC_PREFIX).update(payload).digest();
 
 function decodeChallenge(value: string) {
   if (!/^[A-Za-z0-9_-]{80,100}$/.test(value)) return null;
   try {
-    const decoded = Buffer.from(value, "base64url");
-    if (decoded.length !== CHALLENGE_BYTES || decoded.toString("base64url") !== value) return null;
-    return decoded;
-  } catch {
-    return null;
-  }
-}
-
-function cleanupConsumedChallenges(nowMs: number, force = false) {
-  if (!force && nowMs < consumedCacheCleanupAt) return;
-  consumedCacheCleanupAt = nowMs + CONSUMED_CACHE_CLEANUP_INTERVAL_MS;
-  pruneExpiredConsumedChallenges(nowMs);
+    const buf = Buffer.from(value, "base64url");
+    return buf.length === CHALLENGE_BYTES && buf.toString("base64url") === value ? buf : null;
+  } catch { return null; }
 }
 
 export function issueAgentAuthChallenge(nowMs = performance.now()) {
-  const payload = Buffer.alloc(CHALLENGE_PAYLOAD_BYTES);
-  payload.writeBigUInt64BE(BigInt(Math.max(0, Math.floor(nowMs))), 0);
-  crypto.randomFillSync(payload, 8, CHALLENGE_RANDOM_BYTES);
+  const payload = Buffer.allocUnsafe(PAYLOAD_BYTES);
+  const ms = Math.max(0, Math.floor(nowMs));
+  payload.writeUInt32BE(Math.floor(ms / 0x100000000), 0);
+  payload.writeUInt32BE(ms >>> 0, 4);
+  crypto.randomFillSync(payload, 8, 24);
   return Buffer.concat([payload, challengeMac(payload)]).toString("base64url");
 }
 
+function parseValidChallengeIssuedAt(challenge: string, nowMs: number): number | null {
+  const buf = decodeChallenge(challenge);
+  if (!buf) return null;
+  const payload = buf.subarray(0, PAYLOAD_BYTES);
+  if (!crypto.timingSafeEqual(buf.subarray(PAYLOAD_BYTES), challengeMac(payload))) return null;
+  const issuedAt = payload.readUInt32BE(0) * 0x100000000 + payload.readUInt32BE(4);
+  const age = nowMs - issuedAt;
+  return age >= -FUTURE_TOLERANCE_MS && age <= VALIDITY_MS ? issuedAt : null;
+}
+
 export function validateAgentAuthChallenge(challenge: string, nowMs = performance.now()) {
-  const decoded = decodeChallenge(challenge);
-  if (!decoded) return false;
-  const payload = decoded.subarray(0, CHALLENGE_PAYLOAD_BYTES);
-  const receivedMac = decoded.subarray(CHALLENGE_PAYLOAD_BYTES);
-  const expectedMac = challengeMac(payload);
-  if (!crypto.timingSafeEqual(receivedMac, expectedMac)) return false;
-  const issuedAtMs = Number(payload.readBigUInt64BE(0));
-  const ageMs = nowMs - issuedAtMs;
-  return ageMs >= -CHALLENGE_FUTURE_TOLERANCE_MS && ageMs <= CHALLENGE_VALIDITY_MS;
+  return parseValidChallengeIssuedAt(challenge, nowMs) !== null;
 }
 
 export function consumeAgentAuthChallenge(challenge: string, nowMs = performance.now()) {
-  if (!validateAgentAuthChallenge(challenge, nowMs)) return false;
-  cleanupConsumedChallenges(nowMs);
-  const existingExpiry = consumedChallenges.get(challenge) || 0;
-  if (existingExpiry > nowMs) return false;
-  if (consumedChallenges.size >= CONSUMED_CACHE_MAX_ENTRIES) {
-    cleanupConsumedChallenges(nowMs, true);
-    if (consumedChallenges.size >= CONSUMED_CACHE_MAX_ENTRIES) {
-      return false;
-    }
+  const issuedAt = parseValidChallengeIssuedAt(challenge, nowMs);
+  if (issuedAt === null) return false;
+  if (nowMs >= cleanupAt) { cleanupAt = nowMs + CLEANUP_INTERVAL_MS; pruneExpired(nowMs); }
+  if ((consumed.get(challenge) || 0) > nowMs) return false;
+  if (consumed.size >= MAX_ENTRIES) {
+    cleanupAt = nowMs + CLEANUP_INTERVAL_MS; pruneExpired(nowMs);
+    if (consumed.size >= MAX_ENTRIES) return false;
   }
-  consumedChallenges.set(challenge, nowMs + CHALLENGE_VALIDITY_MS);
+  consumed.set(challenge, Math.max(nowMs, issuedAt) + VALIDITY_MS + 1);
   return true;
 }
 
-export function issueAgentAuthChallenges(countValue: unknown) {
-  const count = Math.min(32, Math.max(1, Number.parseInt(String(countValue || "16"), 10) || 16));
-  return Array.from({ length: count }, () => issueAgentAuthChallenge());
-}
+export const issueAgentAuthChallenges = (countValue: unknown) =>
+  Array.from({ length: Math.min(32, Math.max(1, Number.parseInt(String(countValue || "16"), 10) || 16)) }, () => issueAgentAuthChallenge());
 
-export function resetAgentAuthChallengesForTests() {
-  consumedChallenges.clear();
-  consumedCacheCleanupAt = 0;
-}
+export function resetAgentAuthChallengesForTests() { consumed.clear(); cleanupAt = 0; }
