@@ -41,7 +41,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
-          node-version: "26.13.1"
+          node-version: "26.15.0"
 
       - name: Resolve release version and metadata
         id: version
@@ -106,12 +106,12 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
         with:
-          version: 12.23.0
+          version: 12.28.0
 
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
-          node-version: "26.13.1"
+          node-version: "26.15.0"
           cache: pnpm
 
       - name: Install dependencies
@@ -173,9 +173,21 @@ jobs:
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
       - name: Setup Zig for static musl cross-compilation
-        uses: mlugg/setup-zig@v2
-        with:
-          version: "0.14.0"
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_VER="0.17.1"
+          ZIG_SHA="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+          ZIG_DIR="${RUNNER_TEMP}/zig-${ZIG_VER}"
+          curl -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
+            "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" \
+            -o "${RUNNER_TEMP}/zig.tar.xz"
+          printf '%s  %s\n' "${ZIG_SHA}" "${RUNNER_TEMP}/zig.tar.xz" | sha256sum -c -
+          rm -rf "${ZIG_DIR}" && mkdir -p "${ZIG_DIR}"
+          tar -xJf "${RUNNER_TEMP}/zig.tar.xz" -C "${ZIG_DIR}" --strip-components=1
+          rm -f "${RUNNER_TEMP}/zig.tar.xz"
+          echo "${ZIG_DIR}" >> "$GITHUB_PATH"
+          "${ZIG_DIR}/zig" version
 
       - name: Install cargo-zigbuild
         uses: taiki-e/install-action@v2
@@ -183,7 +195,7 @@ jobs:
           tool: cargo-zigbuild@0.24.1
 
       - name: Cache Rust cargo dependencies
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -194,7 +206,7 @@ jobs:
             realm-cargo-
 
       - name: Cache GOST and Realm source archives
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: .cache/runtime
           key: runtime-sources-${{ hashFiles('shared/runtimeBuild.ts') }}
@@ -639,12 +651,12 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
         with:
-          version: 12.23.0
+          version: 12.28.0
 
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
-          node-version: "26.13.1"
+          node-version: "26.15.0"
           cache: pnpm
 
       - name: Install dependencies

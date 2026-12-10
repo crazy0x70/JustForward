@@ -1,4 +1,5 @@
-import "dotenv/config";
+import dotenv from "dotenv";
+dotenv.config({ quiet: true });
 import fs from "fs";
 import { createInterface } from "readline";
 import { and, eq } from "drizzle-orm";

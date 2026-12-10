@@ -8,12 +8,12 @@
 main:
   push: &main-ci
     - docker:
-        image: node:26.13.1-bookworm
+        image: node:26.15.0-bookworm
       stages:
         - name: install-pnpm-and-deps
           script: |
             set -eu
-            npm install -g pnpm@12.23.0
+            npm install -g pnpm@12.28.0
             pnpm install --frozen-lockfile
         - name: static-checks-typecheck-and-build
           script: |
@@ -43,7 +43,7 @@ main:
             pnpm test
 
     - docker:
-        image: golang:1.27-bookworm
+        image: golang:1.27.5-bookworm
       stages:
         - name: agent-vet-and-test
           script: |
@@ -89,7 +89,7 @@ main:
         - docker
       stages:
         - name: verify-version-and-build-panel
-          image: node:26.13.1-bookworm
+          image: node:26.15.0-bookworm
           script: |
             set -eu
             RAW_TAG="$(printf '%s' "${CNB_BRANCH:-}" | tr -d '[:space:]')"
@@ -101,7 +101,7 @@ main:
 
             node scripts/check-versions.mjs
             node --test scripts/check-versions.test.mjs
-            npm install -g pnpm@12.23.0
+            npm install -g pnpm@12.28.0
             pnpm install --frozen-lockfile
 
             bash -n scripts/*.sh
@@ -197,7 +197,7 @@ main:
             NODE
 
         - name: build-agent-and-gost
-          image: golang:1.27-bookworm
+          image: golang:1.27.5-bookworm
           script: |
             set -eu
             export GOPROXY="https://goproxy.cn,https://proxy.golang.org,direct"
@@ -307,12 +307,14 @@ main:
 
             TOOLS_DIR=".cache/runtime/cnb-tools"
             mkdir -p "${TOOLS_DIR}"
-            ZIG_VER="0.14.0"
-            ZIG_SHA="473ec26806133cf4d1918caf1a410f8403a13d979726a9045b421b685031a982"
-            if [ ! -x "${TOOLS_DIR}/zig-linux-x86_64-${ZIG_VER}/zig" ]; then
-              curl -fsSL --connect-timeout 15 --max-time 180 "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz" -o /tmp/zig.tar.xz
+            ZIG_VER="0.17.1"
+            ZIG_SHA="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+            ZIG_DIR="${TOOLS_DIR}/zig-${ZIG_VER}"
+            if [ ! -x "${ZIG_DIR}/zig" ]; then
+              curl -fsSL --connect-timeout 15 --max-time 180 "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" -o /tmp/zig.tar.xz
               printf '%s  %s\n' "$ZIG_SHA" /tmp/zig.tar.xz | sha256sum -c -
-              tar -xJf /tmp/zig.tar.xz -C "${TOOLS_DIR}"
+              rm -rf "${ZIG_DIR}" && mkdir -p "${ZIG_DIR}"
+              tar -xJf /tmp/zig.tar.xz -C "${ZIG_DIR}" --strip-components=1
               rm -f /tmp/zig.tar.xz
             fi
             ZIGBUILD_VER="v0.24.1"
@@ -338,7 +340,7 @@ main:
               chmod 0755 "${TOOLS_DIR}/cargo-zigbuild"
               rm -rf /tmp/cz.tar.xz /tmp/cz-extract
             fi
-            export PATH="$(pwd)/${TOOLS_DIR}/zig-linux-x86_64-${ZIG_VER}:$(pwd)/${TOOLS_DIR}:${PATH}"
+            export PATH="$(pwd)/${ZIG_DIR}:$(pwd)/${TOOLS_DIR}:${PATH}"
 
             JUSTFORWARD_VERSION="${VERSION_NO_V}" \
             JUSTFORWARD_AGENT_VERSION="${VERSION_NO_V}" \

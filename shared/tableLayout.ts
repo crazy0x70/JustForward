@@ -14,7 +14,7 @@ export function createTableLayoutSchema<Id extends string>(ids: readonly [Id, ..
   return z.object({
     order: z.array(columnId).max(ids.length),
     hidden: z.array(columnId).max(ids.length),
-    widths: z.record(columnId, z.number().int().min(48).max(1200)),
+    widths: z.partialRecord(columnId, z.number().int().min(48).max(1200)),
   }).strict();
 }
 

@@ -2,7 +2,7 @@ import { z } from "zod";
 
 export const ruleTaskActionSchema = z.object({
   operation: z.enum(["create", "update", "toggle", "restart", "delete"]),
-  input: z.record(z.unknown()),
+  input: z.record(z.string(), z.unknown()),
   conflictStrategy: z.enum(["error", "auto", "skip"]).default("error"),
 });
 export const enqueueRuleTaskSchema = z.object({

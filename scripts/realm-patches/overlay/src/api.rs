@@ -95,11 +95,24 @@ pub fn bind_unix(socket_path: &str) -> Result<(tokio::net::UnixListener, SocketI
     if let Some(parent) = path.parent() {
         ensure_parent_dir_private(parent)?;
     }
+    // Displace any stale socket file via rename before binding so Linux ext4/tmpfs
+    // cannot immediately recycle the unlinked inode for the newly bound socket.
+    let displaced = format!("{}.displaced.{}", socket_path, std::process::id());
+    let mut had_displaced = false;
     if fs::symlink_metadata(path).is_ok() {
-        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(&displaced);
+        if fs::rename(path, &displaced).is_ok() {
+            had_displaced = true;
+        } else {
+            let _ = fs::remove_file(path);
+        }
     }
 
-    let listener = UnixListener::bind(path)?;
+    let bind_res = UnixListener::bind(path);
+    if had_displaced {
+        let _ = fs::remove_file(&displaced);
+    }
+    let listener = bind_res?;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     let meta = fs::symlink_metadata(path)?;
     Ok((

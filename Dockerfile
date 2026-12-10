@@ -1,15 +1,15 @@
 # ---------- 0. Shared Debian stable-slim Node.js 26 base ----------
 FROM debian:stable-slim AS node-base
 ARG TARGETARCH
-ARG NODE_VERSION=26.13.1
+ARG NODE_VERSION=26.15.0
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl xz-utils libatomic1 \
   && rm -rf /var/lib/apt/lists/* \
   && case "${TARGETARCH}" in \
-       amd64) NODE_ARCH="x64";   NODE_SHA256="5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864" ;; \
-       arm64) NODE_ARCH="arm64"; NODE_SHA256="89e1853138db51e8b82d3e98ba9c0d3f2956a28e5e55ea1b7e12d25aae92d5dd" ;; \
+       amd64) NODE_ARCH="x64";   NODE_SHA256="8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6" ;; \
+       arm64) NODE_ARCH="arm64"; NODE_SHA256="9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af" ;; \
        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
      esac \
   && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" -o /tmp/node.tar.xz \
@@ -21,8 +21,8 @@ RUN apt-get update \
 # ---------- 1. Build stage: install dependencies and build frontend/backend ----------
 FROM --platform=$BUILDPLATFORM debian:stable-slim AS builder
 ARG BUILDARCH
-ARG NODE_VERSION=26.13.1
-ARG PNPM_VERSION=12.23.0
+ARG NODE_VERSION=26.15.0
+ARG PNPM_VERSION=12.28.0
 WORKDIR /app
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
@@ -30,8 +30,8 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl xz-utils libatomic1 git \
   && rm -rf /var/lib/apt/lists/* \
   && case "${BUILDARCH}" in \
-       amd64) NODE_ARCH="x64";   NODE_SHA256="5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864" ;; \
-       arm64) NODE_ARCH="arm64"; NODE_SHA256="89e1853138db51e8b82d3e98ba9c0d3f2956a28e5e55ea1b7e12d25aae92d5dd" ;; \
+       amd64) NODE_ARCH="x64";   NODE_SHA256="8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6" ;; \
+       arm64) NODE_ARCH="arm64"; NODE_SHA256="9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af" ;; \
        *) echo "Unsupported BUILDARCH: ${BUILDARCH}" >&2; exit 1 ;; \
      esac \
   && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" -o /tmp/node.tar.xz \

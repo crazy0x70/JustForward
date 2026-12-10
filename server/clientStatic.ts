@@ -32,7 +32,8 @@ export function serveClient(app: Express, clientDist: string) {
       else res.setHeader("Cache-Control", "no-cache");
     },
   }));
-  app.get("*", (req, res) => {
+  app.use((req, res, next) => {
+    if (req.method !== "GET" && req.method !== "HEAD") { next(); return; }
     if (req.path.startsWith("/api/") || req.path.startsWith("/assets/")) { res.sendStatus(404); return; }
     if (!html) { res.status(503).send("Client build unavailable"); return; }
     res.setHeader("Cache-Control", "private, no-store");

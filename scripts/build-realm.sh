@@ -116,7 +116,7 @@ build_linux_musl_via_docker() {
   local dest="$3"
   local docker_cache="$CACHE_DIR/docker-rust-musl"
   mkdir -p "$docker_cache/cargo-home" "$docker_cache/tools" "$docker_cache/target"
-  echo "[realm] building $triple inside Linux container (rust:1-bookworm + zig 0.14.0 + cargo-zigbuild)"
+  echo "[realm] building $triple inside Linux container (rust:1-bookworm + zig 0.17.1 + cargo-zigbuild)"
   docker run --rm \
     --platform linux/amd64 \
     -v "$SOURCE_DIR:/src" \
@@ -129,16 +129,18 @@ build_linux_musl_via_docker() {
     -w /src \
     rust:1-bookworm \
     bash -euo pipefail -c '
-      ZIG_VER="0.14.0"
-      ZIG_SHA="473ec26806133cf4d1918caf1a410f8403a13d979726a9045b421b685031a982"
+      ZIG_VER="0.17.1"
+      ZIG_SHA="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+      ZIG_DIR="/tools-cache/zig-${ZIG_VER}"
       ZIGBUILD_VER="v0.24.1"
       ZIGBUILD_SHA="f09b180a517af0e4dd4bffc921bb88e5ab705452a9dd948c61e489b3020c68c2"
 
-      if [ ! -x "/tools-cache/zig-linux-x86_64-${ZIG_VER}/zig" ]; then
+      if [ ! -x "${ZIG_DIR}/zig" ]; then
         apt-get update -qq && apt-get install -y -qq --no-install-recommends xz-utils curl ca-certificates >/dev/null
-        curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz" -o /tmp/zig.tar.xz
+        curl -fsSL "https://ziglang.org/download/${ZIG_VER}/zig-x86_64-linux-${ZIG_VER}.tar.xz" -o /tmp/zig.tar.xz
         printf "%s  %s\n" "$ZIG_SHA" /tmp/zig.tar.xz | sha256sum -c -
-        tar -xJf /tmp/zig.tar.xz -C /tools-cache
+        rm -rf "${ZIG_DIR}" && mkdir -p "${ZIG_DIR}"
+        tar -xJf /tmp/zig.tar.xz -C "${ZIG_DIR}" --strip-components=1
         rm -f /tmp/zig.tar.xz
       fi
       if [ ! -x "/tools-cache/cargo-zigbuild" ]; then
@@ -151,7 +153,7 @@ build_linux_musl_via_docker() {
         chmod 0755 /tools-cache/cargo-zigbuild
         rm -f /tmp/cz.tar.xz
       fi
-      export PATH="/tools-cache/zig-linux-x86_64-${ZIG_VER}:/tools-cache:$PATH"
+      export PATH="${ZIG_DIR}:/tools-cache:$PATH"
       rustup target add "$TARGET_TRIPLE" >/dev/null
       cargo zigbuild --release --target "$TARGET_TRIPLE" --no-default-features --features default-ring --bin realm
       cp "/target-cache/${TARGET_TRIPLE}/release/realm" /src/.docker-realm-out
