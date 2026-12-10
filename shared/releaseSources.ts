@@ -87,10 +87,14 @@ export function buildAgentInstallerCommand(options: { action: "install" | "unins
   if (options.action !== "uninstall" && options.token) args.push("--token", shellSingleQuote(options.token));
   const bootstrap = [
     `g=${GITHUB_AGENT_INSTALLER_RAW_URL}`, `c=${CNB_AGENT_INSTALLER_RAW_URL}`,
-    'p(){ t=$(LC_ALL=C curl -fsSI -o /dev/null -w "%{time_total}" --connect-timeout 2 --max-time 3 "$1" 2>/dev/null) && printf "%s" "$t" || printf 999; }',
-    'tg=$(p "$g")', 'tc=$(p "$c")',
-    'if LC_ALL=C awk "BEGIN{exit !(($tc+0) < ($tg+0))}" 2>/dev/null; then u1=$c; u2=$g; else u1=$g; u2=$c; fi',
-    '{ s=$(curl -fsSL "$u1") || s=$(curl -fsSL "$u2"); } && printf "%s\\n" "$s" | sh -s -- "$@"',
+    'd(){ x=$(curl -fsSL --connect-timeout 4 --max-time 30 "$1" 2>/dev/null) || return 1; case "$x" in "#!/bin/sh"*) printf "%s\\n" "$x";; *) return 1;; esac; }',
+    'td=$(mktemp -d 2>/dev/null || mktemp -d -t jf)',
+    '(curl -fsSI -o /dev/null --connect-timeout 2 --max-time 3 "$g" 2>/dev/null && printf github >"$td/g" && ln "$td/g" "$td/w" 2>/dev/null; : >"$td/dg") & p1=$!',
+    '(curl -fsSI -o /dev/null --connect-timeout 2 --max-time 3 "$c" 2>/dev/null && printf cnb >"$td/c" && ln "$td/c" "$td/w" 2>/dev/null; : >"$td/dc") & p2=$!',
+    'i=0; while [ "$i" -lt 35 ] && [ ! -s "$td/w" ] && { [ ! -f "$td/dg" ] || [ ! -f "$td/dc" ]; }; do sleep 0.1 2>/dev/null || { sleep 1; i=$((i+9)); }; i=$((i+1)); done',
+    'w=$(cat "$td/w" 2>/dev/null || true); kill "$p1" "$p2" 2>/dev/null || true; wait "$p1" 2>/dev/null || true; wait "$p2" 2>/dev/null || true; rm -rf "$td" 2>/dev/null || true',
+    'if [ "$w" = cnb ]; then u1=$c; r1=cnb; u2=$g; r2=github; else u1=$g; r1=github; u2=$c; r2=cnb; fi',
+    '{ { s=$(d "$u1") && r=$r1; } || { s=$(d "$u2") && r=$r2; }; } && printf "%s\\n" "$s" | JUSTFORWARD_RELEASE_SOURCE="$r" sh -s -- "$@"',
   ].join("; ");
   return `sh -c '${bootstrap}' _${args.length ? ` ${args.join(" ")}` : ""}`;
 }

@@ -13,6 +13,8 @@ import { createBackendExpressApp } from "../backendListener";
 import { agentTokenFingerprint, decryptPayload, encryptPayload, resetAgentCryptoCaches, signAgentChallengeAuthProof } from "../agentCrypto";
 import { resetAgentAuthChallengesForTests } from "../agentAuthChallenge";
 import { getHeartbeatFastPathStats, resetHeartbeatFastPathStats } from "../agentHeartbeatRoute";
+import { legacyAgentUpgradeCnbAccelerator } from "../agentRouteUtils";
+import { CNB_REPO_URL } from "../../shared/releaseSources";
 import { createPanelBackupEnvelope, decryptMigrationSnapshotBackup, exportMigrationSnapshot, importMigrationSnapshot } from "../migration";
 import { runLegacyMigrationCli } from "../legacyMigrationCli";
 import { resetAdminPassword, runResetAdminPasswordCli } from "../resetAdminPasswordCli";
@@ -318,4 +320,16 @@ test("behavioral: legacy migration CLI & reset-admin-password CLI end-to-end", a
     await closeDatabase();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("behavioral: legacyAgentUpgradeCnbAccelerator unlocks CNB fallback only for <=0.0.6 Mainland China/unknown hosts", () => {
+  assert.equal(legacyAgentUpgradeCnbAccelerator({ agentVersion: "0.0.6", geoCountryCode: "CN" }, CNB_REPO_URL), CNB_REPO_URL);
+  assert.equal(legacyAgentUpgradeCnbAccelerator({ agentVersion: "v0.0.5", geoCountryCode: null }, CNB_REPO_URL), CNB_REPO_URL);
+  assert.equal(legacyAgentUpgradeCnbAccelerator({ agentVersion: "", geoCountryCode: "cn" }, CNB_REPO_URL), CNB_REPO_URL);
+  assert.equal(legacyAgentUpgradeCnbAccelerator({ agentVersion: "0.0.6", geoCountryCode: "US", geoCountryCodeOverride: "CN" }, CNB_REPO_URL), CNB_REPO_URL);
+  assert.equal(legacyAgentUpgradeCnbAccelerator({ agentVersion: "0.0.6", geoCountryCode: "US" }, CNB_REPO_URL), undefined);
+  assert.equal(legacyAgentUpgradeCnbAccelerator({ agentVersion: "0.0.6", geoCountryCode: "CN", geoCountryCodeOverride: "SG" }, CNB_REPO_URL), undefined);
+  assert.equal(legacyAgentUpgradeCnbAccelerator({ agentVersion: "0.0.7", geoCountryCode: "CN" }, CNB_REPO_URL), undefined);
+  assert.equal(legacyAgentUpgradeCnbAccelerator({ agentVersion: "0.0.8", geoCountryCode: null }, CNB_REPO_URL), undefined);
+  assert.equal(legacyAgentUpgradeCnbAccelerator({ agentVersion: "dev", geoCountryCode: "CN" }, CNB_REPO_URL), undefined);
 });

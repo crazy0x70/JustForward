@@ -3,11 +3,12 @@
   <h1>JustForward</h1>
   <p>Linux 端口转发与加密隧道管理面板（GOST / Realm / iptables / nftables / socat）</p>
   <p>
-    <a href="https://github.com/crazy0x70/JustForward/releases"><img src="https://img.shields.io/github/v/release/crazy0x70/JustForward?include_prereleases&label=Release&color=0ea5e9" alt="Release" /></a>
+    <a href="https://cnb.cool/crazy0x70/JustForward/-/build/logs"><img src="https://cnb.cool/crazy0x70/JustForward/-/badge/git/latest/ci/status/push" alt="CNB Build" /></a>
+    <a href="https://cnb.cool/crazy0x70/JustForward/-/releases"><img src="https://img.shields.io/badge/CNB-Releases-0ea5e9" alt="CNB Releases" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
     <a href="./Dockerfile"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white" alt="Docker" /></a>
   </p>
-  <p><strong>简体中文</strong> · <a href="./README.en.md">English</a> · <a href="./docs/guide/index.md">使用文档</a> · <a href="https://github.com/crazy0x70/JustForward/releases">Releases</a></p>
+  <p><strong>简体中文</strong> · <a href="./README.en.md">English</a> · <a href="./docs/guide/index.md">使用文档</a> · <a href="https://cnb.cool/crazy0x70/JustForward/-/releases">Releases</a></p>
 </div>
 
 ## 面板安装（Docker Compose）
@@ -20,11 +21,11 @@
 
 ```bash
 mkdir -p justforward && cd justforward
-curl -fsSLO https://raw.githubusercontent.com/crazy0x70/JustForward/main/docker-compose.yml
+curl -fsSL https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/docker-compose.cnb.yml -o docker-compose.yml
 docker compose up -d
 ```
 
-> **中国大陆主机镜像加速（CNB）**：可将 `docker-compose.yml` 中的 `image` 改为 `docker.cnb.cool/crazy0x70/justforward:latest`（或直接从 `https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/docker-compose.yml` 拉取），面板后台热升级也会自动从 `docker.cnb.cool` 拉取更新层。
+> **海外主机镜像（GitHub / GHCR）**：海外服务器也可将 `docker-compose.yml` 中的 `image` 改为 `ghcr.io/crazy0x70/justforward:latest`（或直接从 [GitHub](https://github.com/crazy0x70/JustForward) 拉取 `https://raw.githubusercontent.com/crazy0x70/JustForward/main/docker-compose.yml`），面板后台热升级会自动测速选择 `docker.cnb.cool` 或 `ghcr.io` 拉取更新层。
 
 也可以直接在目录中新建 `docker-compose.yml` 并写入以下内容后执行 `docker compose up -d`：
 
@@ -33,7 +34,7 @@ name: justforward
 
 services:
   justforward:
-    image: ghcr.io/crazy0x70/justforward:latest
+    image: docker.cnb.cool/crazy0x70/justforward:latest
     container_name: justforward-panel
     restart: unless-stopped
     extra_hosts:
@@ -78,7 +79,7 @@ docker exec -u justforward:justforward -it justforward-panel node dist/reset-adm
 docker compose down && rm -rf ./data docker-compose.yml
 ```
 
-> 面板镜像同步发布至 `ghcr.io/crazy0x70/justforward` 与国内镜像 `docker.cnb.cool/crazy0x70/justforward`（均支持 `linux/amd64` 与 `linux/arm64`）；节点 Agent、加固 GOST（`gost-amd64` / `gost-arm64`）与加固 Realm（`realm-amd64` / `realm-arm64`）运行时二进制及 `SHA256SUMS` 校验文件（共 7 项发布资产）同步发布在 [GitHub Releases](https://github.com/crazy0x70/JustForward/releases) 与 [CNB Releases](https://cnb.cool/crazy0x70/JustForward/-/releases)。面板更新检查、节点安装脚本与 Agent 在线自升级均会在各自所在主机自动测试 GitHub 与 CNB 延迟，优先选择低延迟源并在失败时自动回退备用源，无需手动配置加速地址。
+> 面板镜像同步发布至国内 CNB 镜像 `docker.cnb.cool/crazy0x70/justforward` 与国际镜像 `ghcr.io/crazy0x70/justforward`（均支持 `linux/amd64` 与 `linux/arm64`）；节点 Agent、加固 GOST（`gost-amd64` / `gost-arm64`）与加固 Realm（`realm-amd64` / `realm-arm64`）运行时二进制及 `SHA256SUMS` 校验文件（共 7 项发布资产）同步发布在 [CNB Releases](https://cnb.cool/crazy0x70/JustForward/-/releases) 与 [GitHub Releases](https://github.com/crazy0x70/JustForward/releases)。面板更新检查、节点安装脚本与 Agent 在线自升级均会在各自所在主机直接测试 CNB 与 GitHub 可达性与延迟（Agent 在线自升级由 Go 进程直接测速并下载校验，无需额外下载 `install-agent.sh`；连续 3 次命中同一源后从第 4 次起优先直连该源免测速，发生回退时重新测速计数），优先选择可达的低延迟源并在异常或卡顿时自动回退备用源，无需手动配置加速地址。
 
 ## 首次登录与节点接入（Agent）
 
@@ -90,28 +91,28 @@ docker compose down && rm -rf ./data docker-compose.yml
 4. 在目标节点执行零参数交互式管理菜单（引导接入面板、按编号选择多实例升级 / 补装转发组件 / 启停重启 / 查看状态与日志 / 卸载）：
 
 ```bash
-curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | sh
+curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | sh
 ```
 
 非交互 / 自动化参数示例（也可在面板「主机监控 → 添加主机」直接复制专属安装命令；代理配置保存在 `/etc/justforward/agent/config.json` 的 `proxyUrl`，仅用于面板通信与二进制下载，详见 [Agent 代理指南](docs/guide/agent-proxy-manager.md)）：
 
 ```bash
-# 安装（脚本会自动测试 GitHub / CNB 延迟并选择较快源；可追加 --version vX.Y.Z 指定版本）
-curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
-  sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
-
-# 中国大陆主机可直接从 CNB 拉取安装脚本（脚本内同样自动测速选择 GitHub / CNB 下载源）
+# 安装（脚本会自动测试 CNB / GitHub 延迟并选择较快源；可追加 --version vX.Y.Z 指定版本）
 curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | \
   sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
 
+# 海外主机也可从 GitHub 拉取安装脚本（脚本内同样自动测速选择 GitHub / CNB 下载源）
+curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
+  sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
+
 # 通过代理安装
-curl --proxy 'socks5h://127.0.0.1:1080' -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
+curl --proxy 'socks5h://127.0.0.1:1080' -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | \
   sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN' --proxy 'socks5h://127.0.0.1:1080'
 
 # 升级 / 补装转发组件（iptables|nftables|realm|socat|gost）/ 卸载（多面板共存主机可追加 --panel URL 或 --all）
-curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | sh -s -- --upgrade
-curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | sh -s -- --install-tool gost
-curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | sh -s -- --uninstall
+curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | sh -s -- --upgrade
+curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | sh -s -- --install-tool gost
+curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | sh -s -- --uninstall
 ```
 
 > 在面板「主机管理」删除节点时，也可直接下发远程 Agent 自卸载指令，自动清理对应面板槽位的服务、配置与运行态而不影响同机其他面板实例。

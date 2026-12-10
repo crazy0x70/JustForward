@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -910,4 +913,391 @@ func TestBehavioralSelfTestAndTCPUDPLinkProbes(t *testing.T) {
 	if !reported.Load() {
 		t.Fatal("handleSelfTest did not post result to mock panel")
 	}
+}
+
+func makeTestLinuxELF(arch string, tag byte) []byte {
+	elfBytes := make([]byte, 256)
+	copy(elfBytes, []byte{0x7f, 'E', 'L', 'F', 2, 1, 1})
+	binary.LittleEndian.PutUint16(elfBytes[16:18], 2) // ET_EXEC
+	binary.LittleEndian.PutUint16(elfBytes[18:20], mapBool(arch == "arm64", uint16(183), uint16(62)))
+	binary.LittleEndian.PutUint32(elfBytes[20:24], 1) // EV_CURRENT
+	elfBytes[128] = tag
+	return elfBytes
+}
+
+func TestBehavioralAgentUpgradeDirectProbeFallbackAndRetry(t *testing.T) {
+	arch := runtime.GOARCH
+	if arch != "amd64" && arch != "arm64" {
+		t.Skipf("unsupported test arch %s", arch)
+	}
+	agentAsset := "justforward-agent-linux-" + arch
+	rtAsset := "gost-" + arch
+
+	prevRepo, prevCnb := upgradeReleaseRepoURL, upgradeCnbRepoURL
+	prevDest, prevRt, prevRlm := upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath
+	prevPrefPath := upgradeSourcePreferencePath
+	prevRestart := upgradeServiceRestart
+	prevProbeTO, prevSumsTO, prevStallTO, prevRetryDelay := upgradeSourceProbeTimeout, upgradeFetchSumsTimeout, upgradeReadStallTimeout, upgradeRetryBaseDelay
+	t.Cleanup(func() {
+		upgradeReleaseRepoURL, upgradeCnbRepoURL = prevRepo, prevCnb
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath = prevDest, prevRt, prevRlm
+		upgradeSourcePreferencePath = prevPrefPath
+		upgradeServiceRestart = prevRestart
+		upgradeSourceProbeTimeout, upgradeFetchSumsTimeout, upgradeReadStallTimeout, upgradeRetryBaseDelay = prevProbeTO, prevSumsTO, prevStallTO, prevRetryDelay
+		clearSelfUpgradeRetryTimer()
+		releaseSelfUpgradeLock()
+		agentUpgradeHTTPTransport.CloseIdleConnections()
+	})
+
+	upgradeServiceRestart = func() error { return nil }
+	upgradeSourceProbeTimeout = 100 * time.Millisecond
+	upgradeFetchSumsTimeout = 250 * time.Millisecond
+	upgradeReadStallTimeout = 100 * time.Millisecond
+
+	// Subcase 1: GitHub serves HTML sinkhole on binary CDN (e.g. Mainland China block/hijack) -> direct Agent probe picks CNB.
+	t.Run("DirectProbeSelectsCNBWhenGithubBinaryUnreachable", func(t *testing.T) {
+		tmp := t.TempDir()
+		dest := filepath.Join(tmp, "justforward-agent")
+		_ = os.WriteFile(dest, []byte("old-agent"), 0755)
+		cnbELF := makeTestLinuxELF(arch, 0xC1)
+		cnbSum := sha256.Sum256(cnbELF)
+		sumsText := hex.EncodeToString(cnbSum[:]) + "  " + agentAsset + "\n"
+
+		var sawScriptReq, cnbFullDownloads atomic.Int32
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ".sh") {
+				sawScriptReq.Add(1)
+			}
+			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
+				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>blocked</html>"))
+		}))
+		defer ghSrv.Close()
+		cnbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, ".sh") {
+				sawScriptReq.Add(1)
+			}
+			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
+				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			if r.Header.Get("Range") == "" {
+				cnbFullDownloads.Add(1)
+			}
+			_, _ = w.Write(cnbELF)
+		}))
+		defer cnbSrv.Close()
+
+		upgradeReleaseRepoURL, upgradeCnbRepoURL = ghSrv.URL, cnbSrv.URL
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath = dest, "", ""
+		if err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: "0.0.8"}); err != nil {
+			t.Fatalf("expected CNB upgrade to succeed, got err=%v", err)
+		}
+		if sawScriptReq.Load() != 0 {
+			t.Fatalf("agent self-upgrade must not download shell scripts, got %d requests", sawScriptReq.Load())
+		}
+		if cnbFullDownloads.Load() != 1 {
+			t.Fatalf("expected exactly 1 full binary download from CNB, got %d", cnbFullDownloads.Load())
+		}
+		if got, _ := os.ReadFile(dest); !bytes.Equal(got, cnbELF) {
+			t.Fatalf("swapped binary does not match CNB ELF")
+		}
+	})
+
+	// Subcase 2: Overseas fast GitHub beats slower CNB -> direct Agent probe picks GitHub.
+	t.Run("DirectProbeSelectsFasterGithub", func(t *testing.T) {
+		tmp := t.TempDir()
+		dest := filepath.Join(tmp, "justforward-agent")
+		_ = os.WriteFile(dest, []byte("old-agent"), 0755)
+		ghELF := makeTestLinuxELF(arch, 0xA1)
+		ghSum := sha256.Sum256(ghELF)
+		sumsText := hex.EncodeToString(ghSum[:]) + "  " + agentAsset + "\n"
+
+		var ghFullDownloads, cnbFullDownloads atomic.Int32
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
+				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			if r.Header.Get("Range") == "" {
+				ghFullDownloads.Add(1)
+			}
+			_, _ = w.Write(ghELF)
+		}))
+		defer ghSrv.Close()
+		cnbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(150 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
+				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			if r.Header.Get("Range") == "" {
+				cnbFullDownloads.Add(1)
+			}
+			_, _ = w.Write(ghELF)
+		}))
+		defer cnbSrv.Close()
+
+		upgradeReleaseRepoURL, upgradeCnbRepoURL = ghSrv.URL, cnbSrv.URL
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath = dest, "", ""
+		if err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: "0.0.8"}); err != nil {
+			t.Fatalf("expected GitHub upgrade to succeed, got err=%v", err)
+		}
+		if ghFullDownloads.Load() != 1 || cnbFullDownloads.Load() != 0 {
+			t.Fatalf("expected GitHub full download=1 and CNB=0, got gh=%d cnb=%d", ghFullDownloads.Load(), cnbFullDownloads.Load())
+		}
+	})
+
+	// Subcase 3: Primary stalls mid-stream -> stall timeout falls back to CNB and promotes CNB for subsequent assets.
+	t.Run("StallFallbackPromotesBackupSourceForSubsequentAssets", func(t *testing.T) {
+		tmp := t.TempDir()
+		dest := filepath.Join(tmp, "justforward-agent")
+		rtDest := filepath.Join(tmp, "justforward-runtime")
+		_ = os.WriteFile(dest, []byte("old-agent"), 0755)
+		agentELF := makeTestLinuxELF(arch, 0xB1)
+		rtELF := makeTestLinuxELF(arch, 0xB2)
+		agentSum := sha256.Sum256(agentELF)
+		rtSum := sha256.Sum256(rtELF)
+		sumsText := hex.EncodeToString(agentSum[:]) + "  " + agentAsset + "\n" + hex.EncodeToString(rtSum[:]) + "  " + rtAsset + "\n"
+
+		var ghAgentFull, ghRtFull, cnbAgentFull, cnbRtFull atomic.Int32
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
+				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(agentELF[:64])
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/"+rtAsset) {
+				ghRtFull.Add(1)
+				_, _ = w.Write(rtELF)
+				return
+			}
+			ghAgentFull.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(agentELF[:16])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
+		}))
+		defer ghSrv.Close()
+		cnbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Range") != "" || (strings.HasSuffix(r.URL.Path, "/SHA256SUMS") && cnbAgentFull.Load() == 0) {
+				select {
+				case <-time.After(45 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
+				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/"+rtAsset) {
+				cnbRtFull.Add(1)
+				_, _ = w.Write(rtELF)
+				return
+			}
+			if r.Header.Get("Range") == "" {
+				cnbAgentFull.Add(1)
+			}
+			_, _ = w.Write(agentELF)
+		}))
+		defer cnbSrv.Close()
+
+		upgradeReleaseRepoURL, upgradeCnbRepoURL = ghSrv.URL, cnbSrv.URL
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath = dest, rtDest, ""
+		err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: "0.0.8"})
+		if runtime.GOOS != "linux" {
+			if err != nil {
+				t.Fatalf("expected stall fallback upgrade to succeed, got err=%v", err)
+			}
+		} else if err != nil && !strings.Contains(err.Error(), "self-check failed for "+rtAsset) {
+			t.Fatalf("unexpected upgrade error on linux: %v", err)
+		}
+		if ghAgentFull.Load() != 1 || cnbAgentFull.Load() != 1 {
+			t.Fatalf("expected ghAgentFull=1 cnbAgentFull=1, got gh=%d cnb=%d", ghAgentFull.Load(), cnbAgentFull.Load())
+		}
+		if ghRtFull.Load() != 0 || cnbRtFull.Load() != 1 {
+			t.Fatalf("expected promoted CNB to serve runtime without retrying GitHub, got ghRt=%d cnbRt=%d", ghRtFull.Load(), cnbRtFull.Load())
+		}
+	})
+
+	// Subcase 4: Transient upgrade failure releases lock and triggers retry heartbeat wake.
+	t.Run("FailureSchedulesRetryHeartbeatWake", func(t *testing.T) {
+		failSrv := httptest.NewServer(http.NotFoundHandler())
+		defer failSrv.Close()
+		upgradeSourcePreferencePath = filepath.Join(t.TempDir(), "upgrade_source_preference.json")
+		upgradeReleaseRepoURL, upgradeCnbRepoURL = failSrv.URL, failSrv.URL
+		upgradeRetryBaseDelay = 40 * time.Millisecond
+		clearSelfUpgradeRetryTimer()
+		releaseSelfUpgradeLock()
+		for {
+			select {
+			case <-heartbeatWakeCh:
+			default:
+				goto drained
+			}
+		}
+	drained:
+		selfUpgrade(Config{}, &agentUpgrade{TargetVersion: "9.9.8", ReleaseVersion: "9.9.8"})
+		select {
+		case <-heartbeatWakeCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected selfUpgrade failure to schedule a heartbeat retry wake")
+		}
+		if atomic.LoadInt32(&upgradeStarted) != 0 {
+			t.Fatal("expected self-upgrade lock to be released after failure")
+		}
+	})
+
+	// Subcase 5: First 3 consecutive upgrades using CNB establish streak; 4th skips probing; fallback resets count to 0.
+	t.Run("StreakSkipsProbeOnFourthUntilFallbackResetsCount", func(t *testing.T) {
+		tmp := t.TempDir()
+		dest := filepath.Join(tmp, "justforward-agent")
+		prefPath := filepath.Join(tmp, "upgrade_source_preference.json")
+		_ = os.WriteFile(dest, []byte("old-agent"), 0755)
+		elfBin := makeTestLinuxELF(arch, 0xD1)
+		elfSum := sha256.Sum256(elfBin)
+		sumsText := hex.EncodeToString(elfSum[:]) + "  " + agentAsset + "\n"
+
+		var ghDelayMs, cnbDelayMs atomic.Int64
+		var cnbFail atomic.Bool
+		var ghTotalReqs, ghFullReqs, cnbRangeProbes, cnbFullReqs atomic.Int32
+
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ghTotalReqs.Add(1)
+			if d := ghDelayMs.Load(); d > 0 {
+				select {
+				case <-time.After(time.Duration(d) * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
+				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(elfBin[:64])
+				return
+			}
+			ghFullReqs.Add(1)
+			_, _ = w.Write(elfBin)
+		}))
+		defer ghSrv.Close()
+
+		cnbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if cnbFail.Load() {
+				http.Error(w, "upstream down", http.StatusBadGateway)
+				return
+			}
+			if d := cnbDelayMs.Load(); d > 0 {
+				select {
+				case <-time.After(time.Duration(d) * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			if strings.HasSuffix(r.URL.Path, "/SHA256SUMS") {
+				_, _ = w.Write([]byte(sumsText))
+				return
+			}
+			if r.Header.Get("Range") != "" {
+				cnbRangeProbes.Add(1)
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(elfBin[:64])
+				return
+			}
+			cnbFullReqs.Add(1)
+			_, _ = w.Write(elfBin)
+		}))
+		defer cnbSrv.Close()
+
+		upgradeReleaseRepoURL, upgradeCnbRepoURL = ghSrv.URL, cnbSrv.URL
+		upgradeBinaryDestPath, upgradeRuntimeDestPath, upgradeRealmDestPath = dest, "", ""
+		upgradeSourcePreferencePath = prefPath
+
+		// Upgrades 1, 2, 3: CNB wins direct probe each time; streak increments 1 -> 2 -> 3.
+		ghDelayMs.Store(50)
+		for run := 1; run <= 3; run++ {
+			beforeProbes := cnbRangeProbes.Load()
+			if err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: fmt.Sprintf("0.0.%d", 10+run)}); err != nil {
+				t.Fatalf("upgrade #%d failed: %v", run, err)
+			}
+			if cnbRangeProbes.Load() != beforeProbes+1 {
+				t.Fatalf("upgrade #%d expected direct probe (Range request) on CNB, got delta=%d", run, cnbRangeProbes.Load()-beforeProbes)
+			}
+			pref := loadUpgradeSourcePreference()
+			if pref.Source != "cnb" || pref.ConsecutiveCount != run {
+				t.Fatalf("upgrade #%d expected pref={cnb %d}, got %+v", run, run, pref)
+			}
+		}
+
+		// Upgrade 4: streak == 3 -> skips probing completely (even with GitHub instant 0ms delay!).
+		ghDelayMs.Store(0)
+		ghTotalReqs.Store(0)
+		cnbRangeProbes.Store(0)
+		cnbFullReqs.Store(0)
+		if err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: "0.0.14"}); err != nil {
+			t.Fatalf("upgrade #4 failed: %v", err)
+		}
+		if ghTotalReqs.Load() != 0 || cnbRangeProbes.Load() != 0 || cnbFullReqs.Load() != 1 {
+			t.Fatalf("upgrade #4 should skip probing and download directly from CNB: ghTotal=%d cnbProbes=%d cnbFull=%d", ghTotalReqs.Load(), cnbRangeProbes.Load(), cnbFullReqs.Load())
+		}
+		if pref := loadUpgradeSourcePreference(); pref.Source != "cnb" || pref.ConsecutiveCount != 4 {
+			t.Fatalf("upgrade #4 expected pref={cnb 4}, got %+v", pref)
+		}
+
+		// Upgrade 5: pinned CNB fails -> falls back to GitHub and resets streak counter to 0.
+		cnbFail.Store(true)
+		ghFullReqs.Store(0)
+		if err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: "0.0.15"}); err != nil {
+			t.Fatalf("upgrade #5 fallback failed: %v", err)
+		}
+		if ghFullReqs.Load() != 1 {
+			t.Fatalf("upgrade #5 expected fallback download from GitHub, got ghFull=%d", ghFullReqs.Load())
+		}
+		if pref := loadUpgradeSourcePreference(); pref.Source != "" || pref.ConsecutiveCount != 0 {
+			t.Fatalf("upgrade #5 fallback must reset persisted preference to empty/0, got %+v", pref)
+		}
+
+		// Upgrades 6 & 7: CNB healthy again -> probing resumes and restarts count 1 -> 2.
+		cnbFail.Store(false)
+		ghDelayMs.Store(50)
+		cnbRangeProbes.Store(0)
+		for step := 1; step <= 2; step++ {
+			if err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: fmt.Sprintf("0.0.%d", 15+step)}); err != nil {
+				t.Fatalf("post-fallback upgrade #%d failed: %v", step, err)
+			}
+			if cnbRangeProbes.Load() != int32(step) {
+				t.Fatalf("post-fallback upgrade #%d expected probing to resume, got cnbProbes=%d", step, cnbRangeProbes.Load())
+			}
+			if pref := loadUpgradeSourcePreference(); pref.Source != "cnb" || pref.ConsecutiveCount != step {
+				t.Fatalf("post-fallback upgrade #%d expected pref={cnb %d}, got %+v", step, step, pref)
+			}
+		}
+
+		// Upgrade 8: before CNB reaches 3, GitHub becomes faster -> probed run switches streak to github=1 instead of pinning.
+		ghDelayMs.Store(0)
+		cnbDelayMs.Store(50)
+		if err := performSelfUpgrade(Config{}, &agentUpgrade{ReleaseVersion: "0.0.18"}); err != nil {
+			t.Fatalf("upgrade #8 source switch failed: %v", err)
+		}
+		if pref := loadUpgradeSourcePreference(); pref.Source != "github" || pref.ConsecutiveCount != 1 {
+			t.Fatalf("upgrade #8 expected streak reset to {github 1}, got %+v", pref)
+		}
+	})
 }

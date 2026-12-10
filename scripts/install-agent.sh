@@ -34,7 +34,7 @@ SELECTED_RELEASE_SOURCE="${JUSTFORWARD_RELEASE_SOURCE:-}"; JUSTFORWARD_SOURCE_PR
 JUSTFORWARD_REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-$REALM_VERSION}"; JUSTFORWARD_REALM_SHA256="${JUSTFORWARD_REALM_SHA256:-}"
 JUSTFORWARD_AGENT_PROXY="${JUSTFORWARD_AGENT_PROXY:-}"; JUSTFORWARD_CURL_CONNECT_TIMEOUT="${JUSTFORWARD_CURL_CONNECT_TIMEOUT:-15}"
 JUSTFORWARD_CURL_LOW_SPEED_LIMIT="${JUSTFORWARD_CURL_LOW_SPEED_LIMIT:-1024}"
-JUSTFORWARD_CURL_LOW_SPEED_TIME="${JUSTFORWARD_CURL_LOW_SPEED_TIME:-${JUSTFORWARD_CURL_ASSET_LOW_SPEED_TIME:-180}}"
+JUSTFORWARD_CURL_LOW_SPEED_TIME="${JUSTFORWARD_CURL_LOW_SPEED_TIME:-${JUSTFORWARD_CURL_ASSET_LOW_SPEED_TIME:-20}}"
 JUSTFORWARD_CURL_ASSET_LOW_SPEED_TIME="${JUSTFORWARD_CURL_ASSET_LOW_SPEED_TIME:-$JUSTFORWARD_CURL_LOW_SPEED_TIME}"
 
 SERVICE_NAME="${SERVICE_NAME:-justforward-agent}"; GO_AGENT_BIN="${GO_AGENT_BIN:-/usr/local/bin/justforward-agent}"
@@ -94,8 +94,9 @@ http_probe_url() {
   _hpu_url="$1"; _hpu_mode="${2:-head}"; _hpu_accept="${3:-}"; _hpu_timeout="${JUSTFORWARD_SOURCE_PROBE_TIMEOUT:-3}"
   if command -v curl >/dev/null 2>&1; then
     if [ "$_hpu_mode" = "head" ]; then curl -fsSI --connect-timeout "$_hpu_timeout" --max-time "$_hpu_timeout" -o /dev/null "$_hpu_url" >/dev/null 2>&1
-    elif [ -n "$_hpu_accept" ]; then curl -fsS --connect-timeout "$_hpu_timeout" --max-time "$_hpu_timeout" -H "Accept: $_hpu_accept" -o /dev/null "$_hpu_url" >/dev/null 2>&1
-    else curl -fsS --connect-timeout "$_hpu_timeout" --max-time "$_hpu_timeout" -o /dev/null "$_hpu_url" >/dev/null 2>&1; fi
+    elif [ "$_hpu_mode" = "head_follow" ]; then curl -fsSLI --connect-timeout "$_hpu_timeout" --max-time "$_hpu_timeout" -o /dev/null "$_hpu_url" >/dev/null 2>&1
+    elif [ -n "$_hpu_accept" ]; then curl -fsSL --connect-timeout "$_hpu_timeout" --max-time "$_hpu_timeout" -H "Accept: $_hpu_accept" -o /dev/null "$_hpu_url" >/dev/null 2>&1
+    else curl -fsSL --connect-timeout "$_hpu_timeout" --max-time "$_hpu_timeout" -o /dev/null "$_hpu_url" >/dev/null 2>&1; fi
     return $?
   fi
   if command -v wget >/dev/null 2>&1; then
@@ -111,10 +112,17 @@ select_fastest_release_source() {
   if ! cnb_mirror_active; then SELECTED_RELEASE_SOURCE="github"; return 0; fi
   _sfrs_gh_repo="$(trim_trailing_slashes "${GITHUB_REPO:-https://github.com/crazy0x70/JustForward}")"
   _sfrs_cnb_repo="$(trim_trailing_slashes "${CNB_REPO:-}")"
+  _sfrs_gh_url="${_sfrs_gh_repo}/releases/latest"; _sfrs_gh_mode="head_follow"
+  _sfrs_cnb_url="${_sfrs_cnb_repo}/-/releases"; _sfrs_cnb_mode="get"; _sfrs_cnb_accept="application/json"
+  if [ -n "${RELEASE_VERSION:-}" ] && is_valid_release_version "$RELEASE_VERSION"; then
+    _sfrs_tag="v${RELEASE_VERSION#[vV]}"
+    _sfrs_gh_url="$(release_download_base_for_source github "$_sfrs_tag")/SHA256SUMS"; _sfrs_gh_mode="get"
+    _sfrs_cnb_url="$(release_download_base_for_source cnb "$_sfrs_tag")/SHA256SUMS"; _sfrs_cnb_mode="get"; _sfrs_cnb_accept=""
+  fi
   _sfrs_dir="$(mktemp -d /tmp/justforward-probe.XXXXXX 2>/dev/null || mktemp -d)"
-  ( http_probe_url "${_sfrs_gh_repo}/releases/latest" "head" && { printf 'github\n' > "${_sfrs_dir}/w.github"; mv "${_sfrs_dir}/w.github" "${_sfrs_dir}/winner" 2>/dev/null || true; }; : > "${_sfrs_dir}/done.github" ) &
+  ( http_probe_url "$_sfrs_gh_url" "$_sfrs_gh_mode" && { printf 'github\n' > "${_sfrs_dir}/w.github"; ln "${_sfrs_dir}/w.github" "${_sfrs_dir}/winner" 2>/dev/null || true; }; : > "${_sfrs_dir}/done.github" ) &
   _sfrs_pid_gh=$!
-  ( http_probe_url "${_sfrs_cnb_repo}/-/releases" "get" "application/json" && { printf 'cnb\n' > "${_sfrs_dir}/w.cnb"; mv "${_sfrs_dir}/w.cnb" "${_sfrs_dir}/winner" 2>/dev/null || true; }; : > "${_sfrs_dir}/done.cnb" ) &
+  ( http_probe_url "$_sfrs_cnb_url" "$_sfrs_cnb_mode" "$_sfrs_cnb_accept" && { printf 'cnb\n' > "${_sfrs_dir}/w.cnb"; ln "${_sfrs_dir}/w.cnb" "${_sfrs_dir}/winner" 2>/dev/null || true; }; : > "${_sfrs_dir}/done.cnb" ) &
   _sfrs_pid_cnb=$!
   _sfrs_max_ticks=$(( (${JUSTFORWARD_SOURCE_PROBE_TIMEOUT:-3} + 1) * 20 )); _sfrs_tick=0
   while [ "$_sfrs_tick" -lt "$_sfrs_max_ticks" ]; do
@@ -648,6 +656,7 @@ download_release_binary() {
       if [ -z "$_drb_expected" ]; then
         echo "[警告] 未从 ${_drb_src} 获取到 ${_drb_tag}/${_drb_asset} 的 SHA-256 校验值（fail-closed），跳过该源" >&2
       elif download_url_binary "$(release_download_base_for_source "$_drb_src" "$_drb_tag")/${_drb_asset}" "$_drb_dest" "$_drb_label" "$_drb_expected"; then
+        SELECTED_RELEASE_SOURCE="$_drb_src"
         return 0
       fi
       if [ "$_drb_attempt" -eq 1 ] && [ "$_drb_sources" != "$_drb_src" ]; then echo "[警告] 从 ${_drb_src} 下载 ${_drb_label} 失败，回退到备用源" >&2; fi

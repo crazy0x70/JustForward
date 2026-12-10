@@ -256,6 +256,7 @@ func applyAgentInstanceLayout(l agentInstanceLayout) {
 	orphanGostAPIDir, orphanRealmAPIDir, orphanManagedRealmConfigDir, orphanRealmTunnelExitConfigPath = gostAPIDir, realmAPIDir, managedRealmConfigDir, realmTunnelExitConfigPath
 	agentStateDir, trafficStateDir, persistentRuntimeDir = l.StateDir, l.StateDir, l.StateDir
 	persistentFailoverDir, desiredStateRecordPath, desiredStateVersionPath = filepath.Join(l.StateDir, "failover"), filepath.Join(l.StateDir, "desired_state_records.json"), filepath.Join(l.StateDir, "desired_state_agent_version")
+	upgradeSourcePreferencePath = filepath.Join(l.StateDir, "upgrade_source_preference.json")
 	agentLogDir, agentLogPath = l.LogDir, filepath.Join(l.LogDir, "agent-go.log")
 	agentBinaryPath, runtimeBinaryPath, realmBinaryPath = l.AgentBinaryPath, l.RuntimeBinaryPath, l.RealmBinaryPath
 	upgradeBinaryDestPath, upgradeRuntimeDestPath = l.AgentBinaryPath, l.RuntimeBinaryPath

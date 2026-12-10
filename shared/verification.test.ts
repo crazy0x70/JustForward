@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import {
   arb, assertProperty, commands, createRng, runCommands, type Command,
@@ -286,7 +288,37 @@ test("releaseSources: CNB/GitHub mirror translation, Docker candidates & shell-i
   });
   const install = buildAgentInstallerCommand({ action: "install", panelUrl: "https://p.example.com", token: "tok'1" });
   assert.ok(install.includes(GITHUB_AGENT_INSTALLER_RAW_URL) && install.includes(CNB_AGENT_INSTALLER_RAW_URL) && install.includes("'tok'\\''1'"));
+  assert.ok(install.includes("#!/bin/sh") && install.includes("JUSTFORWARD_RELEASE_SOURCE="));
   assert.doesNotMatch(install, /\/api\/agent\/install\.sh|--github-accelerator|--cnb/);
+  const shCheck = spawnSync("sh", ["-n", "-c", install], { encoding: "utf8" });
+  assert.equal(shCheck.status, 0, `buildAgentInstallerCommand failed sh -n: ${shCheck.stderr}`);
+
+  // CNB root READMEs, GitHub .github READMEs, and docker-compose.cnb.yml invariants
+  const repoRoot = path.resolve(import.meta.dirname, "..");
+  const composeCnb = fs.readFileSync(path.join(repoRoot, "docker-compose.cnb.yml"), "utf8");
+  assert.ok(composeCnb.includes("image: docker.cnb.cool/crazy0x70/justforward:latest"));
+  assert.ok(composeCnb.includes('"54321:54321"') && composeCnb.includes('"54322:54322"') && composeCnb.includes("./data:/data"));
+
+  for (const readmeName of ["README.md", "README.en.md"]) {
+    const cnbReadme = fs.readFileSync(path.join(repoRoot, readmeName), "utf8");
+    assert.ok(cnbReadme.includes("https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/docker-compose.cnb.yml -o docker-compose.yml"), `${readmeName} must pull docker-compose.cnb.yml from CNB`);
+    assert.ok(cnbReadme.includes("image: docker.cnb.cool/crazy0x70/justforward:latest"), `${readmeName} must use CNB docker image`);
+    assert.ok(cnbReadme.includes("https://cnb.cool/crazy0x70/JustForward/-/releases"), `${readmeName} must link to CNB Releases`);
+    assert.ok(cnbReadme.includes("curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | sh\n"), `${readmeName} interactive command must use CNB`);
+    assert.ok(cnbReadme.includes("curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | sh -s -- --upgrade"), `${readmeName} --upgrade must use CNB`);
+    assert.ok(cnbReadme.includes("curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | sh -s -- --uninstall"), `${readmeName} --uninstall must use CNB`);
+
+    const ghReadmePath = path.join(repoRoot, ".github", readmeName);
+    const ghReadme = fs.readFileSync(ghReadmePath, "utf8");
+    assert.ok(ghReadme.includes("https://github.com/crazy0x70/JustForward/releases"), `.github/${readmeName} must link to GitHub Releases`);
+    assert.ok(ghReadme.includes("image: ghcr.io/crazy0x70/justforward:latest"), `.github/${readmeName} must use GHCR docker image`);
+    assert.ok(ghReadme.includes("curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | sh\n"), `.github/${readmeName} interactive command must use GitHub`);
+    assert.ok(ghReadme.includes("https://raw.githubusercontent.com/crazy0x70/JustForward/main/client/public/logo.svg"), `.github/${readmeName} must use absolute GitHub raw logo URL`);
+    for (const rel of ["../LICENSE", "../Dockerfile", "../docs/guide/index.md", "../docs/guide/agent-proxy-manager.md", "../docs/guide/env-vars.md", readmeName === "README.md" ? "./README.en.md" : "./README.md"]) {
+      assert.ok(ghReadme.includes(rel), `.github/${readmeName} missing relative link ${rel}`);
+      assert.ok(fs.existsSync(path.resolve(path.dirname(ghReadmePath), rel)), `.github/${readmeName} broken relative target ${rel}`);
+    }
+  }
 });
 
 test("operations, billingTime & pagination: UTC+8 calendar invariants, province mapping & bounds", () => {

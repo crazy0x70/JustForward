@@ -161,11 +161,11 @@ export function pushAgentRefresh(hostId: number, reason: string, opts: { urgent?
   setBoundedMapValue(refreshAt, id, now, 20_000);
   return sendEvent(hostId, "agent-refresh", { reason, ts: Date.now(), urgent });
 }
-export function pushAgentUpgrade(hostId: number, targetVersion: string | null, releaseVersion?: string | null) {
+export function pushAgentUpgrade(hostId: number, targetVersion: string | null, releaseVersion?: string | null, githubAccelerator?: string | null) {
   const target = targetVersion || (isReleaseSemver(AGENT_VERSION) ? AGENT_VERSION : "");
   if (!target) return false;
   invalidateAgentStableHeartbeatPlan(hostId);
-  return sendEvent(hostId, "agent-upgrade", { targetVersion: target, releaseVersion: releaseVersion || null });
+  return sendEvent(hostId, "agent-upgrade", { targetVersion: target, releaseVersion: releaseVersion || null, ...(githubAccelerator ? { githubAccelerator } : {}) });
 }
 export function evictAgentEventClient(hostId: number) { const c = clients.get(Number(hostId)); if (!c) return false; closeClient(c, c.backpressured ? "destroy" : "end"); return true; }
 export function pushAgentUninstall(hostId: number, reason = "host-deleted") {

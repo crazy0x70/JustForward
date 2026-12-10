@@ -8,7 +8,7 @@ curl -fsSL https://raw.githubusercontent.com/crazy0x70/JustForward/main/docker-c
 docker compose up -d
 ```
 
-- 默认镜像：`ghcr.io/crazy0x70/justforward:latest`；中国大陆主机可改为 `docker.cnb.cool/crazy0x70/justforward:latest`（均支持 `amd64` / `arm64` 与免 `docker.sock` 热升级）。
+- 默认镜像：`ghcr.io/crazy0x70/justforward:latest`；中国大陆主机可直接拉取 CNB 配置 `curl -fsSL https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/docker-compose.cnb.yml -o docker-compose.yml`（默认镜像 `docker.cnb.cool/crazy0x70/justforward:latest`，均支持 `amd64` / `arm64` 与免 `docker.sock` 热升级）。
 - **双端口映射**：`"54321:54321"`（Web 管理）与 `"54322:54322"`（Agent 通信）。如需修改宿主机端口，仅改冒号左侧并在后台「系统设置 → 面板后端地址」填写 Agent 实际可达地址。
 
 ## 持久化目录与安全

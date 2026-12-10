@@ -12,7 +12,8 @@ import { FORWARD_TYPES, forwardRuleProtocols, isForwardProtocolEnabled, normaliz
 import { isTunnelProtocolEnabled } from "./forwardProtocolSettings";
 import { buildPortForwardSpec, gostRuntimeApiConfig, sanitizeStructuredAgentAction } from "./agentActionCommands";
 import { clearHostTcpingRequest, hasHostTcpingRequest, isHostMetricsWatching, resolveAgentUninstallTombstoneByToken } from "./agentEvents";
-import { claimPendingSelfTestsForAgent, hasAgentVersionChanged, isAgentUpgradeTargetSatisfied, tunnelSecretSeed } from "./agentRouteUtils";
+import { claimPendingSelfTestsForAgent, hasAgentVersionChanged, isAgentUpgradeTargetSatisfied, legacyAgentUpgradeCnbAccelerator, tunnelSecretSeed } from "./agentRouteUtils";
+import { CNB_REPO_URL } from "../shared/releaseSources";
 import {
   agentHeartbeatGate, agentStableHeartbeatPlanCache, buildBusyAgentHeartbeatResponse, buildPresenceAgentHeartbeatResponse,
   selectAgentHeartbeatInterval, selectAgentTrafficReportInterval, shouldPersistAgentPresence, type AgentStableHeartbeatMatch, type AgentStableHeartbeatPlan,
@@ -494,13 +495,16 @@ export function registerAgentHeartbeatRoute(agentRouter: Router) {
       }
 
       const effectiveAgentVersion = reportedAgentVersion || String((host as any).agentVersion || "");
-      let agentUpgrade: { targetVersion: string; releaseVersion: string | null } | null = null;
+      let agentUpgrade: { targetVersion: string; releaseVersion: string | null; githubAccelerator?: string } | null = null;
       if ((host as any).agentUpgradeRequested) {
         const defTarget = isReleaseSemver(AGENT_VERSION) ? AGENT_VERSION : "";
         const target = String((host as any).agentUpgradeTargetVersion || defTarget);
         if (!target || (effectiveAgentVersion && isAgentUpgradeTargetSatisfied(effectiveAgentVersion, target, defTarget || undefined))) {
           await db.clearHostAgentUpgradeRequest(logHostId);
-        } else agentUpgrade = { targetVersion: target, releaseVersion: (host as any).agentUpgradeReleaseVersion || null };
+        } else {
+          const legacyAccel = legacyAgentUpgradeCnbAccelerator({ ...(host as any), ...(reportedAgentVersion ? { agentVersion: reportedAgentVersion } : {}) }, CNB_REPO_URL);
+          agentUpgrade = { targetVersion: target, releaseVersion: (host as any).agentUpgradeReleaseVersion || null, ...(legacyAccel ? { githubAccelerator: legacyAccel } : {}) };
+        }
       }
 
       const planEpoch = getHostTopologyEpoch(logHostId);

@@ -3,11 +3,12 @@
   <h1>JustForward</h1>
   <p>Linux port forwarding and encrypted tunnel management panel (GOST / Realm / iptables / nftables / socat)</p>
   <p>
-    <a href="https://github.com/crazy0x70/JustForward/releases"><img src="https://img.shields.io/github/v/release/crazy0x70/JustForward?include_prereleases&label=Release&color=0ea5e9" alt="Release" /></a>
+    <a href="https://cnb.cool/crazy0x70/JustForward/-/build/logs"><img src="https://cnb.cool/crazy0x70/JustForward/-/badge/git/latest/ci/status/push" alt="CNB Build" /></a>
+    <a href="https://cnb.cool/crazy0x70/JustForward/-/releases"><img src="https://img.shields.io/badge/CNB-Releases-0ea5e9" alt="CNB Releases" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT" /></a>
     <a href="./Dockerfile"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?logo=docker&logoColor=white" alt="Docker" /></a>
   </p>
-  <p><a href="./README.md">简体中文</a> · <strong>English</strong> · <a href="./docs/guide/index.md">Docs</a> · <a href="https://github.com/crazy0x70/JustForward/releases">Releases</a></p>
+  <p><a href="./README.md">简体中文</a> · <strong>English</strong> · <a href="./docs/guide/index.md">Docs</a> · <a href="https://cnb.cool/crazy0x70/JustForward/-/releases">Releases</a></p>
 </div>
 
 ## Panel Deployment (Docker Compose)
@@ -20,11 +21,11 @@ Make sure Docker and the Docker Compose plugin are installed, then run:
 
 ```bash
 mkdir -p justforward && cd justforward
-curl -fsSLO https://raw.githubusercontent.com/crazy0x70/JustForward/main/docker-compose.yml
+curl -fsSL https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/docker-compose.cnb.yml -o docker-compose.yml
 docker compose up -d
 ```
 
-> **Mainland China Mirror (CNB)**: Replace `image` in `docker-compose.yml` with `docker.cnb.cool/crazy0x70/justforward:latest` (or fetch `https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/docker-compose.yml`). Containers deployed from `docker.cnb.cool` automatically pull background panel hot-upgrade layers from `docker.cnb.cool`.
+> **International Mirror (GitHub / GHCR)**: Overseas hosts can also replace `image` in `docker-compose.yml` with `ghcr.io/crazy0x70/justforward:latest` (or fetch `https://raw.githubusercontent.com/crazy0x70/JustForward/main/docker-compose.yml` from [GitHub](https://github.com/crazy0x70/JustForward)). Panel background hot-upgrades automatically probe and pull update layers from the faster registry (`docker.cnb.cool` or `ghcr.io`).
 
 Or create `docker-compose.yml` directly with the following contents and run `docker compose up -d`:
 
@@ -33,7 +34,7 @@ name: justforward
 
 services:
   justforward:
-    image: ghcr.io/crazy0x70/justforward:latest
+    image: docker.cnb.cool/crazy0x70/justforward:latest
     container_name: justforward-panel
     restart: unless-stopped
     extra_hosts:
@@ -78,7 +79,7 @@ docker exec -u justforward:justforward -it justforward-panel node dist/reset-adm
 docker compose down && rm -rf ./data docker-compose.yml
 ```
 
-> Panel images are published to both `ghcr.io/crazy0x70/justforward` and the Mainland China CNB registry `docker.cnb.cool/crazy0x70/justforward` (`linux/amd64` and `linux/arm64`); Agent, hardened GOST (`gost-amd64` / `gost-arm64`), and hardened Realm (`realm-amd64` / `realm-arm64`) runtime binaries plus `SHA256SUMS` (7 release assets) are published on both [GitHub Releases](https://github.com/crazy0x70/JustForward/releases) and [CNB Releases](https://cnb.cool/crazy0x70/JustForward/-/releases). Panel update checks, host install commands, and Agent self-upgrades automatically probe GitHub and CNB latency on their own host and download from the faster source with automatic fallback.
+> Panel images are published to both the Mainland China CNB registry `docker.cnb.cool/crazy0x70/justforward` and the international registry `ghcr.io/crazy0x70/justforward` (`linux/amd64` and `linux/arm64`); Agent, hardened GOST (`gost-amd64` / `gost-arm64`), and hardened Realm (`realm-amd64` / `realm-arm64`) runtime binaries plus `SHA256SUMS` (7 release assets) are published on both [CNB Releases](https://cnb.cool/crazy0x70/JustForward/-/releases) and [GitHub Releases](https://github.com/crazy0x70/JustForward/releases). Panel update checks, host install commands, and Agent self-upgrades probe CNB and GitHub reachability/latency directly from their own host (Agent self-upgrades run natively in Go without downloading `install-agent.sh`, pinning a source after 3 consecutive uses to skip re-probing until any fallback resets the counter) and download from the faster reachable source with automatic stall-protected fallback.
 
 ## First Login & Agent Setup
 
@@ -90,28 +91,28 @@ Managed hosts require Linux (`linux/amd64` / `linux/arm64`) with root privileges
 4. Run the zero-argument interactive management menu on the target host (guided install, multi-instance numbered selection for upgrade, forwarding runtime installation, start/stop/restart, status/logs, and uninstall):
 
 ```bash
-curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | sh
+curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | sh
 ```
 
 Non-interactive CLI flags (or copy the host-specific install command from **Host Monitoring → Add Host**; proxy config is saved as `proxyUrl` in `/etc/justforward/agent/config.json` for panel control traffic and binary downloads only — see [Agent Proxy Guide](docs/guide/agent-proxy-manager.md)):
 
 ```bash
-# Install (automatically probes GitHub / CNB latency; add --version vX.Y.Z to pin a release)
-curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
-  sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
-
-# Mainland China hosts can bootstrap install-agent.sh directly from CNB (auto-probes GitHub / CNB for releases)
+# Install (automatically probes CNB / GitHub latency; add --version vX.Y.Z to pin a release)
 curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | \
   sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
 
+# Overseas hosts can also bootstrap install-agent.sh from GitHub (auto-probes GitHub / CNB for releases)
+curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
+  sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
+
 # Install via proxy
-curl --proxy 'socks5h://127.0.0.1:1080' -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
+curl --proxy 'socks5h://127.0.0.1:1080' -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | \
   sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN' --proxy 'socks5h://127.0.0.1:1080'
 
 # Upgrade / Install forwarding runtime (iptables|nftables|realm|socat|gost) / Uninstall (add --panel URL or --all on multi-panel hosts)
-curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | sh -s -- --upgrade
-curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | sh -s -- --install-tool gost
-curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | sh -s -- --uninstall
+curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | sh -s -- --upgrade
+curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | sh -s -- --install-tool gost
+curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | sh -s -- --uninstall
 ```
 
 > Deleting a host from the panel can also trigger remote Agent self-uninstall, removing only that panel's slot without disturbing sibling panel instances on the same host.

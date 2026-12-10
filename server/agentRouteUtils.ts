@@ -26,6 +26,15 @@ export function isAgentUpgradeTargetSatisfied(v: string | null | undefined, t: s
 }
 export const isAgentVersionBehind = (v: string | null | undefined, t: string | null | undefined) => Boolean(v && t && compareVersions(v, t) < 0);
 export const hasAgentVersionChanged = (prev: string | null | undefined, rep: string | null | undefined) => { const r = normalizeVersion(rep); return Boolean(r && r !== normalizeVersion(prev)); };
+export function legacyAgentUpgradeCnbAccelerator(
+  host: { agentVersion?: string | null; geoCountryCode?: string | null; geoCountryCodeOverride?: string | null } | null | undefined,
+  cnbRepoUrl: string,
+): string | undefined {
+  const ver = normalizeVersion(host?.agentVersion);
+  if (ver && (ver.toLowerCase() === "dev" || isAgentVersionAtLeast(ver, "0.0.7"))) return undefined;
+  const cc = String(host?.geoCountryCodeOverride || host?.geoCountryCode || "").trim().toUpperCase();
+  return !cc || cc === "CN" ? cnbRepoUrl : undefined;
+}
 export const tunnelSecretSeed = (t: any) => (t?.secret ? String(t.secret) : crypto.createHash("sha256").update(`justforward-tunnel:${t?.id}:${t?.entryHostId}:${t?.exitHostId}`).digest("hex"));
 
 export function parseSelfTestMeta(msg: unknown): SelfTestMeta | null {

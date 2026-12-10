@@ -4,6 +4,8 @@
    ```bash
    mkdir -p justforward && cd justforward
    curl -fsSL https://raw.githubusercontent.com/crazy0x70/JustForward/main/docker-compose.yml -o docker-compose.yml
+   # 中国大陆主机可直接拉取 CNB 镜像配置：
+   # curl -fsSL https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/docker-compose.cnb.yml -o docker-compose.yml
    docker compose up -d
    ```
    详见 [Docker 部署](./deploy-docker.md)。

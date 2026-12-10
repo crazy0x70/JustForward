@@ -79,6 +79,14 @@ var (
 		return t
 	}()}
 	agentPublicHTTPClient = &http.Client{Timeout: 5 * time.Second, Transport: newAgentHTTPTransport()}
+	agentUpgradeHTTPTransport = func() *http.Transport {
+		t := newAgentHTTPTransport()
+		t.DialContext = (&net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		t.TLSHandshakeTimeout = 8 * time.Second
+		t.ResponseHeaderTimeout = 12 * time.Second
+		t.IdleConnTimeout = 30 * time.Second
+		return t
+	}()
 	panelURLStream        struct {
 		sync.Mutex
 		generation uint64
@@ -126,8 +134,12 @@ func configureAgentManagementProxy(raw string) error {
 			return fmt.Errorf("unsupported proxyUrl scheme %q", u.Scheme)
 		}
 	}
-	each([]*http.Client{agentSyncHTTPClient, agentPresenceHTTPClient, agentEventHTTPClient}, func(c *http.Client) {
-		tr := c.Transport.(*http.Transport)
+	each([]*http.Transport{
+		agentSyncHTTPClient.Transport.(*http.Transport),
+		agentPresenceHTTPClient.Transport.(*http.Transport),
+		agentEventHTTPClient.Transport.(*http.Transport),
+		agentUpgradeHTTPTransport,
+	}, func(tr *http.Transport) {
 		tr.CloseIdleConnections()
 		tr.Proxy = mapBool(u == nil, (func(*http.Request) (*url.URL, error))(nil), http.ProxyURL(u))
 	})

@@ -6,6 +6,7 @@ import (
 	"context"
 	"debug/elf"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,8 +26,9 @@ import (
 )
 
 const (
-	defaultAgentReleaseRepoURL = "https://github.com/crazy0x70/JustForward"
-	defaultAgentCnbRepoURL     = "https://cnb.cool/crazy0x70/JustForward"
+	defaultAgentReleaseRepoURL   = "https://github.com/crazy0x70/JustForward"
+	defaultAgentCnbRepoURL       = "https://cnb.cool/crazy0x70/JustForward"
+	upgradeSourceStreakThreshold = 3
 )
 
 type agentServiceManagerKind string
@@ -47,6 +49,11 @@ type swappedExecutable struct {
 	hadExisting  bool
 }
 type releaseSourceBase struct{ name, baseURL string }
+type upgradeSourcePreference struct {
+	Source           string `json:"source"`
+	ConsecutiveCount int    `json:"consecutiveCount"`
+	UpdatedAt        int64  `json:"updatedAt,omitempty"`
+}
 
 var (
 	agentBinaryPath               = "/usr/local/bin/justforward-agent"
@@ -62,6 +69,15 @@ var (
 	upgradeRuntimeDestPath        = runtimeBinaryPath
 	upgradeRealmDestPath          = primaryRealmBinaryPath
 	upgradeServiceRestart         = restartAgentServiceNative
+	upgradeSourceProbeTimeout     = 5 * time.Second
+	upgradeFetchSumsTimeout       = 20 * time.Second
+	upgradeReadStallTimeout       = 20 * time.Second
+	upgradeRetryBaseDelay         = 15 * time.Second
+	upgradeRetryTarget            = ""
+	upgradeRetryCount             = 0
+	upgradeRetryTimer             *time.Timer
+	upgradeSourcePrefMu           sync.Mutex
+	upgradeSourcePreferencePath   = "/var/lib/justforward-agent/upgrade_source_preference.json"
 	uninstallRootDir              = "/"
 	upgradeForegroundMu           sync.Mutex
 	upgradeForegroundReexec       func(string) error
@@ -145,6 +161,48 @@ func checkReleaseUpgradeRedirect(req *http.Request, via []*http.Request) error {
 func releaseSelfUpgradeLock() {
 	withLock(&upgradeStateMu, func() { atomic.StoreInt32(&upgradeStarted, 0); atomic.StoreInt64(&upgradeStartedAt, 0) })
 }
+func clearSelfUpgradeRetryTimer() {
+	withLock(&upgradeStateMu, func() {
+		if upgradeRetryTimer != nil {
+			upgradeRetryTimer.Stop()
+			upgradeRetryTimer = nil
+		}
+		upgradeRetryTarget, upgradeRetryCount = "", 0
+	})
+}
+func scheduleSelfUpgradeRetry(target string) {
+	if agentShuttingDown.Load() || agentSuperseded.Load() {
+		return
+	}
+	var delay time.Duration
+	var attempt int
+	withLock(&upgradeStateMu, func() {
+		if upgradeRetryTimer != nil {
+			upgradeRetryTimer.Stop()
+			upgradeRetryTimer = nil
+		}
+		if target != upgradeRetryTarget {
+			upgradeRetryTarget, upgradeRetryCount = target, 0
+		}
+		if upgradeRetryCount >= 5 {
+			return
+		}
+		upgradeRetryCount++
+		attempt = upgradeRetryCount
+		mults := [...]int{1, 2, 4, 8, 12}
+		base := mapBool(upgradeRetryBaseDelay > 0, upgradeRetryBaseDelay, 15*time.Second)
+		delay = min(base*time.Duration(mults[attempt-1]), 3*time.Minute)
+		upgradeRetryTimer = time.AfterFunc(delay, func() {
+			withLock(&upgradeStateMu, func() { upgradeRetryTimer = nil })
+			if !agentShuttingDown.Load() && !agentSuperseded.Load() {
+				wakeHeartbeat()
+			}
+		})
+	})
+	if delay > 0 {
+		logf("self-upgrade scheduling heartbeat retry target=%s attempt=%d delay=%s", target, attempt, delay.Round(time.Millisecond))
+	}
+}
 func selfUpgrade(cfg Config, up *agentUpgrade) {
 	if up == nil {
 		return
@@ -166,9 +224,16 @@ func selfUpgrade(cfg Config, up *agentUpgrade) {
 	}
 	go func() {
 		if err := performSelfUpgrade(cfg, up); err != nil {
-			logf("self-upgrade failed target=%s err=%v", strings.TrimSpace(up.TargetVersion), err)
+			ver, verr := resolveUpgradeAssetVersion(up)
+			target := mapBool(ver != "", ver, strings.TrimSpace(up.TargetVersion))
+			logf("self-upgrade failed target=%s err=%v", target, err)
 			releaseSelfUpgradeLock()
+			if verr == nil {
+				scheduleSelfUpgradeRetry(ver)
+			}
+			return
 		}
+		clearSelfUpgradeRetryTimer()
 	}()
 }
 func resolveUpgradeAssetVersion(up *agentUpgrade) (string, error) {
@@ -201,7 +266,7 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	sumsByBase := map[string]map[string]string{}
+	defer agentUpgradeHTTPTransport.CloseIdleConnections()
 	fetchSums := func(fctx context.Context, base releaseSourceBase) (map[string]string, error) {
 		raw, err := downloadReleaseAsset(fctx, base.baseURL+"/SHA256SUMS", 1<<20)
 		if err != nil {
@@ -220,37 +285,23 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 		}
 		return m, nil
 	}
-	var ordered []releaseSourceBase
-	rctx, rcancel := context.WithCancel(ctx)
-	defer rcancel()
-	type raceRes struct {
-		idx  int
-		src  releaseSourceBase
-		sums map[string]string
-		err  error
+	multiSource := len(srcs) > 1
+	prevPref := upgradeSourcePreference{}
+	if multiSource {
+		prevPref = loadUpgradeSourcePreference()
 	}
-	ch := make(chan raceRes, len(srcs))
-	for i, src := range srcs {
-		go func(idx int, s releaseSourceBase) { sums, err := fetchSums(rctx, s); ch <- raceRes{idx, s, sums, err} }(i, src)
-	}
-	var errs []string
-	for range srcs {
-		if r := <-ch; r.err == nil {
-			rcancel()
-			sumsByBase[r.src.baseURL], ordered = r.sums, append([]releaseSourceBase{srcs[r.idx]}, slices.Delete(slices.Clone(srcs), r.idx, r.idx+1)...)
-			break
-		} else {
-			errs = append(errs, fmt.Sprintf("%s: %v", r.src.name, r.err))
-		}
-	}
-	if len(ordered) == 0 {
-		return fmt.Errorf("all release sources failed for SHA256SUMS (%s)", strings.Join(errs, "; "))
+	fellBack := false
+	ordered, sumsByBase, err := selectUpgradeReleaseSources(ctx, srcs, agentAsset, prevPref, fetchSums)
+	if err != nil {
+		return err
 	}
 	getHash := func(b releaseSourceBase, asset string) (string, error) {
 		m, ok := sumsByBase[b.baseURL]
 		if !ok {
+			sctx, scancel := context.WithTimeout(ctx, mapBool(upgradeFetchSumsTimeout > 0, upgradeFetchSumsTimeout, 20*time.Second))
+			defer scancel()
 			var err error
-			if m, err = fetchSums(ctx, b); err != nil {
+			if m, err = fetchSums(sctx, b); err != nil {
 				return "", err
 			}
 			sumsByBase[b.baseURL] = m
@@ -259,7 +310,12 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 	}
 	dlVerify := func(asset string) ([]byte, string, error) {
 		var lastErr error
-		for _, b := range ordered {
+		for i := 0; i < len(ordered); i++ {
+			if i > 0 && multiSource && !fellBack {
+				fellBack = true
+				resetUpgradeSourcePreference()
+			}
+			b := ordered[i]
 			h, data := "", []byte(nil)
 			err := runErr(
 				func() (e error) { h, e = getHash(b, asset); return e },
@@ -272,6 +328,10 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 				func() error { return verifyLinuxELFBinary(data, arch) },
 			)
 			if err == nil {
+				if i > 0 {
+					ordered = append([]releaseSourceBase{b}, slices.Delete(slices.Clone(ordered), i, i+1)...)
+					logf("self-upgrade switched active release source to %s", b.name)
+				}
 				return data, h, nil
 			}
 			lastErr = err
@@ -349,8 +409,16 @@ func performSelfUpgrade(cfg Config, up *agentUpgrade) error {
 		swapped = append(swapped, swappedExecutable{it.dest, bak, had})
 	}
 	withLock(&upgradeForegroundMu, func() { foregroundReexecTriggered, pendingForegroundRollback = false, swapped })
+	if multiSource && !fellBack && len(ordered) > 0 {
+		activeSource := ordered[0].name
+		nextCount := mapBool(prevPref.Source == activeSource && prevPref.ConsecutiveCount > 0, prevPref.ConsecutiveCount+1, 1)
+		saveUpgradeSourcePreference(upgradeSourcePreference{Source: activeSource, ConsecutiveCount: nextCount})
+	}
 	logf("self-upgrade verified & swapped binary=%s sha256=%s; restarting service", destPath, binHash[:16])
 	if err := upgradeServiceRestart(); err != nil {
+		if multiSource && !fellBack {
+			saveUpgradeSourcePreference(prevPref)
+		}
 		rollbackPendingForegroundUpgrade()
 		return fmt.Errorf("restart %s: %w", agentServiceName, err)
 	}
@@ -412,13 +480,188 @@ func writeTempFileAtomic(destPath, pattern string, data []byte, dirMode, fileMod
 	}
 	return nil
 }
+func resolveUpgradeSourcePreferencePath() string {
+	p := strings.TrimSpace(upgradeSourcePreferencePath)
+	def := filepath.Join(primaryAgentStateDir, "upgrade_source_preference.json")
+	if p != "" && filepath.Clean(p) != filepath.Clean(def) {
+		return filepath.Clean(p)
+	}
+	if ov := strings.TrimSpace(upgradeBinaryDestPath); ov != "" && ov != agentBinaryPath {
+		return filepath.Join(filepath.Dir(ov), "upgrade_source_preference.json")
+	}
+	return p
+}
+func loadUpgradeSourcePreference() upgradeSourcePreference {
+	p := resolveUpgradeSourcePreferencePath()
+	if p == "" {
+		return upgradeSourcePreference{}
+	}
+	var pref upgradeSourcePreference
+	withLock(&upgradeSourcePrefMu, func() {
+		raw, err := os.ReadFile(p)
+		if err != nil || len(raw) == 0 || len(raw) > 4096 {
+			return
+		}
+		if json.Unmarshal(raw, &pref) != nil || strings.TrimSpace(pref.Source) == "" || pref.ConsecutiveCount <= 0 {
+			pref = upgradeSourcePreference{}
+		} else {
+			pref.Source = strings.TrimSpace(pref.Source)
+		}
+	})
+	return pref
+}
+func saveUpgradeSourcePreference(pref upgradeSourcePreference) {
+	p := resolveUpgradeSourcePreferencePath()
+	if p == "" {
+		return
+	}
+	pref.Source = strings.TrimSpace(pref.Source)
+	if pref.Source == "" || pref.ConsecutiveCount <= 0 {
+		withLock(&upgradeSourcePrefMu, func() { _ = os.Remove(p) })
+		return
+	}
+	pref.UpdatedAt = time.Now().Unix()
+	raw, err := json.Marshal(pref)
+	if err != nil {
+		return
+	}
+	withLock(&upgradeSourcePrefMu, func() {
+		_ = writeTempFileAtomic(p, ".justforward-upgrade-src-*", raw, 0755, 0644, true)
+	})
+}
+func resetUpgradeSourcePreference() {
+	saveUpgradeSourcePreference(upgradeSourcePreference{})
+}
+func selectUpgradeReleaseSources(
+	ctx context.Context,
+	srcs []releaseSourceBase,
+	agentAsset string,
+	pref upgradeSourcePreference,
+	fetchSums func(context.Context, releaseSourceBase) (map[string]string, error),
+) ([]releaseSourceBase, map[string]map[string]string, error) {
+	sumsByBase := map[string]map[string]string{}
+	if len(srcs) == 0 {
+		return nil, sumsByBase, errors.New("no release sources configured")
+	}
+	if len(srcs) == 1 {
+		sctx, scancel := context.WithTimeout(ctx, mapBool(upgradeFetchSumsTimeout > 0, upgradeFetchSumsTimeout, 20*time.Second))
+		defer scancel()
+		sums, err := fetchSums(sctx, srcs[0])
+		if err != nil {
+			return nil, sumsByBase, fmt.Errorf("release source %s failed for SHA256SUMS: %w", srcs[0].name, err)
+		}
+		sumsByBase[srcs[0].baseURL] = sums
+		return slices.Clone(srcs), sumsByBase, nil
+	}
+	if idx := slices.IndexFunc(srcs, func(s releaseSourceBase) bool { return s.name == pref.Source }); idx >= 0 && pref.ConsecutiveCount >= upgradeSourceStreakThreshold {
+		logf("self-upgrade using preferred release source=%s streak=%d (skipping probe)", srcs[idx].name, pref.ConsecutiveCount)
+		return append([]releaseSourceBase{srcs[idx]}, slices.Delete(slices.Clone(srcs), idx, idx+1)...), sumsByBase, nil
+	}
+	raceProbe := func(timeout time.Duration) ([]releaseSourceBase, []string, bool) {
+		pctx, pcancel := context.WithTimeout(ctx, timeout)
+		defer pcancel()
+		type probeRes struct {
+			idx     int
+			src     releaseSourceBase
+			sums    map[string]string
+			elapsed time.Duration
+			err     error
+		}
+		ch := make(chan probeRes, len(srcs))
+		for i, src := range srcs {
+			go func(idx int, s releaseSourceBase) {
+				started := time.Now()
+				sums, err := fetchSums(pctx, s)
+				if err == nil {
+					err = probeReleaseBinaryCDN(pctx, s.baseURL+"/"+url.PathEscape(agentAsset), timeout)
+				}
+				ch <- probeRes{idx: idx, src: s, sums: sums, elapsed: time.Since(started), err: err}
+			}(i, src)
+		}
+		var ordered []releaseSourceBase
+		var errs []string
+		hadTimeout := false
+		for range srcs {
+			r := <-ch
+			if r.err == nil && len(ordered) == 0 {
+				pcancel()
+				sumsByBase[r.src.baseURL] = r.sums
+				ordered = append([]releaseSourceBase{srcs[r.idx]}, slices.Delete(slices.Clone(srcs), r.idx, r.idx+1)...)
+				logf("self-upgrade probe selected source=%s latency=%s", r.src.name, r.elapsed.Round(time.Millisecond))
+			} else if r.err != nil {
+				if errors.Is(r.err, context.DeadlineExceeded) || os.IsTimeout(r.err) || strings.Contains(r.err.Error(), "stalled") {
+					hadTimeout = true
+				}
+				errs = append(errs, fmt.Sprintf("%s: %v", r.src.name, r.err))
+			}
+		}
+		return ordered, errs, hadTimeout
+	}
+	probeTimeout := mapBool(upgradeSourceProbeTimeout > 0, upgradeSourceProbeTimeout, 5*time.Second)
+	ordered, errs, hadTimeout := raceProbe(probeTimeout)
+	if len(ordered) > 0 {
+		return ordered, sumsByBase, nil
+	}
+	fallbackTimeout := mapBool(upgradeFetchSumsTimeout > 0, upgradeFetchSumsTimeout, 20*time.Second)
+	if hadTimeout && fallbackTimeout > probeTimeout && ctx.Err() == nil {
+		if ordered2, errs2, _ := raceProbe(fallbackTimeout); len(ordered2) > 0 {
+			return ordered2, sumsByBase, nil
+		} else if len(errs2) > 0 {
+			errs = errs2
+		}
+	}
+	return nil, sumsByBase, fmt.Errorf("all release sources failed access check (%s)", strings.Join(errs, "; "))
+}
+func probeReleaseBinaryCDN(ctx context.Context, binaryURL string, stallTimeout time.Duration) error {
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	defer reqCancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, binaryURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "JustForward-Agent/"+Version)
+	req.Header.Set("Range", "bytes=0-63")
+	resp, err := (&http.Client{Transport: agentUpgradeHTTPTransport, CheckRedirect: checkReleaseUpgradeRedirect}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		reqCancel()
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, binaryURL)
+	}
+	if stallTimeout <= 0 {
+		stallTimeout = 5 * time.Second
+	}
+	var stalled atomic.Bool
+	stallTimer := time.AfterFunc(stallTimeout, func() {
+		stalled.Store(true)
+		reqCancel()
+	})
+	defer stallTimer.Stop()
+	var magic [4]byte
+	if _, err := io.ReadFull(resp.Body, magic[:]); err != nil {
+		if stalled.Load() {
+			return fmt.Errorf("probe stalled after %s from %s", stallTimeout, binaryURL)
+		}
+		return err
+	}
+	if !bytes.Equal(magic[:], []byte{0x7f, 'E', 'L', 'F'}) {
+		return fmt.Errorf("probe response from %s is not an ELF binary", binaryURL)
+	}
+	return nil
+}
 func downloadReleaseAsset(ctx context.Context, targetURL string, maxBytes int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	defer reqCancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "JustForward-Agent/"+Version)
-	resp, err := (&http.Client{Timeout: 2 * time.Minute, Transport: agentSyncHTTPClient.Transport, CheckRedirect: checkReleaseUpgradeRedirect}).Do(req)
+	resp, err := (&http.Client{Transport: agentUpgradeHTTPTransport, CheckRedirect: checkReleaseUpgradeRedirect}).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -426,11 +669,39 @@ func downloadReleaseAsset(ctx context.Context, targetURL string, maxBytes int64)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, targetURL)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-	if err != nil || int64(len(data)) > maxBytes || len(data) == 0 {
-		return nil, mapBool(err != nil, err, fmt.Errorf("invalid asset size %d", len(data)))
+	stallTimeout := mapBool(upgradeReadStallTimeout > 0, upgradeReadStallTimeout, 20*time.Second)
+	var stalled atomic.Bool
+	stallTimer := time.AfterFunc(stallTimeout, func() {
+		stalled.Store(true)
+		reqCancel()
+	})
+	defer stallTimer.Stop()
+	lr := io.LimitReader(resp.Body, maxBytes+1)
+	var out bytes.Buffer
+	buf := make([]byte, 32<<10)
+	for {
+		n, rerr := lr.Read(buf)
+		if n > 0 {
+			stallTimer.Reset(stallTimeout)
+			_, _ = out.Write(buf[:n])
+			if int64(out.Len()) > maxBytes {
+				return nil, fmt.Errorf("invalid asset size %d", out.Len())
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			if stalled.Load() {
+				return nil, fmt.Errorf("download stalled after %s from %s", stallTimeout, targetURL)
+			}
+			return nil, rerr
+		}
 	}
-	return data, nil
+	if out.Len() == 0 {
+		return nil, errors.New("invalid asset size 0")
+	}
+	return out.Bytes(), nil
 }
 func parseSHA256SumsEntry(data []byte, assetName string) (string, error) {
 	return parseSHA256SumsEntryWithRequired(data, assetName, true)
@@ -569,6 +840,7 @@ func handleAgentUninstall(directive *agentUninstallDirective) {
 }
 func performAgentUninstall() {
 	agentShuttingDown.Store(true)
+	clearSelfUpgradeRetryTimer()
 	markAgentSuperseded()
 	teardownAllManagedForwarding()
 	kind, bin := detectAgentInitSystem()

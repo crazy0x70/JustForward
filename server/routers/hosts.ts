@@ -11,7 +11,7 @@ import { AGENT_RELEASE_REQUIRED_ASSETS } from "../agentAssets";
 import { pushTunnelEndpointRefresh, requireHostAccess, requireHostsAccess } from "./helpers";
 import { AGENT_VERSION, APP_VERSION, githubRepoParts, noCacheHeaders, probePreferredReleaseSource, REPO_URL } from "../_core/systemRouter";
 import { isReleaseSemver } from "../../shared/versions";
-import { isAgentUpgradeTargetSatisfied, isAgentVersionAtLeast, normalizeVersion } from "../agentRouteUtils";
+import { isAgentUpgradeTargetSatisfied, isAgentVersionAtLeast, legacyAgentUpgradeCnbAccelerator, normalizeVersion } from "../agentRouteUtils";
 import { scheduleHostGeoRefresh } from "../hostGeo";
 import { hostGeoForDisplay } from "../hostGeoDisplay";
 import { normalizeHostCountryOverride } from "../../shared/hostCountry";
@@ -269,7 +269,7 @@ export const hostsRouter = router({
     if (cur && isAgentVersionAtLeast(cur, targetVersion)) return { success: true, pushed: false, alreadyLatest: true };
     appendPanelLog("info", `[AgentUpgrade] request host=${host.id} name=${host.name} current=${cur || "-"} target=${targetVersion}`);
     await assertAgentReleaseAssetsReady(targetVersion, releaseVersion); await db.requestHostAgentUpgrade(input.hostId, targetVersion, releaseVersion);
-    return { success: true, pushed: pushAgentUpgrade(input.hostId, targetVersion, releaseVersion) };
+    return { success: true, pushed: pushAgentUpgrade(input.hostId, targetVersion, releaseVersion, legacyAgentUpgradeCnbAccelerator(host as any, CNB_REPO_URL)) };
   }),
   requestAgentUpgradeMany: adminProcedure.input(z.object({ hostIds: z.array(z.number()).min(1).max(500), targetVersion: z.string().max(64).nullable().optional() })).mutation(async ({ input }) => {
     const { targetVersion, releaseVersion } = resolveUpgradeVersions(input.targetVersion), missing: number[] = [], onlineHosts: any[] = [];
@@ -280,8 +280,8 @@ export const hostsRouter = router({
     for (const { host, wave, delayMs, requestedAt } of planAgentUpgradeWaves(upgradeHosts)) {
       appendPanelLog("info", `[AgentUpgrade] request host=${host.id} name=${host.name} current=${normalizeVersion((host as any).agentVersion) || "-"} target=${targetVersion} batch=true wave=${wave + 1} delayMs=${delayMs}`);
       await db.requestHostAgentUpgrade(host.id, targetVersion, releaseVersion, requestedAt); requested += 1;
-      if (delayMs === 0) { if (pushAgentUpgrade(host.id, targetVersion, releaseVersion)) pushed += 1; }
-      else { scheduled += 1; setTimeout(() => { void db.getHostById(Number(host.id)).then((cur: any) => { if (cur?.agentUpgradeRequested && normalizeVersion(cur.agentUpgradeTargetVersion) === targetVersion) pushAgentUpgrade(host.id, targetVersion, cur.agentUpgradeReleaseVersion || releaseVersion); }).catch((e) => console.warn(`[AgentUpgrade] scheduled push failed host=${host.id}: ${e instanceof Error ? e.message : String(e)}`)); }, delayMs).unref?.(); }
+      if (delayMs === 0) { if (pushAgentUpgrade(host.id, targetVersion, releaseVersion, legacyAgentUpgradeCnbAccelerator(host as any, CNB_REPO_URL))) pushed += 1; }
+      else { scheduled += 1; setTimeout(() => { void db.getHostById(Number(host.id)).then((cur: any) => { if (cur?.agentUpgradeRequested && normalizeVersion(cur.agentUpgradeTargetVersion) === targetVersion) pushAgentUpgrade(host.id, targetVersion, cur.agentUpgradeReleaseVersion || releaseVersion, legacyAgentUpgradeCnbAccelerator(cur, CNB_REPO_URL)); }).catch((e) => console.warn(`[AgentUpgrade] scheduled push failed host=${host.id}: ${e instanceof Error ? e.message : String(e)}`)); }, delayMs).unref?.(); }
     }
     return { success: true, requested, pushed, scheduled, missing, skippedLatest, skippedOffline };
   }),
