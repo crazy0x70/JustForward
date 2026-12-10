@@ -56,7 +56,7 @@ services:
   - **`54321` (Web admin port)**: Serves ONLY the Web UI and `/api/trpc` admin API (returns `404` on `/api/agent/*`), so you can enforce strict WAF bot challenges, admin IP allowlists, or VPN-only rules without disrupting Agents.
   - **`54322` (Agent communication port)**: Serves ONLY the encrypted `/api/agent/*` protocol and health probe (returns `404` on Web UI and `/api/trpc`), so you can restrict firewall access to forwarding nodes or apply API-specific WAF policies without exposing the login surface.
 - **Custom host ports**: Edit only the left-hand host port under `ports` (e.g. `"8080:54321"` / `"8081:54322"`), keep `:54321` and `:54322` unchanged, and re-run `docker compose up -d`. If you remap host port `54322` or terminate HTTPS on a reverse proxy, set **Settings → System → Panel Backend URL** to the reachable Agent URL (e.g. `http://SERVER_IP:8081` or `https://agent.example.com`).
-- **Persistence & external databases**: All panel state is persisted in `./data` alongside `docker-compose.yml` (SQLite at `./data/justforward.db`, logs in `./data/logs/`, auto-generated session secret at `./data/jwt.secret`). To use external MySQL (8.0.13+) or PostgreSQL (12+), open **Settings → Database** after login to test and migrate online (saved automatically to `./data/database.json`).
+- **Persistence & external databases**: All panel state is persisted in `./data` alongside `docker-compose.yml` (SQLite at `./data/justforward.db`, logs in `./data/logs/`, auto-generated session secret at `./data/jwt.secret`). To use external MySQL (8.0.13+) or PostgreSQL (12+), open **Settings → Backup & Restore → Database Online Switch** after login to test and migrate online (saved automatically to `./data/database.json`).
 - **UI language**: Automatically matches your browser locale (English / Simplified Chinese) and can be switched anytime from the top bar.
 
 ### 3. Common Panel Operations
@@ -78,7 +78,7 @@ docker exec -u justforward:justforward -it justforward-panel node dist/reset-adm
 docker compose down && rm -rf ./data docker-compose.yml
 ```
 
-> Panel images are published to both `ghcr.io/crazy0x70/justforward` and the Mainland China CNB registry `docker.cnb.cool/crazy0x70/justforward` (`linux/amd64` and `linux/arm64`); Agent and hardened GOST runtime binaries are published on both [GitHub Releases](https://github.com/crazy0x70/JustForward/releases) and [CNB Releases](https://cnb.cool/crazy0x70/JustForward/-/releases). Setting `https://cnb.cool/crazy0x70/JustForward` in **Settings → GitHub Accelerator** switches generated host install commands, Agent self-upgrades, and panel update checks to CNB with automatic GitHub fallback.
+> Panel images are published to both `ghcr.io/crazy0x70/justforward` and the Mainland China CNB registry `docker.cnb.cool/crazy0x70/justforward` (`linux/amd64` and `linux/arm64`); Agent, hardened GOST (`gost-amd64` / `gost-arm64`), and hardened Realm (`realm-amd64` / `realm-arm64`) runtime binaries plus `SHA256SUMS` (7 release assets) are published on both [GitHub Releases](https://github.com/crazy0x70/JustForward/releases) and [CNB Releases](https://cnb.cool/crazy0x70/JustForward/-/releases). Panel update checks, host install commands, and Agent self-upgrades automatically probe GitHub and CNB latency on their own host and download from the faster source with automatic fallback.
 
 ## First Login & Agent Setup
 
@@ -96,13 +96,13 @@ curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts
 Non-interactive CLI flags (or copy the host-specific install command from **Host Monitoring → Add Host**; proxy config is saved as `proxyUrl` in `/etc/justforward/agent/config.json` for panel control traffic and binary downloads only — see [Agent Proxy Guide](docs/guide/agent-proxy-manager.md)):
 
 ```bash
-# Direct install (add --version vX.Y.Z to pin a release)
+# Install (automatically probes GitHub / CNB latency; add --version vX.Y.Z to pin a release)
 curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
   sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
 
-# Install via Mainland China CNB mirror (equivalent to --github-accelerator https://cnb.cool/crazy0x70/JustForward)
+# Mainland China hosts can bootstrap install-agent.sh directly from CNB (auto-probes GitHub / CNB for releases)
 curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | \
-  sh -s -- --cnb --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
+  sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
 
 # Install via proxy
 curl --proxy 'socks5h://127.0.0.1:1080' -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
@@ -124,7 +124,7 @@ curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts
 | Host data directory | `./data` (alongside `docker-compose.yml`) | Mounted to `/data`; stores SQLite (`./data/justforward.db`), external DB config (`./data/database.json`), logs (`./data/logs/`), and internal session secret (`./data/jwt.secret`) |
 | Web admin port | `54321:54321` (container fixed `54321`) | Web UI & admin API only (`/api/agent/*` returns `404`); change only the left-hand host port |
 | Agent API port | `54322:54322` (container fixed `54322`) | Enabled by default; encrypted Agent API only (Web UI returns `404`); direct HTTP auto-targets `:54322` |
-| Database | `sqlite` (`./data/justforward.db`) | Supports `sqlite`, `mysql` (8.0.13+), `postgresql` (12+); migrate online in Settings → Database |
+| Database | `sqlite` (`./data/justforward.db`) | Supports `sqlite`, `mysql` (8.0.13+), `postgresql` (12+); migrate online in Settings → Backup & Restore → Database Online Switch |
 | Agent config | `/etc/justforward/agent/config.json` (named slots: `/etc/justforward/instances/<key>/agent/config.json`) | Panel URL, node token, and optional `proxyUrl` |
 | Backup & Restore | Settings → Backup & Restore | Passwordless export or AES-256-GCM encrypted backup |
 

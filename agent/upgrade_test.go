@@ -51,11 +51,14 @@ func makeMinimalValidLinuxELF(t *testing.T, goarch string) []byte {
 func resetSelfUpgradeTestHooks(t *testing.T) {
 	t.Helper()
 	prevRepoURL := upgradeReleaseRepoURL
+	prevCnbURL := upgradeCnbRepoURL
 	prevDest := upgradeBinaryDestPath
 	prevRuntimeDest := upgradeRuntimeDestPath
+	prevRealmDest := upgradeRealmDestPath
 	prevRestart := upgradeServiceRestart
 	prevClient := upgradeHTTPClientFn
 	prevRuntimeVerify := upgradeRuntimeVerifyFn
+	prevRealmVerify := upgradeRealmVerifyFn
 	prevExe := resolveSelfExecutablePath
 	prevInit := detectAgentInitSystemFn
 	prevStarted := atomic.SwapInt32(&upgradeStarted, 0)
@@ -67,11 +70,14 @@ func resetSelfUpgradeTestHooks(t *testing.T) {
 	upgradeForegroundMu.Unlock()
 	t.Cleanup(func() {
 		upgradeReleaseRepoURL = prevRepoURL
+		upgradeCnbRepoURL = prevCnbURL
 		upgradeBinaryDestPath = prevDest
 		upgradeRuntimeDestPath = prevRuntimeDest
+		upgradeRealmDestPath = prevRealmDest
 		upgradeServiceRestart = prevRestart
 		upgradeHTTPClientFn = prevClient
 		upgradeRuntimeVerifyFn = prevRuntimeVerify
+		upgradeRealmVerifyFn = prevRealmVerify
 		resolveSelfExecutablePath = prevExe
 		detectAgentInitSystemFn = prevInit
 		setForegroundReexecHandler(nil)
@@ -679,75 +685,69 @@ func TestForegroundSelfUpgradeUsesExePathRollsBackOnExecFailureAndRejectsShutdow
 	}
 }
 
-func TestSelfUpgradeUsesGithubAcceleratorAndFallsBackToDirectOnBadMirror(t *testing.T) {
+func TestSelfUpgradeSelectsLowerLatencyReleaseSourceAndFallsBack(t *testing.T) {
 	if _, err := resolveAgentAssetArch(runtime.GOARCH); err != nil {
 		t.Skipf("host GOARCH %s not a Linux release arch", runtime.GOARCH)
 	}
 
 	agentAsset := "justforward-agent-linux-" + runtime.GOARCH
-	validBinary := append(makeMinimalValidLinuxELF(t, runtime.GOARCH), []byte("accelerated-agent-payload")...)
+	validBinary := append(makeMinimalValidLinuxELF(t, runtime.GOARCH), []byte("raced-agent-payload")...)
 	sum := sha256.Sum256(validBinary)
 	sumsBody := hex.EncodeToString(sum[:]) + "  " + agentAsset + "\n"
 
-	t.Run("accelerator serves binary while SHA256SUMS comes from direct repo", func(t *testing.T) {
+	t.Run("faster CNB mirror wins and serves binary without downloading from GitHub", func(t *testing.T) {
 		resetSelfUpgradeTestHooks(t)
 
-		var directSumsHits, directBinHits, accelSumsHits, accelBinHits atomic.Int32
-		directRepo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if auth := r.Header.Get("Authorization"); auth != "" {
-				t.Errorf("unexpected Authorization header to direct repo: %q", auth)
-			}
+		var ghBinHits, cnbSumsHits, cnbBinHits atomic.Int32
+		ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/releases/download/v2.6.0/SHA256SUMS":
-				directSumsHits.Add(1)
+				select {
+				case <-time.After(150 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
 				_, _ = w.Write([]byte(sumsBody))
 			case "/releases/download/v2.6.0/" + agentAsset:
-				directBinHits.Add(1)
+				ghBinHits.Add(1)
 				_, _ = w.Write(validBinary)
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
 		}))
-		defer directRepo.Close()
+		defer ghServer.Close()
 
-		expectedDirectSums := directRepo.URL + "/releases/download/v2.6.0/SHA256SUMS"
-		expectedDirectBin := directRepo.URL + "/releases/download/v2.6.0/" + agentAsset
-		accelServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cnbServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if auth := r.Header.Get("Authorization"); auth != "" {
-				t.Errorf("unexpected Authorization header to accelerator: %q", auth)
+				t.Errorf("unexpected Authorization header to CNB mirror: %q", auth)
 			}
-			switch strings.TrimPrefix(r.URL.Path, "/") {
-			case expectedDirectSums:
-				accelSumsHits.Add(1)
+			switch r.URL.Path {
+			case "/-/releases/download/v2.6.0/SHA256SUMS":
+				cnbSumsHits.Add(1)
 				_, _ = w.Write([]byte(sumsBody))
-			case expectedDirectBin:
-				accelBinHits.Add(1)
+			case "/-/releases/download/v2.6.0/" + agentAsset:
+				cnbBinHits.Add(1)
 				_, _ = w.Write(validBinary)
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
 		}))
-		defer accelServer.Close()
+		defer cnbServer.Close()
 
 		dest := filepath.Join(t.TempDir(), "justforward-agent")
-		upgradeReleaseRepoURL = directRepo.URL
+		upgradeReleaseRepoURL = ghServer.URL
+		upgradeCnbRepoURL = cnbServer.URL
 		upgradeBinaryDestPath = dest
 		upgradeRuntimeDestPath = ""
 		upgradeHTTPClientFn = func(time.Duration) *http.Client { return &http.Client{Timeout: 10 * time.Second} }
 		upgradeServiceRestart = func() error { return nil }
 
-		err := performSelfUpgrade(Config{Token: "secret-agent-token"}, &agentUpgrade{
-			TargetVersion:     "2.6.0",
-			GithubAccelerator: accelServer.URL + "/",
-		})
-		if err != nil {
-			t.Fatalf("performSelfUpgrade with accelerator failed: %v", err)
+		if err := performSelfUpgrade(Config{Token: "secret-agent-token"}, &agentUpgrade{TargetVersion: "2.6.0"}); err != nil {
+			t.Fatalf("performSelfUpgrade failed: %v", err)
 		}
-		if directSumsHits.Load() != 1 || accelSumsHits.Load() != 0 {
-			t.Fatalf("expected SHA256SUMS from direct repo only, got direct=%d accel=%d", directSumsHits.Load(), accelSumsHits.Load())
-		}
-		if accelBinHits.Load() != 1 || directBinHits.Load() != 0 {
-			t.Fatalf("expected binary from accelerator only, got accel=%d direct=%d", accelBinHits.Load(), directBinHits.Load())
+		if cnbSumsHits.Load() != 1 || cnbBinHits.Load() != 1 || ghBinHits.Load() != 0 {
+			t.Fatalf("expected CNB to win race and serve binary exclusively, got cnbSums=%d cnbBin=%d ghBin=%d",
+				cnbSumsHits.Load(), cnbBinHits.Load(), ghBinHits.Load())
 		}
 		got, readErr := os.ReadFile(dest)
 		if readErr != nil || string(got) != string(validBinary) {
@@ -755,123 +755,176 @@ func TestSelfUpgradeUsesGithubAcceleratorAndFallsBackToDirectOnBadMirror(t *test
 		}
 	})
 
-	t.Run("unreachable direct SHA256SUMS falls back to accelerator", func(t *testing.T) {
+	t.Run("faster GitHub wins and serves binary without downloading from CNB", func(t *testing.T) {
 		resetSelfUpgradeTestHooks(t)
 
-		unreachableRepo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-		unreachableRepoURL := unreachableRepo.URL
-		unreachableRepo.Close()
-
-		var accelSumsHits, accelBinHits atomic.Int32
-		expectedDirectSums := unreachableRepoURL + "/releases/download/v2.6.1/SHA256SUMS"
-		expectedDirectBin := unreachableRepoURL + "/releases/download/v2.6.1/" + agentAsset
-		accelServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch strings.TrimPrefix(r.URL.Path, "/") {
-			case expectedDirectSums:
-				accelSumsHits.Add(1)
+		var ghSumsHits, ghBinHits, cnbBinHits atomic.Int32
+		ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/releases/download/v2.6.1/SHA256SUMS":
+				ghSumsHits.Add(1)
 				_, _ = w.Write([]byte(sumsBody))
-			case expectedDirectBin:
-				accelBinHits.Add(1)
+			case "/releases/download/v2.6.1/" + agentAsset:
+				ghBinHits.Add(1)
 				_, _ = w.Write(validBinary)
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
 		}))
-		defer accelServer.Close()
+		defer ghServer.Close()
+
+		cnbServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/-/releases/download/v2.6.1/SHA256SUMS":
+				select {
+				case <-time.After(150 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+				_, _ = w.Write([]byte(sumsBody))
+			case "/-/releases/download/v2.6.1/" + agentAsset:
+				cnbBinHits.Add(1)
+				_, _ = w.Write(validBinary)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer cnbServer.Close()
 
 		dest := filepath.Join(t.TempDir(), "justforward-agent")
-		upgradeReleaseRepoURL = unreachableRepoURL
+		upgradeReleaseRepoURL = ghServer.URL
+		upgradeCnbRepoURL = cnbServer.URL
 		upgradeBinaryDestPath = dest
 		upgradeRuntimeDestPath = ""
 		upgradeHTTPClientFn = func(time.Duration) *http.Client { return &http.Client{Timeout: 10 * time.Second} }
 		upgradeServiceRestart = func() error { return nil }
 
-		err := performSelfUpgrade(Config{}, &agentUpgrade{
-			TargetVersion:     "v2.6.1",
-			GithubAccelerator: accelServer.URL,
-		})
-		if err != nil {
-			t.Fatalf("performSelfUpgrade fallback to accelerator SHA256SUMS failed: %v", err)
+		if err := performSelfUpgrade(Config{}, &agentUpgrade{TargetVersion: "v2.6.1"}); err != nil {
+			t.Fatalf("performSelfUpgrade failed: %v", err)
 		}
-		if accelSumsHits.Load() != 1 || accelBinHits.Load() != 1 {
-			t.Fatalf("expected accelerator fallback for SHA256SUMS and binary, got sums=%d bin=%d", accelSumsHits.Load(), accelBinHits.Load())
-		}
-		got, readErr := os.ReadFile(dest)
-		if readErr != nil || string(got) != string(validBinary) {
-			t.Fatalf("installed binary mismatch: err=%v len=%d", readErr, len(got))
+		if ghSumsHits.Load() != 1 || ghBinHits.Load() != 1 || cnbBinHits.Load() != 0 {
+			t.Fatalf("expected GitHub to win race and serve binary exclusively, got ghSums=%d ghBin=%d cnbBin=%d",
+				ghSumsHits.Load(), ghBinHits.Load(), cnbBinHits.Load())
 		}
 	})
 
-	t.Run("bad HTML accelerator binary falls back to direct repo", func(t *testing.T) {
+	t.Run("tampered fast source binary falls back fail-closed to secondary source", func(t *testing.T) {
 		resetSelfUpgradeTestHooks(t)
 
-		var directSumsHits, directBinHits, accelBinHits atomic.Int32
-		directRepo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ghBinHits, cnbBinHits atomic.Int32
+		ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/releases/download/v2.6.2/SHA256SUMS":
-				directSumsHits.Add(1)
+				select {
+				case <-time.After(150 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
 				_, _ = w.Write([]byte(sumsBody))
 			case "/releases/download/v2.6.2/" + agentAsset:
-				directBinHits.Add(1)
+				ghBinHits.Add(1)
 				_, _ = w.Write(validBinary)
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
 		}))
-		defer directRepo.Close()
+		defer ghServer.Close()
 
-		expectedDirectBin := directRepo.URL + "/releases/download/v2.6.2/" + agentAsset
-		badMirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.TrimPrefix(r.URL.Path, "/") == expectedDirectBin {
-				accelBinHits.Add(1)
+		cnbServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/-/releases/download/v2.6.2/SHA256SUMS":
+				_, _ = w.Write([]byte(sumsBody))
+			case "/-/releases/download/v2.6.2/" + agentAsset:
+				cnbBinHits.Add(1)
 				w.Header().Set("Content-Type", "text/html")
-				_, _ = w.Write([]byte("<html><body>mirror error page</body></html>"))
-				return
+				_, _ = w.Write([]byte("<html><body>corrupted payload</body></html>"))
+			default:
+				w.WriteHeader(http.StatusNotFound)
 			}
-			w.WriteHeader(http.StatusNotFound)
 		}))
-		defer badMirror.Close()
+		defer cnbServer.Close()
 
 		dest := filepath.Join(t.TempDir(), "justforward-agent")
-		upgradeReleaseRepoURL = directRepo.URL
+		upgradeReleaseRepoURL = ghServer.URL
+		upgradeCnbRepoURL = cnbServer.URL
 		upgradeBinaryDestPath = dest
 		upgradeRuntimeDestPath = ""
 		upgradeHTTPClientFn = func(time.Duration) *http.Client { return &http.Client{Timeout: 10 * time.Second} }
 		upgradeServiceRestart = func() error { return nil }
 
-		err := performSelfUpgrade(Config{}, &agentUpgrade{
-			TargetVersion:     "v2.6.2",
-			GithubAccelerator: badMirror.URL,
-		})
-		if err != nil {
-			t.Fatalf("performSelfUpgrade fallback from bad mirror to direct failed: %v", err)
+		if err := performSelfUpgrade(Config{}, &agentUpgrade{TargetVersion: "v2.6.2"}); err != nil {
+			t.Fatalf("performSelfUpgrade fallback from tampered primary failed: %v", err)
 		}
-		if directSumsHits.Load() != 1 || accelBinHits.Load() != 1 || directBinHits.Load() != 1 {
-			t.Fatalf("expected direct SHA256SUMS (1), bad mirror attempt (1), direct binary fallback (1), got sums=%d accelBin=%d directBin=%d",
-				directSumsHits.Load(), accelBinHits.Load(), directBinHits.Load())
+		if cnbBinHits.Load() != 1 || ghBinHits.Load() != 1 {
+			t.Fatalf("expected bad CNB attempt (1) then GitHub fallback (1), got cnbBin=%d ghBin=%d",
+				cnbBinHits.Load(), ghBinHits.Load())
 		}
 		got, readErr := os.ReadFile(dest)
 		if readErr != nil || string(got) != string(validBinary) {
-			t.Fatalf("installed binary mismatch after direct fallback: err=%v len=%d", readErr, len(got))
+			t.Fatalf("installed binary mismatch after fallback: err=%v len=%d", readErr, len(got))
+		}
+	})
+
+	t.Run("unreachable primary source falls back seamlessly to secondary source", func(t *testing.T) {
+		resetSelfUpgradeTestHooks(t)
+
+		unreachable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		unreachableURL := unreachable.URL
+		unreachable.Close()
+
+		var cnbSumsHits, cnbBinHits atomic.Int32
+		cnbServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/-/releases/download/v2.6.3/SHA256SUMS":
+				cnbSumsHits.Add(1)
+				_, _ = w.Write([]byte(sumsBody))
+			case "/-/releases/download/v2.6.3/" + agentAsset:
+				cnbBinHits.Add(1)
+				_, _ = w.Write(validBinary)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer cnbServer.Close()
+
+		dest := filepath.Join(t.TempDir(), "justforward-agent")
+		upgradeReleaseRepoURL = unreachableURL
+		upgradeCnbRepoURL = cnbServer.URL
+		upgradeBinaryDestPath = dest
+		upgradeRuntimeDestPath = ""
+		upgradeHTTPClientFn = func(time.Duration) *http.Client { return &http.Client{Timeout: 10 * time.Second} }
+		upgradeServiceRestart = func() error { return nil }
+
+		if err := performSelfUpgrade(Config{}, &agentUpgrade{TargetVersion: "v2.6.3"}); err != nil {
+			t.Fatalf("performSelfUpgrade with unreachable GitHub failed: %v", err)
+		}
+		if cnbSumsHits.Load() != 1 || cnbBinHits.Load() != 1 {
+			t.Fatalf("expected CNB to serve SHA256SUMS and binary, got sums=%d bin=%d", cnbSumsHits.Load(), cnbBinHits.Load())
 		}
 	})
 }
 
-func TestApplyUpgradeGithubAcceleratorSupportsCnbMirror(t *testing.T) {
-	prevRepo := upgradeReleaseRepoURL
-	upgradeReleaseRepoURL = defaultAgentReleaseRepoURL
-	defer func() { upgradeReleaseRepoURL = prevRepo }()
+func TestResolveUpgradeReleaseSourcesIncludesCnbByDefaultOnly(t *testing.T) {
+	resetSelfUpgradeTestHooks(t)
 
-	target := "https://github.com/crazy0x70/JustForward/releases/download/v0.0.7/justforward-agent-linux-amd64"
-	want := "https://cnb.cool/crazy0x70/JustForward/-/releases/download/v0.0.7/justforward-agent-linux-amd64"
-	for _, accel := range []string{"https://cnb.cool/crazy0x70/JustForward", "https://cnb.cool/crazy0x70/JustForward/", "https://cnb.cool"} {
-		if got := applyUpgradeGithubAccelerator(target, accel); got != want {
-			t.Fatalf("applyUpgradeGithubAccelerator(%q, %q) = %q, want %q", target, accel, got, want)
-		}
+	upgradeReleaseRepoURL = defaultAgentReleaseRepoURL
+	upgradeCnbRepoURL = ""
+	sources := resolveUpgradeReleaseSources("v0.0.6")
+	if len(sources) != 2 || sources[0].name != "github" || sources[1].name != "cnb" {
+		t.Fatalf("expected default sources [github, cnb], got %+v", sources)
 	}
-	thirdParty := "https://github.com/zhboner/realm/releases/download/v2.9.6/realm.tar.gz"
-	if got := applyUpgradeGithubAccelerator(thirdParty, "https://cnb.cool/crazy0x70/JustForward"); got != thirdParty {
-		t.Fatalf("expected third-party repo URL to stay direct for CNB mirror, got %q", got)
+	if sources[0].baseURL != "https://github.com/crazy0x70/JustForward/releases/download/v0.0.6" {
+		t.Fatalf("unexpected github baseURL: %q", sources[0].baseURL)
+	}
+	if sources[1].baseURL != "https://cnb.cool/crazy0x70/JustForward/-/releases/download/v0.0.6" {
+		t.Fatalf("unexpected cnb baseURL: %q", sources[1].baseURL)
+	}
+
+	upgradeReleaseRepoURL = "http://127.0.0.1:12345"
+	upgradeCnbRepoURL = ""
+	customOnly := resolveUpgradeReleaseSources("v0.0.6")
+	if len(customOnly) != 1 || customOnly[0].name != "github" {
+		t.Fatalf("expected custom repo URL without explicit CNB URL to keep hermetic single source, got %+v", customOnly)
 	}
 }
 
@@ -1359,4 +1412,291 @@ func TestPerformAgentUninstallReclaimsAdoptedAndOrphanedManagedProcesses(t *test
 			t.Fatalf("unrelated process pid=%d must not be killed during uninstall", wantKept)
 		}
 	}
+}
+
+func TestSelfUpgradeSwapsAndRollsBackRealmBinary(t *testing.T) {
+	resetSelfUpgradeTestHooks(t)
+
+	agentPayload := makeMinimalValidLinuxELF(t, runtime.GOARCH)
+	realmPayload := append(makeMinimalValidLinuxELF(t, runtime.GOARCH), []byte("justforward-realm-new")...)
+	agentSum := sha256.Sum256(agentPayload)
+	realmSum := sha256.Sum256(realmPayload)
+	agentAsset := "justforward-agent-linux-" + runtime.GOARCH
+	realmAsset := "realm-" + runtime.GOARCH
+	sumsBody := hex.EncodeToString(agentSum[:]) + "  " + agentAsset + "\n" +
+		hex.EncodeToString(realmSum[:]) + "  " + realmAsset + "\n"
+
+	releaseServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/download/v2.2.0/SHA256SUMS":
+			_, _ = w.Write([]byte(sumsBody))
+		case "/releases/download/v2.2.0/" + agentAsset:
+			_, _ = w.Write(agentPayload)
+		case "/releases/download/v2.2.0/" + realmAsset:
+			_, _ = w.Write(realmPayload)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer releaseServer.Close()
+
+	tmp := t.TempDir()
+	agentDest := filepath.Join(tmp, "justforward-agent")
+	realmDest := filepath.Join(tmp, "realm")
+	if err := os.WriteFile(agentDest, []byte("old-agent"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(realmDest, []byte("old-realm"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	upgradeReleaseRepoURL = releaseServer.URL
+	upgradeBinaryDestPath = agentDest
+	upgradeRuntimeDestPath = ""
+	upgradeRealmDestPath = realmDest
+	upgradeHTTPClientFn = func(time.Duration) *http.Client { return releaseServer.Client() }
+	verifyCalled := atomic.Int32{}
+	upgradeRealmVerifyFn = func(binPath string) error {
+		verifyCalled.Add(1)
+		return nil
+	}
+
+	// 1. Restart failure must roll back both agent and realm binaries cleanly.
+	upgradeServiceRestart = func() error { return errors.New("restart boom") }
+	if err := performSelfUpgrade(Config{}, &agentUpgrade{TargetVersion: "v2.2.0"}); err == nil {
+		t.Fatal("expected performSelfUpgrade to fail on restart error")
+	}
+	if verifyCalled.Load() != 1 {
+		t.Fatalf("expected realm verify to run once, got %d", verifyCalled.Load())
+	}
+	if got, _ := os.ReadFile(realmDest); string(got) != "old-realm" {
+		t.Fatalf("realm binary not rolled back after restart failure: got %q", string(got))
+	}
+
+	// 2. Successful restart swaps both agent and realm binaries and cleans .bak.
+	upgradeServiceRestart = func() error { return nil }
+	if err := performSelfUpgrade(Config{}, &agentUpgrade{TargetVersion: "v2.2.0"}); err != nil {
+		t.Fatalf("performSelfUpgrade failed: %v", err)
+	}
+	if got, _ := os.ReadFile(realmDest); string(got) != string(realmPayload) {
+		t.Fatalf("realm binary not swapped to upgraded payload")
+	}
+	if _, err := os.Stat(realmDest + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("expected realm .bak to be removed after restart, err=%v", err)
+	}
+}
+
+func TestSelfUpgradeDivergentHashMirrorFallback(t *testing.T) {
+	if _, err := resolveAgentAssetArch(runtime.GOARCH); err != nil {
+		t.Skipf("host GOARCH %s not a Linux release arch", runtime.GOARCH)
+	}
+
+	agentAsset := "justforward-agent-linux-" + runtime.GOARCH
+	runtimeAsset := "gost-" + runtime.GOARCH
+
+	agentPayloadA := append(makeMinimalValidLinuxELF(t, runtime.GOARCH), []byte("mirror-a-agent-build")...)
+	runtimePayloadA := append(makeMinimalValidLinuxELF(t, runtime.GOARCH), []byte("mirror-a-gost-build")...)
+	agentSumA := sha256.Sum256(agentPayloadA)
+	runtimeSumA := sha256.Sum256(runtimePayloadA)
+	sumsBodyA := hex.EncodeToString(agentSumA[:]) + "  " + agentAsset + "\n" +
+		hex.EncodeToString(runtimeSumA[:]) + "  " + runtimeAsset + "\n"
+
+	agentPayloadB := append(makeMinimalValidLinuxELF(t, runtime.GOARCH), []byte("mirror-b-independent-ci-agent-build")...)
+	runtimePayloadB := append(makeMinimalValidLinuxELF(t, runtime.GOARCH), []byte("mirror-b-independent-ci-gost-build")...)
+	agentSumB := sha256.Sum256(agentPayloadB)
+	runtimeSumB := sha256.Sum256(runtimePayloadB)
+	sumsBodyB := hex.EncodeToString(agentSumB[:]) + "  " + agentAsset + "\n" +
+		hex.EncodeToString(runtimeSumB[:]) + "  " + runtimeAsset + "\n"
+
+	t.Run("divergent-hash fallback mirror verifies against its own cached SHA256SUMS", func(t *testing.T) {
+		resetSelfUpgradeTestHooks(t)
+
+		var cnbBinHits, cnbRuntimeHits, ghSumsServed, ghBinHits, ghRuntimeHits atomic.Int32
+		var ghSumsCalls atomic.Int32
+
+		ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/releases/download/v2.7.0/SHA256SUMS":
+				if ghSumsCalls.Add(1) == 1 {
+					// Delay initial race attempt so CNB wins the SHA256SUMS race.
+					select {
+					case <-time.After(150 * time.Millisecond):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				if r.Context().Err() != nil {
+					return
+				}
+				ghSumsServed.Add(1)
+				_, _ = w.Write([]byte(sumsBodyB))
+			case "/releases/download/v2.7.0/" + agentAsset:
+				ghBinHits.Add(1)
+				_, _ = w.Write(agentPayloadB)
+			case "/releases/download/v2.7.0/" + runtimeAsset:
+				ghRuntimeHits.Add(1)
+				_, _ = w.Write(runtimePayloadB)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ghServer.Close()
+
+		cnbServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/-/releases/download/v2.7.0/SHA256SUMS":
+				_, _ = w.Write([]byte(sumsBodyA))
+			case "/-/releases/download/v2.7.0/" + agentAsset:
+				cnbBinHits.Add(1)
+				w.WriteHeader(http.StatusBadGateway)
+			case "/-/releases/download/v2.7.0/" + runtimeAsset:
+				cnbRuntimeHits.Add(1)
+				w.WriteHeader(http.StatusBadGateway)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer cnbServer.Close()
+
+		tmp := t.TempDir()
+		agentDest := filepath.Join(tmp, "justforward-agent")
+		runtimeDest := filepath.Join(tmp, "justforward-runtime")
+		upgradeReleaseRepoURL = ghServer.URL
+		upgradeCnbRepoURL = cnbServer.URL
+		upgradeBinaryDestPath = agentDest
+		upgradeRuntimeDestPath = runtimeDest
+		upgradeRealmDestPath = ""
+		upgradeHTTPClientFn = func(time.Duration) *http.Client { return &http.Client{Timeout: 10 * time.Second} }
+		upgradeRuntimeVerifyFn = func(string) error { return nil }
+		restarted := atomic.Int32{}
+		upgradeServiceRestart = func() error {
+			restarted.Add(1)
+			return nil
+		}
+
+		if err := performSelfUpgrade(Config{}, &agentUpgrade{TargetVersion: "v2.7.0"}); err != nil {
+			t.Fatalf("performSelfUpgrade failed on divergent-hash fallback mirror: %v", err)
+		}
+		if restarted.Load() != 1 {
+			t.Fatalf("expected restart once, got %d", restarted.Load())
+		}
+		if cnbBinHits.Load() != 1 || ghBinHits.Load() != 1 || cnbRuntimeHits.Load() != 1 || ghRuntimeHits.Load() != 1 {
+			t.Fatalf("unexpected mirror hits: cnbBin=%d ghBin=%d cnbRuntime=%d ghRuntime=%d",
+				cnbBinHits.Load(), ghBinHits.Load(), cnbRuntimeHits.Load(), ghRuntimeHits.Load())
+		}
+		if ghSumsServed.Load() != 1 {
+			t.Fatalf("expected fallback mirror SHA256SUMS to be fetched once and cached, got %d", ghSumsServed.Load())
+		}
+		if got, err := os.ReadFile(agentDest); err != nil || string(got) != string(agentPayloadB) {
+			t.Fatalf("installed agent binary mismatch: err=%v len=%d", err, len(got))
+		}
+		if got, err := os.ReadFile(runtimeDest); err != nil || string(got) != string(runtimePayloadB) {
+			t.Fatalf("installed runtime binary mismatch: err=%v len=%d", err, len(got))
+		}
+	})
+
+	t.Run("tampered binary on fallback mirror still fails closed", func(t *testing.T) {
+		resetSelfUpgradeTestHooks(t)
+
+		var ghSumsCalls atomic.Int32
+		ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/releases/download/v2.7.1/SHA256SUMS":
+				if ghSumsCalls.Add(1) == 1 {
+					select {
+					case <-time.After(150 * time.Millisecond):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				_, _ = w.Write([]byte(sumsBodyB))
+			case "/releases/download/v2.7.1/" + agentAsset:
+				_, _ = w.Write(append(makeMinimalValidLinuxELF(t, runtime.GOARCH), []byte("tampered-on-mirror-b")...))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ghServer.Close()
+
+		cnbServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/-/releases/download/v2.7.1/SHA256SUMS":
+				_, _ = w.Write([]byte(sumsBodyA))
+			case "/-/releases/download/v2.7.1/" + agentAsset:
+				w.WriteHeader(http.StatusBadGateway)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer cnbServer.Close()
+
+		dest := filepath.Join(t.TempDir(), "justforward-agent")
+		upgradeReleaseRepoURL = ghServer.URL
+		upgradeCnbRepoURL = cnbServer.URL
+		upgradeBinaryDestPath = dest
+		upgradeRuntimeDestPath = ""
+		upgradeRealmDestPath = ""
+		upgradeHTTPClientFn = func(time.Duration) *http.Client { return &http.Client{Timeout: 10 * time.Second} }
+		restarted := atomic.Int32{}
+		upgradeServiceRestart = func() error {
+			restarted.Add(1)
+			return nil
+		}
+
+		if err := performSelfUpgrade(Config{}, &agentUpgrade{TargetVersion: "v2.7.1"}); err == nil {
+			t.Fatal("expected tampered binary on fallback mirror to fail closed")
+		}
+		if restarted.Load() != 0 {
+			t.Fatal("failed fallback upgrade must not restart service")
+		}
+		if _, err := os.Stat(dest); !os.IsNotExist(err) {
+			t.Fatalf("failed fallback upgrade must not write destination binary, err=%v", err)
+		}
+	})
+
+	t.Run("unavailable SHA256SUMS on fallback mirror fails closed without trusting primary hash", func(t *testing.T) {
+		resetSelfUpgradeTestHooks(t)
+
+		var ghBinHits atomic.Int32
+		ghServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/releases/download/v2.7.2/SHA256SUMS":
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case "/releases/download/v2.7.2/" + agentAsset:
+				ghBinHits.Add(1)
+				_, _ = w.Write(agentPayloadA)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer ghServer.Close()
+
+		cnbServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/-/releases/download/v2.7.2/SHA256SUMS":
+				_, _ = w.Write([]byte(sumsBodyA))
+			case "/-/releases/download/v2.7.2/" + agentAsset:
+				w.WriteHeader(http.StatusBadGateway)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer cnbServer.Close()
+
+		dest := filepath.Join(t.TempDir(), "justforward-agent")
+		upgradeReleaseRepoURL = ghServer.URL
+		upgradeCnbRepoURL = cnbServer.URL
+		upgradeBinaryDestPath = dest
+		upgradeRuntimeDestPath = ""
+		upgradeRealmDestPath = ""
+		upgradeHTTPClientFn = func(time.Duration) *http.Client { return &http.Client{Timeout: 10 * time.Second} }
+		upgradeServiceRestart = func() error { return nil }
+
+		if err := performSelfUpgrade(Config{}, &agentUpgrade{TargetVersion: "v2.7.2"}); err == nil {
+			t.Fatal("expected missing SHA256SUMS on fallback mirror to fail closed")
+		}
+		if ghBinHits.Load() != 0 {
+			t.Fatalf("expected fallback binary not to be downloaded when fallback SHA256SUMS fails, got %d hits", ghBinHits.Load())
+		}
+	})
 }

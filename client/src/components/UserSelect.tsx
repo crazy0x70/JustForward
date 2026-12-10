@@ -81,7 +81,7 @@ export default function UserSelect({ id, value, onValueChange, specialOptions = 
     setOpen(next);
     if (next) { setSearch(""); setQuery(""); setCursors([undefined]); setActive(-1); }
   }}>
-    <PopoverTrigger asChild><Button id={id} type="button" variant="outline" role="combobox" aria-label={t("选择用户")} aria-expanded={open} aria-controls={listId}
+    <PopoverTrigger asChild><Button id={id} type="button" variant="outline" role="combobox" aria-label={t("选择用户")} aria-expanded={open} aria-controls={open ? listId : undefined}
       disabled={!admin} className={cn("w-full min-w-0 justify-between gap-2 font-normal", className)}>
       <span className="min-w-0 truncate" title={label}>{label}</span><CaretDownIcon className="size-4 shrink-0 text-muted-foreground" />
     </Button></PopoverTrigger>

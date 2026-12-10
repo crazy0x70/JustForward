@@ -71,11 +71,35 @@ test("language initialization, persistence and network/storage failures are safe
       "不能删除当前登录账户",
       "当前 MySQL 5.7.44 版本过低，请升级到 8.0.0 及以上。",
       "所选入口缺少转发工具 realm：hk-01",
+      "用户名或密码错误",
+      "当前密码错误",
+      "入口主机离线，无法执行探测",
+      "入口主机流量达量，已暂停参与转发",
+      "入口规则尚未同步，请检查节点运行详情",
+      "隧道整体链路测试失败，请查看分段详情",
+      "所选主机当前离线，无法执行网络测试",
+      "所选主机当前离线，无法启动 iperf3 服务端",
+      "Agent 执行网络测试超时，请确认目标主机在线",
+      "自测超时：Agent 未在15秒内上报结果，请检查 Agent 是否在线或已升级到最新版本",
     ]) {
       const translated = translateErrorNotificationText(message);
       assert.equal(/\p{Script=Han}/u.test(translated), false, message);
       assert.notEqual(translated, message);
     }
+    assert.equal(translateErrorNotificationText("用户名或密码错误"), "Invalid username or password");
+    assert.equal(translateErrorNotificationText("LOGIN_RATE_LIMITED:15"), "Too many login attempts. Please try again in 15 minutes.");
+    assert.match(translateErrorNotificationText("自测超时：Agent 未在15秒内上报结果，请检查 Agent 是否在线或已升级到最新版本"), /15/);
+    // Round 5 bilingual copy clarity & action-vs-status disambiguation
+    assert.equal(t("停用 "), "Disabled ");
+    assert.equal(t("停用"), "Disable");
+    assert.equal(t("用户角色"), "User Role");
+    assert.equal(t("拼图验证码"), "Slide Verification");
+    assert.equal(t("拖动滑块对齐上下拼接图形"), "Drag slider to align image");
+    assert.equal(t("确认新密码"), "Confirm New Password");
+    assert.equal(t("隧道协议"), "Tunnel Protocol");
+    assert.equal(t("Web 服务监听端口"), "Web Listen Port");
+    assert.equal(t("查看链路延迟历史"), "View link latency history");
+    assert.equal(t("检测链路延迟"), "Test Link Latency");
     assert.equal(translateErrorNotificationText("Entry agent port 17500 is already used"), "Entry host port 17500 is already in use");
     assert.equal(translateErrorNotificationText("Forward group does not exist"), "Forward group does not exist");
     assert.equal(translateErrorNotificationText("Database unavailable"), "Database temporarily unavailable. Please try again later.");
@@ -110,6 +134,10 @@ test("language initialization, persistence and network/storage failures are safe
       assert.equal(errorToast.title, t("密钥或证书无法解析，请检查格式或联系管理员查看日志。"));
       assert.equal(errorToast.description, "The network request failed. Check your connection and try again.");
       toast.dismiss(errorToastId);
+      const loginToastId = toast.error("用户名或密码错误");
+      const loginToast = addedToasts.find(item => item.id === loginToastId);
+      assert.equal(loginToast?.title, "Invalid username or password");
+      toast.dismiss(loginToastId);
     } finally {
       kumoToastManager.add = originalAdd;
     }
@@ -141,6 +169,7 @@ test("language initialization, persistence and network/storage failures are safe
     assert.equal(translateErrorNotificationText("Database unavailable"), "数据库暂时不可用，请稍后重试");
     assert.equal(translateErrorNotificationText("SETUP_LOCKED"), "检测到已有面板的初始化锁，无法直接重新初始化");
     assert.equal(translateErrorNotificationText("SETUP_MIGRATION_RUNNING"), "当前有数据库迁移任务正在进行，请等待完成后重试");
+    assert.equal(translateErrorNotificationText("LOGIN_RATE_LIMITED:15"), "登录尝试过于频繁，请 15 分钟后重试");
     assert.deepEqual(parseRuleTransferFile(ruleInput), englishRule);
     const chineseState = resolveLinkAvailability({ label: "用户链路", enabled: true, hostsLoaded: true, requiredNodes: [{ id: 17, available: true }] });
     assert.equal(chineseState.status, englishState.status);
@@ -207,6 +236,135 @@ test("language initialization, persistence and network/storage failures are safe
     mock("sessionStorage", blocked);
     assert.equal(setLanguagePreference("zh-CN"), false);
   } finally {
+    for (const [name, descriptor] of original) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+  }
+});
+
+test("language store notifies subscribers reactively and keeps rapid async toggles deterministic", async () => {
+  const i18nMod = await import("./index") as Record<string, any>;
+  assert.equal(typeof i18nMod.subscribeLanguage, "function", "Expected subscribeLanguage export");
+  assert.equal(typeof i18nMod.useLanguage, "function", "Expected useLanguage export");
+
+  const original = new Map<string, PropertyDescriptor | undefined>();
+  const values = new Map<string, string>();
+  const storage = (map: Map<string, string>) => ({
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => { map.set(key, value); },
+    removeItem: (key: string) => { map.delete(key); },
+  });
+  const mock = (name: string, value: unknown) => {
+    if (!original.has(name)) original.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  };
+  const root = { lang: "" };
+  const previous = getLanguagePreference();
+  const observed: string[] = [];
+  const unsubscribe = i18nMod.subscribeLanguage(() => { observed.push(getLanguage()); });
+  try {
+    mock("window", {});
+    mock("navigator", { languages: ["zh-CN"] });
+    mock("document", { documentElement: root });
+    mock("localStorage", storage(values));
+    mock("sessionStorage", storage(new Map()));
+
+    setLanguagePreference("zh-CN");
+    await initializeLanguage();
+    observed.length = 0;
+
+    setLanguagePreference("en");
+    await initializeLanguage();
+    assert.equal(getLanguage(), "en");
+    assert.equal(root.lang, "en");
+    assert.deepEqual(observed, ["en"]);
+
+    // Rapid toggle zh-CN -> auto(delayed en) -> zh-CN must settle deterministically on zh-CN.
+    setLanguagePreference("zh-CN");
+    await initializeLanguage();
+    observed.length = 0;
+
+    let releaseSlowHint!: (value: unknown) => void;
+    mock("navigator", { languages: ["fr-FR"] });
+    mock("fetch", () => new Promise((resolve) => { releaseSlowHint = resolve; }));
+    setLanguagePreference("auto");
+    const staleEn = initializeLanguage();
+
+    setLanguagePreference("en");
+    const midEn = initializeLanguage();
+
+    setLanguagePreference("zh-CN");
+    const finalZh = initializeLanguage();
+
+    releaseSlowHint({ ok: true, json: async () => ({ country: "US" }) });
+    await Promise.all([staleEn, midEn, finalZh]);
+
+    assert.equal(getLanguage(), "zh-CN");
+    assert.equal(root.lang, "zh-CN");
+    assert.equal(t("转发规则"), "转发规则");
+  } finally {
+    unsubscribe();
+    for (const [name, descriptor] of original) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+    setLanguagePreference(previous);
+    await initializeLanguage();
+  }
+});
+
+test("transient en.json chunk load failure keeps zh-CN active so English remains retryable", async () => {
+  const { registerHooks } = await import("node:module");
+  const original = new Map<string, PropertyDescriptor | undefined>();
+  const mock = (name: string, value: unknown) => {
+    if (!original.has(name)) original.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  };
+  const values = new Map<string, string>();
+  const storage = (map: Map<string, string>) => ({
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => { map.set(key, value); },
+    removeItem: (key: string) => { map.delete(key); },
+  });
+  const root = { lang: "zh-CN" };
+  let failOnce = true;
+  const hook = registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier.endsWith("en.json") && failOnce) {
+        failOnce = false;
+        throw new Error("transient chunk load failure");
+      }
+      return next(specifier, context);
+    },
+  });
+  try {
+    mock("window", {});
+    mock("navigator", { languages: ["zh-CN"] });
+    mock("document", { documentElement: root });
+    mock("localStorage", storage(values));
+    mock("sessionStorage", storage(new Map()));
+
+    const freshUrl = new URL("./index.ts?transient-en-fail-regression", import.meta.url).href;
+    const fresh = await import(freshUrl) as typeof import("./index");
+    fresh.setLanguagePreference("zh-CN");
+    await fresh.initializeLanguage();
+    assert.equal(fresh.getLanguage(), "zh-CN");
+
+    // First attempt to switch to English fails transiently: must stay zh-CN so retry is not blocked.
+    fresh.setLanguagePreference("en");
+    await fresh.initializeLanguage();
+    assert.equal(fresh.getLanguage(), "zh-CN");
+    assert.equal(root.lang, "zh-CN");
+    assert.equal(fresh.t("转发规则"), "转发规则");
+
+    // Subsequent retry succeeds cleanly once chunk load recovers.
+    await fresh.initializeLanguage();
+    assert.equal(fresh.getLanguage(), "en");
+    assert.equal(root.lang, "en");
+    assert.equal(fresh.t("转发规则"), "Forwarding Rules");
+  } finally {
+    hook.deregister();
     for (const [name, descriptor] of original) {
       if (descriptor) Object.defineProperty(globalThis, name, descriptor);
       else Reflect.deleteProperty(globalThis, name);

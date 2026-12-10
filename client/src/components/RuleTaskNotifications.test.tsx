@@ -59,3 +59,49 @@ test("global notifications survive navigation and both batch dialogs can close a
   assert.match(rules, /submitRuleTask\(/);
   for (const title of ["批量复制", "批量编辑", "批量启用", "批量暂停", "批量重启", "批量删除", "批量导入"]) assert.ok(rules.includes(`"${title}"`));
 });
+
+test("mounted RuleTaskProgress updates live when language switches without parent re-render", async () => {
+  const { Window } = await import("happy-dom");
+  const { getLanguagePreference, initializeLanguage, setLanguagePreference } = await import("@/i18n");
+  const previous = getLanguagePreference();
+  const win = new Window({ url: "http://localhost/rules" });
+  const prevGlobals = new Map<string, PropertyDescriptor | undefined>();
+  const setGlobal = (name: string, value: unknown) => {
+    if (!prevGlobals.has(name)) prevGlobals.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  };
+  for (const name of ["window", "document", "location", "navigator", "HTMLElement", "Element", "Node", "MutationObserver", "Event"]) {
+    setGlobal(name, (win as any)[name]);
+  }
+  setGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+  try {
+    setLanguagePreference("zh-CN");
+    await initializeLanguage();
+    const { createRoot } = await import("react-dom/client");
+    const { act } = await import("react");
+    const container = win.document.createElement("div");
+    win.document.body.appendChild(container);
+    const root = createRoot(container as unknown as Element);
+    try {
+      await act(async () => { root.render(<RuleTaskProgress task={task} onStop={() => {}} />); });
+      assert.match(container.textContent || "", /执行中 4 \/ 10/);
+      assert.match(container.textContent || "", /停止排队/);
+
+      setLanguagePreference("en");
+      await act(async () => { await initializeLanguage(); });
+      assert.doesNotMatch(container.textContent || "", /执行中|停止排队|批量导入/);
+      assert.match(container.textContent || "", /4 \/ 10/);
+    } finally {
+      await act(async () => { root.unmount(); });
+    }
+  } finally {
+    await win.happyDOM.close();
+    for (const [name, desc] of prevGlobals) {
+      if (desc) Object.defineProperty(globalThis, name, desc);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+    setLanguagePreference(previous);
+    await initializeLanguage();
+  }
+});

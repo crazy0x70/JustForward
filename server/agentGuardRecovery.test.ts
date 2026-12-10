@@ -530,11 +530,11 @@ test("heartbeat emits forwardGroupHealth, gates multi-exit on loadBalanceEnabled
     registerAgentHeartbeatRoute(app);
     const server = app.listen(0, "127.0.0.1");
     await new Promise(resolve => server.once("listening", resolve));
-    const beat = async token => {
+    const beat = async (token, extra = {}) => {
       const res = await fetch("http://127.0.0.1:" + server.address().port + "/api/agent/heartbeat", {
         method: "POST",
         headers: { "content-type": "application/json", "x-agent-token": token },
-        body: JSON.stringify({ agentVersion: "2.2.250", forceReconcile: true }),
+        body: JSON.stringify({ agentVersion: "2.2.250", forceReconcile: true, ...extra }),
       });
       const json = await res.json();
       assert.equal(res.status, 200, JSON.stringify(json));
@@ -545,7 +545,18 @@ test("heartbeat emits forwardGroupHealth, gates multi-exit on loadBalanceEnabled
       return Buffer.from(sync.managedConfigs[0].contentBase64, "base64").toString("utf8");
     };
     try {
-      const hb1DisabledLb = await beat("tok-h1");
+      // Capability gating (#18): modern Agent gets ip-access-limit-sync only; legacy Agent gets port-access-limit-sync only.
+      const hbModernLimits = await beat("tok-h1", { portAccessLimitsSupported: true, ipAccessLimitsSupported: true });
+      const modernTypes = (hbModernLimits.desiredState?.actions || []).map(a => a.forwardType);
+      assert.equal(modernTypes.includes("ip-access-limit-sync"), true);
+      assert.equal(modernTypes.includes("port-access-limit-sync"), false, "modern Agent must not receive conflicting port-access-limit-sync");
+
+      const hbLegacyLimits = await beat("tok-h1", { portAccessLimitsSupported: true, ipAccessLimitsSupported: false });
+      const legacyTypes = (hbLegacyLimits.desiredState?.actions || []).map(a => a.forwardType);
+      assert.equal(legacyTypes.includes("port-access-limit-sync"), true);
+      assert.equal(legacyTypes.includes("ip-access-limit-sync"), false, "legacy Agent must receive port-access-limit-sync only");
+
+      const hb1DisabledLb = hbModernLimits;
       const directRunning = (hb1DisabledLb.runningRules || []).find(r => r.ruleId === 700);
       assert.deepEqual(directRunning?.forwardGroupHealth, { groupId: 70, memberId: 701, failoverSeconds: 25, recoverSeconds: 75 });
       const directProbe = (hb1DisabledLb.ruleLatencyProbes || []).find(p => p.ruleId === 700);
@@ -563,6 +574,19 @@ test("heartbeat emits forwardGroupHealth, gates multi-exit on loadBalanceEnabled
       const tunnelProbe = (hb3BackupExit.ruleLatencyProbes || []).find(p => p.ruleId === 800);
       assert.ok(tunnelProbe, "online secondary exit host 3 must be elected to emit tunnel rule latency probe while primary exit host 2 is offline");
       assert.deepEqual(tunnelProbe.forwardGroupHealth, { groupId: 70, memberId: 701, failoverSeconds: 25, recoverSeconds: 75 });
+
+      // Disabled entryGroup (#19): extra entry host 4 in a disabled entry group must NOT receive tunnel probes or entry rules.
+      await insert("hosts", { id: 4, name: "disabled-entry-member", ip: "198.51.100.4", ipv4: "198.51.100.4", userId: 1, isOnline: 1, lastHeartbeat: now, agentVersion: "2.2.250", agentToken: "tok-h4" });
+      await insert("forward_groups", {
+        id: 90, name: "disabled-entry-grp", groupMode: "entry", groupType: "host",
+        userId: 1, isEnabled: 0, targetIp: "0.0.0.0",
+      });
+      await insert("forward_group_members", { id: 901, groupId: 90, memberType: "host", hostId: 1, priority: 0, isEnabled: 1 });
+      await insert("forward_group_members", { id: 902, groupId: 90, memberType: "host", hostId: 4, priority: 1, isEnabled: 1 });
+      await runtime.executeRaw('UPDATE "tunnels" SET "entryGroupId" = 90 WHERE "id" = 80');
+      const hb4DisabledEntry = await beat("tok-h4");
+      assert.equal((hb4DisabledEntry.tunnelProbes || []).some(p => Number(p.tunnelId) === 80), false, "host in disabled entryGroup must not receive tunnel probes");
+      assert.equal((hb4DisabledEntry.runningRules || []).some(r => Number(r.ruleId) === 800), false, "host in disabled entryGroup must not receive tunnel entry rules");
     } finally {
       server.closeAllConnections();
       await new Promise(resolve => server.close(resolve));

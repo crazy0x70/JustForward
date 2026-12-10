@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -47,9 +46,7 @@ func jitterSuccessfulHeartbeatDelaySeconds(seconds int) int {
 	return max(2, int(jittered/time.Second))
 }
 
-func heartbeatStateSnapshotCopy() heartbeatStateSnapshot {
-	heartbeatStateMu.Lock()
-	defer heartbeatStateMu.Unlock()
+func heartbeatStateSnapshotCopyLocked() heartbeatStateSnapshot {
 	return heartbeatStateSnapshot{
 		RunningRules:       append([]runningRule(nil), heartbeatStateCache.RunningRules...),
 		RuleLatencyProbes:  append([]ruleLatencyProbe(nil), heartbeatStateCache.RuleLatencyProbes...),
@@ -60,15 +57,17 @@ func heartbeatStateSnapshotCopy() heartbeatStateSnapshot {
 	}
 }
 
+func heartbeatStateSnapshotCopy() heartbeatStateSnapshot {
+	heartbeatStateMu.Lock()
+	defer heartbeatStateMu.Unlock()
+	return heartbeatStateSnapshotCopyLocked()
+}
+
 func nextHeartbeatRetryInterval(previous time.Duration) time.Duration {
 	if previous < agentHeartbeatRetryMinInterval {
 		return agentHeartbeatRetryMinInterval
 	}
-	next := previous * 2
-	if next > agentHeartbeatRetryMaxInterval {
-		return agentHeartbeatRetryMaxInterval
-	}
-	return next
+	return min(previous*2, agentHeartbeatRetryMaxInterval)
 }
 
 type heartbeatRetryState struct {
@@ -183,12 +182,7 @@ func (state *heartbeatRetryState) failure(err error) (time.Duration, bool) {
 	return state.delay, true
 }
 
-func signalHeartbeatWake() {
-	select {
-	case heartbeatWakeCh <- struct{}{}:
-	default:
-	}
-}
+func signalHeartbeatWake() { signalChan(heartbeatWakeCh) }
 
 func restoreHeartbeatWakeIntent(fromSSE bool, urgentRefresh bool, forceReconcile bool) {
 	if fromSSE {
@@ -238,12 +232,7 @@ func wakeHeartbeatFromSSE(urgent bool) {
 	signalHeartbeatWake()
 }
 
-func wakeAgentMetricsScheduler() {
-	select {
-	case agentMetricsWakeCh <- struct{}{}:
-	default:
-	}
-}
+func wakeAgentMetricsScheduler() { signalChan(agentMetricsWakeCh) }
 
 func retainForcedTCPingRequest() {
 	agentMetricsForceTCPing.Store(true)
@@ -257,32 +246,23 @@ func agentPresenceLoop(cfg Config) {
 	delay := scheduledAgentPresenceInterval(0)
 	var retries heartbeatRetryState
 	retryGeneration := uint64(0)
+	resetRetry := func(timer *time.Timer) {
+		stopProtocolGuardRateTimer(timer)
+		retries.reset()
+		delay = scheduledAgentPresenceInterval(0)
+	}
 	for {
 		timer := time.NewTimer(delay)
 		if retries.active() {
 			generation, successCh := heartbeatRequests.successSnapshot()
 			if generation != retryGeneration {
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				retries.reset()
-				delay = scheduledAgentPresenceInterval(0)
+				resetRetry(timer)
 				continue
 			}
 			select {
 			case <-timer.C:
 			case <-successCh:
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				retries.reset()
-				delay = scheduledAgentPresenceInterval(0)
+				resetRetry(timer)
 				continue
 			}
 		} else {
@@ -317,17 +297,16 @@ func agentPresenceLoop(cfg Config) {
 		}
 		if err != nil {
 			logAgentCommError("presence", err)
-			currentGeneration, _ := heartbeatRequests.successSnapshot()
-			if currentGeneration != attemptGeneration {
+			if currentGeneration, _ := heartbeatRequests.successSnapshot(); currentGeneration != attemptGeneration {
 				retries.reset()
 				delay = scheduledAgentPresenceInterval(0)
-				continue
-			}
-			var retrying bool
-			delay, retrying = retries.failure(err)
-			retryGeneration = currentGeneration
-			if !retrying && shouldLogAgentReport("presence-retry-paused", agentReportLogInterval) {
-				logf("presence retry burst stopped; next scheduled attempt in %s: %v", delay, err)
+			} else {
+				var retrying bool
+				delay, retrying = retries.failure(err)
+				retryGeneration = currentGeneration
+				if !retrying {
+					logRateLimited("presence-retry-paused", agentReportLogInterval, "presence retry burst stopped; next scheduled attempt in %s: %v", delay, err)
+				}
 			}
 			continue
 		}
@@ -341,26 +320,11 @@ func boundedAgentPresenceInterval(serverIntervalSeconds int) time.Duration {
 	if serverIntervalSeconds > 0 {
 		interval = time.Duration(serverIntervalSeconds) * time.Second
 	}
-	if interval < agentPresenceMinInterval {
-		return agentPresenceMinInterval
-	}
-	if interval > agentPresenceMaxInterval {
-		return agentPresenceMaxInterval
-	}
-	return interval
+	return min(max(interval, agentPresenceMinInterval), agentPresenceMaxInterval)
 }
 
 func scheduledAgentPresenceInterval(serverIntervalSeconds int) time.Duration {
-	upperBound := boundedAgentPresenceInterval(serverIntervalSeconds)
-	delay := stableIntervalJitterBelow(
-		upperBound,
-		agentBootID+":presence",
-		agentPeriodicJitterPercent,
-	)
-	if delay < agentPresenceMinInterval {
-		return agentPresenceMinInterval
-	}
-	return delay
+	return max(stableIntervalJitterBelow(boundedAgentPresenceInterval(serverIntervalSeconds), agentBootID+":presence", agentPeriodicJitterPercent), agentPresenceMinInterval)
 }
 
 func agentMetricsScheduler(cfg Config) {
@@ -440,17 +404,8 @@ func capForwardGroupHealthSpecInterval(interval time.Duration, health *forwardGr
 	if windowSeconds <= 0 {
 		windowSeconds = 60
 	}
-	probeInterval := time.Duration(windowSeconds) * time.Second / 2
-	if probeInterval < 5*time.Second {
-		probeInterval = 5 * time.Second
-	}
-	if probeInterval > agentForwardGroupHealthProbeMaxInterval {
-		probeInterval = agentForwardGroupHealthProbeMaxInterval
-	}
-	if interval > probeInterval {
-		return probeInterval
-	}
-	return interval
+	probeInterval := min(max(time.Duration(windowSeconds)*time.Second/2, 5*time.Second), agentForwardGroupHealthProbeMaxInterval)
+	return min(interval, probeInterval)
 }
 
 func loadConfigWithFallback(path string) (string, Config, error) {
@@ -504,31 +459,7 @@ func readConfigFile(path string) (Config, []byte, error) {
 }
 
 func writeConfigFileAtomic(path string, raw []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".justforward-agent-config-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if err := tmp.Chmod(0600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, path)
+	return writeTempFileAtomic(path, ".justforward-agent-config-*", raw, 0700, 0600, true)
 }
 
 func normalizePanelURL(raw string) string {
@@ -701,45 +632,40 @@ func panelURLDirectiveDedupKey(directive agentPanelURLUpdate) string {
 	return strings.TrimSpace(directive.RolloutID) + "|" + keyTarget
 }
 
-func handlePanelURLUpdateDirective(cfg Config, directive agentPanelURLUpdate) {
-	if agentSuperseded.Load() || agentShuttingDown.Load() {
-		return
-	}
-	dedupKey := panelURLDirectiveDedupKey(directive)
-
-	now := time.Now()
-	panelURLUpdateState.mu.Lock()
-	if panelURLUpdateState.inFlight {
-		if dedupKey != panelURLUpdateState.inFlightKey {
-			if panelURLUpdateState.pending == nil ||
-				directive.IssuedAt == 0 ||
-				panelURLUpdateState.pending.IssuedAt == 0 ||
-				directive.IssuedAt >= panelURLUpdateState.pending.IssuedAt {
-				queued := directive
-				panelURLUpdateState.pending = &queued
-			}
-		}
-		panelURLUpdateState.mu.Unlock()
-		return
-	}
+func pruneExpiredPanelURLCooldownsLocked(now time.Time) {
 	for k, until := range panelURLUpdateState.failedCooldown {
 		if !now.Before(until) {
 			delete(panelURLUpdateState.failedCooldown, k)
 		}
 	}
+}
+
+func handlePanelURLUpdateDirective(cfg Config, directive agentPanelURLUpdate) {
+	if agentSuperseded.Load() || agentShuttingDown.Load() {
+		return
+	}
+	dedupKey := panelURLDirectiveDedupKey(directive)
+	now := time.Now()
+	panelURLUpdateState.mu.Lock()
+	if panelURLUpdateState.inFlight {
+		if dedupKey != panelURLUpdateState.inFlightKey && (panelURLUpdateState.pending == nil || directive.IssuedAt == 0 || panelURLUpdateState.pending.IssuedAt == 0 || directive.IssuedAt >= panelURLUpdateState.pending.IssuedAt) {
+			queued := directive
+			panelURLUpdateState.pending = &queued
+		}
+		panelURLUpdateState.mu.Unlock()
+		return
+	}
+	pruneExpiredPanelURLCooldownsLocked(now)
 	if until, ok := panelURLUpdateState.failedCooldown[dedupKey]; ok && now.Before(until) {
 		panelURLUpdateState.mu.Unlock()
 		return
 	}
-	panelURLUpdateState.inFlight = true
-	panelURLUpdateState.inFlightKey = dedupKey
+	panelURLUpdateState.inFlight, panelURLUpdateState.inFlightKey = true, dedupKey
 	panelURLUpdateState.mu.Unlock()
 
-	current := directive
-	currentKey := dedupKey
+	current, currentKey := directive, dedupKey
 	for {
 		err := applyPanelURLUpdate(cfg, current)
-
 		panelURLUpdateState.mu.Lock()
 		if err != nil {
 			if len(panelURLUpdateState.failedCooldown) >= 64 {
@@ -749,7 +675,6 @@ func handlePanelURLUpdateDirective(cfg Config, directive agentPanelURLUpdate) {
 		} else {
 			delete(panelURLUpdateState.failedCooldown, currentKey)
 		}
-
 		var nextDirective *agentPanelURLUpdate
 		for panelURLUpdateState.pending != nil {
 			candidate := panelURLUpdateState.pending
@@ -759,23 +684,15 @@ func handlePanelURLUpdateDirective(cfg Config, directive agentPanelURLUpdate) {
 			}
 			candKey := panelURLDirectiveDedupKey(*candidate)
 			now = time.Now()
-			for k, until := range panelURLUpdateState.failedCooldown {
-				if !now.Before(until) {
-					delete(panelURLUpdateState.failedCooldown, k)
-				}
-			}
+			pruneExpiredPanelURLCooldownsLocked(now)
 			if until, ok := panelURLUpdateState.failedCooldown[candKey]; ok && now.Before(until) {
 				continue
 			}
-			nextDirective = candidate
-			currentKey = candKey
-			panelURLUpdateState.inFlightKey = candKey
+			nextDirective, currentKey, panelURLUpdateState.inFlightKey = candidate, candKey, candKey
 			break
 		}
-
 		if nextDirective == nil {
-			panelURLUpdateState.inFlight = false
-			panelURLUpdateState.inFlightKey = ""
+			panelURLUpdateState.inFlight, panelURLUpdateState.inFlightKey = false, ""
 			panelURLUpdateState.mu.Unlock()
 			return
 		}
@@ -794,28 +711,29 @@ func applyPanelURLUpdate(cfg Config, directive agentPanelURLUpdate) error {
 	if previousURL == "" {
 		previousURL = strings.TrimRight(strings.TrimSpace(rawCurrentURL), "/")
 	}
-
-	canonicalTarget, err := validateTargetPanelURL(directive.TargetPanelURL)
-	if err != nil {
-		logf("panel URL update rejected rollout=%s target=%s err=%v", compactLogField(directive.RolloutID, 64), compactLogField(directive.TargetPanelURL, 200), err)
-		_ = reportPanelURLStatus(verifyClient, cfg, previousURL, directive.RolloutID, "failed", strings.TrimSpace(directive.TargetPanelURL), previousURL, err.Error())
+	rolloutLog := compactLogField(directive.RolloutID, 64)
+	fail := func(target, logFmt string, err error, logArgs ...any) error {
+		logf(logFmt, logArgs...)
+		_ = reportPanelURLStatus(verifyClient, cfg, previousURL, directive.RolloutID, "failed", target, previousURL, err.Error())
 		return err
 	}
 
+	canonicalTarget, err := validateTargetPanelURL(directive.TargetPanelURL)
+	if err != nil {
+		return fail(strings.TrimSpace(directive.TargetPanelURL), "panel URL update rejected rollout=%s target=%s err=%v", err, rolloutLog, compactLogField(directive.TargetPanelURL, 200), err)
+	}
+	targetLog, prevLog := compactLogField(canonicalTarget, 200), compactLogField(previousURL, 200)
 	if canonicalTarget == previousURL {
 		if strings.TrimSpace(activeConfigPath) != "" {
 			if cfgErr := updateConfigFilePanelURL(activeConfigPath, canonicalTarget); cfgErr != nil {
-				logf("panel URL config sync failed rollout=%s target=%s err=%v", compactLogField(directive.RolloutID, 64), compactLogField(canonicalTarget, 200), cfgErr)
-				_ = reportPanelURLStatus(verifyClient, cfg, previousURL, directive.RolloutID, "failed", canonicalTarget, previousURL, cfgErr.Error())
-				return cfgErr
+				return fail(canonicalTarget, "panel URL config sync failed rollout=%s target=%s err=%v", cfgErr, rolloutLog, targetLog, cfgErr)
 			}
 		}
 		_ = reportPanelURLStatus(verifyClient, cfg, canonicalTarget, directive.RolloutID, "applied", canonicalTarget, canonicalTarget, "")
 		return nil
 	}
 
-	newPanelKey := panelURLKey(canonicalTarget)
-	oldPanelKey := currentInstancePanelKey()
+	newPanelKey, oldPanelKey := panelURLKey(canonicalTarget), currentInstancePanelKey()
 	var acquiredNewLock *agentInstanceLock
 	lockSwapped := false
 	defer func() {
@@ -823,7 +741,6 @@ func applyPanelURLUpdate(cfg Config, directive agentPanelURLUpdate) error {
 			_ = acquiredNewLock.Close()
 		}
 	}()
-
 	if newPanelKey != "" && newPanelKey != oldPanelKey {
 		newLock, contended, lockErr := acquireAgentInstanceLockForPanelKey(activeConfigPath, newPanelKey)
 		if lockErr != nil {
@@ -831,41 +748,24 @@ func applyPanelURLUpdate(cfg Config, directive agentPanelURLUpdate) error {
 			if contended {
 				reportErr = fmt.Errorf("panel URL conflict: another Agent instance already manages %s: %v", canonicalTarget, lockErr)
 			}
-			logf("panel URL update aborted on instance lock rollout=%s target=%s contended=%v err=%v", compactLogField(directive.RolloutID, 64), compactLogField(canonicalTarget, 200), contended, reportErr)
-			_ = reportPanelURLStatus(verifyClient, cfg, previousURL, directive.RolloutID, "failed", canonicalTarget, previousURL, reportErr.Error())
-			return reportErr
+			return fail(canonicalTarget, "panel URL update aborted on instance lock rollout=%s target=%s contended=%v err=%v", reportErr, rolloutLog, targetLog, contended, reportErr)
 		}
 		acquiredNewLock = newLock
 	}
 
 	var verifyResp panelURLVerifyResp
-	verifyErr := postWithClientToPanelURL(
-		verifyClient,
-		cfg,
-		canonicalTarget,
-		"/api/agent/panel-url-verify",
-		map[string]any{
-			"rolloutId":        directive.RolloutID,
-			"targetPanelUrl":   canonicalTarget,
-			"previousPanelUrl": previousURL,
-			"agentVersion":     Version,
-		},
-		&verifyResp,
-	)
+	verifyErr := postWithClientToPanelURL(verifyClient, cfg, canonicalTarget, "/api/agent/panel-url-verify", map[string]any{
+		"rolloutId": directive.RolloutID, "targetPanelUrl": canonicalTarget, "previousPanelUrl": previousURL, "agentVersion": Version,
+	}, &verifyResp)
 	if verifyErr == nil && (!verifyResp.Success || verifyResp.HostID <= 0) {
 		verifyErr = fmt.Errorf("panel connectivity verification returned invalid response")
 	}
 	if verifyErr != nil {
-		logf("panel URL connectivity test failed rollout=%s target=%s keeping=%s err=%v", compactLogField(directive.RolloutID, 64), compactLogField(canonicalTarget, 200), compactLogField(previousURL, 200), verifyErr)
-		_ = reportPanelURLStatus(verifyClient, cfg, previousURL, directive.RolloutID, "failed", canonicalTarget, previousURL, verifyErr.Error())
-		return verifyErr
+		return fail(canonicalTarget, "panel URL connectivity test failed rollout=%s target=%s keeping=%s err=%v", verifyErr, rolloutLog, targetLog, prevLog, verifyErr)
 	}
-
 	if strings.TrimSpace(activeConfigPath) != "" {
 		if cfgErr := updateConfigFilePanelURL(activeConfigPath, canonicalTarget); cfgErr != nil {
-			logf("panel URL config write failed rollout=%s target=%s keeping=%s err=%v", compactLogField(directive.RolloutID, 64), compactLogField(canonicalTarget, 200), compactLogField(previousURL, 200), cfgErr)
-			_ = reportPanelURLStatus(verifyClient, cfg, previousURL, directive.RolloutID, "failed", canonicalTarget, previousURL, cfgErr.Error())
-			return cfgErr
+			return fail(canonicalTarget, "panel URL config write failed rollout=%s target=%s keeping=%s err=%v", cfgErr, rolloutLog, targetLog, prevLog, cfgErr)
 		}
 	}
 
@@ -877,12 +777,11 @@ func applyPanelURLUpdate(cfg Config, directive agentPanelURLUpdate) error {
 		setActiveInstancePanelKey(newPanelKey)
 	}
 	setRuntimePanelURL(canonicalTarget)
-	logf("panel URL updated rollout=%s from=%s to=%s", compactLogField(directive.RolloutID, 64), compactLogField(previousURL, 200), compactLogField(canonicalTarget, 200))
-
+	logf("panel URL updated rollout=%s from=%s to=%s", rolloutLog, prevLog, targetLog)
 	cfgForTarget := cfg
 	cfgForTarget.PanelURL = canonicalTarget
 	if statusErr := reportPanelURLStatus(verifyClient, cfgForTarget, canonicalTarget, directive.RolloutID, "applied", canonicalTarget, canonicalTarget, ""); statusErr != nil {
-		logf("panel URL applied status report failed rollout=%s target=%s err=%v", compactLogField(directive.RolloutID, 64), compactLogField(canonicalTarget, 200), statusErr)
+		logf("panel URL applied status report failed rollout=%s target=%s err=%v", rolloutLog, targetLog, statusErr)
 	}
 	wakeHeartbeat()
 	return nil
@@ -943,11 +842,10 @@ func logHeartbeatResponse(mode string, resp *heartbeatResp, duration time.Durati
 	if resp.DesiredState != nil {
 		desiredActions = len(resp.DesiredState.Actions)
 	}
-	anomalous := resp.RequestLocalState
-	anomalous = anomalous || resp.ReconciliationCoalesced
-	anomalous = anomalous || resp.AgentUpgrade != nil || (resp.AgentUninstall != nil && resp.AgentUninstall.Requested)
-	anomalous = anomalous || len(resp.Actions) > 0 || len(resp.SelfTests) > 0
-	anomalous = anomalous || len(resp.LookingGlassTests) > 0 || len(resp.Iperf3Tasks) > 0 || len(resp.LinkSpeedTasks) > 0
+	anomalous := resp.RequestLocalState || resp.ReconciliationCoalesced || resp.AgentUpgrade != nil ||
+		(resp.AgentUninstall != nil && resp.AgentUninstall.Requested) ||
+		len(resp.Actions) > 0 || len(resp.SelfTests) > 0 ||
+		len(resp.LookingGlassTests) > 0 || len(resp.Iperf3Tasks) > 0 || len(resp.LinkSpeedTasks) > 0
 	interval := agentHeartbeatSummaryLogInterval
 	if anomalous {
 		interval = agentReportLogInterval
@@ -961,29 +859,13 @@ func logHeartbeatResponse(mode string, resp *heartbeatResp, duration time.Durati
 			"selfTests=%d interactive=%d/%d/%d next=%ds coalesced=%v requestLocalState=%v "+
 			"metricsOnly=%v forceTcping=%v pendingActions=%d queued=%d ingress=%d workers=%d/%d "+
 			"revisions=%d/%d eventStream=%v",
-		mode,
-		duration.Round(time.Millisecond),
-		len(resp.Actions),
-		desiredActions,
-		len(resp.RunningRules),
-		len(resp.TunnelProbes),
-		len(resp.SelfTests),
-		len(resp.LookingGlassTests),
-		len(resp.Iperf3Tasks),
-		len(resp.LinkSpeedTasks),
-		resp.NextInterval,
-		resp.ReconciliationCoalesced,
-		resp.RequestLocalState,
-		resp.MetricsOnly,
-		resp.ForceTCPing,
-		atomic.LoadInt64(&actionPendingCount),
-		len(actionQueue),
-		actionIngress.len(),
-		atomic.LoadInt64(&actionWorkerStartedCount),
-		actionWorkerConcurrency,
-		receivedRevision,
-		appliedRevision,
-		agentEventStreamConnected.Load(),
+		mode, duration.Round(time.Millisecond), len(resp.Actions), desiredActions,
+		len(resp.RunningRules), len(resp.TunnelProbes), len(resp.SelfTests),
+		len(resp.LookingGlassTests), len(resp.Iperf3Tasks), len(resp.LinkSpeedTasks),
+		resp.NextInterval, resp.ReconciliationCoalesced, resp.RequestLocalState,
+		resp.MetricsOnly, resp.ForceTCPing, atomic.LoadInt64(&actionPendingCount),
+		len(actionQueue), actionIngress.len(), atomic.LoadInt64(&actionWorkerStartedCount),
+		actionWorkerConcurrency, receivedRevision, appliedRevision, agentEventStreamConnected.Load(),
 	)
 }
 
@@ -1046,15 +928,81 @@ func defaultIPv6NetworkInterface(raw []byte) string {
 			continue
 		}
 		flags, err := strconv.ParseUint(fields[len(fields)-2], 16, 64)
-		if err != nil || flags&0x1 == 0 {
+		if err != nil || flags&0x1 == 0 || flags&0x200 != 0 {
 			continue
 		}
 		name := strings.TrimSpace(fields[len(fields)-1])
+		if name == "lo" {
+			continue
+		}
 		if validNetworkInterfaceName(name) {
 			return name
 		}
 	}
 	return ""
+}
+
+func buildHeartbeatBasePayload(includeStaticWhenCompactDisabled bool) (map[string]any, heartbeatStaticSnapshot, bool) {
+	ipv4, ipv6 := publicIPs()
+	primaryIP := ipv4
+	if primaryIP == "" {
+		primaryIP = ipv6
+	}
+	memInfo := readMeminfo()
+	memoryTotal, memoryUsed := memTotalFrom(memInfo), memUsedFrom(memInfo)
+	currentStatic := heartbeatStaticSnapshot{
+		PrimaryIP: primaryIP, IPv4: ipv4, IPv6: ipv6,
+		DefaultNetworkInterface: defaultNetworkInterface(),
+		OSInfo:                  osInfo(), MemoryTotal: memoryTotal, Version: Version,
+	}
+	previousStatic := heartbeatStaticReport
+	shouldReportStatic := !previousStatic.Initialized ||
+		heartbeatStaticChanged(currentStatic, previousStatic) ||
+		time.Since(previousStatic.ReportedAt) >= heartbeatStaticReportInterval
+	receivedRevision, appliedRevision, receivedHash, appliedHash := desiredRevisionSnapshot()
+	uptimeValue := uptime()
+	payload := map[string]any{
+		"agentBootId": agentBootID, "agentBootedAt": time.Now().Unix() - uptimeValue,
+		"agentProcessId": os.Getpid(), "agentProcessStartedAt": agentProcessStartedAt.Unix(),
+		"agentLastReceivedRevision": receivedRevision, "agentLastAppliedRevision": appliedRevision,
+		"agentLastReceivedHash": receivedHash, "agentLastAppliedHash": appliedHash,
+		"cpuUsage": cpuUsage(), "memoryUsage": usagePercent(memoryUsed, memoryTotal),
+		"memoryUsed": memoryUsed, "memoryTotal": memoryTotal,
+		"networkIn": netBytes(0), "networkOut": netBytes(1), "uptime": uptimeValue,
+	}
+	payload["ipv4Addresses"], payload["ipv6Addresses"] = publicAddressInventory()
+	if includeStaticWhenCompactDisabled || shouldReportStatic {
+		payload["osInfo"], payload["agentVersion"] = currentStatic.OSInfo, Version
+		if primaryIP != "" {
+			payload["ip"] = primaryIP
+		}
+		if ipv4 != "" {
+			payload["ipv4"] = ipv4
+		}
+		if ipv6 != "" {
+			payload["ipv6"] = ipv6
+		}
+	}
+	if currentStatic.DefaultNetworkInterface != "" {
+		payload["defaultNetworkInterface"] = currentStatic.DefaultNetworkInterface
+	}
+	if occ := collectExternalOccupiedPorts(); occ != nil {
+		payload["occupiedPorts"] = occ
+	}
+	return payload, currentStatic, shouldReportStatic
+}
+
+func applyCommonHeartbeatResponseFlags(resp *heartbeatResp) bool {
+	compactAgentReports.Store(resp.CompactReports)
+	agentPresenceSupported.Store(resp.PresenceSupported)
+	if resp.TrafficReportInterval > 0 {
+		setActiveTrafficReportIntervalSeconds(resp.TrafficReportInterval)
+	}
+	if resp.AgentUninstall != nil && resp.AgentUninstall.Requested {
+		handleAgentUninstall(resp.AgentUninstall)
+		return true
+	}
+	return false
 }
 
 func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
@@ -1063,76 +1011,14 @@ func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
 	}
 	startedAt := time.Now()
 	pruneAgentRuntimeData()
-	ipv4, ipv6 := publicIPs()
-	primaryIP := ipv4
-	if primaryIP == "" {
-		primaryIP = ipv6
-	}
 	dnsChanges := takePendingDNSChanges()
-	memInfo := readMeminfo()
-	memoryTotal := memTotalFrom(memInfo)
-	memoryUsed := memUsedFrom(memInfo)
-	cpuUsageValue := cpuUsage()
-	uptimeValue := uptime()
-	netIn := netBytes(0)
-	netOut := netBytes(1)
-	receivedRevision, appliedRevision, receivedHash, appliedHash := desiredRevisionSnapshot()
 	compactEnabled := compactAgentReports.Load()
-	currentStatic := heartbeatStaticSnapshot{
-		PrimaryIP:               primaryIP,
-		IPv4:                    ipv4,
-		IPv6:                    ipv6,
-		DefaultNetworkInterface: defaultNetworkInterface(),
-		OSInfo:                  osInfo(),
-		MemoryTotal:             memoryTotal,
-		Version:                 Version,
-	}
-	previousStatic := heartbeatStaticReport
-	shouldReportStatic := !previousStatic.Initialized ||
-		heartbeatStaticChanged(currentStatic, previousStatic) ||
-		time.Since(previousStatic.ReportedAt) >= heartbeatStaticReportInterval
-	payload := map[string]any{
-		"panelUrl":                  currentPanelURL(cfg),
-		"linkSpeedSupported":        true,
-		"agentBootId":               agentBootID,
-		"agentBootedAt":             time.Now().Unix() - uptimeValue,
-		"agentProcessId":            os.Getpid(),
-		"agentProcessStartedAt":     agentProcessStartedAt.Unix(),
-		"agentLastReceivedRevision": receivedRevision,
-		"agentLastAppliedRevision":  appliedRevision,
-		"agentLastReceivedHash":     receivedHash,
-		"agentLastAppliedHash":      appliedHash,
-		"cpuUsage":                  cpuUsageValue,
-		"memoryUsage":               usagePercent(memoryUsed, memoryTotal),
-		"memoryUsed":                memoryUsed,
-		"memoryTotal":               memoryTotal,
-		"networkIn":                 netIn,
-		"networkOut":                netOut,
-		"uptime":                    uptimeValue,
-	}
-	if !compactEnabled || shouldReportStatic {
-		payload["osInfo"] = currentStatic.OSInfo
-		payload["agentVersion"] = Version
-	}
+	payload, currentStatic, shouldReportStatic := buildHeartbeatBasePayload(!compactEnabled)
+	payload["panelUrl"], payload["linkSpeedSupported"] = currentPanelURL(cfg), true
 	if len(forceReconcile) > 0 && forceReconcile[0] {
 		payload["forceReconcile"] = true
 	}
-	forwardTools, forwardToolsCheckedAt := forwardToolInventory()
-	payload["forwardTools"] = forwardTools
-	payload["forwardToolsCheckedAt"] = forwardToolsCheckedAt
-	payload["ipv4Addresses"], payload["ipv6Addresses"] = publicAddressInventory()
-	if (!compactEnabled || shouldReportStatic) && primaryIP != "" {
-		payload["ip"] = primaryIP
-	}
-	if (!compactEnabled || shouldReportStatic) && ipv4 != "" {
-		payload["ipv4"] = ipv4
-	}
-	if (!compactEnabled || shouldReportStatic) && ipv6 != "" {
-		payload["ipv6"] = ipv6
-	}
-	if currentStatic.DefaultNetworkInterface != "" {
-		payload["defaultNetworkInterface"] = currentStatic.DefaultNetworkInterface
-	}
+	payload["forwardTools"], payload["forwardToolsCheckedAt"] = forwardToolInventory()
 	if len(dnsChanges) > 0 {
 		payload["dnsChanged"] = dnsChanges
 	}
@@ -1145,9 +1031,6 @@ func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
 			payload["localState"] = localState
 		}
 	}
-	if occ := collectExternalOccupiedPorts(); occ != nil {
-		payload["occupiedPorts"] = occ
-	}
 	var resp heartbeatResp
 	if err := postHeartbeat(cfg, "/api/agent/heartbeat", payload, &resp); err != nil {
 		queuePendingDNSChanges(dnsChanges)
@@ -1157,19 +1040,12 @@ func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
 	if agentSuperseded.Load() {
 		return heartbeatResult{NextInterval: 300}, nil
 	}
-	compactAgentReports.Store(resp.CompactReports)
-	agentPresenceSupported.Store(resp.PresenceSupported)
-	if resp.TrafficReportInterval > 0 {
-		setActiveTrafficReportIntervalSeconds(resp.TrafficReportInterval)
-	}
 	preserveDNSChangesAfterHeartbeat(dnsChanges, resp.ReconciliationCoalesced)
 	if shouldCommitHeartbeatStaticReport(compactEnabled, shouldReportStatic, resp.ReconciliationCoalesced) {
-		currentStatic.ReportedAt = time.Now()
-		currentStatic.Initialized = true
+		currentStatic.ReportedAt, currentStatic.Initialized = time.Now(), true
 		heartbeatStaticReport = currentStatic
 	}
-	if resp.AgentUninstall != nil && resp.AgentUninstall.Requested {
-		handleAgentUninstall(resp.AgentUninstall)
+	if applyCommonHeartbeatResponseFlags(&resp) {
 		return heartbeatResult{NextInterval: 300}, nil
 	}
 	if resp.AgentUpgrade != nil {
@@ -1193,7 +1069,7 @@ func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
 		if next <= 0 || next > 2 {
 			next = 2
 		}
-		return heartbeatResult{NextInterval: next, ReconciliationCoalesced: resp.ReconciliationCoalesced, MetricsOnly: false}, nil
+		return heartbeatResult{NextInterval: next, ReconciliationCoalesced: resp.ReconciliationCoalesced}, nil
 	}
 	if resp.ReconciliationCoalesced {
 		return heartbeatResult{NextInterval: resp.NextInterval, ReconciliationCoalesced: true, MetricsOnly: resp.MetricsOnly}, nil
@@ -1203,39 +1079,35 @@ func heartbeat(cfg Config, forceReconcile ...bool) (heartbeatResult, error) {
 	wakeAgentDNSWatchScheduler()
 	rememberDesiredRunningRules(state.RunningRules)
 	pendingActionPorts := map[string]bool{}
-	actionDone := make([]<-chan struct{}, 0, len(resp.Actions)+len(desiredStateActions(resp.DesiredState)))
-	for _, a := range desiredStateActions(resp.DesiredState) {
+	markProtected := func(a action) {
 		if a.SourcePort > 0 && shouldReportActionStatus(a) {
 			if key := actionProtectedPort(a); key != "" {
 				pendingActionPorts[key] = true
 			}
 		}
+	}
+	actionDone := make([]<-chan struct{}, 0, len(resp.Actions)+len(desiredStateActions(resp.DesiredState)))
+	for _, a := range desiredStateActions(resp.DesiredState) {
+		markProtected(a)
 	}
 	if resp.GuardRules != nil {
 		stopObsoleteProtocolGuardsBeforeActions(state.GuardRules, desiredStateActions(resp.DesiredState))
 	}
-	for _, done := range syncDesiredState(cfg, resp.DesiredState) {
-		actionDone = append(actionDone, done)
-	}
+	actionDone = append(actionDone, syncDesiredState(cfg, resp.DesiredState)...)
 	for _, a := range resp.Actions {
-		if a.SourcePort > 0 && shouldReportActionStatus(a) {
-			if key := actionProtectedPort(a); key != "" {
-				pendingActionPorts[key] = true
-			}
-		}
+		markProtected(a)
 		actionDone = append(actionDone, enqueueAction(cfg, a))
 	}
 	dependentSelfTests := make([]selfTest, 0, len(resp.SelfTests))
 	for _, t := range resp.SelfTests {
 		if !selfTestDependsOnRuntime(t) {
 			enqueueSelfTest(cfg, t)
-			continue
+		} else {
+			dependentSelfTests = append(dependentSelfTests, t)
 		}
-		dependentSelfTests = append(dependentSelfTests, t)
 	}
 	enqueueSelfTestsAfterActions(cfg, dependentSelfTests, actionDone)
-	activeActionPorts := snapshotProtectedActionPorts()
-	for port := range activeActionPorts {
+	for port := range snapshotProtectedActionPorts() {
 		pendingActionPorts[port] = true
 	}
 	reconcileOrphanedManagedProcesses(state.RunningRules, state.GuardRules, resp.DesiredState, pendingActionPorts)
@@ -1262,67 +1134,8 @@ func heartbeatKeepalive(cfg Config) (heartbeatResult, error) {
 		return heartbeatResult{NextInterval: 300}, nil
 	}
 	startedAt := time.Now()
-	ipv4, ipv6 := publicIPs()
-	primaryIP := ipv4
-	if primaryIP == "" {
-		primaryIP = ipv6
-	}
-	memInfo := readMeminfo()
-	memoryTotal := memTotalFrom(memInfo)
-	memoryUsed := memUsedFrom(memInfo)
-	currentStatic := heartbeatStaticSnapshot{
-		PrimaryIP:               primaryIP,
-		IPv4:                    ipv4,
-		IPv6:                    ipv6,
-		DefaultNetworkInterface: defaultNetworkInterface(),
-		OSInfo:                  osInfo(),
-		MemoryTotal:             memoryTotal,
-		Version:                 Version,
-	}
-	previousStatic := heartbeatStaticReport
-	shouldReportStatic := !previousStatic.Initialized ||
-		heartbeatStaticChanged(currentStatic, previousStatic) ||
-		time.Since(previousStatic.ReportedAt) >= heartbeatStaticReportInterval
-	receivedRevision, appliedRevision, receivedHash, appliedHash := desiredRevisionSnapshot()
-	uptimeValue := uptime()
-	payload := map[string]any{
-		"busy":                      true,
-		"agentBootId":               agentBootID,
-		"agentBootedAt":             time.Now().Unix() - uptimeValue,
-		"agentProcessId":            os.Getpid(),
-		"agentProcessStartedAt":     agentProcessStartedAt.Unix(),
-		"agentLastReceivedRevision": receivedRevision,
-		"agentLastAppliedRevision":  appliedRevision,
-		"agentLastReceivedHash":     receivedHash,
-		"agentLastAppliedHash":      appliedHash,
-		"cpuUsage":                  cpuUsage(),
-		"memoryUsage":               usagePercent(memoryUsed, memoryTotal),
-		"memoryUsed":                memoryUsed,
-		"memoryTotal":               memoryTotal,
-		"networkIn":                 netBytes(0),
-		"networkOut":                netBytes(1),
-		"uptime":                    uptimeValue,
-	}
-	payload["ipv4Addresses"], payload["ipv6Addresses"] = publicAddressInventory()
-	if shouldReportStatic && primaryIP != "" {
-		payload["ip"] = primaryIP
-	}
-	if shouldReportStatic && ipv4 != "" {
-		payload["ipv4"] = ipv4
-	}
-	if shouldReportStatic && ipv6 != "" {
-		payload["ipv6"] = ipv6
-	}
-	if shouldReportStatic {
-		payload["osInfo"] = currentStatic.OSInfo
-		payload["agentVersion"] = Version
-	}
-	if currentStatic.DefaultNetworkInterface != "" {
-		payload["defaultNetworkInterface"] = currentStatic.DefaultNetworkInterface
-	}
-	if occ := collectExternalOccupiedPorts(); occ != nil {
-		payload["occupiedPorts"] = occ
-	}
+	payload, _, _ := buildHeartbeatBasePayload(false)
+	payload["busy"] = true
 	var resp heartbeatResp
 	if err := postHeartbeat(cfg, "/api/agent/heartbeat", payload, &resp); err != nil {
 		return heartbeatResult{NextInterval: cfg.Interval}, err
@@ -1331,18 +1144,7 @@ func heartbeatKeepalive(cfg Config) (heartbeatResult, error) {
 	if agentSuperseded.Load() {
 		return heartbeatResult{NextInterval: 300}, nil
 	}
-	compactAgentReports.Store(resp.CompactReports)
-	agentPresenceSupported.Store(resp.PresenceSupported)
-	if resp.TrafficReportInterval > 0 {
-		setActiveTrafficReportIntervalSeconds(resp.TrafficReportInterval)
-	}
-	if shouldReportStatic {
-		currentStatic.ReportedAt = time.Now()
-		currentStatic.Initialized = true
-		heartbeatStaticReport = currentStatic
-	}
-	if resp.AgentUninstall != nil && resp.AgentUninstall.Requested {
-		handleAgentUninstall(resp.AgentUninstall)
+	if applyCommonHeartbeatResponseFlags(&resp) {
 		return heartbeatResult{NextInterval: 300}, nil
 	}
 	if resp.RequestLocalState {

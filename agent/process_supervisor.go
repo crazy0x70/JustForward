@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -45,6 +45,7 @@ var (
 	orphanGostRuntimeConfigPath     = runtimeConfigPath
 	orphanGostTunnelConfigPath      = tunnelRuntimeConfigPath
 	orphanGostAPIDir                = gostAPIDir
+	orphanRealmAPIDir               = realmAPIDir
 	orphanManagedRealmConfigDir     = managedRealmConfigDir
 	orphanRealmTunnelExitConfigPath = realmTunnelExitConfigPath
 )
@@ -222,95 +223,51 @@ func classifyOrphanedManagedProcess(entry osProcessEntry) (orphanedManagedProces
 		cfgClean := filepath.Clean(cfgRaw)
 		switch cfgClean {
 		case filepath.Clean(orphanGostRuntimeConfigPath):
-			return orphanedManagedProcess{
-				PID:         entry.PID,
-				ServiceName: runtimeServiceName,
-				Kind:        "gost",
-				ConfigPath:  cfgClean,
-			}, true
+			return orphanedManagedProcess{PID: entry.PID, ServiceName: runtimeServiceName, Kind: "gost", ConfigPath: cfgClean}, true
 		case filepath.Clean(orphanGostTunnelConfigPath):
-			return orphanedManagedProcess{
-				PID:         entry.PID,
-				ServiceName: tunnelRuntimeServiceName,
-				Kind:        "gost",
-				ConfigPath:  cfgClean,
-			}, true
+			return orphanedManagedProcess{PID: entry.PID, ServiceName: tunnelRuntimeServiceName, Kind: "gost", ConfigPath: cfgClean}, true
 		case filepath.Clean(legacyRuntimeConfigPath), filepath.Clean(legacyGostConfigPath):
 			if isNamedAgentInstance() {
 				return orphanedManagedProcess{}, false
 			}
-			return orphanedManagedProcess{
-				PID:         entry.PID,
-				ServiceName: runtimeServiceName,
-				Kind:        "gost",
-				ConfigPath:  cfgClean,
-				Legacy:      true,
-			}, true
+			return orphanedManagedProcess{PID: entry.PID, ServiceName: runtimeServiceName, Kind: "gost", ConfigPath: cfgClean, Legacy: true}, true
 		case filepath.Clean(legacyTunnelRuntimeConfigPath), filepath.Clean(legacyTunnelConfigPath):
 			if isNamedAgentInstance() {
 				return orphanedManagedProcess{}, false
 			}
-			return orphanedManagedProcess{
-				PID:         entry.PID,
-				ServiceName: tunnelRuntimeServiceName,
-				Kind:        "gost",
-				ConfigPath:  cfgClean,
-				Legacy:      true,
-			}, true
+			return orphanedManagedProcess{PID: entry.PID, ServiceName: tunnelRuntimeServiceName, Kind: "gost", ConfigPath: cfgClean, Legacy: true}, true
 		}
 		if filepath.Dir(cfgClean) == filepath.Clean(filepath.Dir(orphanGostRuntimeConfigPath)) || filepath.Dir(cfgClean) == filepath.Clean(managedRuntimeConfigDir) {
-			return orphanedManagedProcess{
-				PID:        entry.PID,
-				Kind:       "gost",
-				ConfigPath: cfgClean,
-				Legacy:     true,
-			}, true
+			return orphanedManagedProcess{PID: entry.PID, Kind: "gost", ConfigPath: cfgClean, Legacy: true}, true
 		}
 		return orphanedManagedProcess{}, false
 
 	case "realm":
-		cfgRaw := extractShortFlagValue(argv, "-c")
-		if cfgRaw != "" {
+		if apiUnixRaw := extractShortFlagValue(argv, "--api-unix"); apiUnixRaw != "" {
+			switch filepath.Clean(apiUnixRaw) {
+			case filepath.Clean(filepath.Join(orphanRealmAPIDir, realmTunnelExitServiceName+".sock")):
+				return orphanedManagedProcess{PID: entry.PID, ServiceName: realmTunnelExitServiceName, Kind: "realm-tunnel", ConfigPath: filepath.Clean(extractShortFlagValue(argv, "-c"))}, true
+			case filepath.Clean(filepath.Join(orphanRealmAPIDir, realmRuntimeServiceName+".sock")):
+				return orphanedManagedProcess{PID: entry.PID, ServiceName: realmRuntimeServiceName, Kind: "realm-shared"}, true
+			}
+		}
+		if cfgRaw := extractShortFlagValue(argv, "-c"); cfgRaw != "" {
 			cfgClean := filepath.Clean(cfgRaw)
 			if cfgClean == filepath.Clean(orphanRealmTunnelExitConfigPath) {
-				return orphanedManagedProcess{
-					PID:         entry.PID,
-					ServiceName: realmTunnelExitServiceName,
-					Kind:        "realm-tunnel",
-					ConfigPath:  cfgClean,
-				}, true
+				return orphanedManagedProcess{PID: entry.PID, ServiceName: realmTunnelExitServiceName, Kind: "realm-tunnel", ConfigPath: cfgClean}, true
 			}
 			if filepath.Dir(cfgClean) == filepath.Clean(orphanManagedRealmConfigDir) {
 				if m := realmPortConfigFilePattern.FindStringSubmatch(filepath.Base(cfgClean)); len(m) == 3 {
-					port, err := strconv.Atoi(m[1])
-					if err == nil && port >= 1 && port <= 65535 {
-						proto := m[2]
-						return orphanedManagedProcess{
-							PID:         entry.PID,
-							ServiceName: realmProcessName(port, proto),
-							Kind:        "realm",
-							Port:        port,
-							Protocol:    proto,
-							ConfigPath:  cfgClean,
-						}, true
+					if port, err := strconv.Atoi(m[1]); err == nil && port >= 1 && port <= 65535 {
+						return orphanedManagedProcess{PID: entry.PID, ServiceName: realmProcessName(port, m[2]), Kind: "realm", Port: port, Protocol: m[2], ConfigPath: cfgClean}, true
 					}
 				}
 			}
 			return orphanedManagedProcess{}, false
 		}
-		listenRaw := extractShortFlagValue(argv, "-l")
-		remoteRaw := extractShortFlagValue(argv, "-r")
-		if listenRaw != "" && remoteRaw != "" && !isNamedAgentInstance() && !hostHasOtherAgentInstances() {
-			port := addrPort(listenRaw)
-			if port >= 1 && port <= 65535 {
-				return orphanedManagedProcess{
-					PID:         entry.PID,
-					ServiceName: "justforward-realm-" + strconv.Itoa(port),
-					Kind:        "realm",
-					Port:        port,
-					Protocol:    "both",
-					Legacy:      true,
-				}, true
+		if listenRaw, remoteRaw := extractShortFlagValue(argv, "-l"), extractShortFlagValue(argv, "-r"); listenRaw != "" && remoteRaw != "" && !isNamedAgentInstance() && !hostHasOtherAgentInstances() {
+			if port := addrPort(listenRaw); port >= 1 && port <= 65535 {
+				return orphanedManagedProcess{PID: entry.PID, ServiceName: "justforward-realm-" + strconv.Itoa(port), Kind: "realm", Port: port, Protocol: "both", Legacy: true}, true
 			}
 		}
 		return orphanedManagedProcess{}, false
@@ -320,10 +277,7 @@ func classifyOrphanedManagedProcess(entry osProcessEntry) (orphanedManagedProces
 			return orphanedManagedProcess{}, false
 		}
 		m := socatManagedListenPattern.FindStringSubmatch(strings.TrimSpace(argv[1]))
-		if len(m) != 3 {
-			return orphanedManagedProcess{}, false
-		}
-		if !socatManagedDialPattern.MatchString(strings.TrimSpace(argv[2])) {
+		if len(m) != 3 || !socatManagedDialPattern.MatchString(strings.TrimSpace(argv[2])) {
 			return orphanedManagedProcess{}, false
 		}
 		port, err := strconv.Atoi(m[2])
@@ -334,13 +288,7 @@ func classifyOrphanedManagedProcess(entry osProcessEntry) (orphanedManagedProces
 		if strings.HasPrefix(strings.ToUpper(m[1]), "UDP") {
 			proto = "udp"
 		}
-		return orphanedManagedProcess{
-			PID:         entry.PID,
-			ServiceName: socatProcessName(port, proto),
-			Kind:        "socat",
-			Port:        port,
-			Protocol:    proto,
-		}, true
+		return orphanedManagedProcess{PID: entry.PID, ServiceName: socatProcessName(port, proto), Kind: "socat", Port: port, Protocol: proto}, true
 	}
 	return orphanedManagedProcess{}, false
 }
@@ -423,7 +371,7 @@ func terminateOrphanPIDs(pids []int, reason string) int {
 	if len(unique) == 0 {
 		return 0
 	}
-	sort.Ints(unique)
+	slices.Sort(unique)
 	for _, pid := range unique {
 		logf("terminating orphaned managed forwarding process pid=%d reason=%s", pid, reason)
 		_ = killOrphanPIDFn(pid, syscall.SIGTERM)
@@ -491,6 +439,12 @@ func gostConfigPathForService(service string) string {
 // or restarts so tryGostAdditiveSync can sync it in-place without dropping
 // active forwarding connections.
 func hasHealthyAdoptedUnmanagedService(name string) bool {
+	if name == realmTunnelExitServiceName {
+		return hasHealthyAdoptedRealmTunnelService()
+	}
+	if name == realmRuntimeServiceName {
+		return hasHealthyAdoptedRealmSharedService()
+	}
 	cfgPath := gostConfigPathForService(name)
 	if cfgPath == "" {
 		return false
@@ -555,7 +509,7 @@ func reclaimOrphanedManagedServiceByName(name string) int {
 		}
 		if p.Port > 0 {
 			portText := strconv.Itoa(p.Port)
-			if p.Kind == "realm" && name == "justforward-realm-"+portText {
+			if p.Kind == "realm" && name == "justforward-realm-"+portText && runtimeProtocolsOverlap(p.Protocol, "tcp") {
 				pids = append(pids, p.PID)
 			} else if p.Kind == "socat" && name == "justforward-socat-"+portText && p.Protocol == "tcp" {
 				pids = append(pids, p.PID)
@@ -566,6 +520,11 @@ func reclaimOrphanedManagedServiceByName(name string) int {
 	if name == runtimeServiceName || name == tunnelRuntimeServiceName {
 		if !processSupervisor.isActive(name) {
 			_ = os.Remove(filepath.Join(orphanGostAPIDir, name+".sock"))
+		}
+	}
+	if name == realmTunnelExitServiceName || name == realmRuntimeServiceName {
+		if !processSupervisor.isActive(name) {
+			_ = os.Remove(filepath.Join(orphanRealmAPIDir, name+".sock"))
 		}
 	}
 	return count
@@ -595,7 +554,7 @@ func reclaimOrphanedKindPortLanes(kind string, port int, lanes []string, reason 
 		if p.Port != port || p.Kind != kind {
 			continue
 		}
-		if laneSet["both"] || laneSet[p.Protocol] || (p.Legacy && p.Protocol == "both") {
+		if laneSet[p.Protocol] || (p.Legacy && p.Protocol == "both") {
 			pids = append(pids, p.PID)
 		}
 	}
@@ -632,18 +591,13 @@ func reclaimOrphanedPortProcessesBeforeApply(a action) {
 	}
 	proto := a.Protocol
 	ft := strings.ToLower(strings.TrimSpace(a.ForwardType))
-	if ft == "realm" || ft == "socat" {
-		// Reclaim all unsupervised protocol lanes on this port when realm/socat
-		// takes over or updates so mismatched orphan lanes cannot block binding.
-		proto = "both"
-	}
 	if reclaimOrphanedPortProcesses(a.SourcePort, proto, "before-apply:"+ft+":"+strconv.Itoa(a.SourcePort)) > 0 {
 		waitForActionListenPortFree(a, 2*time.Second)
 	}
 }
 
 func prepareRealmTunnelBeforeSync(forceRestart bool) {
-	if processSupervisor.isActive(realmTunnelExitServiceName) && !forceRestart {
+	if !forceRestart && (processSupervisor.isActive(realmTunnelExitServiceName) || hasHealthyAdoptedRealmTunnelService()) {
 		return
 	}
 	var pids []int
@@ -655,16 +609,19 @@ func prepareRealmTunnelBeforeSync(forceRestart bool) {
 	terminateOrphanPIDs(pids, "prepare-realm-tunnel-sync")
 }
 
-// prepareGostRuntimeBeforeSync reclaims legacy/duplicate/unhealthy orphaned
-// GOST runtimes and any orphaned realm/socat listeners occupying desired GOST
-// ports, while preserving a single healthy unmanaged GOST runtime whose Unix
-// API socket can be adopted in-place by tryGostAdditiveSync.
+func orphanPIDs(orphans []orphanedManagedProcess) []int {
+	pids := make([]int, 0, len(orphans))
+	for _, p := range orphans {
+		pids = append(pids, p.PID)
+	}
+	return pids
+}
+
 func prepareGostRuntimeBeforeSync(tx *managedConfigTransaction, forceRestart bool) {
 	orphans := scanOrphanedManagedProcesses()
 	if len(orphans) == 0 {
 		return
 	}
-
 	var legacyPIDs []int
 	byService := map[string][]orphanedManagedProcess{}
 	for _, p := range orphans {
@@ -673,26 +630,17 @@ func prepareGostRuntimeBeforeSync(tx *managedConfigTransaction, forceRestart boo
 		}
 		if p.Legacy || p.ServiceName == "" {
 			legacyPIDs = append(legacyPIDs, p.PID)
-			continue
+		} else {
+			byService[p.ServiceName] = append(byService[p.ServiceName], p)
 		}
-		byService[p.ServiceName] = append(byService[p.ServiceName], p)
 	}
 	terminateOrphanPIDs(legacyPIDs, "legacy-gost-runtime")
 
 	if tx == nil || len(tx.backups) == 0 {
-		for _, pair := range [][2]string{
-			{runtimeServiceName, orphanGostRuntimeConfigPath},
-			{tunnelRuntimeServiceName, orphanGostTunnelConfigPath},
-		} {
+		for _, pair := range [][2]string{{runtimeServiceName, orphanGostRuntimeConfigPath}, {tunnelRuntimeServiceName, orphanGostTunnelConfigPath}} {
 			svc, cfgPath := pair[0], pair[1]
-			if !gostRuntimeConfigHasServices(cfgPath) && !processSupervisor.isActive(svc) {
-				var pids []int
-				for _, p := range byService[svc] {
-					pids = append(pids, p.PID)
-				}
-				if terminateOrphanPIDs(pids, "idle-gost-runtime:"+svc) > 0 {
-					_ = os.Remove(filepath.Join(orphanGostAPIDir, svc+".sock"))
-				}
+			if !gostRuntimeConfigHasServices(cfgPath) && !processSupervisor.isActive(svc) && terminateOrphanPIDs(orphanPIDs(byService[svc]), "idle-gost-runtime:"+svc) > 0 {
+				_ = os.Remove(filepath.Join(orphanGostAPIDir, svc+".sock"))
 			}
 		}
 		return
@@ -700,8 +648,7 @@ func prepareGostRuntimeBeforeSync(tx *managedConfigTransaction, forceRestart boo
 
 	for i := range tx.backups {
 		backup := &tx.backups[i]
-		service := strings.TrimSpace(backup.spec.ServiceName)
-		path := backup.spec.Path
+		service, path := strings.TrimSpace(backup.spec.ServiceName), backup.spec.Path
 		if service == "" {
 			switch filepath.Clean(path) {
 			case filepath.Clean(orphanGostRuntimeConfigPath):
@@ -713,35 +660,24 @@ func prepareGostRuntimeBeforeSync(tx *managedConfigTransaction, forceRestart boo
 		if service != runtimeServiceName && service != tunnelRuntimeServiceName {
 			continue
 		}
-
-		// Reclaim any orphaned realm/socat processes holding ports desired by GOST.
 		if listens, ok := readGostRuntimeServiceListens(path); ok {
 			for _, listen := range listens {
-				if listen.Protocol == "rtcp" || listen.Protocol == "rudp" {
-					continue
-				}
-				if port := addrPort(listen.Addr); port >= 1 && port <= 65535 {
-					reclaimOrphanedPortProcesses(port, listen.Protocol, "gost-port-takeover:"+strconv.Itoa(port))
+				if listen.Protocol != "rtcp" && listen.Protocol != "rudp" {
+					if port := addrPort(listen.Addr); validActionPort(port) {
+						reclaimOrphanedPortProcesses(port, listen.Protocol, "gost-port-takeover:"+strconv.Itoa(port))
+					}
 				}
 			}
 		}
-
 		svcOrphans := byService[service]
 		if len(svcOrphans) == 0 {
 			continue
 		}
-		var svcPIDs []int
-		for _, p := range svcOrphans {
-			svcPIDs = append(svcPIDs, p.PID)
-		}
-
-		// If processSupervisor already owns an active process for this service,
-		// any other OS process for the same service is a duplicate orphan.
+		svcPIDs := orphanPIDs(svcOrphans)
 		if processSupervisor.isActive(service) {
 			terminateOrphanPIDs(svcPIDs, "duplicate-gost-runtime:"+service)
 			continue
 		}
-
 		if canSeamlessAdoptUnmanagedGost(service, path, backup, svcOrphans, forceRestart) {
 			continue
 		}
@@ -790,11 +726,18 @@ func reconcileOrphanedManagedProcesses(runningRules []runningRule, guardRules []
 		return
 	}
 
+	type desiredPortProto struct {
+		port  int
+		proto string
+	}
+
 	desiredRealmPorts := map[int]bool{}
+	desiredRealmPortProtos := map[desiredPortProto]bool{}
 	desiredSocatPorts := map[int]bool{}
+	desiredSocatPortProtos := map[desiredPortProto]bool{}
 	desiredAnyPorts := map[int]bool{}
 
-	recordDesired := func(port int, forwardType string) {
+	recordDesired := func(port int, forwardType, protocol string) {
 		if port < 1 || port > 65535 {
 			return
 		}
@@ -802,14 +745,32 @@ func reconcileOrphanedManagedProcesses(runningRules []runningRule, guardRules []
 		switch strings.ToLower(strings.TrimSpace(forwardType)) {
 		case "realm":
 			desiredRealmPorts[port] = true
+			for _, proto := range runtimeProtocols(protocol) {
+				desiredRealmPortProtos[desiredPortProto{port: port, proto: proto}] = true
+			}
 		case "socat":
 			desiredSocatPorts[port] = true
+			for _, proto := range runtimeProtocols(protocol) {
+				desiredSocatPortProtos[desiredPortProto{port: port, proto: proto}] = true
+			}
 		}
+	}
+	matchesDesiredPortProto := func(desired map[desiredPortProto]bool, port int, proto string) bool {
+		lanes := runtimeProtocols(proto)
+		if len(lanes) == 0 {
+			return false
+		}
+		for _, lane := range lanes {
+			if !desired[desiredPortProto{port: port, proto: lane}] {
+				return false
+			}
+		}
+		return true
 	}
 
 	for _, r := range runningRules {
 		if r.RuleID > 0 && r.SourcePort > 0 {
-			recordDesired(r.SourcePort, r.ForwardType)
+			recordDesired(r.SourcePort, r.ForwardType, r.Protocol)
 		}
 	}
 	for _, g := range guardRules {
@@ -820,22 +781,26 @@ func reconcileOrphanedManagedProcesses(runningRules []runningRule, guardRules []
 			desiredAnyPorts[g.ListenPort] = true
 		}
 		if g.BackendPort > 0 {
-			recordDesired(g.BackendPort, g.BackendForwardType)
+			recordDesired(g.BackendPort, g.BackendForwardType, g.Protocol)
 		}
 	}
 	for _, snapshot := range desiredRunningRuleStatesSnapshot() {
 		if p := atoi(snapshot.Port); p > 0 {
-			recordDesired(p, snapshot.ForwardType)
+			recordDesired(p, snapshot.ForwardType, snapshot.Protocol)
 		}
 	}
 	if state != nil {
 		for _, a := range state.Actions {
 			if strings.TrimSpace(a.Op) == "apply" {
+				proto := a.Protocol
+				if strings.TrimSpace(proto) == "" && a.PortForward != nil {
+					proto = a.PortForward.Protocol
+				}
 				if a.SourcePort > 0 {
-					recordDesired(a.SourcePort, a.ForwardType)
+					recordDesired(a.SourcePort, a.ForwardType, proto)
 				}
 				if listenPort := effectiveActionListenPort(a); listenPort > 0 && listenPort != a.SourcePort {
-					recordDesired(listenPort, a.ForwardType)
+					recordDesired(listenPort, a.ForwardType, proto)
 				}
 			}
 		}
@@ -859,14 +824,14 @@ func reconcileOrphanedManagedProcesses(runningRules []runningRule, guardRules []
 			if isPortProtected(p.Port, p.Protocol) {
 				continue
 			}
-			if !desiredRealmPorts[p.Port] {
+			if !matchesDesiredPortProto(desiredRealmPortProtos, p.Port, p.Protocol) {
 				killPIDs = append(killPIDs, p.PID)
 			}
 		case "socat":
 			if isPortProtected(p.Port, p.Protocol) {
 				continue
 			}
-			if !desiredSocatPorts[p.Port] {
+			if !matchesDesiredPortProto(desiredSocatPortProtos, p.Port, p.Protocol) {
 				if !allowUntrackedSocat && !isPortTrackedByThisInstance(p.Port) {
 					continue
 				}
@@ -879,6 +844,17 @@ func reconcileOrphanedManagedProcesses(runningRules []runningRule, guardRules []
 			}
 			raw, err := os.ReadFile(orphanRealmTunnelExitConfigPath)
 			if err != nil || !strings.Contains(string(raw), "[[endpoints]]") {
+				killPIDs = append(killPIDs, p.PID)
+			}
+		case "realm-shared":
+			if processSupervisor.isActive(realmRuntimeServiceName) {
+				killPIDs = append(killPIDs, p.PID)
+				continue
+			}
+			if actionsInFlight {
+				continue
+			}
+			if len(desiredRealmPorts) == 0 {
 				killPIDs = append(killPIDs, p.PID)
 			}
 		case "gost":
@@ -901,29 +877,40 @@ func reconcileOrphanedManagedProcesses(runningRules []runningRule, guardRules []
 	}
 	terminateOrphanPIDs(killPIDs, "reconcile-orphans")
 	for port := range reclaimedSocatPorts {
-		unmarkSocatPortOwned(port)
+		if !desiredSocatPorts[port] &&
+			!processSupervisor.isActive(socatProcessName(port, "tcp")) &&
+			!processSupervisor.isActive(socatProcessName(port, "udp")) {
+			unmarkSocatPortOwned(port)
+		}
 	}
 
 	// Reap stale supervised per-port realm/socat processes (for example, a
 	// guard backend started before startProtocolGuard failed on :sourcePort)
-	// once no actions are in flight and their port is no longer desired.
+	// once no actions are in flight and their (port, proto) is no longer desired.
 	if !actionsInFlight {
+		pruneUndesiredDynamicRealmEndpoints(func(port int, proto string) bool {
+			return matchesDesiredPortProto(desiredRealmPortProtos, port, proto)
+		}, isPortProtected)
 		for _, svcName := range processSupervisor.activeNames() {
 			kind, proto, port, ok := parseManagedPerPortServiceName(svcName)
 			if !ok || isPortProtected(port, proto) {
 				continue
 			}
-			if kind == "realm" && !desiredRealmPorts[port] {
+			if kind == "realm" && !matchesDesiredPortProto(desiredRealmPortProtos, port, proto) {
 				processSupervisor.stop(svcName)
-			} else if kind == "socat" && !desiredSocatPorts[port] {
+			} else if kind == "socat" && !matchesDesiredPortProto(desiredSocatPortProtos, port, proto) {
 				processSupervisor.stop(svcName)
-				unmarkSocatPortOwned(port)
+				if !desiredSocatPorts[port] &&
+					!processSupervisor.isActive(socatProcessName(port, "tcp")) &&
+					!processSupervisor.isActive(socatProcessName(port, "udp")) {
+					unmarkSocatPortOwned(port)
+				}
 			}
 		}
 	}
 
 	// Also clean up stale /etc/justforward/realm/realm-<port>-<proto>.toml files
-	// whose port is no longer desired by any active or pending realm rule.
+	// whose (port, proto) is no longer desired by any active or pending realm rule.
 	if entries, err := os.ReadDir(orphanManagedRealmConfigDir); err == nil {
 		for _, entry := range entries {
 			if entry.IsDir() {
@@ -938,7 +925,7 @@ func reconcileOrphanedManagedProcesses(runningRules []runningRule, guardRules []
 				continue
 			}
 			proto := m[2]
-			if desiredRealmPorts[port] || desiredAnyPorts[port] || isPortProtected(port, proto) {
+			if matchesDesiredPortProto(desiredRealmPortProtos, port, proto) || (desiredAnyPorts[port] && !desiredRealmPorts[port]) || isPortProtected(port, proto) {
 				continue
 			}
 			if processSupervisor.isActive(realmProcessName(port, proto)) {

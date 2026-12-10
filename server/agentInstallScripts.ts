@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { AGENT_VERSION, isReleaseSemver } from "../shared/versions";
-import { JUSTFORWARD_RUNTIME_VERSION } from "../shared/runtimeBuild";
+import { JUSTFORWARD_REALM_VERSION, JUSTFORWARD_RUNTIME_VERSION } from "../shared/runtimeBuild";
 
 declare const __JUSTFORWARD_INSTALL_AGENT_SH__: string | undefined;
 
@@ -35,8 +35,6 @@ function getPreviousReleaseVersion(version: string) {
 }
 
 export type AgentInstallScriptOptions = {
-  githubAcceleratorEnabled?: boolean;
-  githubAcceleratorUrl?: string | null;
   defaultToken?: string | null;
   releaseVersion?: string | null;
 };
@@ -56,8 +54,6 @@ export function generateInstallScript(defaultPanelUrl: string, options: AgentIns
   );
   const defaultReleaseVersion = isReleaseSemver(candidateReleaseVersion) ? candidateReleaseVersion : "";
   const fallbackReleaseVersion = defaultReleaseVersion ? getPreviousReleaseVersion(defaultReleaseVersion) : "";
-  const defaultGithubAcceleratorUrl = String(options.githubAcceleratorUrl || "").trim().replace(/\/+$/, "");
-  const defaultGithubAcceleratorEnabled = !!options.githubAcceleratorEnabled && !!defaultGithubAcceleratorUrl;
   const defaultToken = String(options.defaultToken || "").trim();
 
   const template = loadCanonicalInstallScriptTemplate();
@@ -79,9 +75,8 @@ export function generateInstallScript(defaultPanelUrl: string, options: AgentIns
           : 'FALLBACK_RELEASE_VERSION="${FALLBACK_RELEASE_VERSION:-}"',
       ]
       : []),
-    `GITHUB_ACCELERATOR_DEFAULT_ENABLED="${defaultGithubAcceleratorEnabled ? "true" : "false"}"`,
-    `GITHUB_ACCELERATOR_DEFAULT_URL=${shellQuote(defaultGithubAcceleratorUrl)}`,
     `RUNTIME_VERSION="\${JUSTFORWARD_RUNTIME_VERSION:-${JUSTFORWARD_RUNTIME_VERSION}}"`,
+    `REALM_VERSION="\${JUSTFORWARD_REALM_VERSION:-${JUSTFORWARD_REALM_VERSION}}"`,
     DEFAULTS_END_MARKER,
   ].join("\n");
 

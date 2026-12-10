@@ -12,7 +12,3 @@ export function segmentedOptionClassName(active: boolean, disabled = false, clas
     className,
   );
 }
-
-export function segmentedIconClassName(active: boolean, className?: string) {
-  return cn("h-4 w-4 shrink-0", active ? "text-primary" : "text-current", className);
-}

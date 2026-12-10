@@ -101,12 +101,74 @@ test("queued rules use live sessions and original CRUD authorization, validation
       const replacedResult = await finish(6, replaced.task.id);
       assert.deepEqual([replacedResult.failed, replacedResult.cancelled], [1, 1]);
       assert.match(replacedResult.results[0].error, /替换/);
+
+      // Cross-kind single-device replacement: browserSessionToken is null while mobileSessionToken holds winner
+      await runtime.executeRaw('UPDATE "users" SET "browserSessionToken" = NULL, "mobileSessionToken" = ? WHERE "id" = 6', [JSON.stringify({ sid: "mobile-replacement", activeAt: Date.now() })]);
+      const crossKindReplaced = await enqueue(await caller(6), [action("restart", { id: 1 })]);
+      const crossKindResult = await finish(6, crossKindReplaced.task.id);
+      assert.equal(crossKindResult.failed, 1);
+      assert.match(crossKindResult.results[0].error, /替换/);
     } finally { await runtime.closeDatabase(); }
   `;
   try {
     const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
       cwd: process.cwd(), encoding: "utf8", timeout: 60_000,
       env: { ...process.env, DATABASE_TYPE: "sqlite", JUSTFORWARD_TEST_DB: path.join(directory, "tasks.db"), JUSTFORWARD_LOG_DIR: path.join(directory, "logs"), JUSTFORWARD_DEV_PANEL: "0" },
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("dev-panel mode executes queued rule tasks when createContext provides sid='dev-panel'", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "justforward-dev-rule-tasks-"));
+  const script = String.raw`
+    import assert from "node:assert/strict";
+    import { randomUUID } from "node:crypto";
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+    const moduleUrl = file => pathToFileURL(path.join(process.cwd(), file)).href;
+    const runtime = await import(moduleUrl("server/dbRuntime.ts"));
+    const schema = await import(moduleUrl("server/dbSchema.ts"));
+    const { DEV_ADMIN_USERNAME } = await import(moduleUrl("server/devPanel.ts"));
+    const { rulesRouter } = await import(moduleUrl("server/routers/rules.ts"));
+    const { queuedRuleTasks } = await import(moduleUrl("server/routers/rules.tasks.ts"));
+    const { getUserById } = await import(moduleUrl("server/repositories/userRepository.ts"));
+    try {
+      await runtime.connectDatabase({ type: "sqlite", sqlite: { path: process.env.JUSTFORWARD_TEST_DB } });
+      await schema.ensureDatabaseSchema();
+      await runtime.executeRaw('INSERT INTO "users" ("id", "username", "password", "role", "accountEnabled", "canAddRules") VALUES (1, ?, ?, ?, 1, 1)', [DEV_ADMIN_USERNAME, "x", "admin"]);
+      await runtime.executeRaw('INSERT INTO "hosts" ("id", "name", "ip", "userId") VALUES (1, ?, ?, 1)', ["dev-host", "198.51.100.1"]);
+      const devCaller = rulesRouter.createCaller({
+        req: { headers: {}, protocol: "http" }, res: { clearCookie() {} },
+        user: await getUserById(1),
+        authSession: { kind: "browser", sid: "dev-panel", token: "dev-panel", legacy: false, source: "cookie" },
+        authFailureReason: null,
+      });
+      const queued = await devCaller.enqueueTask({
+        requestId: randomUUID(),
+        title: "dev-panel create",
+        actions: [{
+          operation: "create",
+          conflictStrategy: "error",
+          input: { hostId: 1, name: "dev-rule", forwardType: "iptables", protocol: "tcp", sourcePort: 17100, targetIp: "203.0.113.1", targetPort: 443 },
+        }],
+      });
+      let finished = null;
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const task = queuedRuleTasks.get(1, queued.task.id);
+        if (task?.finishedAt) { finished = task; break; }
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      assert.ok(finished, "dev-panel queued task must complete");
+      assert.equal(finished.succeeded, 1, JSON.stringify(finished));
+      assert.equal(finished.failed, 0);
+    } finally { await runtime.closeDatabase(); }
+  `;
+  try {
+    const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+      cwd: process.cwd(), encoding: "utf8", timeout: 60_000,
+      env: { ...process.env, DATABASE_TYPE: "sqlite", JUSTFORWARD_TEST_DB: path.join(directory, "dev-tasks.db"), JUSTFORWARD_LOG_DIR: path.join(directory, "logs"), JUSTFORWARD_DEV_PANEL: "1" },
     });
     assert.equal(result.status, 0, result.stderr || result.stdout);
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }

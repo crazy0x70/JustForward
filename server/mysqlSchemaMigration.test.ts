@@ -76,3 +76,12 @@ test("MySQL existing TEXT columns are widened, while failed metadata inspection 
   const denied = legacyMysql([], { match: /^SHOW COLUMNS/, code: "ER_TABLEACCESS_DENIED_ERROR" });
   await assert.rejects(ensureDatabaseSchema(denied.pool as any), error => error === denied.error);
 });
+
+test("MySQL declares PRIMARY KEY on system_settings.key for sql_require_primary_key compatibility", async () => {
+  const state = legacyMysql([]);
+  await ensureDatabaseSchema(state.pool as any);
+  const createSystemSettings = state.queries.find(sql => sql.startsWith("CREATE TABLE IF NOT EXISTS `system_settings`"));
+  assert.ok(createSystemSettings, "expected CREATE TABLE for system_settings");
+  assert.match(createSystemSettings, /`key` VARCHAR\(191\) NOT NULL PRIMARY KEY/);
+  assert.doesNotMatch(createSystemSettings, /UNIQUE KEY `uniq_system_settings_key`/);
+});

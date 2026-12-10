@@ -18,7 +18,7 @@ docker compose up -d
 
 打开 `http://服务器IP:54321`，使用初始默认账号密码 `JustForward` / `JustForward` 登录，按页面提示强制修改默认密码（账号名可保持 `JustForward` 或按需修改）。复用已有 `./data` 或已有外部数据库时直接使用原管理员登录。
 
-默认使用 `./data/justforward.db`（SQLite），无需另装数据库；如需使用外部 MySQL / PostgreSQL，登录后直接在「系统设置 → 数据库配置」在线测试并一键迁移切换（配置自动持久化至 `./data/database.json`）。面板在 Docker 里时，MySQL / PostgreSQL 的地址要从容器内能访问，`127.0.0.1` 指向的是容器自己。详见 [数据库配置](./database.md)。
+默认使用 `./data/justforward.db`（SQLite），无需另装数据库；如需使用外部 MySQL / PostgreSQL，登录后直接在「系统设置 → 备份恢复 → 数据库在线切换」在线测试并一键迁移切换（配置自动持久化至 `./data/database.json`）。面板在 Docker 里时，MySQL / PostgreSQL 的地址要从容器内能访问，`127.0.0.1` 指向的是容器自己。详见 [数据库配置](./database.md)。
 
 ## 3. 配置公开地址
 

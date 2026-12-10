@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,17 +67,24 @@ var resolveLinkSpeedRuntime = func() string {
 func stopAllLinkSpeedSessions() {
 	linkSpeedSessionsMu.Lock()
 	linkSpeedClosed = true
-	sessions := make([]*linkSpeedSession, 0, len(linkSpeedSessions))
-	for id, session := range linkSpeedSessions {
-		if session != nil {
-			sessions = append(sessions, session)
-		}
-		delete(linkSpeedSessions, id)
-	}
+	sessions := slices.Collect(maps.Values(linkSpeedSessions))
+	clear(linkSpeedSessions)
 	linkSpeedSessionsMu.Unlock()
 	for _, session := range sessions {
-		session.close()
+		if session != nil {
+			session.close()
+		}
 	}
+}
+
+func scheduleLinkSpeedSessionEvict(jobID string, session *linkSpeedSession) {
+	time.AfterFunc(3*time.Minute, func() {
+		linkSpeedSessionsMu.Lock()
+		if linkSpeedSessions[jobID] == session {
+			delete(linkSpeedSessions, jobID)
+		}
+		linkSpeedSessionsMu.Unlock()
+	})
 }
 
 func (s *linkSpeedSession) addCleanup(fn func()) {
@@ -169,13 +178,7 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 			ctx, cancel := context.WithCancel(context.Background())
 			session = &linkSpeedSession{ctx: ctx, cancel: cancel}
 			linkSpeedSessions[task.JobID] = session
-			time.AfterFunc(3*time.Minute, func() {
-				linkSpeedSessionsMu.Lock()
-				if linkSpeedSessions[task.JobID] == session {
-					delete(linkSpeedSessions, task.JobID)
-				}
-				linkSpeedSessionsMu.Unlock()
-			})
+			scheduleLinkSpeedSessionEvict(task.JobID, session)
 		}
 		linkSpeedSessionsMu.Unlock()
 		session.close()
@@ -190,7 +193,7 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 		ctx, cancel := context.WithDeadline(context.Background(), time.UnixMilli(task.ExpiresAt))
 		sessionPorts := make([]int, 0, len(task.Components))
 		for _, comp := range task.Components {
-			if comp.Port >= 1 && comp.Port <= 65535 {
+			if validActionPort(comp.Port) {
 				sessionPorts = append(sessionPorts, comp.Port)
 			}
 		}
@@ -199,13 +202,7 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 		go func() {
 			<-ctx.Done()
 			session.close()
-			time.AfterFunc(3*time.Minute, func() {
-				linkSpeedSessionsMu.Lock()
-				if linkSpeedSessions[task.JobID] == session {
-					delete(linkSpeedSessions, task.JobID)
-				}
-				linkSpeedSessionsMu.Unlock()
-			})
+			scheduleLinkSpeedSessionEvict(task.JobID, session)
 		}()
 	}
 	linkSpeedSessionsMu.Unlock()
@@ -265,11 +262,7 @@ func handleLinkSpeedTask(cfg Config, task linkSpeedTask) {
 	updatesClosed = true
 	close(updates)
 	updatesMu.Unlock()
-	// Progress reporting must never slow down the payload stream.
-	select {
-	case <-reportsDone:
-	case <-time.After(3 * time.Second):
-	}
+	waitSignalOrTimeout(reportsDone, 3*time.Second)
 	if err != nil {
 		fail(err)
 		return
@@ -362,10 +355,7 @@ func prepareLinkSpeedComponent(cfg Config, s *linkSpeedSession, task linkSpeedTa
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
-			select {
-			case <-exited:
-			case <-time.After(2 * time.Second):
-			}
+			waitSignalOrTimeout(exited, 2*time.Second)
 		})
 		// UDP listeners cannot be probed by connect(): verify the owning process
 		// survives startup; the subsequent authenticated end-to-end probe verifies data.
@@ -390,12 +380,8 @@ type speedProcessOutput struct {
 func (w *speedProcessOutput) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if len(w.text) < 2000 {
-		n := 2000 - len(w.text)
-		if n > len(p) {
-			n = len(p)
-		}
-		w.text += string(p[:n])
+	if rem := 2000 - len(w.text); rem > 0 {
+		w.text += string(p[:min(rem, len(p))])
 	}
 	return len(p), nil
 }

@@ -319,3 +319,42 @@ test("real PostgreSQL driver: a logged-in blackhole is terminated and a replacem
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
+
+for (const driver of ["mysql", "postgresql"] as const) {
+  test(`${driver}: failed ROLLBACK discards dirty transaction connection instead of returning it to pool`, async () => {
+    let failRollback = true;
+    const { pool, stats } = mockPool(driver, async (sql: string) => {
+      if (sql === "ROLLBACK" && failRollback) {
+        throw Object.assign(new Error("simulated rollback error"), { code: "25P02" });
+      }
+      return "ok";
+    });
+    try {
+      const client = await (driver === "mysql" ? pool.getConnection() : pool.connect());
+      let rollbackError: unknown = null;
+      try {
+        await (driver === "mysql" ? client.beginTransaction() : client.query("BEGIN"));
+        throw new Error("work failed");
+      } catch {
+        await (driver === "mysql" ? client.rollback() : client.query("ROLLBACK")).catch((err: unknown) => {
+          rollbackError = err;
+        });
+      } finally {
+        if (rollbackError) {
+          if (driver === "mysql") client.destroy();
+          else client.release(rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError)));
+        } else {
+          client.release();
+        }
+      }
+      assert.ok(rollbackError, "rollback error must be captured");
+      assert.equal(stats().discarded, 1, "dirty connection must be discarded on rollback failure");
+      assert.equal(stats().released, 0, "dirty connection must never be returned clean to pool");
+      failRollback = false;
+      assert.equal(await pool.query("SELECT 1"), "ok");
+      assert.equal(stats().released, 1);
+    } finally {
+      await pool.end();
+    }
+  });
+}

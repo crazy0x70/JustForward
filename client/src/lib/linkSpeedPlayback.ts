@@ -48,3 +48,19 @@ export class LinkSpeedPlayback {
     }
   }
 }
+
+export function resolveLinkSpeedInitialJob(
+  current: LinkSpeedStatus | null,
+  latest: LinkSpeedStatus | null | undefined,
+  options: { open: boolean; isFetching: boolean; active: boolean },
+): LinkSpeedStatus | null {
+  if (!options.open) return null;
+  if (!latest) return current;
+  if (!current) {
+    return options.isFetching ? null : latest;
+  }
+  if (!options.isFetching && !options.active && latest.id !== current.id) {
+    return latest;
+  }
+  return current;
+}

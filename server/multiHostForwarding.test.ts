@@ -100,7 +100,7 @@ test("filterTunnelFieldsForUser preserves authorized multi-entry hosts and strip
 test("formatRealmBalance and renderRealmTunnelExitToml generate valid Realm 2.9.6 multi-target config", () => {
   assert.equal(formatRealmBalance("round_robin", 3), "roundrobin: 1, 1, 1");
   assert.equal(formatRealmBalance("ip_hash", 2), "iphash: 1, 1");
-  assert.equal(formatRealmBalance("fallback", 2), "roundrobin: 1, 1");
+  assert.equal(formatRealmBalance("fallback", 2), "ha: 1, 1");
   assert.equal(formatRealmBalance("round_robin", 1), "");
 
   const toml = renderRealmTunnelExitToml([
@@ -113,8 +113,10 @@ test("formatRealmBalance and renderRealmTunnelExitToml generate valid Realm 2.9.
       useUdp: false,
     },
   ]);
+  assert.match(toml, /tcp_timeout = 5/);
   assert.match(toml, /listen = "\[::0\]:23001"/);
   assert.match(toml, /remote = "192\.168\.1\.1:3000"/);
   assert.match(toml, /extra_remotes = \["example\.com:8000"\]/);
   assert.match(toml, /balance = "iphash: 1, 1"/);
+  assert.match(toml, /failover = true/);
 });

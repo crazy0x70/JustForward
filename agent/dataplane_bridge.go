@@ -2,13 +2,17 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,11 +57,13 @@ type rustDataplaneMessage struct {
 }
 
 type rustDataplaneClient struct {
+	syncMu       sync.Mutex
 	mu           sync.Mutex
 	enabled      atomic.Bool
 	binaryPath   string
 	cmd          *exec.Cmd
 	stdin        io.WriteCloser
+	exited       chan struct{}
 	rpcMu        sync.Mutex
 	nextID       atomic.Uint64
 	pendingMu    sync.Mutex
@@ -115,8 +121,8 @@ func enableRustDataplaneIfAvailable() bool {
 	rustDataplane.mu.Lock()
 	rustDataplane.binaryPath = bin
 	rustDataplane.stopping = false
-	rustDataplane.mu.Unlock()
 	rustDataplane.enabled.Store(true)
+	rustDataplane.mu.Unlock()
 	logf("rust dataplane enabled binary=%s", bin)
 	return true
 }
@@ -130,8 +136,8 @@ func (c *rustDataplaneClient) isEnabled() bool {
 }
 
 func (c *rustDataplaneClient) ensureStartedLocked() error {
-	if c.stopping || agentShuttingDown.Load() {
-		return errors.New("dataplane shutting down")
+	if c.stopping || !c.enabled.Load() || agentShuttingDown.Load() {
+		return errors.New("dataplane disabled or shutting down")
 	}
 	if c.cmd != nil && c.processAlive.Load() {
 		return nil
@@ -159,14 +165,25 @@ func (c *rustDataplaneClient) ensureStartedLocked() error {
 		_ = stdin.Close()
 		return err
 	}
+	exited := make(chan struct{})
 	c.cmd = cmd
 	c.stdin = stdin
+	c.exited = exited
 	c.processAlive.Store(true)
-	go c.readLoop(cmd, stdout)
+	go c.readLoopWithExited(cmd, stdout, exited)
 	return nil
 }
 
 func (c *rustDataplaneClient) readLoop(cmd *exec.Cmd, stdout io.Reader) {
+	c.readLoopWithExited(cmd, stdout, nil)
+}
+
+func (c *rustDataplaneClient) readLoopWithExited(cmd *exec.Cmd, stdout io.Reader, exited chan struct{}) {
+	defer func() {
+		if exited != nil {
+			close(exited)
+		}
+	}()
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), rustDataplaneMaxLineBytes)
 	for scanner.Scan() {
@@ -201,6 +218,12 @@ func (c *rustDataplaneClient) readLoop(cmd *exec.Cmd, stdout io.Reader) {
 			}
 		}
 	}
+	if scanErr := scanner.Err(); scanErr != nil {
+		logf("rust dataplane stdout scanner error: %v", scanErr)
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
 	_ = cmd.Wait()
 
 	var fallbackCfg Config
@@ -211,6 +234,7 @@ func (c *rustDataplaneClient) readLoop(cmd *exec.Cmd, stdout io.Reader) {
 	if c.cmd == cmd {
 		c.cmd = nil
 		c.stdin = nil
+		c.exited = nil
 		c.processAlive.Store(false)
 		wasActive := len(c.activeRules) > 0
 		c.activeRules = map[string]guardRule{}
@@ -221,15 +245,14 @@ func (c *rustDataplaneClient) readLoop(cmd *exec.Cmd, stdout io.Reader) {
 			// Temporarily fall back to Go until next explicit enable/restart.
 			c.enabled.Store(false)
 		}
+		c.pendingMu.Lock()
+		for id, ch := range c.pending {
+			close(ch)
+			delete(c.pending, id)
+		}
+		c.pendingMu.Unlock()
 	}
 	c.mu.Unlock()
-
-	c.pendingMu.Lock()
-	for id, ch := range c.pending {
-		close(ch)
-		delete(c.pending, id)
-	}
-	c.pendingMu.Unlock()
 
 	if needFallback {
 		logf("rust dataplane exited unexpectedly; falling back to built-in Go protocol guard for %d rule(s)", len(fallbackRules))
@@ -237,36 +260,41 @@ func (c *rustDataplaneClient) readLoop(cmd *exec.Cmd, stdout io.Reader) {
 	}
 }
 
-func (c *rustDataplaneClient) call(cmd rustDataplaneCommand) (rustDataplaneMessage, error) {
+func (c *rustDataplaneClient) call(cmd rustDataplaneCommand, allowStart bool) (rustDataplaneMessage, *exec.Cmd, error) {
 	c.rpcMu.Lock()
 	defer c.rpcMu.Unlock()
-
-	c.mu.Lock()
-	if err := c.ensureStartedLocked(); err != nil {
-		c.mu.Unlock()
-		return rustDataplaneMessage{}, err
-	}
-	stdin := c.stdin
-	c.mu.Unlock()
 
 	id := c.nextID.Add(1)
 	cmd.ID = id
 	payload, err := json.Marshal(cmd)
 	if err != nil {
-		return rustDataplaneMessage{}, err
+		return rustDataplaneMessage{}, nil, err
 	}
 	payload = append(payload, '\n')
 
 	ch := make(chan rustDataplaneMessage, 1)
+	c.mu.Lock()
+	if allowStart {
+		if err := c.ensureStartedLocked(); err != nil {
+			c.mu.Unlock()
+			return rustDataplaneMessage{}, nil, err
+		}
+	} else if c.stopping || !c.enabled.Load() || agentShuttingDown.Load() || c.cmd == nil || c.stdin == nil || !c.processAlive.Load() {
+		c.mu.Unlock()
+		return rustDataplaneMessage{}, nil, errors.New("rust dataplane not running")
+	}
+	usedCmd := c.cmd
+	stdin := c.stdin
 	c.pendingMu.Lock()
 	c.pending[id] = ch
 	c.pendingMu.Unlock()
+	c.mu.Unlock()
 
 	if _, err := stdin.Write(payload); err != nil {
 		c.pendingMu.Lock()
 		delete(c.pending, id)
 		c.pendingMu.Unlock()
-		return rustDataplaneMessage{}, err
+		return rustDataplaneMessage{}, usedCmd, err
 	}
 
 	timer := time.NewTimer(rustDataplaneRPCTimeout)
@@ -274,18 +302,24 @@ func (c *rustDataplaneClient) call(cmd rustDataplaneCommand) (rustDataplaneMessa
 	select {
 	case msg, ok := <-ch:
 		if !ok {
-			return rustDataplaneMessage{}, errors.New("rust dataplane pipe closed")
+			return rustDataplaneMessage{}, usedCmd, errors.New("rust dataplane pipe closed")
 		}
-		return msg, nil
+		return msg, usedCmd, nil
 	case <-timer.C:
 		c.pendingMu.Lock()
 		delete(c.pending, id)
 		c.pendingMu.Unlock()
-		return rustDataplaneMessage{}, fmt.Errorf("rust dataplane %s timed out", cmd.Op)
+		return rustDataplaneMessage{}, usedCmd, fmt.Errorf("rust dataplane %s timed out", cmd.Op)
 	}
 }
 
 func (c *rustDataplaneClient) syncGuards(cfg Config, readyRules []guardRule, allDesired []guardRule) ([]guardRule, error) {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	return c.syncGuardsLocked(cfg, readyRules, allDesired)
+}
+
+func (c *rustDataplaneClient) syncGuardsLocked(cfg Config, readyRules []guardRule, allDesired []guardRule) ([]guardRule, error) {
 	if !c.isEnabled() {
 		return nil, errors.New("rust dataplane disabled")
 	}
@@ -298,39 +332,19 @@ func (c *rustDataplaneClient) syncGuards(cfg Config, readyRules []guardRule, all
 	c.mu.Lock()
 	c.lastCfg = cfg
 	c.lastDesired = append([]guardRule(nil), allDesired...)
-	prevSnapshot := make(map[string]guardRule, len(c.activeRules))
-	for id, rule := range c.activeRules {
-		prevSnapshot[id] = rule
-	}
+	prevSnapshot := maps.Clone(c.activeRules)
 	c.mu.Unlock()
 
-	// Do not spawn the sidecar when there are zero guard rules and no running sidecar.
 	if len(readyRules) == 0 && !c.processAlive.Load() {
 		c.mu.Lock()
-		prev := c.activeRules
+		stopped := slices.Collect(maps.Values(c.activeRules))
 		c.activeRules = map[string]guardRule{}
 		c.mu.Unlock()
-		var stopped []guardRule
-		for _, rule := range prev {
-			stopped = append(stopped, rule)
-		}
 		return stopped, nil
 	}
 
-	// Free any existing in-process Go guards before Rust binds the ports.
-	protocolGuardMu.Lock()
-	goIDs := make([]string, 0, len(protocolGuards))
-	for id := range protocolGuards {
-		goIDs = append(goIDs, id)
-	}
-	protocolGuardMu.Unlock()
-	for _, id := range goIDs {
-		stopProtocolGuard(id)
-	}
-
-	// Steady-state fast path: skip port scans and stdio IPC when the running
-	// Rust dataplane already serves the exact same guard rule set.
-	if c.processAlive.Load() && len(goIDs) == 0 && len(readyRules) == len(prevSnapshot) {
+	stoppedGo := stopProtocolGuardsMatching(func(guardRule) bool { return true })
+	if c.processAlive.Load() && len(stoppedGo) == 0 && len(readyRules) == len(prevSnapshot) {
 		unchanged := true
 		seen := make(map[string]struct{}, len(readyRules))
 		for _, rule := range readyRules {
@@ -358,7 +372,7 @@ func (c *rustDataplaneClient) syncGuards(cfg Config, readyRules []guardRule, all
 		prepareProtocolGuardPort(rule)
 	}
 
-	resp, err := c.call(rustDataplaneCommand{Op: "apply", Guards: readyRules})
+	resp, usedCmd, err := c.call(rustDataplaneCommand{Op: "apply", Guards: readyRules}, true)
 	if err != nil {
 		return nil, err
 	}
@@ -374,6 +388,10 @@ func (c *rustDataplaneClient) syncGuards(cfg Config, readyRules []guardRule, all
 		}
 	}
 	c.mu.Lock()
+	if c.stopping || !c.enabled.Load() || !c.processAlive.Load() || c.cmd == nil || c.cmd != usedCmd {
+		c.mu.Unlock()
+		return nil, errors.New("rust dataplane stopped")
+	}
 	prevActive := c.activeRules
 	c.activeRules = nextActive
 	c.mu.Unlock()
@@ -399,6 +417,8 @@ func (c *rustDataplaneClient) disableAndFallback() {
 }
 
 func (c *rustDataplaneClient) stopGuardsMatching(match func(rule guardRule) bool) []guardRule {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
 	if !c.isEnabled() || !c.processAlive.Load() {
 		return nil
 	}
@@ -412,15 +432,30 @@ func (c *rustDataplaneClient) stopGuardsMatching(match func(rule guardRule) bool
 			kept = append(kept, rule)
 		}
 	}
+	keptDesired := make([]guardRule, 0, len(c.lastDesired))
+	seenDesired := make(map[string]struct{}, len(c.lastDesired))
+	for _, rule := range c.lastDesired {
+		if !match(rule) {
+			keptDesired = append(keptDesired, rule)
+			seenDesired[guardID(rule)] = struct{}{}
+		}
+	}
+	for _, rule := range kept {
+		if _, ok := seenDesired[guardID(rule)]; !ok {
+			keptDesired = append(keptDesired, rule)
+		}
+	}
 	cfg := c.lastCfg
 	c.mu.Unlock()
 	if len(stopped) == 0 {
 		return nil
 	}
-	if _, err := c.syncGuards(cfg, kept, kept); err != nil {
+	appliedStopped, err := c.syncGuardsLocked(cfg, kept, keptDesired)
+	if err != nil {
 		logf("rust dataplane stop matching guards failed: %v", err)
+		return nil
 	}
-	return stopped
+	return appliedStopped
 }
 
 func (c *rustDataplaneClient) isRuleReady(state localRuleState, readiness *localRuntimeReadiness) (bool, bool) {
@@ -454,11 +489,16 @@ func (c *rustDataplaneClient) activeGuardRules() []guardRule {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]guardRule, 0, len(c.activeRules))
-	for _, rule := range c.activeRules {
-		out = append(out, rule)
+	return slices.Collect(maps.Values(c.activeRules))
+}
+
+func rustDataplaneTrafficEpoch(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
 	}
-	return out
+	sum := sha256.Sum256([]byte(trimmed))
+	return hex.EncodeToString(sum[:])
 }
 
 func (c *rustDataplaneClient) trafficSnapshot(states []localRuleState) map[string]nativeTrafficSample {
@@ -475,7 +515,7 @@ func (c *rustDataplaneClient) trafficSnapshot(states []localRuleState) map[strin
 	if !hasGuard {
 		return nil
 	}
-	resp, err := c.call(rustDataplaneCommand{Op: "snapshot"})
+	resp, _, err := c.call(rustDataplaneCommand{Op: "snapshot"}, false)
 	if err != nil || len(resp.Guards) == 0 {
 		return nil
 	}
@@ -489,12 +529,13 @@ func (c *rustDataplaneClient) trafficSnapshot(states []localRuleState) map[strin
 			continue
 		}
 		stat, ok := byID[guardID(guardRule{RuleID: state.RuleID, ListenPort: parseStatePort(state.Port)})]
-		if !ok || stat.Epoch == "" || normalizeRuntimeProtocol(stat.Protocol) != normalizeRuntimeProtocol(state.Protocol) {
+		epoch := rustDataplaneTrafficEpoch(stat.Epoch)
+		if !ok || epoch == "" || normalizeRuntimeProtocol(stat.Protocol) != normalizeRuntimeProtocol(state.Protocol) {
 			continue
 		}
 		out[state.Port] = nativeTrafficSample{
 			counters: trafficCounters{In: stat.In, Out: stat.Out, Connections: stat.Conns},
-			epoch:    stat.Epoch,
+			epoch:    epoch,
 			source:   trafficSourceGuardNative,
 		}
 	}
@@ -508,6 +549,7 @@ func (c *rustDataplaneClient) stop() {
 	c.enabled.Store(false)
 	cmd := c.cmd
 	stdin := c.stdin
+	exited := c.exited
 	c.activeRules = map[string]guardRule{}
 	c.mu.Unlock()
 	if cmd != nil && stdin != nil {
@@ -515,12 +557,20 @@ func (c *rustDataplaneClient) stop() {
 		_ = stdin.Close()
 	}
 	c.rpcMu.Unlock()
-	if cmd != nil && stdin != nil {
-		for i := 0; i < 20 && c.processAlive.Load(); i++ {
-			time.Sleep(25 * time.Millisecond)
+	if cmd != nil {
+		if exited != nil {
+			waitSignalOrTimeout(exited, 500*time.Millisecond)
+			if isChannelClosed(exited) {
+				return
+			}
+		} else if stdin != nil {
+			for i := 0; i < 20 && c.processAlive.Load(); i++ {
+				time.Sleep(25 * time.Millisecond)
+			}
 		}
 		if c.processAlive.Load() && cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
+		waitSignalOrTimeout(exited, 2*time.Second)
 	}
 }

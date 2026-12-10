@@ -518,3 +518,231 @@ test("core repository hardening: permission dedup/atomicity, resetHostTraffic up
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("Round 1 hardening: assertAgentReleaseAssetsReady CNB 200-miss/timeout, startPanelUpgradeTask TOCTOU, template->Realm tunnel conversion, and hostGeo epoch-seconds cache", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "justforward-round1-hardening-"));
+  const script = String.raw`
+    import assert from "node:assert/strict";
+    import path from "node:path";
+    import { pathToFileURL } from "node:url";
+
+    const mod = (file) => import(pathToFileURL(path.join(process.cwd(), file)).href);
+    const rt = await mod("server/dbRuntime.ts");
+    await rt.connectDatabase({ type: "sqlite", sqlite: { path: process.env.JUSTFORWARD_TEST_DB } });
+    await (await mod("server/dbSchema.ts")).ensureDatabaseSchema();
+
+    const originalFetch = globalThis.fetch;
+    try {
+      // 1. assertAgentReleaseAssetsReady (#6): abort signal attached, bodies cancelled, and CNB 200-miss + GitHub 404
+      // throws missing-release immediately without 14 download probes or misleading (200 OK).
+      const { assertAgentReleaseAssetsReady } = await mod("server/routers/hosts.ts");
+      const fetchCalls = [];
+      let cancelledBodies = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        const href = String(url);
+        fetchCalls.push({ href, hasSignal: Boolean(init?.signal) });
+        if (href.includes("cnb.cool") && href.includes("/-/releases")) {
+          return new Response(JSON.stringify([{ tag_name: "v0.9.0", draft: false, assets: [] }]), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (href.includes("api.github.com")) {
+          const res = new Response("not found", { status: 404, statusText: "Not Found" });
+          const origCancel = res.body.cancel.bind(res.body);
+          res.body.cancel = () => { cancelledBodies += 1; return origCancel(); };
+          return res;
+        }
+        if (href.includes("/-/releases") || href.includes("github.com")) {
+          return new Response("", { status: 200 });
+        }
+        throw new Error("unexpected fetch url: " + href);
+      };
+      await assert.rejects(
+        () => assertAgentReleaseAssetsReady("9.9.9", "9.9.9"),
+        (err) => {
+          assert.match(err.message, /尚未生成/);
+          assert.doesNotMatch(err.message, /200 OK/);
+          return true;
+        },
+      );
+      const apiCalls = fetchCalls.filter((c) => c.href.includes("api.github.com") || c.href.includes("/-/releases"));
+      const downloadProbes = fetchCalls.filter((c) => c.href.includes("/releases/download/"));
+      assert.equal(downloadProbes.length, 0, "must not run 14 download probes when all sources report tag missing");
+      assert.ok(apiCalls.length >= 2 && apiCalls.every((c) => c.hasSignal), "all release check fetches must attach AbortSignal timeout");
+      assert.ok(cancelledBodies >= 1, "non-OK response bodies must be cancelled");
+
+      // 1b. assertAgentReleaseAssetsReady failover: preferred source has partial assets while fallback has all 7/7 -> PASS.
+      const { AGENT_RELEASE_REQUIRED_ASSETS } = await mod("server/agentAssets.ts");
+      const allAssets = AGENT_RELEASE_REQUIRED_ASSETS.map((name) => ({ name, state: "uploaded", size: 1024 }));
+      globalThis.fetch = async (url) => {
+        const href = String(url);
+        if (href.includes("cnb.cool") && href.includes("/-/releases")) {
+          return new Response(JSON.stringify([{ tag_name: "v9.9.8", draft: false, assets: allAssets.slice(0, 2) }]), {
+            status: 200, headers: { "content-type": "application/json" },
+          });
+        }
+        if (href.includes("api.github.com")) {
+          return new Response(JSON.stringify({ tag_name: "v9.9.8", assets: allAssets }), {
+            status: 200, headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("", { status: 200 });
+      };
+      await assertAgentReleaseAssetsReady("9.9.8", "9.9.8");
+
+      // 1c. assertAgentReleaseAssetsReady rate-limit failover: GitHub 403 + CNB 200-without-tag falls back to direct download URLs instead of throwing 200 OK.
+      const directProbeCalls = [];
+      globalThis.fetch = async (url) => {
+        const href = String(url);
+        if (href.includes("api.github.com")) {
+          return new Response("rate limit", { status: 403, statusText: "Forbidden" });
+        }
+        if (href.includes("cnb.cool") && href.includes("/-/releases?_=")) {
+          return new Response(JSON.stringify([{ tag_name: "v0.9.0", draft: false, assets: [] }]), {
+            status: 200, headers: { "content-type": "application/json" },
+          });
+        }
+        if (href.includes("/releases/download/")) {
+          directProbeCalls.push(href);
+          return new Response("", { status: 200 });
+        }
+        return new Response("", { status: 200 });
+      };
+      await assertAgentReleaseAssetsReady("9.9.7", "9.9.7");
+      assert.ok(directProbeCalls.length >= AGENT_RELEASE_REQUIRED_ASSETS.length, "must fall back to direct download URLs when one source rate-limits and the other misses tag");
+
+      // 2. startPanelUpgradeTask (#5): concurrent calls serialize under panel-upgrade-start lock
+      const { ENV } = await mod("server/env.ts");
+      const systemRouter = await mod("server/_core/systemRouter.ts");
+      const prevUpgradeCmd = ENV.upgradeCommand;
+      ENV.upgradeCommand = "node -e 'setTimeout(() => {}, 300)'";
+      let upgradeApiCalls = 0;
+      globalThis.fetch = async (url) => {
+        const href = String(url);
+        if (href.includes("/v2/") && href.includes("/manifests/")) {
+          return new Response(JSON.stringify({ config: { digest: "sha256:testdigest" } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (href.includes("/v2/") && href.includes("/blobs/")) {
+          return new Response(JSON.stringify({ config: { Labels: { "org.opencontainers.image.version": "99.0.0" } } }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (href.includes("api.github.com") || href.includes("/-/releases")) {
+          upgradeApiCalls += 1;
+          await new Promise((r) => setTimeout(r, 40));
+          const releaseObj = {
+            tag_name: "v99.0.0",
+            draft: false,
+            prerelease: false,
+            assets: [
+              { name: "justforward-agent-linux-amd64", state: "uploaded", size: 100 },
+              { name: "justforward-agent-linux-arm64", state: "uploaded", size: 100 },
+              { name: "gost-amd64", state: "uploaded", size: 100 },
+              { name: "gost-arm64", state: "uploaded", size: 100 },
+              { name: "realm-amd64", state: "uploaded", size: 100 },
+              { name: "realm-arm64", state: "uploaded", size: 100 },
+              { name: "SHA256SUMS", state: "uploaded", size: 100 },
+            ],
+          };
+          return new Response(JSON.stringify(href.includes("cnb.cool") ? [releaseObj] : releaseObj), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response("", { status: 200 });
+      };
+      try {
+        const settled = await Promise.allSettled([
+          systemRouter.startPanelUpgradeTask("99.0.0"),
+          systemRouter.startPanelUpgradeTask("99.0.0"),
+        ]);
+        const fulfilled = settled.filter((s) => s.status === "fulfilled");
+        const rejected = settled.filter((s) => s.status === "rejected");
+        assert.equal(fulfilled.length, 1, "exactly one concurrent upgrade start may succeed: " + JSON.stringify(settled));
+        assert.equal(fulfilled[0].value?.success, true, "winning upgrade start must succeed: " + JSON.stringify(fulfilled[0].value));
+        assert.equal(rejected.length, 1);
+        assert.match(String(rejected[0].reason?.message || ""), /已有升级任务正在执行/);
+      } finally {
+        ENV.upgradeCommand = prevUpgradeCmd;
+        await new Promise((r) => setTimeout(r, 350));
+      }
+
+      // 3. Template -> direct Realm TLS tunnel conversion (#7): rejects UDP, clamps both->tcp, inherits tunnel options
+      const { rulesRouter } = await mod("server/routers/rules.ts");
+      const now = Math.floor(Date.now() / 1000);
+      await rt.insertAndGetId("users", { id: 1, username: "admin", password: "x", role: "admin", accountEnabled: 1, canAddRules: 1 });
+      await rt.insertAndGetId("hosts", { id: 1, name: "h1", ip: "198.51.100.1", ipv4: "198.51.100.1", userId: 1, isOnline: 1, lastHeartbeat: now });
+      await rt.insertAndGetId("hosts", { id: 2, name: "h2", ip: "198.51.100.2", ipv4: "198.51.100.2", userId: 1, isOnline: 1, lastHeartbeat: now });
+      await rt.insertAndGetId("tunnels", {
+        id: 10, name: "realm-tls-tun", entryHostId: 1, exitHostId: 2, mode: "realm_tls", listenPort: 24010, userId: 1, isEnabled: 1,
+        proxyProtocolReceive: 1, proxyProtocolSend: 1, proxyProtocolVersion: 2,
+      });
+      await rt.insertAndGetId("forward_groups", {
+        id: 20, name: "fg-conv", groupMode: "port", groupType: "host", forwardType: "gost", targetIp: "203.0.113.10", userId: 1, isEnabled: 1,
+      });
+      await rt.insertAndGetId("forward_group_members", { id: 201, groupId: 20, memberType: "host", hostId: 1, priority: 0, isEnabled: 1 });
+      await rt.insertAndGetId("forward_rules", {
+        id: 100, userId: 1, hostId: 1, name: "tpl-conv", forwardGroupId: 20, isForwardGroupTemplate: 1,
+        forwardType: "gost", protocol: "both", sourcePort: 18900, targetIp: "203.0.113.10", targetPort: 443, isEnabled: 1,
+      });
+      const caller = rulesRouter.createCaller({
+        req: { headers: {} },
+        res: { clearCookie() {} },
+        user: { id: 1, username: "admin", role: "admin", accountEnabled: 1 },
+        authSession: null,
+        authFailureReason: null,
+      });
+      await assert.rejects(
+        () => caller.update({ id: 100, forwardGroupId: null, forwardType: "gost", tunnelId: 10, protocol: "udp" }),
+        /仅支持 TCP/,
+      );
+      await caller.update({ id: 100, forwardGroupId: null, forwardType: "gost", tunnelId: 10, protocol: "both" });
+      const converted = (await rt.queryRaw('SELECT "protocol", "tunnelId", "proxyProtocolReceive", "proxyProtocolSend", "proxyProtocolVersion" FROM "forward_rules" WHERE "id" = 100'))[0];
+      assert.equal(converted.protocol, "tcp", "both must clamp to tcp on TCP-only realm_tls tunnel");
+      assert.equal(Number(converted.tunnelId), 10);
+      assert.equal(Boolean(converted.proxyProtocolReceive), true, "converted rule must inherit tunnel proxyProtocolReceive");
+      assert.equal(Boolean(converted.proxyProtocolSend), true, "converted rule must inherit tunnel proxyProtocolSend");
+      assert.equal(Number(converted.proxyProtocolVersion), 2, "converted rule must inherit tunnel proxyProtocolVersion");
+
+      // 4. hostGeo persistent ip_geo_cache freshness check (#26): epoch-seconds fetchedAt serves cached result without live HTTP fetch
+      const { lookupAddressGeo } = await mod("server/hostGeo.ts");
+      await rt.executeRaw(
+        'INSERT INTO "ip_geo_cache" ("address", "resolvedAddress", "geoCountryCode", "geoCountryName", "geoRegion", "geoEmoji", "provider", "fetchedAt", "expiresAt") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        ["198.51.100.88", "198.51.100.88", "JP", "Japan", "Tokyo", "🇯🇵", "ipapi.co", now - 60, now + 86400],
+      );
+      let geoFetchCount = 0;
+      globalThis.fetch = async () => {
+        geoFetchCount += 1;
+        throw new Error("must not call live geo API when persistent cache fetchedAt is fresh");
+      };
+      const geo = await lookupAddressGeo("198.51.100.88");
+      assert.ok(geo, "expected fresh persistent ip_geo_cache hit");
+      assert.equal(geo.geoCountryCode, "JP");
+      assert.equal(geoFetchCount, 0, "epoch-seconds fetchedAt must be treated as seconds, not ms");
+    } finally {
+      globalThis.fetch = originalFetch;
+      await rt.closeDatabase();
+    }
+  `;
+  try {
+    const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      timeout: 60_000,
+      env: {
+        ...process.env,
+        DATABASE_TYPE: "sqlite",
+        JUSTFORWARD_TEST_DB: path.join(directory, "panel.db"),
+        JUSTFORWARD_LOG_DIR: path.join(directory, "logs"),
+      },
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

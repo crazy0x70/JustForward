@@ -3,7 +3,6 @@ import {
   forwardRules,
   forwardGroups,
   hosts,
-  tunnels,
   userForwardGroupPermissions,
   userHostPermissions,
   userTunnelPermissions,
@@ -11,6 +10,7 @@ import {
 import { afterDatabaseCommit, getDb, withDatabaseTransaction } from "../dbRuntime";
 import { sqlCountAll, sqlCountDistinct } from "../dbCompat";
 import { clearLinkAccessScopeCache } from "../linkAccessView";
+import { inChunks, uniquePositiveIds } from "./repositoryUtils";
 
 let lastPermissionLookupWarningAt = 0;
 
@@ -21,24 +21,38 @@ function warnPermissionLookupFailure(error: unknown) {
   console.warn("[Permissions] optional resource lookup failed; direct user-owned resources remain available:", error instanceof Error ? error.message : String(error));
 }
 
-// ==================== User-Host Permissions ====================
-
-function compareTunnelDisplayOrder(a: any, b: any) {
-  const sortA = Number(a?.sortOrder || 0);
-  const sortB = Number(b?.sortOrder || 0);
-  if (sortA !== sortB) return sortA - sortB;
-  const createdA = Number(a?.createdAt || 0);
-  const createdB = Number(b?.createdAt || 0);
-  if (createdA !== createdB) return createdB - createdA;
-  return Number(b?.id || 0) - Number(a?.id || 0);
+async function listUserPermissionIds(table: any, userIdCol: any, resourceCol: any, userId: number): Promise<number[]> {
+  const db = await getDb();
+  if (!db) return [];
+  const rows = await db.select({ resourceId: resourceCol }).from(table).where(eq(userIdCol, userId));
+  return rows.map((r: any) => Number(r.resourceId)).filter((id: number) => Number.isFinite(id) && id > 0);
 }
+
+async function replaceUserPermissions(table: any, userIdCol: any, resourceKey: string, userId: number, ids: number[]) {
+  const uniqueIds = uniquePositiveIds(ids);
+  await withDatabaseTransaction(async () => {
+    const db = await getDb();
+    if (!db) return;
+    await db.delete(table).where(eq(userIdCol, userId));
+    for (const chunk of inChunks(uniqueIds, 400)) {
+      await db.insert(table).values(chunk.map((id) => ({ userId, [resourceKey]: id })));
+    }
+    await afterDatabaseCommit(() => clearLinkAccessScopeCache());
+  });
+}
+
+async function hasUserPermission(table: any, userIdCol: any, resourceCol: any, userId: number, resourceId: number): Promise<boolean> {
+  const db = await getDb();
+  if (!db) return false;
+  const rows = await db.select().from(table).where(and(eq(userIdCol, userId), eq(resourceCol, resourceId))).limit(1);
+  return rows.length > 0;
+}
+
+// ==================== User-Host Permissions ====================
 
 /** 获取某用户被授权的主机ID列表（纯手动授权） */
 export async function getUserAllowedHostIds(userId: number): Promise<number[]> {
-  const db = await getDb();
-  if (!db) return [];
-  const rows = await db.select({ hostId: userHostPermissions.hostId }).from(userHostPermissions).where(eq(userHostPermissions.userId, userId));
-  return rows.map((r: any) => Number(r.hostId)).filter((id: number) => Number.isFinite(id) && id > 0);
+  return listUserPermissionIds(userHostPermissions, userHostPermissions.userId, userHostPermissions.hostId, userId);
 }
 
 export async function getUserEffectiveAllowedHostIds(userId: number): Promise<number[]> {
@@ -51,46 +65,18 @@ export async function getUserAllowedHosts(userId: number) {
   const hostIds = await getUserEffectiveAllowedHostIds(userId);
   if (hostIds.length === 0) return [];
   const rows: any[] = [];
-  for (let offset = 0; offset < hostIds.length; offset += 500) {
-    rows.push(...await db.select().from(hosts).where(inArray(hosts.id, hostIds.slice(offset, offset + 500))));
+  for (const chunk of inChunks(hostIds, 500)) {
+    rows.push(...await db.select().from(hosts).where(inArray(hosts.id, chunk)));
   }
   return rows;
 }
 
 export async function setUserHostPermissions(userId: number, hostIds: number[]) {
-  const uniqueIds = Array.from(new Set(hostIds.map(Number).filter((id) => Number.isFinite(id) && id > 0)));
-  await withDatabaseTransaction(async () => {
-    const db = await getDb();
-    if (!db) return;
-    await db.delete(userHostPermissions).where(eq(userHostPermissions.userId, userId));
-    for (let offset = 0; offset < uniqueIds.length; offset += 400) {
-      await db.insert(userHostPermissions).values(uniqueIds.slice(offset, offset + 400).map((hostId) => ({ userId, hostId })));
-    }
-    await afterDatabaseCommit(() => clearLinkAccessScopeCache());
-  });
-}
-
-export async function getHostAllowedUserIds(hostId: number): Promise<number[]> {
-  const db = await getDb();
-  if (!db) return [];
-  const rows = await db.select({ userId: userHostPermissions.userId }).from(userHostPermissions).where(eq(userHostPermissions.hostId, hostId));
-  return rows.map((r: any) => r.userId);
+  return replaceUserPermissions(userHostPermissions, userHostPermissions.userId, "hostId", userId, hostIds);
 }
 
 export async function checkUserHostPermission(userId: number, hostId: number): Promise<boolean> {
-  const db = await getDb();
-  if (!db) return false;
-  const rows = await db.select().from(userHostPermissions).where(
-    and(eq(userHostPermissions.userId, userId), eq(userHostPermissions.hostId, hostId)),
-  ).limit(1);
-  return rows.length > 0;
-}
-
-export async function deleteHostPermissions(hostId: number) {
-  const db = await getDb();
-  if (!db) return;
-  await db.delete(userHostPermissions).where(eq(userHostPermissions.hostId, hostId));
-  await afterDatabaseCommit(() => clearLinkAccessScopeCache());
+  return hasUserPermission(userHostPermissions, userHostPermissions.userId, userHostPermissions.hostId, userId, hostId);
 }
 
 export async function deleteUserPermissions(userId: number) {
@@ -106,10 +92,10 @@ export async function deleteUserPermissions(userId: number) {
 
 // ==================== User Rule/Port Count ====================
 
-export async function getUserRuleCount(userId: number): Promise<number> {
+async function countUserDirectRules(userId: number, countExpr: any): Promise<number> {
   const db = await getDb();
   if (!db) return 0;
-  const r = await db.select({ count: sqlCountAll() }).from(forwardRules).where(and(
+  const r = await db.select({ count: countExpr }).from(forwardRules).where(and(
     eq(forwardRules.userId, userId),
     eq(forwardRules.pendingDelete, false),
     sql`${forwardRules.forwardGroupRuleId} IS NULL`,
@@ -117,15 +103,12 @@ export async function getUserRuleCount(userId: number): Promise<number> {
   return Number(r[0]?.count) || 0;
 }
 
-export async function getUserPortCount(userId: number): Promise<number> {
-  const db = await getDb();
-  if (!db) return 0;
-  const r = await db.select({ count: sqlCountDistinct(forwardRules.sourcePort) }).from(forwardRules).where(and(
-    eq(forwardRules.userId, userId),
-    eq(forwardRules.pendingDelete, false),
-    sql`${forwardRules.forwardGroupRuleId} IS NULL`,
-  ));
-  return Number(r[0]?.count) || 0;
+export function getUserRuleCount(userId: number): Promise<number> {
+  return countUserDirectRules(userId, sqlCountAll());
+}
+
+export function getUserPortCount(userId: number): Promise<number> {
+  return countUserDirectRules(userId, sqlCountDistinct(forwardRules.sourcePort));
 }
 
 export async function getAllUserHostPermissions(): Promise<Array<{ userId: number; hostId: number }>> {
@@ -141,10 +124,7 @@ export async function getAllUserTunnelPermissions(): Promise<Array<{ userId: num
 }
 
 export async function getUserAllowedTunnelIds(userId: number): Promise<number[]> {
-  const db = await getDb();
-  if (!db) return [];
-  const rows = await db.select({ tunnelId: userTunnelPermissions.tunnelId }).from(userTunnelPermissions).where(eq(userTunnelPermissions.userId, userId));
-  return rows.map((r: any) => Number(r.tunnelId)).filter((id: number) => Number.isFinite(id) && id > 0);
+  return listUserPermissionIds(userTunnelPermissions, userTunnelPermissions.userId, userTunnelPermissions.tunnelId, userId);
 }
 
 export async function getUserEffectiveAllowedTunnelIds(userId: number): Promise<number[]> {
@@ -152,10 +132,7 @@ export async function getUserEffectiveAllowedTunnelIds(userId: number): Promise<
 }
 
 export async function getUserManualAllowedForwardGroupIds(userId: number): Promise<number[]> {
-  const db = await getDb();
-  if (!db) return [];
-  const rows = await db.select({ forwardGroupId: userForwardGroupPermissions.forwardGroupId }).from(userForwardGroupPermissions).where(eq(userForwardGroupPermissions.userId, userId));
-  return rows.map((r: any) => Number(r.forwardGroupId)).filter((id: number) => Number.isFinite(id) && id > 0);
+  return listUserPermissionIds(userForwardGroupPermissions, userForwardGroupPermissions.userId, userForwardGroupPermissions.forwardGroupId, userId);
 }
 
 export async function getUserAllowedForwardGroupIds(userId: number): Promise<number[]> {
@@ -171,77 +148,21 @@ export async function getUserAllowedForwardGroupIds(userId: number): Promise<num
       return [];
     }),
   ]);
-  return Array.from(new Set([
-    ...ownedRows.map((row: any) => Number(row.id)),
-    ...manualRows,
-  ]));
+  return Array.from(new Set([...ownedRows.map((row: any) => Number(row.id)), ...manualRows]));
 }
 
 export async function setUserForwardGroupPermissions(userId: number, forwardGroupIds: number[]) {
-  const uniqueIds = Array.from(new Set(forwardGroupIds.map(Number).filter((id) => Number.isFinite(id) && id > 0)));
-  await withDatabaseTransaction(async () => {
-    const db = await getDb();
-    if (!db) return;
-    await db.delete(userForwardGroupPermissions).where(eq(userForwardGroupPermissions.userId, userId));
-    for (let offset = 0; offset < uniqueIds.length; offset += 400) {
-      await db.insert(userForwardGroupPermissions).values(uniqueIds.slice(offset, offset + 400).map((forwardGroupId) => ({ userId, forwardGroupId })));
-    }
-    await afterDatabaseCommit(() => clearLinkAccessScopeCache());
-  });
+  return replaceUserPermissions(userForwardGroupPermissions, userForwardGroupPermissions.userId, "forwardGroupId", userId, forwardGroupIds);
 }
 
 export async function checkUserForwardGroupPermission(userId: number, forwardGroupId: number): Promise<boolean> {
-  const allowedIds = await getUserAllowedForwardGroupIds(userId);
-  return allowedIds.includes(Number(forwardGroupId));
-}
-
-export async function deleteForwardGroupPermissions(forwardGroupId: number) {
-  const db = await getDb();
-  if (!db) return;
-  await db.delete(userForwardGroupPermissions).where(eq(userForwardGroupPermissions.forwardGroupId, forwardGroupId));
-  await afterDatabaseCommit(() => clearLinkAccessScopeCache());
-}
-
-export async function getTunnelsForUser(userId: number) {
-  const db = await getDb();
-  if (!db) return [];
-  const owned = await db.select().from(tunnels).where(eq(tunnels.userId, userId));
-  const allowedTunnelIds = await getUserEffectiveAllowedTunnelIds(userId);
-  if (allowedTunnelIds.length === 0) return owned.sort(compareTunnelDisplayOrder);
-  const merged = new Map<number, any>();
-  for (const tunnel of owned) merged.set(tunnel.id, tunnel);
-  for (let offset = 0; offset < allowedTunnelIds.length; offset += 500) {
-    const allowed = await db.select().from(tunnels).where(inArray(tunnels.id, allowedTunnelIds.slice(offset, offset + 500)));
-    for (const tunnel of allowed) merged.set(tunnel.id, tunnel);
-  }
-  return Array.from(merged.values()).sort(compareTunnelDisplayOrder);
+  return (await getUserAllowedForwardGroupIds(userId)).includes(Number(forwardGroupId));
 }
 
 export async function setUserTunnelPermissions(userId: number, tunnelIds: number[]) {
-  const uniqueIds = Array.from(new Set(tunnelIds.map(Number).filter((id) => Number.isFinite(id) && id > 0)));
-  await withDatabaseTransaction(async () => {
-    const db = await getDb();
-    if (!db) return;
-    await db.delete(userTunnelPermissions).where(eq(userTunnelPermissions.userId, userId));
-    for (let offset = 0; offset < uniqueIds.length; offset += 400) {
-      await db.insert(userTunnelPermissions).values(uniqueIds.slice(offset, offset + 400).map((tunnelId) => ({ userId, tunnelId })));
-    }
-    await afterDatabaseCommit(() => clearLinkAccessScopeCache());
-  });
+  return replaceUserPermissions(userTunnelPermissions, userTunnelPermissions.userId, "tunnelId", userId, tunnelIds);
 }
 
 export async function checkUserTunnelPermission(userId: number, tunnelId: number): Promise<boolean> {
-  const db = await getDb();
-  if (!db) return false;
-  const rows = await db.select().from(userTunnelPermissions).where(
-    and(eq(userTunnelPermissions.userId, userId), eq(userTunnelPermissions.tunnelId, tunnelId)),
-  ).limit(1);
-  return rows.length > 0;
-}
-
-export async function deleteTunnelPermissions(tunnelId: number) {
-  const db = await getDb();
-  if (!db) return;
-  await db.delete(userTunnelPermissions).where(eq(userTunnelPermissions.tunnelId, tunnelId));
-  await afterDatabaseCommit(() => clearLinkAccessScopeCache());
+  return hasUserPermission(userTunnelPermissions, userTunnelPermissions.userId, userTunnelPermissions.tunnelId, userId, tunnelId);
 }

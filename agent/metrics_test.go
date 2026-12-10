@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -2071,14 +2073,14 @@ func TestTCPLatencyUsesOneDeadlineAcrossResolvedAddresses(t *testing.T) {
 	}
 }
 
-func TestRuleLatencyProbeUsesPingForAllProtocols(t *testing.T) {
+func TestRuleLatencyProbeUsesTCPingForTCPAndConnectForUDP(t *testing.T) {
 	tests := []struct {
 		protocol string
 		method   string
 	}{
-		{protocol: "udp", method: "ping"},
-		{protocol: "tcp", method: "ping"},
-		{protocol: "both", method: "ping"},
+		{protocol: "udp", method: "connect"},
+		{protocol: "tcp", method: "tcping"},
+		{protocol: "both", method: "tcping"},
 	}
 	for _, tc := range tests {
 		task, ok := buildRuleLatencyProbeTask(localRuleState{
@@ -2105,7 +2107,7 @@ func TestRuleLatencyProbePrefersLatestDesiredProtocol(t *testing.T) {
 	if !ok {
 		t.Fatal("desired UDP rule did not create a probe task")
 	}
-	if task.Method != "ping" || task.TargetIP != "new-hy2.example.com" || task.TargetPort != 8443 {
+	if task.Method != "connect" || task.TargetIP != "new-hy2.example.com" || task.TargetPort != 8443 {
 		t.Fatalf("probe did not use desired rule metadata: %+v", task)
 	}
 }
@@ -2129,27 +2131,36 @@ func TestTunnelRuleLatencySkipsLocalEntryAndUsesExplicitExitProbe(t *testing.T) 
 	}
 }
 
-func TestProbeMethodParsingHandlesPingTCPAndTCPingAcrossProtocols(t *testing.T) {
-	// Direct rule override must honor both "tcp" and "tcping" for non-UDP rules,
-	// while keeping explicit UDP rules pinned to "ping".
+func TestProbeMethodParsingHandlesPingConnectTCPAndTCPingAcrossProtocols(t *testing.T) {
+	// Direct rule override honors "tcp"/"tcping"/"connect"/"ping" for non-UDP rules,
+	// clamps "tcp"/"tcping" on UDP rules to "connect", and still honors explicit "ping".
 	for _, tc := range []struct {
 		name     string
 		protocol string
 		override string
 		want     string
 	}{
+		{name: "tcp rule default", protocol: "tcp", override: "", want: "tcping"},
+		{name: "both rule default", protocol: "both", override: "", want: "tcping"},
+		{name: "udp rule default", protocol: "udp", override: "", want: "connect"},
 		{name: "tcp rule with tcp override", protocol: "tcp", override: "tcp", want: "tcping"},
 		{name: "tcp rule with tcping override", protocol: "tcp", override: "tcping", want: "tcping"},
+		{name: "tcp rule with connect override", protocol: "tcp", override: "connect", want: "connect"},
 		{name: "both rule with tcp override", protocol: "both", override: "tcp", want: "tcping"},
 		{name: "tcp rule with ping override", protocol: "tcp", override: "ping", want: "ping"},
-		{name: "udp rule ignores tcp override", protocol: "udp", override: "tcp", want: "ping"},
-		{name: "udp rule ignores tcping override", protocol: "udp", override: "tcping", want: "ping"},
+		{name: "udp rule clamps tcp override to connect", protocol: "udp", override: "tcp", want: "connect"},
+		{name: "udp rule clamps tcping override to connect", protocol: "udp", override: "tcping", want: "connect"},
+		{name: "udp rule with connect override", protocol: "udp", override: "connect", want: "connect"},
+		{name: "udp rule with udp override", protocol: "udp", override: "udp", want: "connect"},
+		{name: "udp rule honors explicit ping override", protocol: "udp", override: "ping", want: "ping"},
 	} {
+		overrides := map[int]ruleLatencyProbe{}
+		if tc.override != "" {
+			overrides[42] = ruleLatencyProbe{RuleID: 42, TargetIP: "198.51.100.10", TargetPort: 443, Method: tc.override}
+		}
 		task, ok := buildRuleLatencyProbeTaskWithOverride(
 			localRuleState{Port: "18080", RuleID: 42, TargetIP: "198.51.100.10", TargetPort: 443, Protocol: tc.protocol},
-			map[int]ruleLatencyProbe{
-				42: {RuleID: 42, TargetIP: "198.51.100.10", TargetPort: 443, Method: tc.override},
-			},
+			overrides,
 		)
 		if !ok {
 			t.Fatalf("%s: expected probe task", tc.name)
@@ -2159,25 +2170,368 @@ func TestProbeMethodParsingHandlesPingTCPAndTCPingAcrossProtocols(t *testing.T) 
 		}
 	}
 
-	// Tunnel probes honor method ("ping"|"tcp"|"tcping") regardless of protocol,
-	// and fall back to protocol only when method is empty.
+	// Tunnel probes default to "tcp", map "connect"/"udp" to "connect", keep explicit "ping",
+	// and allow TargetPort == 0 for "ping" and "connect" while requiring TargetPort > 0 for "tcp".
 	tunnelCases := []struct {
-		probe tunnelProbe
-		want  string
+		probe   tunnelProbe
+		want    string
+		skipped bool
 	}{
 		{probe: tunnelProbe{TunnelID: 1, TargetIP: "198.51.100.1", TargetPort: 443, Protocol: "ping", Method: "tcp"}, want: "tcp"},
 		{probe: tunnelProbe{TunnelID: 2, TargetIP: "198.51.100.1", TargetPort: 443, Protocol: "ping", Method: "tcping"}, want: "tcp"},
 		{probe: tunnelProbe{TunnelID: 3, TargetIP: "198.51.100.1", TargetPort: 0, Protocol: "tcp", Method: "ping"}, want: "ping"},
 		{probe: tunnelProbe{TunnelID: 4, TargetIP: "198.51.100.1", TargetPort: 0, Protocol: "both", Method: "ping"}, want: "ping"},
 		{probe: tunnelProbe{TunnelID: 5, TargetIP: "198.51.100.1", TargetPort: 443, Protocol: "tcp"}, want: "tcp"},
-		{probe: tunnelProbe{TunnelID: 6, TargetIP: "198.51.100.1", TargetPort: 0, Protocol: "udp"}, want: "ping"},
+		{probe: tunnelProbe{TunnelID: 6, TargetIP: "198.51.100.1", TargetPort: 0, Protocol: "udp"}, want: "connect"},
 		{probe: tunnelProbe{TunnelID: 7, TargetIP: "198.51.100.1", TargetPort: 0, Protocol: "ping"}, want: "ping"},
+		{probe: tunnelProbe{TunnelID: 8, TargetIP: "198.51.100.1", TargetPort: 443}, want: "tcp"},
+		{probe: tunnelProbe{TunnelID: 9, TargetIP: "198.51.100.1", TargetPort: 0, Method: "connect"}, want: "connect"},
+		{probe: tunnelProbe{TunnelID: 10, TargetIP: "198.51.100.1", TargetPort: 51820, Method: "connect"}, want: "connect"},
+		{probe: tunnelProbe{TunnelID: 11, TargetIP: "198.51.100.1", TargetPort: 0, Method: "tcp"}, skipped: true},
 	}
 	for _, tc := range tunnelCases {
 		tasks := buildTunnelProbeTasks([]tunnelProbe{tc.probe})
+		if tc.skipped {
+			if len(tasks) != 0 {
+				t.Fatalf("tunnel probe %+v should be skipped, got %+v", tc.probe, tasks)
+			}
+			continue
+		}
 		if len(tasks) != 1 || tasks[0].Method != tc.want {
 			t.Fatalf("tunnel probe %+v -> %+v, want method=%q", tc.probe, tasks, tc.want)
 		}
+	}
+
+	// Forward group normalization: explicit self/ping/connect/udp/tcp/tcping,
+	// default to "tcp" when targetPort > 0 and "connect" when targetPort <= 0.
+	for _, tc := range []struct {
+		raw        string
+		targetPort int
+		want       string
+	}{
+		{raw: "self", targetPort: 0, want: "self"},
+		{raw: "ping", targetPort: 443, want: "ping"},
+		{raw: "connect", targetPort: 0, want: "connect"},
+		{raw: "udp", targetPort: 51820, want: "connect"},
+		{raw: "tcp", targetPort: 443, want: "tcp"},
+		{raw: "tcping", targetPort: 443, want: "tcp"},
+		{raw: "", targetPort: 443, want: "tcp"},
+		{raw: "", targetPort: 0, want: "connect"},
+	} {
+		if got := normalizeForwardGroupProbeMethod(tc.raw, tc.targetPort); got != tc.want {
+			t.Fatalf("normalizeForwardGroupProbeMethod(%q, %d) = %q, want %q", tc.raw, tc.targetPort, got, tc.want)
+		}
+	}
+}
+
+type writeTrackingConn struct {
+	net.Conn
+	writes atomic.Int32
+	closed atomic.Bool
+}
+
+func (c *writeTrackingConn) Write(p []byte) (int, error) {
+	c.writes.Add(1)
+	return c.Conn.Write(p)
+}
+
+func (c *writeTrackingConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestConnectLatencyWithProbesTCPSynAckReturnsRealRTT(t *testing.T) {
+	originalDial := dialNetworkTimeout
+	t.Cleanup(func() { dialNetworkTimeout = originalDial })
+
+	var tcpCalls atomic.Int32
+	var udpCalls atomic.Int32
+	var dialedAddrs []string
+	dialNetworkTimeout = func(network, address string, _ time.Duration) (net.Conn, error) {
+		if network == "udp" {
+			udpCalls.Add(1)
+			return nil, errors.New("udp fallback should not be called on TCP SYN-ACK")
+		}
+		tcpCalls.Add(1)
+		dialedAddrs = append(dialedAddrs, address)
+		time.Sleep(15 * time.Millisecond)
+		conn, peer := net.Pipe()
+		_ = peer.Close()
+		return conn, nil
+	}
+
+	measurement := connectLatencyWithProbes("192.0.2.10", 51820, time.Second, 3)
+	if !measurement.Reachable || measurement.ProbeCount != 3 || measurement.ProbeSuccesses != 3 {
+		t.Fatalf("unexpected TCP SYN-ACK connect measurement: %+v", measurement)
+	}
+	if measurement.LatencyMs < 10 {
+		t.Fatalf("expected real TCP SYN-ACK RTT >= 10ms, got %dms", measurement.LatencyMs)
+	}
+	if tcpCalls.Load() != 3 || udpCalls.Load() != 0 {
+		t.Fatalf("unexpected dial counts: tcp=%d udp=%d", tcpCalls.Load(), udpCalls.Load())
+	}
+	for _, addr := range dialedAddrs {
+		if addr != "192.0.2.10:51820" {
+			t.Fatalf("unexpected dialed address %q, want 192.0.2.10:51820", addr)
+		}
+	}
+
+	// Portless target (port <= 0) defaults to port 22.
+	dialedAddrs = nil
+	latency, reachable, resolved := connectLatencyResolved("192.0.2.11", 0, time.Second)
+	if !reachable || latency < 10 || resolved != "192.0.2.11" {
+		t.Fatalf("portless connectLatencyResolved = (%d, %v, %q)", latency, reachable, resolved)
+	}
+	if len(dialedAddrs) != 1 || dialedAddrs[0] != "192.0.2.11:22" {
+		t.Fatalf("portless connect dialed %v, want [192.0.2.11:22]", dialedAddrs)
+	}
+}
+
+func TestConnectLatencyWithProbesTCPConnectionRefusedReturnsRealRTT(t *testing.T) {
+	originalDial := dialNetworkTimeout
+	t.Cleanup(func() { dialNetworkTimeout = originalDial })
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "syscall ECONNREFUSED", err: &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}},
+		{name: "windows WSAECONNREFUSED", err: syscall.Errno(10061)},
+		{name: "connection refused text", err: errors.New("dial tcp 192.0.2.10:51820: connect: Connection Refused")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var tcpCalls atomic.Int32
+			var udpCalls atomic.Int32
+			dialNetworkTimeout = func(network, _ string, _ time.Duration) (net.Conn, error) {
+				if network == "udp" {
+					udpCalls.Add(1)
+					return nil, errors.New("udp fallback should not be called on TCP RST")
+				}
+				tcpCalls.Add(1)
+				time.Sleep(15 * time.Millisecond)
+				return nil, tc.err
+			}
+
+			measurement := connectLatencyWithProbes("192.0.2.10", 51820, time.Second, 3)
+			if !measurement.Reachable || measurement.ProbeCount != 3 || measurement.ProbeSuccesses != 3 {
+				t.Fatalf("TCP RST should be reachable with 3/3 samples, got %+v", measurement)
+			}
+			if measurement.LatencyMs < 10 {
+				t.Fatalf("expected real 1-RTT latency >= 10ms on TCP RST, got %dms", measurement.LatencyMs)
+			}
+			if tcpCalls.Load() != 3 || udpCalls.Load() != 0 {
+				t.Fatalf("unexpected dial counts: tcp=%d udp=%d", tcpCalls.Load(), udpCalls.Load())
+			}
+
+			latency, reachable, resolved := connectLatencyResolved("192.0.2.10", 51820, time.Second)
+			if !reachable || latency < 10 || resolved != "192.0.2.10" {
+				t.Fatalf("connectLatencyResolved on TCP RST = (%d, %v, %q)", latency, reachable, resolved)
+			}
+		})
+	}
+}
+
+func TestConnectLatencyWithProbesFallsBackToUDPOnTCPTimeoutWithinSharedDeadline(t *testing.T) {
+	originalDial := dialNetworkTimeout
+	t.Cleanup(func() { dialNetworkTimeout = originalDial })
+
+	var tcpCalls atomic.Int32
+	var udpCalls atomic.Int32
+	var udpConn *writeTrackingConn
+	dialNetworkTimeout = func(network, address string, timeout time.Duration) (net.Conn, error) {
+		if network == "tcp" {
+			tcpCalls.Add(1)
+			time.Sleep(timeout)
+			return nil, context.DeadlineExceeded
+		}
+		if network == "udp" {
+			udpCalls.Add(1)
+			if address != "192.0.2.20:51820" {
+				return nil, fmt.Errorf("unexpected udp address %s", address)
+			}
+			if timeout <= 0 {
+				return nil, errors.New("udp fallback received non-positive budget")
+			}
+			conn, peer := net.Pipe()
+			_ = peer.Close()
+			udpConn = &writeTrackingConn{Conn: conn}
+			return udpConn, nil
+		}
+		return nil, fmt.Errorf("unexpected network %s", network)
+	}
+
+	const sharedTimeout = 200 * time.Millisecond
+	started := time.Now()
+	measurement := connectLatencyWithProbes("192.0.2.20", 51820, sharedTimeout, 3)
+	elapsed := time.Since(started)
+
+	if !measurement.Reachable || measurement.ProbeCount != 1 || measurement.ProbeSuccesses != 1 || measurement.LatencyMs < 1 {
+		t.Fatalf("expected UDP fallback reachability, got %+v", measurement)
+	}
+	if tcpCalls.Load() != 1 {
+		t.Fatalf("expected immediate break after 1 silent TCP timeout, got %d tcp calls", tcpCalls.Load())
+	}
+	if udpCalls.Load() != 1 {
+		t.Fatalf("expected 1 UDP connect fallback call, got %d", udpCalls.Load())
+	}
+	if udpConn == nil || !udpConn.closed.Load() || udpConn.writes.Load() != 0 {
+		t.Fatalf("UDP fallback must close socket without writing payload bytes: conn=%+v", udpConn)
+	}
+	if elapsed > sharedTimeout+150*time.Millisecond {
+		t.Fatalf("connect probe exceeded shared deadline (must not hang 3x timeout): elapsed=%s timeout=%s", elapsed, sharedTimeout)
+	}
+
+	latency, reachable, resolved := connectLatencyResolved("192.0.2.20", 51820, sharedTimeout)
+	if !reachable || latency < 1 || resolved != "192.0.2.20" {
+		t.Fatalf("connectLatencyResolved UDP fallback = (%d, %v, %q)", latency, reachable, resolved)
+	}
+}
+
+func TestConnectLatencyWithProbesUnreachableOnDNSFailureAndUnroutableErrors(t *testing.T) {
+	originalLookup := lookupNetworkTargetIPs
+	originalDial := dialNetworkTimeout
+	networkTargetDNSMu.Lock()
+	originalCache := networkTargetDNSCache
+	originalCalls := networkTargetDNSCalls
+	networkTargetDNSCache = map[string]networkTargetDNSCacheEntry{}
+	networkTargetDNSCalls = map[string]*networkTargetDNSCall{}
+	networkTargetDNSMu.Unlock()
+	t.Cleanup(func() {
+		lookupNetworkTargetIPs = originalLookup
+		dialNetworkTimeout = originalDial
+		networkTargetDNSMu.Lock()
+		networkTargetDNSCache = originalCache
+		networkTargetDNSCalls = originalCalls
+		networkTargetDNSMu.Unlock()
+	})
+
+	t.Run("empty target", func(t *testing.T) {
+		var calls atomic.Int32
+		dialNetworkTimeout = func(string, string, time.Duration) (net.Conn, error) {
+			calls.Add(1)
+			return nil, errors.New("should not dial")
+		}
+		m := connectLatencyWithProbes("   ", 443, 200*time.Millisecond, 3)
+		if m.Reachable || m.ProbeCount != 1 || m.ProbeSuccesses != 0 || calls.Load() != 0 {
+			t.Fatalf("empty target should be unreachable without dialing: m=%+v calls=%d", m, calls.Load())
+		}
+	})
+
+	t.Run("DNS failure", func(t *testing.T) {
+		var calls atomic.Int32
+		lookupNetworkTargetIPs = func(context.Context, string) ([]net.IPAddr, error) {
+			return nil, errors.New("no such host")
+		}
+		dialNetworkTimeout = func(string, string, time.Duration) (net.Conn, error) {
+			calls.Add(1)
+			return nil, errors.New("should not dial")
+		}
+		m := connectLatencyWithProbes("missing.example.test", 51820, 200*time.Millisecond, 3)
+		if m.Reachable || m.ProbeCount != 1 || m.ProbeSuccesses != 0 || calls.Load() != 0 {
+			t.Fatalf("DNS failure should be unreachable without dialing: m=%+v calls=%d", m, calls.Load())
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "ENETUNREACH", err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ENETUNREACH)}},
+		{name: "EHOSTUNREACH", err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.EHOSTUNREACH)}},
+		{name: "EADDRNOTAVAIL", err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.EADDRNOTAVAIL)}},
+	} {
+		t.Run("unroutable "+tc.name, func(t *testing.T) {
+			dialNetworkTimeout = func(string, string, time.Duration) (net.Conn, error) {
+				return nil, tc.err
+			}
+			m := connectLatencyWithProbes("192.0.2.30", 51820, 200*time.Millisecond, 3)
+			if m.Reachable || m.ProbeCount != 1 || m.ProbeSuccesses != 0 {
+				t.Fatalf("unroutable %s must return unreachable, got %+v", tc.name, m)
+			}
+		})
+	}
+
+	t.Run("TCP timeout plus UDP unroutable", func(t *testing.T) {
+		dialNetworkTimeout = func(network, _ string, _ time.Duration) (net.Conn, error) {
+			if network == "tcp" {
+				return nil, context.DeadlineExceeded
+			}
+			return nil, syscall.EHOSTUNREACH
+		}
+		m := connectLatencyWithProbes("192.0.2.31", 51820, 200*time.Millisecond, 3)
+		if m.Reachable || m.ProbeCount != 1 || m.ProbeSuccesses != 0 {
+			t.Fatalf("TCP timeout + UDP EHOSTUNREACH must be unreachable, got %+v", m)
+		}
+	})
+
+	t.Run("unroutable IPv4 falls back to reachable IPv6", func(t *testing.T) {
+		lookupNetworkTargetIPs = func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("198.51.100.1")},
+				{IP: net.ParseIP("2001:db8::2")},
+			}, nil
+		}
+		dialNetworkTimeout = func(network, address string, _ time.Duration) (net.Conn, error) {
+			if strings.HasPrefix(address, "198.51.100.1:") {
+				return nil, syscall.ENETUNREACH
+			}
+			if network == "tcp" && address == "[2001:db8::2]:51820" {
+				return nil, syscall.ECONNREFUSED
+			}
+			return nil, errors.New("unexpected dial")
+		}
+		latency, reachable, resolved := connectLatencyResolved("v6fallback.example.test", 51820, 300*time.Millisecond)
+		if !reachable || latency < 1 || resolved != "2001:db8::2" {
+			t.Fatalf("expected IPv6 fallback after IPv4 ENETUNREACH, got (%d, %v, %q)", latency, reachable, resolved)
+		}
+	})
+}
+
+func TestExecuteTCPingTaskDispatchesConnectMethodAndSharesRoundCache(t *testing.T) {
+	originalDial := dialNetworkTimeout
+	t.Cleanup(func() { dialNetworkTimeout = originalDial })
+
+	var tcpCalls atomic.Int32
+	dialNetworkTimeout = func(network, address string, _ time.Duration) (net.Conn, error) {
+		if network != "tcp" || address != "192.0.2.50:51820" {
+			return nil, fmt.Errorf("unexpected dial %s %s", network, address)
+		}
+		tcpCalls.Add(1)
+		return nil, syscall.ECONNREFUSED
+	}
+
+	pingCalled := false
+	cache := newProbeRoundCache()
+	task := tcpingTask{
+		Kind:       "rule",
+		RuleID:     88,
+		Method:     "connect",
+		TargetIP:   "192.0.2.50",
+		TargetPort: 51820,
+		shared:     cache,
+	}
+	res1 := executeTCPingTaskWithProbes(task, func(string, time.Duration, int) probeMeasurement {
+		pingCalled = true
+		return probeMeasurement{Reachable: false, ProbeCount: 1}
+	})
+	res2 := executeTCPingTaskWithProbes(task, func(string, time.Duration, int) probeMeasurement {
+		pingCalled = true
+		return probeMeasurement{Reachable: false, ProbeCount: 1}
+	})
+	if pingCalled {
+		t.Fatal("connect task must not invoke ICMP pingProbe")
+	}
+	for _, res := range []tcpingTaskResult{res1, res2} {
+		if res.Payload == nil || res.Payload["method"] != "connect" || res.Payload["isTimeout"] != false {
+			t.Fatalf("unexpected connect task result: %+v", res)
+		}
+		if res.Payload["probeCount"] != tcpingTCPProbeCount || res.Payload["probeSuccesses"] != tcpingTCPProbeCount {
+			t.Fatalf("unexpected connect probe counts: %+v", res.Payload)
+		}
+	}
+	if tcpCalls.Load() != int32(tcpingTCPProbeCount) {
+		t.Fatalf("expected shared round cache to dial %d times total across 2 identical tasks, got %d", tcpingTCPProbeCount, tcpCalls.Load())
 	}
 }
 
@@ -2261,5 +2615,34 @@ fi
 	}
 	if !strings.Contains(logText, "ip6tables -w 5 -t mangle -nvxL PREROUTING") {
 		t.Fatalf("expected IPv6 ip6tables call with -w 5, got:\n%s", logText)
+	}
+}
+
+func TestSummarizeTCPingReportHandlesFractionalFloatsAndInvalidValues(t *testing.T) {
+	total, timeouts, avg := summarizeTCPingReport(
+		[]map[string]any{
+			{"latencyMs": 12.5, "isTimeout": false},
+			{"latencyMs": int(20), "isTimeout": false},
+			{"latencyMs": int64(28), "isTimeout": false},
+			{"latencyMs": 0, "isTimeout": true},
+			{"latencyMs": -5.0, "isTimeout": false},
+			{"latencyMs": math.Inf(1), "isTimeout": false},
+			{"latencyMs": math.NaN(), "isTimeout": false},
+		},
+		nil,
+		nil,
+	)
+	// Valid positive latencies: int(12.5)=12, 20, 28 -> avg = 60 / 3 = 20ms.
+	if total != 7 || timeouts != 1 || avg != "20ms" {
+		t.Fatalf("summarizeTCPingReport() = (%d, %d, %q), want (7, 1, \"20ms\")", total, timeouts, avg)
+	}
+
+	totalOnlyTimeouts, onlyTimeouts, dashAvg := summarizeTCPingReport(
+		[]map[string]any{{"latencyMs": 0, "isTimeout": true}},
+		nil,
+		nil,
+	)
+	if totalOnlyTimeouts != 1 || onlyTimeouts != 1 || dashAvg != "-" {
+		t.Fatalf("all-timeout summarizeTCPingReport() = (%d, %d, %q), want (1, 1, \"-\")", totalOnlyTimeouts, onlyTimeouts, dashAvg)
 	}
 }

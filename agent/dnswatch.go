@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"net"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,12 +66,7 @@ func hasPendingDNSChanges() bool {
 	return len(pendingDNSChanges) > 0
 }
 
-func wakeAgentDNSWatchScheduler() {
-	select {
-	case agentDNSWatchWakeCh <- struct{}{}:
-	default:
-	}
-}
+func wakeAgentDNSWatchScheduler() { signalChan(agentDNSWatchWakeCh) }
 
 func agentDNSWatchScheduler() {
 	nextScanAt := time.Now().Add(dnsWatchIdlePollInterval)
@@ -80,27 +75,17 @@ func agentDNSWatchScheduler() {
 		if agentShuttingDown.Load() || agentSuperseded.Load() {
 			return
 		}
-		delay := time.Until(nextScanAt)
-		if delay < 0 {
-			delay = 0
-		}
-		timer := time.NewTimer(delay)
+		timer := time.NewTimer(max(time.Until(nextScanAt), 0))
 		woke := false
 		select {
 		case <-timer.C:
 		case <-agentDNSWatchWakeCh:
 			woke = true
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
+			stopProtocolGuardRateTimer(timer)
 		}
 		state := heartbeatStateSnapshotCopy()
 		watchSignature := dnsWatchItemsSignature(state.DNSWatch)
-		now := time.Now()
-		if woke && !dnsWatchWakeNeedsScan(watchSignature, lastWatchSignature, now, nextScanAt) {
+		if woke && !dnsWatchWakeNeedsScan(watchSignature, lastWatchSignature, time.Now(), nextScanAt) {
 			continue
 		}
 		needsConfirmation := updateDNSWatch(state.DNSWatch)
@@ -127,7 +112,7 @@ func dnsWatchItemsSignature(items []dnsWatchItem) string {
 		}
 		keys = append(keys, strings.ToLower(host)+"\x00"+strings.TrimSpace(item.Scope)+"\x00"+strconv.Itoa(item.RefID))
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	return strings.Join(keys, "\x01")
 }
 
@@ -141,10 +126,6 @@ func wakeHeartbeatForPendingDNS() bool {
 
 func updateDNSWatch(items []dnsWatchItem) bool {
 	return updateDNSWatchWithLookupAt(items, lookupDNSWatchIPs, time.Now())
-}
-
-func updateDNSWatchWithLookup(items []dnsWatchItem, lookup func(string) []string) bool {
-	return updateDNSWatchWithLookupAt(items, lookup, time.Now())
 }
 
 func updateDNSWatchWithLookupAt(items []dnsWatchItem, lookup func(string) []string, now time.Time) bool {
@@ -273,7 +254,7 @@ func compactDNSChangeReports(changes []dnsChangeReport) []dnsChangeReport {
 		return nil
 	}
 	seen := map[string]bool{}
-	reversed := make([]dnsChangeReport, 0, minInt(len(changes), maxPendingDNSChanges))
+	reversed := make([]dnsChangeReport, 0, min(len(changes), maxPendingDNSChanges))
 	for i := len(changes) - 1; i >= 0 && len(reversed) < maxPendingDNSChanges; i-- {
 		key := dnsChangeReportKey(changes[i])
 		if seen[key] {
@@ -282,9 +263,7 @@ func compactDNSChangeReports(changes []dnsChangeReport) []dnsChangeReport {
 		seen[key] = true
 		reversed = append(reversed, changes[i])
 	}
-	for i, j := 0, len(reversed)-1; i < j; i, j = i+1, j-1 {
-		reversed[i], reversed[j] = reversed[j], reversed[i]
-	}
+	slices.Reverse(reversed)
 	return reversed
 }
 
@@ -324,18 +303,8 @@ func lookupDNSWatchIPs(host string) []string {
 		seen[value] = true
 		values = append(values, value)
 	}
-	sort.Strings(values)
+	slices.Sort(values)
 	return values
 }
 
-func sameStringSlice(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
+func sameStringSlice(a, b []string) bool { return slices.Equal(a, b) }

@@ -57,6 +57,7 @@ test("selector retains its selected label outside search results and has accessi
       assert.match(html, /id="test-user"/);
       assert.match(html, /role="combobox"/);
       assert.match(html, /aria-expanded="false"/);
+      assert.doesNotMatch(html, /aria-controls=/, "closed UserSelect combobox must not reference an unmounted listbox id");
       assert.doesNotMatch(html, /disabled=""/);
       if (locale === "en") assert.doesNotMatch(html, /\p{Script=Han}/u);
       queryClient.clear();

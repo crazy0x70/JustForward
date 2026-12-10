@@ -181,88 +181,26 @@ export class AuthCaptchaService {
     const captchaId = nanoid(20);
     const expiresAt = now + this.challengeTtlMs;
     const expiresInSeconds = Math.floor(this.challengeTtlMs / 1000);
-    const normalizedIp = normalizeClientIp(ip);
+    const meta = { expiresAt, ip: normalizeClientIp(ip), purpose };
 
     if (kind === "slider") {
-      const generated = generateSliderCaptcha();
-      this.challenges.set(captchaId, {
-        kind: "slider",
-        targetX: generated.targetX,
-        expiresAt,
-        ip: normalizedIp,
-        purpose,
-      });
-      return {
-        kind: "slider" as const,
-        captchaId,
-        width: generated.width,
-        height: generated.height,
-        pieceWidth: generated.pieceWidth,
-        maxSlideX: generated.maxSlideX,
-        bgDataUrl: generated.bgDataUrl,
-        pieceDataUrl: generated.pieceDataUrl,
-        expiresInSeconds,
-      };
+      const { targetX, targetY: _targetY, ...pub } = generateSliderCaptcha();
+      this.challenges.set(captchaId, { kind: "slider", targetX, ...meta });
+      return { kind: "slider" as const, captchaId, ...pub, expiresInSeconds };
     }
-
     if (kind === "word_click") {
-      const generated = generateWordClickCaptcha();
-      this.challenges.set(captchaId, {
-        kind: "word_click",
-        targets: generated.targets,
-        expiresAt,
-        ip: normalizedIp,
-        purpose,
-      });
-      return {
-        kind: "word_click" as const,
-        captchaId,
-        width: generated.width,
-        height: generated.height,
-        promptChars: generated.promptChars,
-        bgDataUrl: generated.bgDataUrl,
-        expiresInSeconds,
-      };
+      const { targets, ...pub } = generateWordClickCaptcha();
+      this.challenges.set(captchaId, { kind: "word_click", targets, ...meta });
+      return { kind: "word_click" as const, captchaId, ...pub, expiresInSeconds };
     }
-
     if (kind === "rotate") {
-      const generated = generateRotateCaptcha();
-      this.challenges.set(captchaId, {
-        kind: "rotate",
-        targetAngle: generated.targetAngle,
-        expiresAt,
-        ip: normalizedIp,
-        purpose,
-      });
-      return {
-        kind: "rotate" as const,
-        captchaId,
-        size: generated.size,
-        initialAngle: generated.initialAngle,
-        imageDataUrl: generated.imageDataUrl,
-        expiresInSeconds,
-      };
+      const { targetAngle, ...pub } = generateRotateCaptcha();
+      this.challenges.set(captchaId, { kind: "rotate", targetAngle, ...meta });
+      return { kind: "rotate" as const, captchaId, ...pub, expiresInSeconds };
     }
-
-    const generated = generateConcatCaptcha();
-    this.challenges.set(captchaId, {
-      kind: "concat",
-      targetX: generated.targetX,
-      expiresAt,
-      ip: normalizedIp,
-      purpose,
-    });
-    return {
-      kind: "concat" as const,
-      captchaId,
-      width: generated.width,
-      height: generated.height,
-      splitY: generated.splitY,
-      maxSlideX: generated.maxSlideX,
-      bgDataUrl: generated.bgDataUrl,
-      topDataUrl: generated.topDataUrl,
-      expiresInSeconds,
-    };
+    const { targetX, ...pub } = generateConcatCaptcha();
+    this.challenges.set(captchaId, { kind: "concat", targetX, ...meta });
+    return { kind: "concat" as const, captchaId, ...pub, expiresInSeconds };
   }
 
   verifyLocalChallenge(
@@ -273,44 +211,29 @@ export class AuthCaptchaService {
     now = Date.now(),
   ): boolean {
     const captchaId = String(input.captchaId || "").trim();
-    if (!captchaId) return false;
-    const challenge = this.challenges.get(captchaId);
+    const challenge = captchaId ? this.challenges.get(captchaId) : undefined;
     if (!challenge) return false;
     this.challenges.delete(captchaId);
 
-    if (challenge.expiresAt <= now) return false;
-    if (challenge.ip !== normalizeClientIp(ip)) return false;
-    if (challenge.purpose !== purpose) return false;
+    if (challenge.expiresAt <= now || challenge.ip !== normalizeClientIp(ip) || challenge.purpose !== purpose) return false;
     if (provider !== "random" && challenge.kind !== provider) return false;
     if (input.captchaType && input.captchaType !== challenge.kind) return false;
 
-    if (challenge.kind === "slider") {
+    if (challenge.kind !== "word_click") {
       if (typeof input.sliderValue !== "number" || !Number.isFinite(input.sliderValue)) return false;
-      return Math.abs(input.sliderValue - challenge.targetX) <= LOCAL_SLIDER_TOLERANCE_PX;
-    }
-
-    if (challenge.kind === "concat") {
-      if (typeof input.sliderValue !== "number" || !Number.isFinite(input.sliderValue)) return false;
-      return Math.abs(input.sliderValue - challenge.targetX) <= LOCAL_CONCAT_TOLERANCE_PX;
-    }
-
-    if (challenge.kind === "rotate") {
-      if (typeof input.sliderValue !== "number" || !Number.isFinite(input.sliderValue)) return false;
+      if (challenge.kind === "slider") return Math.abs(input.sliderValue - challenge.targetX) <= LOCAL_SLIDER_TOLERANCE_PX;
+      if (challenge.kind === "concat") return Math.abs(input.sliderValue - challenge.targetX) <= LOCAL_CONCAT_TOLERANCE_PX;
       return angularDelta(input.sliderValue, challenge.targetAngle) <= LOCAL_ROTATE_TOLERANCE_DEG;
     }
 
     const points = input.clickPoints;
     if (!Array.isArray(points) || points.length !== challenge.targets.length) return false;
-    for (let i = 0; i < challenge.targets.length; i++) {
-      const target = challenge.targets[i];
+    return challenge.targets.every((target, i) => {
       const pt = points[i];
-      if (!pt || typeof pt.x !== "number" || typeof pt.y !== "number" || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) {
-        return false;
-      }
-      const dist = Math.hypot(pt.x - target.x, pt.y - target.y);
-      if (dist > LOCAL_WORD_CLICK_TOLERANCE_PX) return false;
-    }
-    return true;
+      return pt && typeof pt.x === "number" && typeof pt.y === "number"
+        && Number.isFinite(pt.x) && Number.isFinite(pt.y)
+        && Math.hypot(pt.x - target.x, pt.y - target.y) <= LOCAL_WORD_CLICK_TOLERANCE_PX;
+    });
   }
 
   async verifyTurnstileToken(

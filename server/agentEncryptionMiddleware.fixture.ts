@@ -18,7 +18,7 @@ import {
   verifyAgentAuthProofDetails,
 } from "./agentCrypto";
 import { issueAgentAuthChallenge, resetAgentAuthChallengesForTests } from "./agentAuthChallenge";
-import { agentEncryptionMiddleware } from "./agentEncryptionMiddleware";
+import { AGENT_TUNNEL_PATHS, agentEncryptionMiddleware } from "./agentEncryptionMiddleware";
 
 before(async () => {
   const runtime = await import("./dbRuntime");
@@ -191,6 +191,42 @@ test("envelope replay after a verified challenge proof stays accepted", async ()
       assert.equal(replay.headers.get(AGENT_AUTH_RESULT_HEADER), AGENT_AUTH_RESULT_ACCEPTED);
       assert.match(JSON.stringify(await replay.json()), /replay detected/i);
     }, { verifiedProof: true });
+  } finally {
+    resetAgentCryptoCaches();
+  }
+});
+
+test("orphaned tunnel paths are absent from AGENT_TUNNEL_PATHS and rejected with 400 on /api/sync", async () => {
+  const orphanedPaths = [
+    "/api/agent/stream-unlock-progress",
+    "/api/agent/stream-unlock-result",
+    "/api/agent/ip-switch-claim",
+    "/api/agent/ip-switch-result",
+    "/api/agent/plugin-action-result",
+    "/api/agent/support-bundle-result",
+    "/api/agent/migration-rollback",
+  ];
+  for (const p of orphanedPaths) {
+    assert.equal(AGENT_TUNNEL_PATHS.has(p), false, `orphaned path should not be allowlisted: ${p}`);
+  }
+  resetAgentCryptoCaches();
+  const token = "agent-middleware-business-token";
+  try {
+    await withAgentMiddlewareServer(async (baseUrl) => {
+      const requestEnvelope = encryptPayload({
+        path: "/api/agent/stream-unlock-progress",
+        payload: {},
+      }, token);
+      const response = await fetch(`${baseUrl}/api/sync`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(requestEnvelope),
+      });
+      assert.equal(response.status, 400);
+    });
   } finally {
     resetAgentCryptoCaches();
   }

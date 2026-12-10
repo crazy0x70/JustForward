@@ -1,3 +1,5 @@
+import { TRPCError } from "@trpc/server";
+import { NOT_ADMIN_ERR_MSG } from "../shared/const";
 import * as db from "./db";
 import { requireHostAccess, requireRuleAccess } from "./routers/helpers";
 import { canUseForwardRuleResource, getLinkAccessScope } from "./linkAccessView";
@@ -5,7 +7,7 @@ import { hasRecentAuthenticatedAgentActivity } from "./agentActivity";
 
 export type DiagnosticCheck = { name: string; status: "ok" | "warning" | "error" | "unknown"; message: string; messageTemplate?: string; messageArgs?: string[] };
 export async function diagnoseNetwork(actor: { id: number; role: string }, input: { hostId?: number; ruleId?: number }) {
-  if (actor.role !== "admin" && await db.getSetting("lookingGlassUserEnabled") === "false") throw new Error("管理员已关闭普通用户使用网络测试");
+  if (actor.role !== "admin") throw new TRPCError({ code: "FORBIDDEN", message: NOT_ADMIN_ERR_MSG });
   const checks: DiagnosticCheck[] = [];
   const add = (name: string, status: DiagnosticCheck["status"], message: string, messageTemplate?: string, messageArgs?: string[]) => checks.push({ name, status, message, ...(messageTemplate ? { messageTemplate, messageArgs } : {}) });
   let hostId = input.hostId, resourceName = "";

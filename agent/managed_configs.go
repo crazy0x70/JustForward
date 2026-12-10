@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,10 +69,8 @@ func validateManagedConfigPath(rawPath string) (string, error) {
 	if !filepath.IsAbs(trimmed) {
 		return "", fmt.Errorf("managed config path must be absolute: %q", rawPath)
 	}
-	for _, seg := range strings.Split(filepath.ToSlash(trimmed), "/") {
-		if seg == ".." {
-			return "", fmt.Errorf("managed config path must not contain '..': %q", rawPath)
-		}
+	if slices.Contains(strings.Split(filepath.ToSlash(trimmed), "/"), "..") {
+		return "", fmt.Errorf("managed config path must not contain '..': %q", rawPath)
 	}
 	cleaned := filepath.Clean(trimmed)
 	matchedRoot := ""
@@ -100,18 +100,72 @@ func validateManagedConfigPath(rawPath string) (string, error) {
 	return cleaned, nil
 }
 
+func pathAncestors(cleanPath string) []string {
+	cur := filepath.Clean(cleanPath)
+	var rev []string
+	for {
+		rev = append(rev, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	slices.Reverse(rev)
+	return rev
+}
+
+func isAllowedOSSystemSymlink(path string) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	wantSuffix := ""
+	switch filepath.Clean(path) {
+	case "/var":
+		wantSuffix = "private/var"
+	case "/tmp":
+		wantSuffix = "private/tmp"
+	case "/etc":
+		wantSuffix = "private/etc"
+	default:
+		return false
+	}
+	linkTarget, err := os.Readlink(path)
+	if err != nil {
+		return false
+	}
+	cleaned := strings.TrimPrefix(filepath.Clean(linkTarget), "/")
+	return cleaned == wantSuffix
+}
+
 func rejectSymlinksUpToRoot(root, target string) error {
-	// Check root and any existing intermediate path components for symlinks.
-	checkPath := root
-	if info, err := os.Lstat(checkPath); err == nil {
+	// Walk from filesystem root down to the managed config root so any symlinked
+	// parent directory (e.g. /etc/justforward or /etc/justforward/instances/<slot>)
+	// or symlinked managed root is rejected before creating or writing configs.
+	for _, dirPath := range pathAncestors(root) {
+		info, err := os.Lstat(dirPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				break
+			}
+			return err
+		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("managed config directory is a symlink: %q", checkPath)
+			if isAllowedOSSystemSymlink(dirPath) {
+				resolvedInfo, statErr := os.Stat(dirPath)
+				if statErr != nil {
+					return statErr
+				}
+				if !resolvedInfo.IsDir() {
+					return fmt.Errorf("managed config root is not a directory: %q", dirPath)
+				}
+				continue
+			}
+			return fmt.Errorf("managed config directory is a symlink: %q", dirPath)
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("managed config root is not a directory: %q", checkPath)
+			return fmt.Errorf("managed config root is not a directory: %q", dirPath)
 		}
-	} else if !os.IsNotExist(err) {
-		return err
 	}
 	if info, err := os.Lstat(target); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
@@ -122,20 +176,6 @@ func rejectSymlinksUpToRoot(root, target string) error {
 		}
 	} else if !os.IsNotExist(err) {
 		return err
-	}
-	// If the root directory exists, verify EvalSymlinks stays consistent so a
-	// parent directory symlink (e.g. /etc/justforward -> /tmp) cannot escape.
-	if _, err := os.Stat(root); err == nil {
-		resolvedRoot, err := filepath.EvalSymlinks(root)
-		if err != nil {
-			return fmt.Errorf("resolve managed config root %q: %w", root, err)
-		}
-		resolvedTarget := filepath.Join(resolvedRoot, filepath.Base(target))
-		if _, err := os.Lstat(resolvedTarget); err == nil {
-			if info, lerr := os.Lstat(resolvedTarget); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("managed config target is a symlink: %q", target)
-			}
-		}
 	}
 	return nil
 }
@@ -186,87 +226,63 @@ func applyManagedConfigs(specs []managedConfigSpec) (*managedConfigTransaction, 
 
 	tx := &managedConfigTransaction{backups: make([]managedConfigBackup, 0, len(specs))}
 	generation := managedConfigGeneration.Add(1)
+	fail := func(stagedPath string, err error) (*managedConfigTransaction, error) {
+		if stagedPath != "" {
+			_ = os.Remove(stagedPath)
+		}
+		tx.rollbackLocked()
+		return nil, err
+	}
 	for _, raw := range specs {
 		spec := remapManagedConfigSpec(raw)
 		cleaned, err := validateManagedConfigPath(spec.Path)
 		if err != nil {
-			tx.rollbackLocked()
-			return nil, err
+			return fail("", err)
 		}
 		spec.Path = cleaned
 		mode, err := managedConfigFileMode(spec)
 		if err != nil {
-			tx.rollbackLocked()
-			return nil, err
+			return fail("", err)
 		}
 		data, err := base64.StdEncoding.DecodeString(spec.ContentBase64)
 		if err != nil {
-			tx.rollbackLocked()
-			return nil, fmt.Errorf("decode %s: %w", spec.Path, err)
+			return fail("", fmt.Errorf("decode %s: %w", spec.Path, err))
 		}
 		if err := validateManagedConfigSpec(spec, data); err != nil {
-			tx.rollbackLocked()
-			return nil, err
+			return fail("", err)
 		}
 		if err := os.MkdirAll(filepath.Dir(spec.Path), 0700); err != nil {
-			tx.rollbackLocked()
-			return nil, err
+			return fail("", err)
 		}
-		// Re-check symlink constraint after directory creation.
 		if _, err := validateManagedConfigPath(spec.Path); err != nil {
-			tx.rollbackLocked()
-			return nil, err
+			return fail("", err)
 		}
-		staged, err := os.CreateTemp(filepath.Dir(spec.Path), ".justforward-config-*")
+		stagedPath, err := writeTempFile(filepath.Dir(spec.Path), ".justforward-config-*", data, 0700, mode, false)
 		if err != nil {
-			tx.rollbackLocked()
-			return nil, err
-		}
-		stagedPath := staged.Name()
-		cleanup := func() { _ = os.Remove(stagedPath) }
-		if _, err = staged.Write(data); err == nil {
-			err = staged.Chmod(mode)
-		}
-		if closeErr := staged.Close(); err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			cleanup()
-			tx.rollbackLocked()
-			return nil, err
+			return fail("", err)
 		}
 		previous, readErr := os.ReadFile(spec.Path)
 		hadPrevious := readErr == nil
 		previousMode := mode
 		if readErr != nil && !os.IsNotExist(readErr) {
-			cleanup()
-			tx.rollbackLocked()
-			return nil, readErr
+			return fail(stagedPath, readErr)
 		}
 		if hadPrevious {
 			info, statErr := os.Lstat(spec.Path)
 			if statErr != nil {
-				cleanup()
-				tx.rollbackLocked()
-				return nil, statErr
+				return fail(stagedPath, statErr)
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
-				cleanup()
-				tx.rollbackLocked()
-				return nil, fmt.Errorf("managed config target became a symlink: %q", spec.Path)
+				return fail(stagedPath, fmt.Errorf("managed config target became a symlink: %q", spec.Path))
 			}
 			previousMode = 0600
 			if err := writeManagedConfigAtomic(spec.Path+".justforward-last-good", previous, previousMode); err != nil {
-				cleanup()
-				tx.rollbackLocked()
-				return nil, err
+				return fail(stagedPath, err)
 			}
 		}
 		tx.backups = append(tx.backups, managedConfigBackup{spec: spec, previous: previous, hadPrevious: hadPrevious, previousMode: previousMode, generation: generation})
 		if err := os.Rename(stagedPath, spec.Path); err != nil {
-			cleanup()
-			tx.rollbackLocked()
-			return nil, err
+			return fail(stagedPath, err)
 		}
 		managedConfigCurrentGeneration[spec.Path] = generation
 	}
@@ -278,22 +294,7 @@ func writeManagedConfigAtomic(path string, data []byte, mode os.FileMode) error 
 	if mode == 0 {
 		mode = 0600
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".justforward-restore-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if _, err = tmp.Write(data); err == nil {
-		err = tmp.Chmod(mode)
-	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(tmpPath, path)
+	return writeTempFileAtomic(path, ".justforward-restore-*", data, 0700, mode, false)
 }
 
 func (tx *managedConfigTransaction) rollback() bool {
@@ -340,7 +341,7 @@ func (tx *managedConfigTransaction) rollbackLocked() bool {
 		_ = os.Remove(backup.spec.Path + ".sha256")
 		if backup.restoreRuntime != nil {
 			ok = backup.restoreRuntime() && ok
-		} else if service := strings.TrimSpace(backup.spec.ServiceName); service != "" {
+		} else if service := normalizedGostManagedServiceName(backup.spec.ServiceName, backup.spec.Path); service != "" {
 			services[service] = services[service] || backup.hadPrevious
 		}
 	}

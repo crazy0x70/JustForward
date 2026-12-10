@@ -113,8 +113,8 @@
   --muted-foreground: var(--text-color-kumo-subtle);
   --accent: var(--color-kumo-tint);
   --accent-foreground: var(--text-color-kumo-strong);
-  --destructive: #dc2626;
-  --destructive-foreground: #ffffff;
+  --destructive: #f87171;
+  --destructive-foreground: #0a0a0b;
   --border: var(--color-kumo-hairline);
   --input: var(--color-kumo-line);
   --ring: var(--color-kumo-brand);
@@ -707,6 +707,87 @@
   }
   .pearl-button:not(:disabled):active {
     transform: scale(0.985);
+  }
+
+  /* Icon state transitions: combine opacity, subtle scale, and filter: blur(3px)
+     so icon switches morph smoothly instead of snapping via raw cross-fade. */
+  .pearl-icon-switch {
+    display: inline-grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .pearl-icon-switch-slot {
+    grid-area: 1 / 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: opacity 180ms var(--kumo-ease), filter 180ms var(--kumo-ease), transform 180ms var(--kumo-ease);
+    will-change: opacity, filter, transform;
+  }
+  .pearl-icon-switch-slot[data-active="true"] {
+    opacity: 1;
+    filter: blur(0px);
+    transform: scale(1);
+  }
+  .pearl-icon-switch-slot[data-active="false"] {
+    opacity: 0;
+    filter: blur(3px);
+    transform: scale(0.88);
+    pointer-events: none;
+  }
+
+  /* Eliminate interactive dead zones caused by CSS gap on column and row control lists.
+     Each non-first interactive item extends an invisible ::before bridge across its leading gap. */
+  [data-sidebar="menu"] > [data-sidebar="menu-item"]:not(:first-child) > [data-sidebar="menu-button"]::before,
+  [data-hit-gap-col] > .action-menu-item:not(:first-child)::before,
+  .pearl-select-list > .pearl-select-item:not(:first-child)::before {
+    content: "";
+    position: absolute;
+    inset-inline: 0;
+    bottom: 100%;
+    height: var(--jf-hit-gap, 0.25rem);
+  }
+  [data-hit-gap-col="xs"],
+  .pearl-select-list {
+    --jf-hit-gap: 0.125rem;
+  }
+  [data-sidebar="menu"],
+  [data-hit-gap-col="sm"] {
+    --jf-hit-gap: 0.25rem;
+  }
+  [data-hit-gap-col="md"] {
+    --jf-hit-gap: 0.5rem;
+  }
+
+  .pearl-tabs-list > [role="tab"]:not(:first-of-type)::before,
+  [data-history-day-strip="true"] > button:not(:first-child)::before,
+  [data-hit-gap-row] > button:not(:first-child)::before,
+  [data-hit-gap-row] > a:not(:first-child)::before {
+    content: "";
+    position: absolute;
+    inset-block: 0;
+    right: 100%;
+    width: var(--jf-hit-gap, 0.25rem);
+  }
+  [data-hit-gap-row="xs"] {
+    --jf-hit-gap: 0.125rem;
+  }
+  .pearl-tabs-list,
+  [data-history-day-strip="true"],
+  [data-hit-gap-row="sm"] {
+    --jf-hit-gap: 0.25rem;
+  }
+  [data-hit-gap-row="md"] {
+    --jf-hit-gap: 0.5rem;
+  }
+
+  [data-sidebar="menu"] > [data-sidebar="menu-item"]:not(:first-child) > [data-sidebar="menu-button"]:is(:disabled, [data-disabled], [aria-disabled="true"])::before,
+  [data-hit-gap-col] > .action-menu-item:not(:first-child):is(:disabled, [data-disabled], [aria-disabled="true"])::before,
+  .pearl-select-list > .pearl-select-item:not(:first-child):is(:disabled, [data-disabled], [aria-disabled="true"])::before,
+  .pearl-tabs-list > [role="tab"]:not(:first-of-type):is(:disabled, [data-disabled], [aria-disabled="true"])::before,
+  [data-history-day-strip="true"] > button:not(:first-child):is(:disabled, [data-disabled], [aria-disabled="true"])::before,
+  [data-hit-gap-row] > :is(button, a):not(:first-child):is(:disabled, [data-disabled], [aria-disabled="true"])::before {
+    content: none;
   }
 
   .pearl-table-scroll {
@@ -1359,7 +1440,9 @@
   .pearl-button, .pearl-field, .pearl-select-trigger, .pearl-select-content, .pearl-tooltip,
   .action-menu-content, .kumo-popover-popup, .pearl-card, .pearl-hover-card, .pearl-nav-indicator,
   .pearl-disclosure-grid, .pearl-disclosure-chevron, .pearl-disclosure::details-content, .pearl-share-track > div,
+  .pearl-icon-switch-slot,
   [data-sliding-tabs] > span, .pearl-switch, .pearl-switch > span, .pearl-progress > div { transition: none !important; }
+  .pearl-icon-switch-slot { filter: none; transform: none; }
   .pearl-button:hover, .pearl-button:active, .pearl-stat:hover, .pearl-hover-card:hover { transform: none; }
   .route-content-enter, .tab-content-enter, .stagger-card, .justforward-stat-value-inner,
   .card-mode-transition, .rule-card-grid-static, .rule-card-grid-static > *,
@@ -1392,6 +1475,7 @@ html[data-justforward-motion-paused] .justforward-stat-value-inner { animation: 
 html[data-justforward-motion-paused] .pearl-disclosure-grid,
 html[data-justforward-motion-paused] .pearl-disclosure-chevron,
 html[data-justforward-motion-paused] .pearl-disclosure::details-content,
+html[data-justforward-motion-paused] .pearl-icon-switch-slot,
 html[data-justforward-motion-paused] .pearl-share-track > div,
 html[data-justforward-motion-paused] [data-sliding-tabs] > .pearl-tab-indicator { transition: none !important; }
 html[data-justforward-motion-paused] .pearl-shell .animate-spin,

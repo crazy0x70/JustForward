@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"hash/fnv"
 	"io"
 	mathrand "math/rand"
@@ -8,8 +9,25 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+const (
+	failoverAcceptRetryMinDelay          = 5 * time.Millisecond
+	failoverAcceptRetryMaxDelay          = 1 * time.Second
+	failoverHealthTriggerMinInterval     = 2 * time.Second
+	defaultFailoverHalfCloseDrainTimeout = 15 * time.Second
+)
+
+var failoverHalfCloseDrainTimeoutOverride atomic.Int64
+
+func failoverHalfCloseDrainTimeout() time.Duration {
+	if ns := failoverHalfCloseDrainTimeoutOverride.Load(); ns > 0 {
+		return time.Duration(ns)
+	}
+	return defaultFailoverHalfCloseDrainTimeout
+}
 
 type failoverProxy struct {
 	ruleID         int
@@ -24,6 +42,7 @@ type failoverProxy struct {
 	rng            *mathrand.Rand
 	ln             net.Listener
 	done           chan struct{}
+	healthTrigger  chan struct{}
 	closeOnce      sync.Once
 	mu             sync.RWMutex
 }
@@ -81,7 +100,7 @@ func normalizeFailoverSpec(spec failoverSpec) failoverSpec {
 	cleaned := make([]failoverTarget, 0, len(spec.Targets))
 	for _, target := range spec.Targets {
 		target.TargetIP = strings.TrimSpace(target.TargetIP)
-		if target.TargetIP == "" || target.TargetPort <= 0 || target.TargetPort > 65535 {
+		if target.TargetIP == "" || !validActionPort(target.TargetPort) {
 			continue
 		}
 		cleaned = append(cleaned, target)
@@ -99,17 +118,25 @@ func startFailoverProxy(ruleID int, sourcePort int, spec failoverSpec, actionMes
 	return startFailoverProxyLocked(ruleID, sourcePort, spec, actionMessage)
 }
 
+func newHealthySlice(n int) []bool {
+	health := make([]bool, n)
+	for i := range health {
+		health[i] = true
+	}
+	return health
+}
+
 func startFailoverProxyLocked(ruleID int, sourcePort int, spec failoverSpec, actionMessage *actionMessage) bool {
 	if agentShuttingDown.Load() {
 		return false
 	}
 	spec = normalizeFailoverSpec(spec)
 	if !spec.Enabled || spec.ListenPort <= 0 || len(spec.Targets) < 2 {
+		stopFailoverProxyRuntime(ruleID, sourcePort)
 		removePersistedFailoverSpec(ruleID, sourcePort)
 		return true
 	}
-	id := failoverID(ruleID, sourcePort)
-	signature := failoverSignature(spec)
+	id, signature := failoverID(ruleID, sourcePort), failoverSignature(spec)
 	failoverMu.Lock()
 	if failoverProxiesClosed || agentShuttingDown.Load() {
 		failoverMu.Unlock()
@@ -126,19 +153,10 @@ func startFailoverProxyLocked(ruleID int, sourcePort int, spec failoverSpec, act
 	if existing != nil {
 		existing.mu.Lock()
 		sameEndpoint := existing.spec.ListenPort == spec.ListenPort && existing.spec.BindAddress == spec.BindAddress
-		if !sameEndpoint {
-			existing.mu.Unlock()
-			failoverMu.Unlock()
-		} else {
-			existing.spec = spec
-			existing.activeIndex = 0
-			existing.roundRobinNext = 0
-			existing.targetHealth = make([]bool, len(spec.Targets))
-			for i := range existing.targetHealth {
-				existing.targetHealth[i] = true
-			}
-			existing.failureSince = make([]time.Time, len(spec.Targets))
-			existing.recoveredSince = make([]time.Time, len(spec.Targets))
+		if sameEndpoint {
+			existing.spec, existing.activeIndex, existing.roundRobinNext = spec, 0, 0
+			existing.targetHealth = newHealthySlice(len(spec.Targets))
+			existing.failureSince, existing.recoveredSince = make([]time.Time, len(spec.Targets)), make([]time.Time, len(spec.Targets))
 			existing.mu.Unlock()
 			existing.signature = signature
 			failoverMu.Unlock()
@@ -148,9 +166,9 @@ func startFailoverProxyLocked(ruleID int, sourcePort int, spec failoverSpec, act
 			logf("failover proxy updated rule=%d source=%d listen=%s:%d strategy=%s targets=%d", ruleID, sourcePort, spec.BindAddress, spec.ListenPort, spec.Strategy, len(spec.Targets))
 			return true
 		}
-	} else {
-		failoverMu.Unlock()
+		existing.mu.Unlock()
 	}
+	failoverMu.Unlock()
 
 	addr := net.JoinHostPort(spec.BindAddress, strconv.Itoa(spec.ListenPort))
 	ln, err := net.Listen("tcp", addr)
@@ -163,22 +181,11 @@ func startFailoverProxyLocked(ruleID int, sourcePort int, spec failoverSpec, act
 		return false
 	}
 	p := &failoverProxy{
-		ruleID:     ruleID,
-		sourcePort: sourcePort,
-		spec:       spec,
-		signature:  signature,
-		targetHealth: func() []bool {
-			health := make([]bool, len(spec.Targets))
-			for i := range health {
-				health[i] = true
-			}
-			return health
-		}(),
-		failureSince:   make([]time.Time, len(spec.Targets)),
-		recoveredSince: make([]time.Time, len(spec.Targets)),
-		rng:            mathrand.New(mathrand.NewSource(time.Now().UnixNano() + int64(ruleID*100000+sourcePort))),
-		ln:             ln,
-		done:           make(chan struct{}),
+		ruleID: ruleID, sourcePort: sourcePort, spec: spec, signature: signature,
+		targetHealth: newHealthySlice(len(spec.Targets)),
+		failureSince: make([]time.Time, len(spec.Targets)), recoveredSince: make([]time.Time, len(spec.Targets)),
+		rng: mathrand.New(mathrand.NewSource(time.Now().UnixNano() + int64(ruleID*100000+sourcePort))),
+		ln:  ln, done: make(chan struct{}), healthTrigger: make(chan struct{}, 1),
 	}
 	failoverMu.Lock()
 	if failoverProxiesClosed || agentShuttingDown.Load() {
@@ -235,10 +242,7 @@ func stopFailoverProxyRuntime(ruleID int, sourcePort int) {
 func (p *failoverProxy) ensureHealthStateLocked() {
 	n := len(p.spec.Targets)
 	if len(p.targetHealth) != n {
-		p.targetHealth = make([]bool, n)
-		for i := range p.targetHealth {
-			p.targetHealth[i] = true
-		}
+		p.targetHealth = newHealthySlice(n)
 	}
 	if len(p.failureSince) != n {
 		p.failureSince = make([]time.Time, n)
@@ -377,14 +381,35 @@ func (p *failoverProxy) markTargetFailure(index int, reason string) {
 	p.updateFallbackActiveLocked(reason)
 }
 
+func (p *failoverProxy) targetCount() int {
+	p.mu.RLock()
+	n := len(p.spec.Targets)
+	p.mu.RUnlock()
+	return n
+}
+
+func (p *failoverProxy) triggerAsyncHealthCheck() {
+	if p != nil && p.healthTrigger != nil {
+		signalChan(p.healthTrigger)
+	}
+}
+
 func (p *failoverProxy) healthLoop() {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	var lastProbe time.Time
 	for {
 		select {
 		case <-p.done:
 			return
 		case <-ticker.C:
+			lastProbe = time.Now()
+			p.checkHealth()
+		case <-p.healthTrigger:
+			if !lastProbe.IsZero() && time.Since(lastProbe) < failoverHealthTriggerMinInterval {
+				continue
+			}
+			lastProbe = time.Now()
 			p.checkHealth()
 		}
 	}
@@ -446,17 +471,29 @@ func (p *failoverProxy) checkHealth() {
 }
 
 func (p *failoverProxy) acceptLoop() {
+	retryDelay := time.Duration(0)
 	for {
 		client, err := p.ln.Accept()
 		if err != nil {
+			if isChannelClosed(p.done) || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			if retryDelay == 0 {
+				retryDelay = failoverAcceptRetryMinDelay
+			} else {
+				retryDelay = min(retryDelay*2, failoverAcceptRetryMaxDelay)
+			}
+			logf("failover accept failed rule=%d (retrying in %v): %v", p.ruleID, retryDelay, err)
+			timer := time.NewTimer(retryDelay)
 			select {
 			case <-p.done:
+				stopProtocolGuardRateTimer(timer)
 				return
-			default:
-				logf("failover accept failed rule=%d: %v", p.ruleID, err)
-				continue
+			case <-timer.C:
 			}
+			continue
 		}
+		retryDelay = 0
 		go p.handleConn(client)
 	}
 }
@@ -469,10 +506,16 @@ func (p *failoverProxy) handleConn(client net.Conn) {
 	var err error
 	attempted := map[int]bool{}
 	for {
+		if isChannelClosed(p.done) {
+			return
+		}
 		target, index = p.pickTarget(client, attempted)
 		if index < 0 {
-			logf("failover no target available rule=%d source=%d", p.ruleID, p.sourcePort)
-			return
+			if len(attempted) == 0 {
+				logf("failover no target available rule=%d source=%d", p.ruleID, p.sourcePort)
+				return
+			}
+			break
 		}
 		upstream, err = net.DialTimeout("tcp", net.JoinHostPort(target.TargetIP, strconv.Itoa(target.TargetPort)), 10*time.Second)
 		if err == nil {
@@ -480,39 +523,54 @@ func (p *failoverProxy) handleConn(client net.Conn) {
 		}
 		attempted[index] = true
 		p.markTargetFailure(index, "dial failed")
-		if len(attempted) >= len(p.spec.Targets) {
+		if len(attempted) >= p.targetCount() {
 			break
 		}
 	}
 	if err != nil {
-		p.checkHealth()
-		target, index = p.pickTarget(client, attempted)
-		if index >= 0 {
-			upstream, err = net.DialTimeout("tcp", net.JoinHostPort(target.TargetIP, strconv.Itoa(target.TargetPort)), 10*time.Second)
-		} else {
-			logf("failover dial failed rule=%d no target available after trying %d targets: %v", p.ruleID, len(attempted), err)
-			return
-		}
-		if err != nil {
-			logf("failover dial failed rule=%d target=%s:%d: %v", p.ruleID, target.TargetIP, target.TargetPort, err)
-			return
-		}
+		p.triggerAsyncHealthCheck()
+		logf("failover dial failed rule=%d source=%d after trying %d targets: %v", p.ruleID, p.sourcePort, len(attempted), err)
+		return
 	}
 	defer upstream.Close()
-	copyDone := make(chan struct{}, 2)
-	go func() {
-		_, _ = io.Copy(upstream, client)
-		if c, ok := upstream.(*net.TCPConn); ok {
-			_ = c.CloseWrite()
+	copyDone := make(chan error, 2)
+	copyHalfClose := func(dst, src net.Conn) {
+		_, copyErr := io.Copy(dst, src)
+		if copyErr == nil {
+			if c, ok := dst.(interface{ CloseWrite() error }); ok {
+				_ = c.CloseWrite()
+			}
 		}
-		copyDone <- struct{}{}
-	}()
-	go func() {
-		_, _ = io.Copy(client, upstream)
-		if c, ok := client.(*net.TCPConn); ok {
-			_ = c.CloseWrite()
+		copyDone <- copyErr
+	}
+	go copyHalfClose(upstream, client)
+	go copyHalfClose(client, upstream)
+
+	closeBothAndDrain := func(remaining int) {
+		_ = client.Close()
+		_ = upstream.Close()
+		for range remaining {
+			<-copyDone
 		}
-		copyDone <- struct{}{}
-	}()
-	<-copyDone
+	}
+	var firstErr error
+	select {
+	case firstErr = <-copyDone:
+	case <-p.done:
+		closeBothAndDrain(2)
+		return
+	}
+	if firstErr != nil {
+		closeBothAndDrain(1)
+		return
+	}
+	drainTimer := time.NewTimer(failoverHalfCloseDrainTimeout())
+	defer stopProtocolGuardRateTimer(drainTimer)
+	select {
+	case <-copyDone:
+	case <-drainTimer.C:
+		closeBothAndDrain(1)
+	case <-p.done:
+		closeBothAndDrain(1)
+	}
 }

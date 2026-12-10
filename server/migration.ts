@@ -1,24 +1,14 @@
 import nodeCrypto from "crypto";
 import { MIGRATION_TABLES, ensureDatabaseSchema, getDatabaseTableDefs } from "./dbSchema";
-import {
-  connectDatabase,
-  executeRaw,
-  getDatabaseKind,
-  nowDate,
-  queryRaw,
-  registerDatabaseCloseHook,
-  withDatabaseTransaction,
-} from "./dbRuntime";
+import { connectDatabase, executeRaw, getDatabaseKind, nowDate, queryRaw, registerDatabaseCloseHook, withDatabaseTransaction } from "./dbRuntime";
 import { countAll, quoteIdentifier } from "./dbCompat";
+import { inChunks, rowBool, sqlPlaceholders } from "./repositories/repositoryUtils";
 import { setSetting } from "./repositories/settingsRepository";
 import { maintainCurrentPostgresqlDatabase } from "./postgresqlMaintenance";
 import { maintainCurrentMysqlDatabase } from "./mysqlMaintenance";
 import { APP_VERSION } from "../shared/versions";
 import { ensureTrafficStatBucketsBackfilled, ensureUserTrafficCountersBackfilled } from "./repositories/metricsRepository";
-import {
-  normalizePanelMigrationScope,
-  type PanelMigrationScope,
-} from "../shared/panelMigration";
+import { normalizePanelMigrationScope, type PanelMigrationScope } from "../shared/panelMigration";
 
 export interface MigrationSnapshot {
   version: 1;
@@ -51,20 +41,11 @@ export interface MigrationImportResult {
   reusedRows: number;
   skippedRows: number;
   alreadyImported?: boolean;
-  agentValidation?: {
-    requestedHosts: number;
-    reachedHosts: number;
-    pendingHosts: number;
-  };
+  agentValidation?: { requestedHosts: number; reachedHosts: number; pendingHosts: number };
   summary: MigrationSnapshotSummary;
   existingData: {
-    hasExistingData: boolean;
-    businessDataCount: number;
-    userCount: number;
-    hostCount: number;
-    ruleCount: number;
-    tunnelCount: number;
-    forwardGroupCount: number;
+    hasExistingData: boolean; businessDataCount: number; userCount: number;
+    hostCount: number; ruleCount: number; tunnelCount: number; forwardGroupCount: number;
   };
   inserted: Record<string, number>;
   updated: Record<string, number>;
@@ -91,14 +72,7 @@ export interface EncryptedPanelBackup {
   exportedAt: number;
   appVersion: string;
   cipher: "aes-256-gcm";
-  kdf: {
-    name: "scrypt";
-    salt: string;
-    keyLength: 32;
-    cost: number;
-    blockSize: number;
-    parallelization: number;
-  };
+  kdf: { name: "scrypt"; salt: string; keyLength: 32; cost: number; blockSize: number; parallelization: number };
   iv: string;
   tag: string;
   data: string;
@@ -114,31 +88,6 @@ export interface PlaintextPanelBackup {
 }
 
 export type PanelBackupEnvelope = EncryptedPanelBackup | PlaintextPanelBackup;
-
-function normalizePanelUrl(url: string) {
-  const value = url.trim().replace(/\/+$/, "");
-  if (!/^https?:\/\//i.test(value)) return `http://${value}`;
-  return value;
-}
-
-export const ESSENTIAL_MIGRATION_OMITTED_TABLES = new Set<(typeof MIGRATION_TABLES)[number]>([
-  "host_metrics",
-  "tunnel_latency_stats",
-  "forward_group_latency_stats",
-  "traffic_stats",
-  "traffic_stat_buckets",
-  "operations_traffic_daily",
-  "operations_source_daily",
-  "operations_source_status",
-  "operations_ip_geo",
-  "tcping_stats",
-  "probe_counter_snapshots",
-  "forward_tests",
-  "forward_group_events",
-  "ip_geo_cache",
-  "config_audit_events",
-]);
-
 export type MigrationSnapshotExportProgress = {
   table: (typeof MIGRATION_TABLES)[number];
   tableIndex: number;
@@ -147,25 +96,98 @@ export type MigrationSnapshotExportProgress = {
   rowCount?: number;
 };
 
+type MigrationTableName = (typeof MIGRATION_TABLES)[number];
+type ImportMaps = Record<string, Map<number, number>>;
+type PreparedImportRow = { row: Record<string, any>; existingWhere?: Record<string, any> };
+type PreparedRestoreRow = { source: Record<string, any>; oldId: number; payload: Record<string, any> };
+type PreparedGeneratedRow = PreparedRestoreRow & { existingWhere?: Record<string, any> };
+
+const quote = quoteIdentifier;
+const normalizePanelUrl = (url: string) => {
+  const v = url.trim().replace(/\/+$/, "");
+  return /^https?:\/\//i.test(v) ? v : `http://${v}`;
+};
+
+export const ESSENTIAL_MIGRATION_OMITTED_TABLES = new Set<MigrationTableName>([
+  "host_metrics", "tunnel_latency_stats", "forward_group_latency_stats", "traffic_stats", "traffic_stat_buckets",
+  "operations_traffic_daily", "operations_source_daily", "operations_source_status", "operations_ip_geo",
+  "tcping_stats", "probe_counter_snapshots", "forward_tests", "forward_group_events", "ip_geo_cache", "config_audit_events",
+]);
+
+const IMPORT_TABLE_ORDER = [
+  "users", "hosts", "agent_installations", "tunnels", "tunnel_exit_nodes", "forward_groups", "forward_group_members",
+  "forward_rules", "forward_rule_tunnel_exits", "tunnel_hops", "user_host_permissions", "user_tunnel_permissions",
+  "user_forward_group_permissions", "host_metrics", "host_traffic_counters", "user_traffic_counters",
+  "forward_rule_traffic_counters", "resource_traffic_baselines", "tunnel_latency_stats", "forward_group_latency_stats",
+  "traffic_stats", "traffic_stat_buckets", "operations_traffic_daily", "operations_source_daily",
+  "operations_source_status", "operations_ip_geo", "agent_traffic_reports", "tcping_stats", "probe_counter_snapshots",
+  "forward_tests", "forward_group_events", "ip_geo_cache", "config_audit_events", "system_settings",
+] as const;
+
+const BEST_EFFORT_MIGRATION_TABLES = new Set<MigrationTableName>([
+  "resource_traffic_baselines", "host_metrics", "host_traffic_counters", "user_traffic_counters",
+  "forward_rule_traffic_counters", "traffic_stats", "traffic_stat_buckets", "operations_traffic_daily",
+  "operations_source_daily", "operations_source_status", "operations_ip_geo", "tunnel_latency_stats",
+  "forward_group_latency_stats", "ip_geo_cache", "tcping_stats", "probe_counter_snapshots",
+  "forward_tests", "forward_group_events", "config_audit_events", "system_settings",
+]);
+
+const missingImportTables = MIGRATION_TABLES.filter((t) => !(IMPORT_TABLE_ORDER as readonly string[]).includes(t));
+if (missingImportTables.length > 0) throw new Error(`Migration import order is incomplete: ${missingImportTables.join(", ")}`);
+
+const tableDefsList = getDatabaseTableDefs();
+const migrationBoolColumns = new Map(tableDefsList.map((t) => [t.name, t.columns.filter((c) => c.type === "bool").map((c) => c.name)]));
+const migrationAllowedColumns = new Map(tableDefsList.map((t) => [t.name, new Set(t.columns.map((c) => c.name))]));
+
+const PANEL_DATA_SUMMARY_CACHE_TTL_MS = 10_000;
+const PANEL_DATA_SUMMARY_TABLES = ["users", "hosts", "forward_rules", "tunnels", "forward_groups"] as const;
+const PANEL_DATA_EXTRA_BUSINESS_TABLES = MIGRATION_TABLES.filter((t) => t !== "system_settings" && !(PANEL_DATA_SUMMARY_TABLES as readonly string[]).includes(t));
+let panelDataSummaryCache: { kind: string | null; expiresAt: number; data: any } | null = null;
+export function invalidatePanelDataSummaryCache() { panelDataSummaryCache = null; }
+registerDatabaseCloseHook(() => invalidatePanelDataSummaryCache());
+
+const normalizeValue = (value: any) =>
+  value instanceof Date ? Math.floor(value.getTime() / 1000) : (typeof value === "boolean" && getDatabaseKind() !== "postgresql" ? (value ? 1 : 0) : value);
+const toNumberId = (value: unknown) => {
+  const id = Number(value);
+  return Number.isFinite(id) && id > 0 ? id : null;
+};
+const mapId = (maps: ImportMaps, table: string, value: unknown) => {
+  const id = toNumberId(value);
+  return id ? (maps[table]?.get(id) ?? null) : null;
+};
+const mapRequiredId = (maps: ImportMaps, table: string, value: unknown) => {
+  const mapped = mapId(maps, table, value);
+  if (!mapped) throw new Error(`依赖数据缺失：${table}#${value}`);
+  return mapped;
+};
+const mapOptionalId = (maps: ImportMaps, table: string, value: unknown) =>
+  (value === null || value === undefined || value === "" || value === 0 || value === "0") ? null : mapRequiredId(maps, table, value);
+const incrementCounter = (target: Record<string, number>, table: string) => { target[table] = (target[table] || 0) + 1; };
+const sortedSnapshotRows = (snapshot: MigrationSnapshot, table: string) => [...(snapshot.tables?.[table] || [])].sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
+
+function normalizeImportPayload(table: string, row: Record<string, any>) {
+  const allowed = migrationAllowedColumns.get(table);
+  const normalized: Record<string, any> = {};
+  for (const [k, v] of Object.entries(row)) if (v !== undefined && (!allowed || allowed.has(k))) normalized[k] = v;
+  for (const col of migrationBoolColumns.get(table) || []) {
+    if (normalized[col] !== undefined && normalized[col] !== null) normalized[col] = rowBool(normalized[col]);
+  }
+  return normalized;
+}
+
 export async function exportMigrationSnapshot(
   sourcePanelUrl?: string,
-  options: {
-    dataScope?: PanelMigrationScope;
-    consistent?: boolean;
-    onProgress?: (progress: MigrationSnapshotExportProgress) => void;
-  } = {},
+  options: { dataScope?: PanelMigrationScope; consistent?: boolean; onProgress?: (progress: MigrationSnapshotExportProgress) => void } = {},
 ): Promise<MigrationSnapshot> {
   await connectDatabase();
   await ensureDatabaseSchema();
   const dataScope = normalizePanelMigrationScope(options.dataScope);
   const tables: MigrationSnapshot["tables"] = {};
-  const includedTables = MIGRATION_TABLES.filter((table) => (
-    dataScope !== "essential" || !ESSENTIAL_MIGRATION_OMITTED_TABLES.has(table)
-  ));
+  const includedTables = MIGRATION_TABLES.filter((t) => dataScope !== "essential" || !ESSENTIAL_MIGRATION_OMITTED_TABLES.has(t));
   const readTables = async () => {
     if (options.consistent && getDatabaseKind() === "postgresql") await executeRaw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-    for (let index = 0; index < includedTables.length; index += 1) {
-      const table = includedTables[index];
+    for (const [index, table] of includedTables.entries()) {
       const tableIndex = index + 1;
       options.onProgress?.({ table, tableIndex, tableTotal: includedTables.length, status: "reading" });
       const rows = await queryRaw(`SELECT * FROM ${quote(table)}`);
@@ -178,154 +200,26 @@ export async function exportMigrationSnapshot(
   return { version: 1, exportedAt: Date.now(), appVersion: APP_VERSION, sourcePanelUrl, dataScope, tables };
 }
 
-type MigrationTableName = (typeof MIGRATION_TABLES)[number];
-
-const PANEL_BACKUP_OMITTED_TABLES = ESSENTIAL_MIGRATION_OMITTED_TABLES;
-
 export function pruneMigrationSnapshotForPanelBackup(snapshot: MigrationSnapshot): MigrationSnapshot {
   const tables: MigrationSnapshot["tables"] = {};
   for (const table of MIGRATION_TABLES) {
-    if (PANEL_BACKUP_OMITTED_TABLES.has(table)) continue;
+    if (ESSENTIAL_MIGRATION_OMITTED_TABLES.has(table)) continue;
     const rows = snapshot.tables?.[table];
     if (Array.isArray(rows) && rows.length > 0) tables[table] = rows;
   }
   return { ...snapshot, tables };
 }
 
-function quote(name: string) {
-  return quoteIdentifier(name);
-}
-
-function normalizeValue(value: any) {
-  if (value instanceof Date) return Math.floor(value.getTime() / 1000);
-  if (typeof value === "boolean" && getDatabaseKind() !== "postgresql") return value ? 1 : 0;
-  return value;
-}
-
-function compact<T extends Record<string, any>>(obj: T): T {
-  const out: Record<string, any> = {};
-  for (const [key, value] of Object.entries(obj)) {
-    if (value !== undefined) out[key] = value;
-  }
-  return out as T;
-}
-
-const migrationBoolColumns = new Map(
-  getDatabaseTableDefs().map((table) => [
-    table.name,
-    table.columns.filter((column) => column.type === "bool").map((column) => column.name),
-  ]),
-);
-
-const migrationAllowedColumns = new Map(
-  getDatabaseTableDefs().map((table) => [
-    table.name,
-    new Set(table.columns.map((column) => column.name)),
-  ]),
-);
-
-function normalizeImportPayload(table: string, row: Record<string, any>) {
-  const allowedColumns = migrationAllowedColumns.get(table);
-  const raw = compact(row);
-  const normalized: Record<string, any> = allowedColumns
-    ? Object.fromEntries(Object.entries(raw).filter(([key]) => allowedColumns.has(key)))
-    : raw;
-  for (const column of migrationBoolColumns.get(table) || []) {
-    const value = normalized[column];
-    if (value === undefined || value === null) continue;
-    normalized[column] = value === true
-      || value === 1
-      || value === "1"
-      || String(value).trim().toLowerCase() === "true";
-  }
-  return normalized;
-}
-
-function toNumberId(value: unknown) {
-  const id = Number(value);
-  return Number.isFinite(id) && id > 0 ? id : null;
-}
-
-function mapId(maps: ImportMaps, table: string, value: unknown) {
-  const id = toNumberId(value);
-  if (!id) return null;
-  return maps[table]?.get(id) ?? null;
-}
-
-function mapOptionalId(maps: ImportMaps, table: string, value: unknown) {
-  if (value === null || value === undefined || value === "" || value === 0 || value === "0") return null;
-  return mapRequiredId(maps, table, value);
-}
-
-function mapRequiredId(maps: ImportMaps, table: string, value: unknown) {
-  const mapped = mapId(maps, table, value);
-  if (!mapped) throw new Error(`依赖数据缺失：${table}#${value}`);
-  return mapped;
-}
-
-function incrementCounter(target: Record<string, number>, table: string) {
-  target[table] = (target[table] || 0) + 1;
-}
-
-const PANEL_DATA_SUMMARY_CACHE_TTL_MS = 10_000;
-const PANEL_DATA_SUMMARY_TABLES = ["users", "hosts", "forward_rules", "tunnels", "forward_groups"] as const;
-const PANEL_DATA_EXTRA_BUSINESS_TABLES = MIGRATION_TABLES.filter(
-  (table) => table !== "system_settings" && !(PANEL_DATA_SUMMARY_TABLES as readonly string[]).includes(table),
-);
-
-let panelDataSummaryCache: { kind: string | null; expiresAt: number; data: any } | null = null;
-
-export function invalidatePanelDataSummaryCache() {
-  panelDataSummaryCache = null;
-}
-
-registerDatabaseCloseHook(() => invalidatePanelDataSummaryCache());
-
-async function getTableCount(table: string) {
-  const rows = await queryRaw<{ count: number }>(`SELECT ${countAll()} FROM ${quote(table)}`).catch(() => []);
-  return Number(rows[0]?.count || 0);
-}
-
-async function getPanelCoreCounts() {
-  const [row] = await queryRaw<{
-    user_count: number | string;
-    host_count: number | string;
-    rule_count: number | string;
-    tunnel_count: number | string;
-    forward_group_count: number | string;
-  }>(
-    `SELECT
-      (SELECT COUNT(*) FROM ${quote("users")}) AS user_count,
-      (SELECT COUNT(*) FROM ${quote("hosts")}) AS host_count,
-      (SELECT COUNT(*) FROM ${quote("forward_rules")}) AS rule_count,
-      (SELECT COUNT(*) FROM ${quote("tunnels")}) AS tunnel_count,
-      (SELECT COUNT(*) FROM ${quote("forward_groups")}) AS forward_group_count`,
-  );
-  return {
-    userCount: Number(row?.user_count || 0),
-    hostCount: Number(row?.host_count || 0),
-    ruleCount: Number(row?.rule_count || 0),
-    tunnelCount: Number(row?.tunnel_count || 0),
-    forwardGroupCount: Number(row?.forward_group_count || 0),
-  };
-}
-
-async function hasAnyRows(table: string) {
-  const rows = await queryRaw(`SELECT 1 AS present FROM ${quote(table)} LIMIT 1`).catch(() => []);
-  return rows.length > 0;
-}
+const getTableCount = async (table: string) =>
+  Number((await queryRaw<{ count: number }>(`SELECT ${countAll()} FROM ${quote(table)}`).catch(() => []))[0]?.count || 0);
+const hasAnyRows = async (table: string) => (await queryRaw(`SELECT 1 AS present FROM ${quote(table)} LIMIT 1`).catch(() => [])).length > 0;
 
 async function hasExtraBusinessData() {
   if (PANEL_DATA_EXTRA_BUSINESS_TABLES.length === 0) return false;
-  const sql = PANEL_DATA_EXTRA_BUSINESS_TABLES
-    .map((table) => `SELECT '${table}' AS table_name, CASE WHEN EXISTS (SELECT 1 FROM ${quote(table)} LIMIT 1) THEN 1 ELSE 0 END AS has_rows`)
-    .join(" UNION ALL ");
-  const rows = await queryRaw<{ table_name: string; has_rows: number | string | boolean }>(sql).catch(() => []);
-  if (rows.length > 0) {
-    return rows.some((row) => row.has_rows === true || Number(row.has_rows || 0) > 0);
-  }
-  const flags = await Promise.all(PANEL_DATA_EXTRA_BUSINESS_TABLES.map((table) => hasAnyRows(table)));
-  return flags.some(Boolean);
+  const sql = PANEL_DATA_EXTRA_BUSINESS_TABLES.map((t) => `SELECT '${t}' AS table_name, CASE WHEN EXISTS (SELECT 1 FROM ${quote(t)} LIMIT 1) THEN 1 ELSE 0 END AS has_rows`).join(" UNION ALL ");
+  const rows = await queryRaw<{ has_rows: number | string | boolean }>(sql).catch(() => []);
+  if (rows.length > 0) return rows.some((r) => r.has_rows === true || Number(r.has_rows || 0) > 0);
+  return (await Promise.all(PANEL_DATA_EXTRA_BUSINESS_TABLES.map(hasAnyRows))).some(Boolean);
 }
 
 export async function getPanelDataSummary(options: { useCache?: boolean } = {}) {
@@ -334,602 +228,261 @@ export async function getPanelDataSummary(options: { useCache?: boolean } = {}) 
   const useCache = options.useCache !== false;
   const cacheKind = getDatabaseKind();
   const now = Date.now();
-  if (useCache && panelDataSummaryCache && panelDataSummaryCache.kind === cacheKind && panelDataSummaryCache.expiresAt > now) {
-    return panelDataSummaryCache.data;
-  }
+  if (useCache && panelDataSummaryCache?.kind === cacheKind && panelDataSummaryCache.expiresAt > now) return panelDataSummaryCache.data;
 
-  const coreCounts = await getPanelCoreCounts().catch(async () => ({
-    userCount: await getTableCount("users"),
-    hostCount: await getTableCount("hosts"),
-    ruleCount: await getTableCount("forward_rules"),
-    tunnelCount: await getTableCount("tunnels"),
-    forwardGroupCount: await getTableCount("forward_groups"),
+  const coreCounts = await queryRaw<any>(
+    `SELECT (SELECT COUNT(*) FROM ${quote("users")}) AS user_count, (SELECT COUNT(*) FROM ${quote("hosts")}) AS host_count,
+            (SELECT COUNT(*) FROM ${quote("forward_rules")}) AS rule_count, (SELECT COUNT(*) FROM ${quote("tunnels")}) AS tunnel_count,
+            (SELECT COUNT(*) FROM ${quote("forward_groups")}) AS forward_group_count`,
+  ).then(([row]) => ({
+    userCount: Number(row?.user_count || 0), hostCount: Number(row?.host_count || 0),
+    ruleCount: Number(row?.rule_count || 0), tunnelCount: Number(row?.tunnel_count || 0), forwardGroupCount: Number(row?.forward_group_count || 0),
+  })).catch(async () => ({
+    userCount: await getTableCount("users"), hostCount: await getTableCount("hosts"),
+    ruleCount: await getTableCount("forward_rules"), tunnelCount: await getTableCount("tunnels"), forwardGroupCount: await getTableCount("forward_groups"),
   }));
   const { userCount, hostCount, ruleCount, tunnelCount, forwardGroupCount } = coreCounts;
   const coreBusinessDataCount = Math.max(0, userCount - 1) + hostCount + ruleCount + tunnelCount + forwardGroupCount;
-  const extraBusinessData = coreBusinessDataCount > 0 ? false : await hasExtraBusinessData();
-  const businessDataCount = coreBusinessDataCount + (extraBusinessData ? 1 : 0);
-  const counts: Record<string, number> = Object.fromEntries(MIGRATION_TABLES.map((table) => [table, 0]));
-  counts.users = userCount;
-  counts.hosts = hostCount;
-  counts.forward_rules = ruleCount;
-  counts.tunnels = tunnelCount;
-  counts.forward_groups = forwardGroupCount;
-
-  const data = {
-    hasExistingData: businessDataCount > 0,
-    businessDataCount,
-    userCount,
-    hostCount,
-    ruleCount,
-    tunnelCount,
-    forwardGroupCount,
-    tableCounts: counts,
+  const businessDataCount = coreBusinessDataCount + (coreBusinessDataCount > 0 ? 0 : (await hasExtraBusinessData() ? 1 : 0));
+  const counts: Record<string, number> = {
+    ...Object.fromEntries(MIGRATION_TABLES.map((t) => [t, 0])),
+    users: userCount, hosts: hostCount, forward_rules: ruleCount, tunnels: tunnelCount, forward_groups: forwardGroupCount,
   };
-  if (useCache) {
-    panelDataSummaryCache = { kind: cacheKind, expiresAt: now + PANEL_DATA_SUMMARY_CACHE_TTL_MS, data };
-  }
+  const data = { hasExistingData: businessDataCount > 0, businessDataCount, userCount, hostCount, ruleCount, tunnelCount, forwardGroupCount, tableCounts: counts };
+  if (useCache) panelDataSummaryCache = { kind: cacheKind, expiresAt: now + PANEL_DATA_SUMMARY_CACHE_TTL_MS, data };
   return data;
 }
 
 export function summarizeMigrationSnapshot(snapshot: MigrationSnapshot): MigrationSnapshotSummary {
-  const tableCounts: Record<string, number> = {};
-  for (const table of MIGRATION_TABLES) {
-    tableCounts[table] = Array.isArray(snapshot.tables?.[table]) ? snapshot.tables[table].length : 0;
-  }
+  const tableCounts: Record<string, number> = Object.fromEntries(MIGRATION_TABLES.map((t) => [t, Array.isArray(snapshot.tables?.[t]) ? snapshot.tables[t].length : 0]));
   return {
-    exportedAt: snapshot.exportedAt || Date.now(),
-    sourcePanelUrl: snapshot.sourcePanelUrl,
-    appVersion: snapshot.appVersion,
-    userCount: tableCounts.users || 0,
-    hostCount: tableCounts.hosts || 0,
-    ruleCount: tableCounts.forward_rules || 0,
-    tunnelCount: tableCounts.tunnels || 0,
-    forwardGroupCount: tableCounts.forward_groups || 0,
-    tableCounts,
+    exportedAt: snapshot.exportedAt || Date.now(), sourcePanelUrl: snapshot.sourcePanelUrl, appVersion: snapshot.appVersion,
+    userCount: tableCounts.users || 0, hostCount: tableCounts.hosts || 0, ruleCount: tableCounts.forward_rules || 0,
+    tunnelCount: tableCounts.tunnels || 0, forwardGroupCount: tableCounts.forward_groups || 0, tableCounts,
   };
 }
 
 const BACKUP_FORMAT = "justforward-panel-backup" as const;
-const ACCEPTED_BACKUP_FORMATS = new Set<string>(["justforward-panel-backup"]);
 const BACKUP_CIPHER = "aes-256-gcm" as const;
 const BACKUP_KDF = { name: "scrypt" as const, keyLength: 32 as const, cost: 16384, blockSize: 8, parallelization: 1 };
+const deriveBackupKey = (password: string, salt: Buffer) =>
+  nodeCrypto.scryptSync(password, salt, BACKUP_KDF.keyLength, { N: BACKUP_KDF.cost, r: BACKUP_KDF.blockSize, p: BACKUP_KDF.parallelization });
 
-function deriveBackupKey(password: string, salt: Buffer) {
-  return nodeCrypto.scryptSync(password, salt, BACKUP_KDF.keyLength, {
-    N: BACKUP_KDF.cost,
-    r: BACKUP_KDF.blockSize,
-    p: BACKUP_KDF.parallelization,
-  });
+function assertValidSnapshot(snapshot: any): MigrationSnapshot {
+  if (!snapshot || snapshot.version !== 1 || !snapshot.tables || typeof snapshot.tables !== "object" || Array.isArray(snapshot.tables)) {
+    throw new Error("备份内容无效");
+  }
+  return snapshot as MigrationSnapshot;
 }
 
 export function createPlaintextPanelBackup(snapshot: MigrationSnapshot): PlaintextPanelBackup {
-  return {
-    format: BACKUP_FORMAT,
-    version: 1,
-    encrypted: false,
-    exportedAt: snapshot.exportedAt || Date.now(),
-    appVersion: APP_VERSION,
-    snapshot,
-  };
+  return { format: BACKUP_FORMAT, version: 1, encrypted: false, exportedAt: snapshot.exportedAt || Date.now(), appVersion: APP_VERSION, snapshot };
 }
 
 export function encryptMigrationSnapshot(snapshot: MigrationSnapshot, password: string): EncryptedPanelBackup {
-  const trimmedPassword = String(password || "");
-  if (trimmedPassword.length < 8) throw new Error("备份密码至少需要 8 位");
-  const salt = nodeCrypto.randomBytes(16);
-  const iv = nodeCrypto.randomBytes(12);
-  const key = deriveBackupKey(trimmedPassword, salt);
-  const cipher = nodeCrypto.createCipheriv(BACKUP_CIPHER, key, iv);
-  const payload = Buffer.from(JSON.stringify(snapshot), "utf8");
-  const encrypted = Buffer.concat([cipher.update(payload), cipher.final()]);
-  const tag = cipher.getAuthTag();
+  const pwd = String(password || "");
+  if (pwd.length < 8) throw new Error("备份密码至少需要 8 位");
+  const salt = nodeCrypto.randomBytes(16), iv = nodeCrypto.randomBytes(12);
+  const cipher = nodeCrypto.createCipheriv(BACKUP_CIPHER, deriveBackupKey(pwd, salt), iv);
+  const encrypted = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(snapshot), "utf8")), cipher.final()]);
   return {
-    format: BACKUP_FORMAT,
-    version: 1,
-    encrypted: true,
-    exportedAt: snapshot.exportedAt || Date.now(),
-    appVersion: APP_VERSION,
-    cipher: BACKUP_CIPHER,
-    kdf: {
-      ...BACKUP_KDF,
-      salt: salt.toString("base64"),
-    },
-    iv: iv.toString("base64"),
-    tag: tag.toString("base64"),
-    data: encrypted.toString("base64"),
+    format: BACKUP_FORMAT, version: 1, encrypted: true, exportedAt: snapshot.exportedAt || Date.now(), appVersion: APP_VERSION,
+    cipher: BACKUP_CIPHER, kdf: { ...BACKUP_KDF, salt: salt.toString("base64") },
+    iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), data: encrypted.toString("base64"),
   };
 }
 
 export function createPanelBackupEnvelope(snapshot: MigrationSnapshot, password?: string): PanelBackupEnvelope {
-  const rawPassword = String(password || "");
-  if (!rawPassword) return createPlaintextPanelBackup(snapshot);
-  return encryptMigrationSnapshot(snapshot, rawPassword);
+  const pwd = String(password || "");
+  return pwd ? encryptMigrationSnapshot(snapshot, pwd) : createPlaintextPanelBackup(snapshot);
 }
 
 export function decryptMigrationSnapshotBackup(rawContent: string, password = ""): MigrationSnapshot {
   let backup: any;
-  try {
-    backup = JSON.parse(rawContent);
-  } catch {
-    throw new Error("备份文件格式无效，无法解析 JSON");
-  }
-  if (!backup || !ACCEPTED_BACKUP_FORMATS.has(String(backup.format || "")) || backup.version !== 1) {
-    throw new Error("备份文件格式无效或版本不受支持");
-  }
-  if (backup.encrypted === false) {
-    const snapshot = backup.snapshot as MigrationSnapshot;
-    if (!snapshot || snapshot.version !== 1 || !snapshot.tables || typeof snapshot.tables !== "object" || Array.isArray(snapshot.tables)) {
-      throw new Error("备份内容无效");
-    }
-    return snapshot;
-  }
-  if (backup.encrypted !== true) {
-    throw new Error("备份文件格式无效或版本不受支持");
-  }
-  if (!String(password || "")) {
-    throw new Error("该备份文件已加密，请输入备份密码");
-  }
-  if (
-    backup.cipher !== BACKUP_CIPHER
-    || backup.kdf?.name !== "scrypt"
-    || typeof backup.kdf?.salt !== "string"
-    || typeof backup.iv !== "string"
-    || typeof backup.tag !== "string"
-    || typeof backup.data !== "string"
-  ) {
+  try { backup = JSON.parse(rawContent); } catch { throw new Error("备份文件格式无效，无法解析 JSON"); }
+  if (!backup || String(backup.format || "") !== BACKUP_FORMAT || backup.version !== 1) throw new Error("备份文件格式无效或版本不受支持");
+  if (backup.encrypted === false) return assertValidSnapshot(backup.snapshot);
+  if (backup.encrypted !== true) throw new Error("备份文件格式无效或版本不受支持");
+  if (!String(password || "")) throw new Error("该备份文件已加密，请输入备份密码");
+  if (backup.cipher !== BACKUP_CIPHER || backup.kdf?.name !== "scrypt" || typeof backup.kdf?.salt !== "string"
+    || typeof backup.iv !== "string" || typeof backup.tag !== "string" || typeof backup.data !== "string") {
     throw new Error("备份文件加密方式不受支持");
   }
-  const salt = Buffer.from(backup.kdf.salt, "base64");
-  const iv = Buffer.from(backup.iv, "base64");
-  const tag = Buffer.from(backup.tag, "base64");
-  if (salt.length !== 16 || iv.length !== 12 || tag.length !== 16) {
-    throw new Error("备份密码错误或备份文件已损坏");
-  }
+  const salt = Buffer.from(backup.kdf.salt, "base64"), iv = Buffer.from(backup.iv, "base64"), tag = Buffer.from(backup.tag, "base64");
+  if (salt.length !== 16 || iv.length !== 12 || tag.length !== 16) throw new Error("备份密码错误或备份文件已损坏");
   try {
-    const key = deriveBackupKey(String(password || ""), salt);
-    const decipher = nodeCrypto.createDecipheriv(BACKUP_CIPHER, key, iv, { authTagLength: 16 });
+    const decipher = nodeCrypto.createDecipheriv(BACKUP_CIPHER, deriveBackupKey(String(password), salt), iv, { authTagLength: 16 });
     decipher.setAuthTag(tag);
-    const decrypted = Buffer.concat([
-      decipher.update(Buffer.from(backup.data, "base64")),
-      decipher.final(),
-    ]);
-    const snapshot = JSON.parse(decrypted.toString("utf8")) as MigrationSnapshot;
-    if (!snapshot || snapshot.version !== 1 || !snapshot.tables || typeof snapshot.tables !== "object" || Array.isArray(snapshot.tables)) {
-      throw new Error("备份内容无效");
-    }
-    return snapshot;
+    const decrypted = Buffer.concat([decipher.update(Buffer.from(backup.data, "base64")), decipher.final()]);
+    return assertValidSnapshot(JSON.parse(decrypted.toString("utf8")));
   } catch (error) {
     if (error instanceof Error && error.message === "备份内容无效") throw error;
     throw new Error("备份密码错误或备份文件已损坏");
   }
 }
 
-type ImportMaps = Record<string, Map<number, number>>;
-type PreparedImportRow = {
-  row: Record<string, any>;
-  existingWhere?: Record<string, any>;
-};
-
-const IMPORT_TABLE_ORDER = [
-  "users",
-  "hosts",
-  "agent_installations",
-  "tunnels",
-  "tunnel_exit_nodes",
-  "forward_groups",
-  "forward_group_members",
-  "forward_rules",
-  "forward_rule_tunnel_exits",
-  "tunnel_hops",
-  "user_host_permissions",
-  "user_tunnel_permissions",
-  "user_forward_group_permissions",
-  "host_metrics",
-  "host_traffic_counters",
-  "user_traffic_counters",
-  "forward_rule_traffic_counters",
-  "resource_traffic_baselines",
-  "tunnel_latency_stats",
-  "forward_group_latency_stats",
-  "traffic_stats",
-  "traffic_stat_buckets",
-  "operations_traffic_daily",
-  "operations_source_daily",
-  "operations_source_status",
-  "operations_ip_geo",
-  "agent_traffic_reports",
-  "tcping_stats",
-  "probe_counter_snapshots",
-  "forward_tests",
-  "forward_group_events",
-  "ip_geo_cache",
-  "config_audit_events",
-  "system_settings",
-] as const;
-
-const BEST_EFFORT_MIGRATION_TABLES = new Set<MigrationTableName>([
-  "resource_traffic_baselines",
-  "host_metrics",
-  "host_traffic_counters",
-  "user_traffic_counters",
-  "forward_rule_traffic_counters",
-  "traffic_stats",
-  "traffic_stat_buckets",
-  "operations_traffic_daily",
-  "operations_source_daily",
-  "operations_source_status",
-  "operations_ip_geo",
-  "tunnel_latency_stats",
-  "forward_group_latency_stats",
-  "ip_geo_cache",
-  "tcping_stats",
-  "probe_counter_snapshots",
-  "forward_tests",
-  "forward_group_events",
-  "config_audit_events",
-  "system_settings",
-]);
-
-const missingImportTables = MIGRATION_TABLES.filter(
-  (table) => !(IMPORT_TABLE_ORDER as readonly string[]).includes(table),
-);
-if (missingImportTables.length > 0) {
-  throw new Error(`Migration import order is incomplete: ${missingImportTables.join(", ")}`);
-}
-
-function sortedSnapshotRows(snapshot: MigrationSnapshot, table: string) {
-  return [...(snapshot.tables?.[table] || [])].sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
-}
-
 async function findExistingRow(table: string, where: Record<string, any>) {
-  const entries = Object.entries(where).filter(([, value]) => value !== undefined && value !== null && value !== "");
+  const entries = Object.entries(where).filter(([, v]) => v !== undefined && v !== null && v !== "");
   if (entries.length === 0) return null;
-  const conditions = entries.map(([key]) => `${quote(key)} = ?`).join(" AND ");
   const rows = await queryRaw<Record<string, any>>(
-    `SELECT * FROM ${quote(table)} WHERE ${conditions} LIMIT 1`,
-    entries.map(([, value]) => normalizeValue(value)),
+    `SELECT * FROM ${quote(table)} WHERE ${entries.map(([k]) => `${quote(k)} = ?`).join(" AND ")} LIMIT 1`,
+    entries.map(([, v]) => normalizeValue(v)),
   ).catch(() => []);
   return rows[0] || null;
 }
 
-async function findExistingId(table: string, where: Record<string, any>) {
-  const row = await findExistingRow(table, where);
-  const id = toNumberId(row?.id);
-  return id || null;
-}
+const findExistingId = async (table: string, where: Record<string, any>) => toNumberId((await findExistingRow(table, where))?.id) || null;
 
 async function insertOrReuseSystemSetting(row: Record<string, any>, mode: "restore" | "incremental") {
   const key = String(row.key || "");
   if (!key) return "skipped" as const;
-  const existing = await findExistingRow("system_settings", { key });
-  if (existing) {
-    if (mode === "restore") {
-      await setSetting(key, row.value ?? null);
-      return "updated" as const;
-    }
-    return "reused" as const;
+  if (await findExistingRow("system_settings", { key })) {
+    if (mode !== "restore") return "reused" as const;
+    await setSetting(key, row.value ?? null);
+    return "updated" as const;
   }
   await setSetting(key, row.value ?? null);
   return "inserted" as const;
 }
 
-type PreparedRestoreRow = {
-  source: Record<string, any>;
-  oldId: number;
-  payload: Record<string, any>;
-};
-
-type PreparedGeneratedRow = PreparedRestoreRow & {
-  existingWhere?: Record<string, any>;
-};
-
-const STRUCTURED_MIGRATION_BATCH_ROWS = 500;
-
-function chunkValues<T>(values: T[], size: number) {
-  const chunks: T[][] = [];
-  const safeSize = Math.max(1, Math.floor(size));
-  for (let index = 0; index < values.length; index += safeSize) {
-    chunks.push(values.slice(index, index + safeSize));
-  }
-  return chunks;
-}
-
-function importLookupEntries(where?: Record<string, any>) {
-  if (!where) return [];
-  return Object.entries(where)
-    .filter(([, value]) => value !== undefined && value !== null && value !== "")
-    .sort(([left], [right]) => left.localeCompare(right));
-}
-
 function canonicalImportLookupValue(value: any) {
-  const normalized = normalizeValue(value);
-  if (typeof normalized === "boolean") return `n:${normalized ? "1" : "0"}`;
-  if (typeof normalized === "number" || typeof normalized === "bigint") return `n:${String(normalized)}`;
-  const text = String(normalized);
+  const norm = normalizeValue(value);
+  if (typeof norm === "boolean") return `n:${norm ? "1" : "0"}`;
+  if (typeof norm === "number" || typeof norm === "bigint") return `n:${String(norm)}`;
+  const text = String(norm);
   return `s:${getDatabaseKind() === "mysql" ? text.toLocaleLowerCase("en-US") : text}`;
 }
 
 function importLookupDescriptor(where?: Record<string, any>) {
-  const entries = importLookupEntries(where);
+  const entries = where ? Object.entries(where).filter(([, v]) => v !== undefined && v !== null && v !== "").sort(([a], [b]) => a.localeCompare(b)) : [];
   if (entries.length === 0) return null;
-  const columns = entries.map(([column]) => column);
+  const columns = entries.map(([c]) => c);
   const signature = columns.join("\u001f");
-  return {
-    columns,
-    signature,
-    key: `${signature}\u001d${entries.map(([, value]) => canonicalImportLookupValue(value)).join("\u001e")}`,
-  };
+  return { columns, signature, key: `${signature}\u001d${entries.map(([, v]) => canonicalImportLookupValue(v)).join("\u001e")}` };
 }
 
 async function preloadExistingImportIds(table: string, rows: PreparedGeneratedRow[]) {
   const groups = new Map<string, string[]>();
   for (const row of rows) {
-    const descriptor = importLookupDescriptor(row.existingWhere);
-    if (descriptor) groups.set(descriptor.signature, descriptor.columns);
+    const desc = importLookupDescriptor(row.existingWhere);
+    if (desc) groups.set(desc.signature, desc.columns);
   }
   const ids = new Map<string, number>();
   for (const columns of groups.values()) {
-    const existingRows = await queryRaw<Record<string, any>>(
-      `SELECT ${[quote("id"), ...columns.map(quote)].join(", ")} FROM ${quote(table)}`,
-    );
+    const existingRows = await queryRaw<Record<string, any>>(`SELECT ${[quote("id"), ...columns.map(quote)].join(", ")} FROM ${quote(table)}`);
     for (const existing of existingRows) {
-      const descriptor = importLookupDescriptor(Object.fromEntries(columns.map((column) => [column, existing[column]])));
+      const desc = importLookupDescriptor(Object.fromEntries(columns.map((c) => [c, existing[c]])));
       const id = toNumberId(existing.id);
-      if (descriptor && id) ids.set(descriptor.key, id);
+      if (desc && id) ids.set(desc.key, id);
     }
   }
   return ids;
 }
 
-function structuredMigrationParameterLimit() {
-  if (getDatabaseKind() === "sqlite") return 900;
-  if (getDatabaseKind() === "postgresql") return 30_000;
-  return 10_000;
-}
+const buildBatchInsertSql = (table: string, columns: string[], rowCount: number) =>
+  `INSERT INTO ${quote(table)} (${columns.map(quote).join(", ")}) VALUES ${Array.from({ length: rowCount }, () => `(${sqlPlaceholders(columns.length)})`).join(", ")}`;
 
-function restoreRowSignature(payload: Record<string, any>) {
-  return Object.keys(payload).sort().join("\u0000");
-}
-
-async function executeRestoreBatch(table: string, columns: string[], rows: PreparedRestoreRow[]) {
-  const rowPlaceholders = `(${columns.map(() => "?").join(", ")})`;
-  const sql = `INSERT INTO ${quote(table)} (${columns.map(quote).join(", ")}) VALUES ${rows.map(() => rowPlaceholders).join(", ")}`;
-  const params = rows.flatMap((item) => columns.map((column) => normalizeValue(item.payload[column])));
-  await withDatabaseTransaction(async () => {
-    await executeRaw(sql, params);
-  });
-}
-
-async function insertRestoreBatchWithIsolation(
-  table: string,
-  columns: string[],
-  rows: PreparedRestoreRow[],
-  onInserted: (row: PreparedRestoreRow) => void,
-  onSkipped: (row: PreparedRestoreRow, error: unknown) => void,
+async function insertBatchWithIsolation<T extends PreparedRestoreRow>(
+  columns: string[], rows: T[], runBatch: (columns: string[], batch: T[]) => Promise<void>, onSingleError: (row: T, error: unknown) => Promise<void> | void,
 ): Promise<void> {
   if (rows.length === 0) return;
   try {
-    await executeRestoreBatch(table, columns, rows);
-    for (const row of rows) onInserted(row);
+    await runBatch(columns, rows);
   } catch (error) {
-    if (rows.length === 1) {
-      onSkipped(rows[0], error);
-      return;
-    }
-    const middle = Math.ceil(rows.length / 2);
-    await insertRestoreBatchWithIsolation(table, columns, rows.slice(0, middle), onInserted, onSkipped);
-    await insertRestoreBatchWithIsolation(table, columns, rows.slice(middle), onInserted, onSkipped);
+    if (rows.length === 1) { await onSingleError(rows[0], error); return; }
+    const mid = Math.ceil(rows.length / 2);
+    await insertBatchWithIsolation(columns, rows.slice(0, mid), runBatch, onSingleError);
+    await insertBatchWithIsolation(columns, rows.slice(mid), runBatch, onSingleError);
   }
 }
 
-async function insertRestoreRows(
-  table: string,
-  rows: PreparedRestoreRow[],
-  onInserted: (row: PreparedRestoreRow) => void,
-  onSkipped: (row: PreparedRestoreRow, error: unknown) => void,
+async function insertGroupedRows<T extends PreparedRestoreRow>(
+  rows: T[], runBatch: (columns: string[], batch: T[]) => Promise<void>, onSingleError: (row: T, error: unknown) => Promise<void> | void,
 ) {
-  const groups = new Map<string, PreparedRestoreRow[]>();
+  const groups = new Map<string, T[]>();
   for (const row of rows) {
-    const signature = restoreRowSignature(row.payload);
-    const group = groups.get(signature) || [];
-    group.push(row);
-    groups.set(signature, group);
+    const sig = Object.keys(row.payload).sort().join("\u0000");
+    const list = groups.get(sig);
+    if (list) list.push(row); else groups.set(sig, [row]);
   }
+  const paramLimit = getDatabaseKind() === "sqlite" ? 900 : getDatabaseKind() === "postgresql" ? 30_000 : 10_000;
   for (const group of groups.values()) {
     const columns = Object.keys(group[0].payload).sort();
-    const rowsPerBatch = Math.max(1, Math.min(
-      STRUCTURED_MIGRATION_BATCH_ROWS,
-      Math.floor(structuredMigrationParameterLimit() / Math.max(1, columns.length)),
-    ));
-    for (let index = 0; index < group.length; index += rowsPerBatch) {
-      await insertRestoreBatchWithIsolation(
-        table,
-        columns,
-        group.slice(index, index + rowsPerBatch),
-        onInserted,
-        onSkipped,
-      );
-    }
+    const rowsPerBatch = Math.max(1, Math.min(500, Math.floor(paramLimit / Math.max(1, columns.length))));
+    for (const batch of inChunks(group, rowsPerBatch)) await insertBatchWithIsolation(columns, batch, runBatch, onSingleError);
   }
 }
 
-async function executeGeneratedBatch(
-  table: string,
-  columns: string[],
-  rows: PreparedGeneratedRow[],
-  mysqlStep: number,
-) {
-  const rowPlaceholders = `(${columns.map(() => "?").join(", ")})`;
-  const sql = `INSERT INTO ${quote(table)} (${columns.map(quote).join(", ")}) VALUES ${rows.map(() => rowPlaceholders).join(", ")}`;
-  const params = rows.flatMap((item) => columns.map((column) => normalizeValue(item.payload[column])));
-  return withDatabaseTransaction(async () => {
-    if (getDatabaseKind() === "mysql") {
-      const result: any = await executeRaw(sql, params);
-      const firstId = toNumberId(result?.insertId);
-      if (!firstId) throw new Error("批量写入后未返回有效 ID");
-      return rows.map((_, index) => firstId + index * mysqlStep);
-    }
-    const returned = await queryRaw<{ id: number | string }>(`${sql} RETURNING ${quote("id")}`, params);
-    const ids = returned.map((item) => toNumberId(item.id)).filter((id): id is number => !!id);
-    if (ids.length !== rows.length) throw new Error("批量写入返回的 ID 数量不一致");
-    return ids;
-  });
-}
+const SIMPLE_IMPORT_SPECS: Record<string, { req?: Record<string, string>; opt?: Record<string, string>; where?: string[] }> = {
+  tunnel_hops: { req: { tunnelId: "tunnels", hostId: "hosts" }, where: ["tunnelId", "seq"] },
+  tunnel_exit_nodes: { req: { tunnelId: "tunnels", hostId: "hosts" }, where: ["tunnelId", "seq"] },
+  forward_rule_tunnel_exits: { req: { ruleId: "forward_rules", tunnelId: "tunnels", exitNodeId: "tunnel_exit_nodes", exitHostId: "hosts" }, where: ["ruleId", "exitNodeId"] },
+  agent_installations: { req: { hostId: "hosts" }, where: ["hostId", "installationId"] },
+  host_metrics: { req: { hostId: "hosts" } },
+  host_traffic_counters: { req: { hostId: "hosts" }, where: ["hostId"] },
+  user_traffic_counters: { req: { userId: "users" }, where: ["userId"] },
+  forward_rule_traffic_counters: { req: { ruleId: "forward_rules", hostId: "hosts", userId: "users" }, where: ["ruleId", "hostId"] },
+  resource_traffic_baselines: { req: { groupId: "forward_groups", ruleId: "forward_rules", hostId: "hosts" }, where: ["groupId", "ruleId", "hostId"] },
+  traffic_stats: { req: { ruleId: "forward_rules", hostId: "hosts" } },
+  operations_source_status: { req: { hostId: "hosts" }, where: ["hostId"] },
+  traffic_stat_buckets: { req: { userId: "users", ruleId: "forward_rules", hostId: "hosts" }, where: ["bucketStart", "bucketMinutes", "ruleId", "hostId"] },
+  tunnel_latency_stats: { req: { tunnelId: "tunnels" } },
+  forward_group_latency_stats: { req: { groupId: "forward_groups" } },
+  tcping_stats: { req: { ruleId: "forward_rules", hostId: "hosts" } },
+  forward_tests: { req: { ruleId: "forward_rules", hostId: "hosts", userId: "users" } },
+  user_host_permissions: { req: { userId: "users", hostId: "hosts" }, where: ["userId", "hostId"] },
+  user_tunnel_permissions: { req: { userId: "users", tunnelId: "tunnels" }, where: ["userId", "tunnelId"] },
+  user_forward_group_permissions: { req: { userId: "users", forwardGroupId: "forward_groups" }, where: ["userId", "forwardGroupId"] },
+  forward_group_events: { req: { groupId: "forward_groups" }, opt: { memberId: "forward_group_members" } },
+};
 
-async function insertGeneratedBatchWithIsolation(
-  table: string,
-  columns: string[],
-  rows: PreparedGeneratedRow[],
-  mysqlStep: number,
-  onInserted: (row: PreparedGeneratedRow, id: number) => void,
-  onReused: (row: PreparedGeneratedRow, id: number) => void,
-  onSkipped: (row: PreparedGeneratedRow, error: unknown) => void,
-): Promise<void> {
-  if (rows.length === 0) return;
-  try {
-    const ids = await executeGeneratedBatch(table, columns, rows, mysqlStep);
-    rows.forEach((row, index) => onInserted(row, ids[index]));
-  } catch (error) {
-    if (rows.length === 1) {
-      const row = rows[0];
-      const existingId = row.existingWhere ? await findExistingId(table, row.existingWhere) : null;
-      if (existingId) onReused(row, existingId);
-      else onSkipped(row, error);
-      return;
-    }
-    const middle = Math.ceil(rows.length / 2);
-    await insertGeneratedBatchWithIsolation(
-      table,
-      columns,
-      rows.slice(0, middle),
-      mysqlStep,
-      onInserted,
-      onReused,
-      onSkipped,
-    );
-    await insertGeneratedBatchWithIsolation(
-      table,
-      columns,
-      rows.slice(middle),
-      mysqlStep,
-      onInserted,
-      onReused,
-      onSkipped,
-    );
-  }
-}
+const SKIPPED_SYSTEM_SETTING_KEYS = new Set([
+  "databaseConfigured", "databaseType", "mysqlConfigured", "mysqlHost", "mysqlDatabase",
+  "postgresqlConfigured", "postgresqlHost", "postgresqlDatabase", "sqlitePath", "setupDataChoice",
+  "panelPublicUrl", "migratedToPanelUrl", "migratedAt", "panelMigrationId", "panelMigrationPhase",
+  "panelMigrationTargetPanelUrl", "panelMigrationHostIds", "panelMigrationSourceUrl", "panelMigrationStartedAt",
+  "agentMigrationTargetPanelUrl", "agentMigrationTargetExpiresAt", "lastPanelBackupImportFingerprint",
+  "lastPanelBackupImportResult", "sidebarMenu", "customSidebarPages", "supportTicketsEnabled",
+  "supportTicketNotificationsEnabled", "registrationEnabled", "homepageEnabled", "homepageCustomEnabled",
+  "personalizationTheme", "allowMultiDeviceLogin", "lookingGlassUserEnabled",
+]);
 
-async function insertGeneratedRows(
-  table: string,
-  rows: PreparedGeneratedRow[],
-  mysqlStep: number,
-  onInserted: (row: PreparedGeneratedRow, id: number) => void,
-  onReused: (row: PreparedGeneratedRow, id: number) => void,
-  onSkipped: (row: PreparedGeneratedRow, error: unknown) => void,
-) {
-  const groups = new Map<string, PreparedGeneratedRow[]>();
-  for (const row of rows) {
-    const signature = restoreRowSignature(row.payload);
-    const group = groups.get(signature) || [];
-    group.push(row);
-    groups.set(signature, group);
-  }
-  for (const group of groups.values()) {
-    const columns = Object.keys(group[0].payload).sort();
-    const rowsPerBatch = Math.max(1, Math.min(
-      STRUCTURED_MIGRATION_BATCH_ROWS,
-      Math.floor(structuredMigrationParameterLimit() / Math.max(1, columns.length)),
-    ));
-    for (let index = 0; index < group.length; index += rowsPerBatch) {
-      await insertGeneratedBatchWithIsolation(
-        table,
-        columns,
-        group.slice(index, index + rowsPerBatch),
-        mysqlStep,
-        onInserted,
-        onReused,
-        onSkipped,
-      );
-    }
-  }
-}
-
-async function sanitizeUserUniqueFields(row: Record<string, any>) {
-  for (const key of ["googleSubject", "telegramId", "telegramBindCode", "telegramLoginCode", "discordId", "discordBindCode", "discordLoginCode"]) {
-    if (!row[key]) continue;
-    const existing = await findExistingId("users", { [key]: row[key] });
-    if (existing) {
-      row[key] = null;
-      if (key === "telegramBindCode") row.telegramBindCodeExpiresAt = null;
-      if (key === "telegramLoginCode") row.telegramLoginCodeExpiresAt = null;
-      if (key === "discordBindCode") row.discordBindCodeExpiresAt = null;
-      if (key === "discordLoginCode") row.discordLoginCodeExpiresAt = null;
-    }
-  }
-}
+const AUDIT_RESOURCE_TABLES: Record<string, string> = { host: "hosts", tunnel: "tunnels", forward_rule: "forward_rules", rule: "forward_rules", forward_group: "forward_groups", user: "users" };
 
 async function prepareImportRow(table: string, source: Record<string, any>, maps: ImportMaps): Promise<PreparedImportRow | null> {
   const row = { ...source };
   delete row.id;
-
+  const simple = SIMPLE_IMPORT_SPECS[table];
+  if (simple) {
+    for (const [col, ref] of Object.entries(simple.req || {})) row[col] = mapRequiredId(maps, ref, source[col]);
+    for (const [col, ref] of Object.entries(simple.opt || {})) row[col] = mapOptionalId(maps, ref, source[col]);
+    return simple.where ? { row, existingWhere: Object.fromEntries(simple.where.map((c) => [c, row[c]])) } : { row };
+  }
   switch (table) {
     case "users":
       if (!row.username) return null;
-      await sanitizeUserUniqueFields(row);
+      delete row.browserSessionToken; delete row.mobileSessionToken; delete row.telegramSessionToken;
+      for (const key of ["googleSubject", "telegramId", "telegramBindCode", "telegramLoginCode", "discordId", "discordBindCode", "discordLoginCode"]) {
+        if (row[key] && await findExistingId("users", { [key]: row[key] })) {
+          row[key] = null;
+          if (key.endsWith("Code")) row[`${key}ExpiresAt`] = null;
+        }
+      }
       return { row, existingWhere: { username: row.username } };
-
     case "hosts":
       row.userId = mapRequiredId(maps, "users", source.userId);
-      row.isOnline = false;
-      row.lastHeartbeat = null;
-      row.agentUpgradeRequested = false;
-      row.agentUpgradeTargetVersion = null;
-      row.agentUpgradeReleaseVersion = null;
-      row.agentUpgradeRequestedAt = null;
+      Object.assign(row, { isOnline: false, lastHeartbeat: null, agentUpgradeRequested: false, agentUpgradeTargetVersion: null, agentUpgradeReleaseVersion: null, agentUpgradeRequestedAt: null });
       return { row, existingWhere: row.agentToken ? { agentToken: row.agentToken } : undefined };
-
     case "tunnels":
       row.entryHostId = mapRequiredId(maps, "hosts", source.entryHostId);
       row.exitHostId = mapRequiredId(maps, "hosts", source.exitHostId);
       row.userId = mapRequiredId(maps, "users", source.userId);
-      row.entryGroupId = null;
-      row.exitGroupId = null;
-      row.isRunning = false;
-      return {
-        row,
-        existingWhere: {
-          userId: row.userId,
-          name: row.name,
-          entryHostId: row.entryHostId,
-          exitHostId: row.exitHostId,
-          listenPort: row.listenPort,
-        },
-      };
-
-    case "tunnel_hops":
-      row.tunnelId = mapRequiredId(maps, "tunnels", source.tunnelId);
-      row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      return { row, existingWhere: { tunnelId: row.tunnelId, seq: row.seq } };
-
-    case "tunnel_exit_nodes":
-      row.tunnelId = mapRequiredId(maps, "tunnels", source.tunnelId);
-      row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      return { row, existingWhere: { tunnelId: row.tunnelId, seq: row.seq } };
-
+      Object.assign(row, { entryGroupId: null, exitGroupId: null, isRunning: false });
+      return { row, existingWhere: { userId: row.userId, name: row.name, entryHostId: row.entryHostId, exitHostId: row.exitHostId, listenPort: row.listenPort } };
     case "forward_groups":
       row.userId = mapRequiredId(maps, "users", source.userId);
-      row.entryGroupId = null;
-      row.activeMemberId = null;
-      return {
-        row,
-        existingWhere: {
-          userId: row.userId,
-          name: row.name,
-          groupMode: row.groupMode || "failover",
-        },
-      };
-
+      Object.assign(row, { entryGroupId: null, activeMemberId: null });
+      return { row, existingWhere: { userId: row.userId, name: row.name, groupMode: row.groupMode || "failover" } };
     case "forward_group_members":
       row.groupId = mapRequiredId(maps, "forward_groups", source.groupId);
       row.hostId = mapOptionalId(maps, "hosts", source.hostId);
@@ -937,13 +490,9 @@ async function prepareImportRow(table: string, source: Record<string, any>, maps
       row.ruleId = null;
       return {
         row,
-        existingWhere: row.hostId
-          ? { groupId: row.groupId, memberType: row.memberType, hostId: row.hostId }
-          : row.tunnelId
-            ? { groupId: row.groupId, memberType: row.memberType, tunnelId: row.tunnelId }
-            : undefined,
+        existingWhere: row.hostId ? { groupId: row.groupId, memberType: row.memberType, hostId: row.hostId }
+          : row.tunnelId ? { groupId: row.groupId, memberType: row.memberType, tunnelId: row.tunnelId } : undefined,
       };
-
     case "forward_rules":
       row.hostId = mapRequiredId(maps, "hosts", source.hostId);
       row.userId = mapRequiredId(maps, "users", source.userId);
@@ -955,353 +504,123 @@ async function prepareImportRow(table: string, source: Record<string, any>, maps
       row.pendingDelete = source.pendingDelete ?? false;
       return {
         row,
-        existingWhere: row.name
-          ? {
-              hostId: row.hostId,
-              userId: row.userId,
-              name: row.name,
-              sourcePort: row.sourcePort,
-              protocol: row.protocol || "both",
-              ...(row.tunnelId ? { tunnelId: row.tunnelId } : {}),
-              ...(row.forwardGroupId ? { forwardGroupId: row.forwardGroupId } : {}),
-              ...(row.forwardGroupMemberId ? { forwardGroupMemberId: row.forwardGroupMemberId } : {}),
-            }
-          : undefined,
+        existingWhere: row.name ? {
+          hostId: row.hostId, userId: row.userId, name: row.name, sourcePort: row.sourcePort, protocol: row.protocol || "both",
+          ...(row.tunnelId ? { tunnelId: row.tunnelId } : {}),
+          ...(row.forwardGroupId ? { forwardGroupId: row.forwardGroupId } : {}),
+          ...(row.forwardGroupMemberId ? { forwardGroupMemberId: row.forwardGroupMemberId } : {}),
+        } : undefined,
       };
-
-    case "forward_rule_tunnel_exits":
-      row.ruleId = mapRequiredId(maps, "forward_rules", source.ruleId);
-      row.tunnelId = mapRequiredId(maps, "tunnels", source.tunnelId);
-      row.exitNodeId = mapRequiredId(maps, "tunnel_exit_nodes", source.exitNodeId);
-      row.exitHostId = mapRequiredId(maps, "hosts", source.exitHostId);
-      return { row, existingWhere: { ruleId: row.ruleId, exitNodeId: row.exitNodeId } };
-
-    case "agent_installations":
-      row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      return { row, existingWhere: { hostId: row.hostId, installationId: row.installationId } };
-
-    case "host_metrics":
-      row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      return { row };
-
-    case "host_traffic_counters":
-      row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      return { row, existingWhere: { hostId: row.hostId } };
-
-    case "user_traffic_counters":
-      row.userId = mapRequiredId(maps, "users", source.userId);
-      return { row, existingWhere: { userId: row.userId } };
-
-    case "forward_rule_traffic_counters":
-      row.ruleId = mapRequiredId(maps, "forward_rules", source.ruleId);
-      row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      row.userId = mapRequiredId(maps, "users", source.userId);
-      return { row, existingWhere: { ruleId: row.ruleId, hostId: row.hostId } };
-
-    case "resource_traffic_baselines":
-      row.groupId = mapRequiredId(maps, "forward_groups", source.groupId);
-      row.ruleId = mapRequiredId(maps, "forward_rules", source.ruleId);
-      row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      return { row, existingWhere: { groupId: row.groupId, ruleId: row.ruleId, hostId: row.hostId } };
-
-    case "traffic_stats":
-      row.ruleId = mapRequiredId(maps, "forward_rules", source.ruleId);
-      row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      return { row };
-
     case "operations_traffic_daily":
     case "operations_source_daily": {
-      // Historical rows survive resource deletion. Negative IDs keep deleted
-      // identities separate from live destination IDs during merge imports.
-      const historicalId = (table: string, value: unknown) => mapId(maps, table, value) || -Math.abs(Number(value) || 0);
+      const historicalId = (ref: string, v: unknown) => mapId(maps, ref, v) || -Math.abs(Number(v) || 0);
       row.ruleId = historicalId("forward_rules", source.ruleId);
       row.logicalRuleId = historicalId("forward_rules", source.logicalRuleId);
       row.hostId = historicalId("hosts", source.hostId);
       row.userId = historicalId("users", source.userId);
       if (table === "operations_traffic_daily") {
         const [kind, id] = String(source.resourceKey || "").split(":");
-        const target = kind === "group" ? "forward_groups" : kind === "tunnel" ? "tunnels" : "hosts";
-        row.resourceKey = `${kind}:${historicalId(target, id)}`;
+        row.resourceKey = `${kind}:${historicalId(kind === "group" ? "forward_groups" : kind === "tunnel" ? "tunnels" : "hosts", id)}`;
         return { row, existingWhere: { dayStart: row.dayStart, ruleId: row.ruleId, hostId: row.hostId, userId: row.userId, resourceKey: row.resourceKey } };
       }
       return { row, existingWhere: { dayStart: row.dayStart, ruleId: row.ruleId, hostId: row.hostId, ip: row.ip } };
     }
-    case "operations_source_status":
-      row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      return { row, existingWhere: { hostId: row.hostId } };
-
-    case "traffic_stat_buckets":
-      row.userId = mapRequiredId(maps, "users", source.userId);
-      row.ruleId = mapRequiredId(maps, "forward_rules", source.ruleId);
-      row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      return {
-        row,
-        existingWhere: {
-          bucketStart: row.bucketStart,
-          bucketMinutes: row.bucketMinutes,
-          ruleId: row.ruleId,
-          hostId: row.hostId,
-        },
-      };
-
     case "agent_traffic_reports":
       row.hostId = mapRequiredId(maps, "hosts", source.hostId);
       row.producerId = String(source.producerId || row.producerId || "").trim().slice(0, 128) || null;
       row.reportId = String(source.reportId || row.reportId || "").slice(0, 128);
-      return row.reportId ? {
-        row,
-        existingWhere: row.producerId
-          ? { hostId: row.hostId, producerId: row.producerId }
-          : { hostId: row.hostId, reportId: row.reportId },
-      } : null;
-
-    case "tunnel_latency_stats":
-      row.tunnelId = mapRequiredId(maps, "tunnels", source.tunnelId);
-      return { row };
-
-    case "forward_group_latency_stats":
-      row.groupId = mapRequiredId(maps, "forward_groups", source.groupId);
-      return { row };
-
-    case "tcping_stats":
-      row.ruleId = mapRequiredId(maps, "forward_rules", source.ruleId);
-      row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      return { row };
-
+      return row.reportId ? { row, existingWhere: row.producerId ? { hostId: row.hostId, producerId: row.producerId } : { hostId: row.hostId, reportId: row.reportId } } : null;
     case "probe_counter_snapshots": {
-      const refTable = source.kind === "rule" ? "forward_rules"
-        : source.kind === "tunnel" ? "tunnels" : source.kind === "forwardGroup" ? "forward_groups" : null;
+      const refTable = source.kind === "rule" ? "forward_rules" : source.kind === "tunnel" ? "tunnels" : source.kind === "forwardGroup" ? "forward_groups" : null;
       if (!refTable) return null;
       row.refId = mapRequiredId(maps, refTable, source.refId);
       row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      return { row, existingWhere: { hostId: row.hostId, kind: row.kind, refId: row.refId,
-        probeKey: row.probeKey, epoch: row.epoch, totalCount: row.totalCount } };
+      return { row, existingWhere: { hostId: row.hostId, kind: row.kind, refId: row.refId, probeKey: row.probeKey, epoch: row.epoch, totalCount: row.totalCount } };
     }
-
-    case "forward_tests":
-      row.ruleId = mapRequiredId(maps, "forward_rules", source.ruleId);
-      row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      row.userId = mapRequiredId(maps, "users", source.userId);
-      return { row };
-
-    case "user_host_permissions":
-      row.userId = mapRequiredId(maps, "users", source.userId);
-      row.hostId = mapRequiredId(maps, "hosts", source.hostId);
-      return { row, existingWhere: { userId: row.userId, hostId: row.hostId } };
-
-    case "user_tunnel_permissions":
-      row.userId = mapRequiredId(maps, "users", source.userId);
-      row.tunnelId = mapRequiredId(maps, "tunnels", source.tunnelId);
-      return { row, existingWhere: { userId: row.userId, tunnelId: row.tunnelId } };
-
-    case "user_forward_group_permissions":
-      row.userId = mapRequiredId(maps, "users", source.userId);
-      row.forwardGroupId = mapRequiredId(maps, "forward_groups", source.forwardGroupId);
-      return { row, existingWhere: { userId: row.userId, forwardGroupId: row.forwardGroupId } };
-
-    case "forward_group_events":
-      row.groupId = mapRequiredId(maps, "forward_groups", source.groupId);
-      row.memberId = mapOptionalId(maps, "forward_group_members", source.memberId);
-      return { row };
-
     case "operations_ip_geo":
     case "ip_geo_cache":
       return { row, existingWhere: row.address ? { address: row.address } : undefined };
-
     case "system_settings": {
       const key = String(source.key || "");
-      if (!key) return null;
-      const skippedKeys = new Set([
-        "databaseConfigured",
-        "databaseType",
-        "mysqlConfigured",
-        "mysqlHost",
-        "mysqlDatabase",
-        "postgresqlConfigured",
-        "postgresqlHost",
-        "postgresqlDatabase",
-        "sqlitePath",
-        "setupDataChoice",
-        "panelPublicUrl",
-        "migratedToPanelUrl",
-        "migratedAt",
-        "panelMigrationId",
-        "panelMigrationPhase",
-        "panelMigrationTargetPanelUrl",
-        "panelMigrationHostIds",
-        "panelMigrationSourceUrl",
-        "panelMigrationStartedAt",
-        "agentMigrationTargetPanelUrl",
-        "agentMigrationTargetExpiresAt",
-        "lastPanelBackupImportFingerprint",
-        "lastPanelBackupImportResult",
-        "sidebarMenu",
-        "customSidebarPages",
-        "supportTicketsEnabled",
-        "supportTicketNotificationsEnabled",
-        "registrationEnabled",
-        "homepageEnabled",
-        "homepageCustomEnabled",
-        "personalizationTheme",
-      ]);
-      if (skippedKeys.has(key)) return null;
-      return { row: { key, value: source.value ?? null, updatedAt: source.updatedAt || nowDate() }, existingWhere: { key } };
+      return key && !SKIPPED_SYSTEM_SETTING_KEYS.has(key) ? { row: { key, value: source.value ?? null, updatedAt: source.updatedAt || nowDate() }, existingWhere: { key } } : null;
     }
-
     case "config_audit_events": {
-      const resourceType = String(source.resourceType || "").trim();
-      const rawResourceId = toNumberId(source.resourceId);
-      const resourceTable =
-        resourceType === "host"
-          ? "hosts"
-          : resourceType === "tunnel"
-            ? "tunnels"
-            : resourceType === "forward_rule" || resourceType === "rule"
-              ? "forward_rules"
-              : resourceType === "forward_group"
-                ? "forward_groups"
-                : resourceType === "user"
-                  ? "users"
-                  : null;
-      const mappedResId = resourceTable && rawResourceId
-        ? (maps[resourceTable]?.get(rawResourceId) ?? rawResourceId)
-        : (rawResourceId ?? 0);
-      row.resourceId = mappedResId;
-      if (source.hostId !== undefined && source.hostId !== null) {
-        const rawHostId = toNumberId(source.hostId);
-        row.hostId = rawHostId ? (maps.hosts?.get(rawHostId) ?? rawHostId) : null;
-      }
-      if (source.actorUserId !== undefined && source.actorUserId !== null) {
-        const rawActorId = toNumberId(source.actorUserId);
-        row.actorUserId = rawActorId ? (maps.users?.get(rawActorId) ?? rawActorId) : null;
+      const ref = AUDIT_RESOURCE_TABLES[String(source.resourceType || "").trim()] || null;
+      const rawRes = toNumberId(source.resourceId);
+      row.resourceId = ref && rawRes ? (maps[ref]?.get(rawRes) ?? rawRes) : (rawRes ?? 0);
+      for (const [field, target] of [["hostId", "hosts"], ["actorUserId", "users"]] as const) {
+        if (source[field] !== undefined && source[field] !== null) {
+          const raw = toNumberId(source[field]);
+          row[field] = raw ? (maps[target]?.get(raw) ?? raw) : null;
+        }
       }
       return { row };
     }
-
     default:
       return { row };
   }
 }
 
-const MIGRATION_ID_BATCH_SIZE = 400;
-const MIGRATION_CASE_UPDATE_BATCH_SIZE = 250;
-
-async function updateMappedColumn(
-  table: string,
-  column: string,
-  updates: Array<{ id: number; value: number }>,
-) {
-  const deduplicated = new Map(updates.map((item) => [item.id, item.value]));
-  const rows = [...deduplicated].map(([id, value]) => ({ id, value }));
-  for (const chunk of chunkValues(rows, MIGRATION_CASE_UPDATE_BATCH_SIZE)) {
-    const cases = chunk.map(() => `WHEN ? THEN ?`).join(" ");
+async function updateMappedColumn(table: string, column: string, updates: Array<{ id: number; value: number }>) {
+  const rows = [...new Map(updates.map((u) => [u.id, u.value]))].map(([id, value]) => ({ id, value }));
+  for (const chunk of inChunks(rows, 250)) {
+    const cases = chunk.map(() => "WHEN ? THEN ?").join(" ");
     await executeRaw(
-      `UPDATE ${quote(table)} SET ${quote(column)} = CASE ${quote("id")} ${cases} ELSE ${quote(column)} END WHERE ${quote("id")} IN (${chunk.map(() => "?").join(", ")})`,
-      [
-        ...chunk.flatMap((item) => [item.id, item.value]),
-        ...chunk.map((item) => item.id),
-      ],
+      `UPDATE ${quote(table)} SET ${quote(column)} = CASE ${quote("id")} ${cases} ELSE ${quote(column)} END WHERE ${quote("id")} IN (${sqlPlaceholders(chunk.length)})`,
+      [...chunk.flatMap((i) => [i.id, i.value]), ...chunk.map((i) => i.id)],
     );
   }
 }
 
 async function fixDeferredForwardGroupReferences(snapshot: MigrationSnapshot, maps: ImportMaps) {
-  const tunnelEntryGroupUpdates: Array<{ id: number; value: number }> = [];
-  const tunnelExitGroupUpdates: Array<{ id: number; value: number }> = [];
-  const groupEntryUpdates: Array<{ id: number; value: number }> = [];
-  const groupUpdates: Array<{ id: number; value: number }> = [];
-  const memberUpdates: Array<{ id: number; value: number }> = [];
-  const ruleUpdates: Array<{ id: number; value: number }> = [];
   const errors: string[] = [];
-
-  for (const tunnel of sortedSnapshotRows(snapshot, "tunnels")) {
-    const nextId = mapId(maps, "tunnels", tunnel.id);
-    if (!nextId) continue;
-    const entryGroupId = mapId(maps, "forward_groups", tunnel.entryGroupId);
-    if (entryGroupId) tunnelEntryGroupUpdates.push({ id: nextId, value: entryGroupId });
-    const exitGroupId = mapId(maps, "forward_groups", tunnel.exitGroupId);
-    if (exitGroupId) tunnelExitGroupUpdates.push({ id: nextId, value: exitGroupId });
-  }
-
-  for (const group of sortedSnapshotRows(snapshot, "forward_groups")) {
-    const nextId = mapId(maps, "forward_groups", group.id);
-    if (!nextId) continue;
-    const entryGroupId = mapId(maps, "forward_groups", group.entryGroupId);
-    if (entryGroupId) groupEntryUpdates.push({ id: nextId, value: entryGroupId });
-    try {
-      const activeMemberId = mapOptionalId(maps, "forward_group_members", group.activeMemberId);
-      if (activeMemberId) groupUpdates.push({ id: nextId, value: activeMemberId });
-    } catch (error) {
-      errors.push(`forward_groups#${group.id}: ${error instanceof Error ? error.message : String(error)}`);
+  const collect = (srcTable: string, srcCol: string, refTable: string, strict = false) => {
+    const out: Array<{ id: number; value: number }> = [];
+    for (const row of sortedSnapshotRows(snapshot, srcTable)) {
+      const nextId = mapId(maps, srcTable, row.id);
+      if (!nextId) continue;
+      try {
+        const val = strict ? mapOptionalId(maps, refTable, row[srcCol]) : mapId(maps, refTable, row[srcCol]);
+        if (val) out.push({ id: nextId, value: val });
+      } catch (error) {
+        errors.push(`${srcTable}#${row.id}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
-  }
-
-  for (const member of sortedSnapshotRows(snapshot, "forward_group_members")) {
-    const nextId = mapId(maps, "forward_group_members", member.id);
-    if (!nextId) continue;
-    try {
-      const ruleId = mapOptionalId(maps, "forward_rules", member.ruleId);
-      if (ruleId) memberUpdates.push({ id: nextId, value: ruleId });
-    } catch (error) {
-      errors.push(`forward_group_members#${member.id}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  for (const rule of sortedSnapshotRows(snapshot, "forward_rules")) {
-    const nextId = mapId(maps, "forward_rules", rule.id);
-    if (!nextId) continue;
-    try {
-      const forwardGroupRuleId = mapOptionalId(maps, "forward_rules", rule.forwardGroupRuleId);
-      if (forwardGroupRuleId) ruleUpdates.push({ id: nextId, value: forwardGroupRuleId });
-    } catch (error) {
-      errors.push(`forward_rules#${rule.id}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
+    return out;
+  };
+  const tasks: Array<[string, string, Array<{ id: number; value: number }>]> = [
+    ["tunnels", "entryGroupId", collect("tunnels", "entryGroupId", "forward_groups")],
+    ["tunnels", "exitGroupId", collect("tunnels", "exitGroupId", "forward_groups")],
+    ["forward_groups", "entryGroupId", collect("forward_groups", "entryGroupId", "forward_groups")],
+    ["forward_groups", "activeMemberId", collect("forward_groups", "activeMemberId", "forward_group_members", true)],
+    ["forward_group_members", "ruleId", collect("forward_group_members", "ruleId", "forward_rules", true)],
+    ["forward_rules", "forwardGroupRuleId", collect("forward_rules", "forwardGroupRuleId", "forward_rules", true)],
+  ];
   await withDatabaseTransaction(async () => {
-    await updateMappedColumn("tunnels", "entryGroupId", tunnelEntryGroupUpdates);
-    await updateMappedColumn("tunnels", "exitGroupId", tunnelExitGroupUpdates);
-    await updateMappedColumn("forward_groups", "entryGroupId", groupEntryUpdates);
-    await updateMappedColumn("forward_groups", "activeMemberId", groupUpdates);
-    await updateMappedColumn("forward_group_members", "ruleId", memberUpdates);
-    await updateMappedColumn("forward_rules", "forwardGroupRuleId", ruleUpdates);
+    for (const [table, col, updates] of tasks) await updateMappedColumn(table, col, updates);
   });
   if (errors.length > 0) throw new Error(`${errors.length} 条延迟关联无法恢复；${errors.slice(0, 3).join("；")}`);
 }
 
 async function resetImportedRuntimeState(maps: ImportMaps) {
   const now = Math.floor(Date.now() / 1000);
-  const hostIds = [...new Set([...(maps.hosts?.values() || [])])].filter(Boolean);
-  const tunnelIds = [...new Set([...(maps.tunnels?.values() || [])])].filter(Boolean);
-  const ruleIds = [...new Set([...(maps.forward_rules?.values() || [])])].filter(Boolean);
   const updateByIds = async (table: string, ids: number[], patch: Record<string, any>) => {
-    if (ids.length === 0) return;
-    const columns = Object.keys(patch);
-    for (const chunk of chunkValues(ids, MIGRATION_ID_BATCH_SIZE)) {
+    const cols = Object.keys(patch);
+    for (const chunk of inChunks(ids, 400)) {
       await executeRaw(
-        `UPDATE ${quote(table)} SET ${columns.map((key) => `${quote(key)} = ?`).join(", ")} WHERE ${quote("id")} IN (${chunk.map(() => "?").join(", ")})`,
-        [...columns.map((key) => normalizeValue(patch[key])), ...chunk],
+        `UPDATE ${quote(table)} SET ${cols.map((k) => `${quote(k)} = ?`).join(", ")} WHERE ${quote("id")} IN (${sqlPlaceholders(chunk.length)})`,
+        [...cols.map((k) => normalizeValue(patch[k])), ...chunk],
       );
     }
   };
+  const uniqueVals = (table: string) => [...new Set([...(maps[table]?.values() || [])])].filter(Boolean);
   await withDatabaseTransaction(async () => {
-    await updateByIds("hosts", hostIds, {
-      isOnline: false,
-      lastHeartbeat: null,
-      mimicAvailable: null,
-      mimicVersion: null,
-      mimicStatus: "pending",
-      mimicMessage: null,
-      mimicCheckedAt: null,
-      agentUpgradeRequested: false,
-      agentUpgradeTargetVersion: null,
-      agentUpgradeReleaseVersion: null,
-      agentUpgradeRequestedAt: null,
-      updatedAt: now,
+    await updateByIds("hosts", uniqueVals("hosts"), {
+      isOnline: false, lastHeartbeat: null, mimicAvailable: null, mimicVersion: null, mimicStatus: "pending", mimicMessage: null, mimicCheckedAt: null,
+      agentUpgradeRequested: false, agentUpgradeTargetVersion: null, agentUpgradeReleaseVersion: null, agentUpgradeRequestedAt: null, updatedAt: now,
     });
-    await updateByIds("tunnels", tunnelIds, { isRunning: false, updatedAt: now });
-    // Deletion tombstones are durable data; only the Agent runtime state resets after import.
-    await updateByIds("forward_rules", ruleIds, { isRunning: false, updatedAt: now });
+    await updateByIds("tunnels", uniqueVals("tunnels"), { isRunning: false, updatedAt: now });
+    await updateByIds("forward_rules", uniqueVals("forward_rules"), { isRunning: false, updatedAt: now });
   });
 }
 
@@ -1319,43 +638,30 @@ async function syncPostgresqlSequences() {
 
 export async function importMigrationSnapshot(
   snapshot: MigrationSnapshot,
-  options: {
-    targetPanelUrl?: string;
-    onProgress?: (progress: number, step: string) => void;
-    onImportedIds?: (ids: MigrationImportedIds) => void;
-  } | ((progress: number, step: string) => void) = {},
+  options: { targetPanelUrl?: string; onProgress?: (progress: number, step: string) => void; onImportedIds?: (ids: MigrationImportedIds) => void } | ((progress: number, step: string) => void) = {},
 ): Promise<MigrationImportResult> {
   const onProgress = typeof options === "function" ? options : options.onProgress;
   const targetPanelUrl = typeof options === "function" ? undefined : options.targetPanelUrl;
   const onImportedIds = typeof options === "function" ? undefined : options.onImportedIds;
   await connectDatabase();
   await ensureDatabaseSchema();
-  if (!snapshot || snapshot.version !== 1 || !snapshot.tables || typeof snapshot.tables !== "object") {
-    throw new Error("迁移数据格式无效");
-  }
+  if (!snapshot || snapshot.version !== 1 || !snapshot.tables || typeof snapshot.tables !== "object") throw new Error("迁移数据格式无效");
 
   const existingData = await getPanelDataSummary({ useCache: false });
   const mode = existingData.hasExistingData ? "incremental" : "restore";
   const dataScope = normalizePanelMigrationScope(snapshot.dataScope);
   const summary = summarizeMigrationSnapshot(snapshot);
-  const maps: ImportMaps = {};
-  const inserted: Record<string, number> = {};
-  const updated: Record<string, number> = {};
-  const reused: Record<string, number> = {};
-  const skipped: Record<string, number> = {};
+  const maps: ImportMaps = Object.fromEntries(MIGRATION_TABLES.map((t) => [t, new Map<number, number>()]));
+  const inserted: Record<string, number> = {}, updated: Record<string, number> = {}, reused: Record<string, number> = {}, skipped: Record<string, number> = {};
   const warnings: string[] = [];
-  for (const table of MIGRATION_TABLES) maps[table] = new Map();
 
-  const totalRows = Math.max(1, IMPORT_TABLE_ORDER.reduce((sum, table) => sum + (snapshot.tables?.[table]?.length || 0), 0));
-  let processed = 0;
-  let lastProgress = -1;
-  let lastProgressAt = 0;
+  const totalRows = Math.max(1, IMPORT_TABLE_ORDER.reduce((sum, t) => sum + (snapshot.tables?.[t]?.length || 0), 0));
+  let processed = 0, lastProgress = -1, lastProgressAt = 0;
   const reportRowProgress = (table: string, force = false) => {
     const progress = Math.min(90, 45 + Math.floor((processed / totalRows) * 45));
     const now = Date.now();
     if (!force && progress === lastProgress && now - lastProgressAt < 1_000) return;
-    lastProgress = progress;
-    lastProgressAt = now;
+    lastProgress = progress; lastProgressAt = now;
     onProgress?.(progress, `正在导入 ${table}（${processed}/${totalRows}）`);
   };
   let mysqlStep = 1;
@@ -1365,69 +671,31 @@ export async function importMigrationSnapshot(
   }
 
   onProgress?.(40, mode === "incremental" ? "正在增量合并旧面板数据" : "正在导入旧面板数据");
+  const recordMapped = (table: string, counter: Record<string, number>, oldId: number, newId: number) => {
+    maps[table].set(oldId, newId);
+    incrementCounter(counter, table);
+    processed += 1;
+    reportRowProgress(table);
+  };
+  const recordSkip = (table: string, source: Record<string, any>, error?: unknown) => {
+    incrementCounter(skipped, table);
+    processed += 1;
+    reportRowProgress(table);
+    if (error !== undefined) console.warn(`[Migration] skipped ${table}#${source.id || "-"}: ${error instanceof Error ? error.message : String(error)}`);
+  };
+
   for (const table of IMPORT_TABLE_ORDER) {
     const rows = sortedSnapshotRows(snapshot, table);
     if (rows.length === 0) continue;
     reportRowProgress(table, true);
 
-    if (mode === "restore" && table !== "users" && table !== "system_settings") {
-      const preparedRows: PreparedRestoreRow[] = [];
-      for (const source of rows) {
-        const oldId = toNumberId(source.id);
-        try {
-          if (!oldId) throw new Error("源数据缺少有效 ID");
-          const prepared = await prepareImportRow(table, source, maps);
-          if (!prepared) {
-            incrementCounter(skipped, table);
-            processed += 1;
-            reportRowProgress(table);
-            continue;
-          }
-          preparedRows.push({
-            source,
-            oldId,
-            payload: normalizeImportPayload(table, { id: oldId, ...prepared.row }),
-          });
-        } catch (error) {
-          incrementCounter(skipped, table);
-          processed += 1;
-          reportRowProgress(table);
-          console.warn(`[Migration] skipped ${table}#${source.id || "-"}: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
-      await insertRestoreRows(
-        table,
-        preparedRows,
-        (row) => {
-          maps[table].set(row.oldId, row.oldId);
-          incrementCounter(inserted, table);
-          processed += 1;
-          reportRowProgress(table);
-        },
-        (row, error) => {
-          incrementCounter(skipped, table);
-          processed += 1;
-          reportRowProgress(table);
-          console.warn(`[Migration] skipped ${table}#${row.source.id || "-"}: ${error instanceof Error ? error.message : String(error)}`);
-        },
-      );
-      reportRowProgress(table, true);
-      continue;
-    }
-
     if (table === "system_settings") {
       for (const source of rows) {
         try {
           const prepared = await prepareImportRow(table, source, maps);
-          if (!prepared) {
-            incrementCounter(skipped, table);
-            continue;
-          }
+          if (!prepared) { incrementCounter(skipped, table); continue; }
           const status = await insertOrReuseSystemSetting(prepared.row, mode);
-          if (status === "inserted") incrementCounter(inserted, table);
-          else if (status === "updated") incrementCounter(updated, table);
-          else if (status === "reused") incrementCounter(reused, table);
-          else incrementCounter(skipped, table);
+          incrementCounter(status === "inserted" ? inserted : status === "updated" ? updated : status === "reused" ? reused : skipped, table);
         } catch (error) {
           incrementCounter(skipped, table);
           console.warn(`[Migration] skipped ${table}#${source.id || "-"}: ${error instanceof Error ? error.message : String(error)}`);
@@ -1440,106 +708,88 @@ export async function importMigrationSnapshot(
       continue;
     }
 
-    const destinationHasRows = await hasAnyRows(table);
-    const preparedGeneratedRows: PreparedGeneratedRow[] = [];
+    const restoreDirect = mode === "restore" && table !== "users";
+    const preparedRows: PreparedGeneratedRow[] = [];
     for (const source of rows) {
       const oldId = toNumberId(source.id);
       try {
         if (!oldId) throw new Error("源数据缺少有效 ID");
         const prepared = await prepareImportRow(table, source, maps);
-        if (!prepared) {
-          incrementCounter(skipped, table);
-          processed += 1;
-          reportRowProgress(table);
-          continue;
-        }
-        preparedGeneratedRows.push({
-          source,
-          oldId,
-          payload: normalizeImportPayload(table, prepared.row),
-          existingWhere: prepared.existingWhere,
+        if (!prepared) { recordSkip(table, source); continue; }
+        preparedRows.push({
+          source, oldId, existingWhere: prepared.existingWhere,
+          payload: normalizeImportPayload(table, restoreDirect ? { id: oldId, ...prepared.row } : prepared.row),
         });
       } catch (error) {
-        incrementCounter(skipped, table);
-        processed += 1;
-        reportRowProgress(table);
-        console.warn(`[Migration] skipped ${table}#${source.id || "-"}: ${error instanceof Error ? error.message : String(error)}`);
+        recordSkip(table, source, error);
       }
     }
 
+    if (restoreDirect) {
+      await insertGroupedRows(
+        preparedRows,
+        async (columns, batch) => {
+          await withDatabaseTransaction(() => executeRaw(buildBatchInsertSql(table, columns, batch.length), batch.flatMap((i) => columns.map((c) => normalizeValue(i.payload[c])))));
+          for (const row of batch) recordMapped(table, inserted, row.oldId, row.oldId);
+        },
+        (row, error) => recordSkip(table, row.source, error),
+      );
+      reportRowProgress(table, true);
+      continue;
+    }
+
+    const destinationHasRows = await hasAnyRows(table);
     let existingIds = new Map<string, number>();
     let preloadFailed = false;
-    if (destinationHasRows && preparedGeneratedRows.some((row) => !!row.existingWhere)) {
-      try {
-        existingIds = await preloadExistingImportIds(table, preparedGeneratedRows);
-      } catch (error) {
+    if (destinationHasRows && preparedRows.some((r) => !!r.existingWhere)) {
+      try { existingIds = await preloadExistingImportIds(table, preparedRows); } catch (error) {
         preloadFailed = true;
         console.warn(`[Migration] bulk duplicate lookup failed table=${table}, falling back to row lookup: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-
     const generatedRows: PreparedGeneratedRow[] = [];
-    for (const row of preparedGeneratedRows) {
-      let existingId: number | null = null;
-      if (destinationHasRows && row.existingWhere) {
-        if (preloadFailed) {
-          existingId = await findExistingId(table, row.existingWhere);
-        } else {
-          const descriptor = importLookupDescriptor(row.existingWhere);
-          existingId = descriptor ? existingIds.get(descriptor.key) || null : null;
-        }
-      }
-      if (existingId) {
-        maps[table].set(row.oldId, existingId);
-        incrementCounter(reused, table);
-        processed += 1;
-        reportRowProgress(table);
-      } else {
-        generatedRows.push(row);
-      }
+    for (const row of preparedRows) {
+      const existingId = destinationHasRows && row.existingWhere
+        ? (preloadFailed ? await findExistingId(table, row.existingWhere) : (existingIds.get(importLookupDescriptor(row.existingWhere)?.key || "") || null))
+        : null;
+      if (existingId) recordMapped(table, reused, row.oldId, existingId);
+      else generatedRows.push(row);
     }
-    await insertGeneratedRows(
-      table,
+    await insertGroupedRows(
       generatedRows,
-      mysqlStep,
-      (row, newId) => {
-        maps[table].set(row.oldId, newId);
-        incrementCounter(inserted, table);
-        processed += 1;
-        reportRowProgress(table);
+      async (columns, batch) => {
+        const sql = buildBatchInsertSql(table, columns, batch.length);
+        const params = batch.flatMap((i) => columns.map((c) => normalizeValue(i.payload[c])));
+        const ids = await withDatabaseTransaction(async () => {
+          if (getDatabaseKind() === "mysql") {
+            const firstId = toNumberId(((await executeRaw(sql, params)) as any)?.insertId);
+            if (!firstId) throw new Error("批量写入后未返回有效 ID");
+            return batch.map((_, idx) => firstId + idx * mysqlStep);
+          }
+          const returned = await queryRaw<{ id: number | string }>(`${sql} RETURNING ${quote("id")}`, params);
+          const mappedIds = returned.map((i) => toNumberId(i.id)).filter((id): id is number => !!id);
+          if (mappedIds.length !== batch.length) throw new Error("批量写入返回的 ID 数量不一致");
+          return mappedIds;
+        });
+        batch.forEach((row, idx) => recordMapped(table, inserted, row.oldId, ids[idx]));
       },
-      (row, existingId) => {
-        maps[table].set(row.oldId, existingId);
-        incrementCounter(reused, table);
-        processed += 1;
-        reportRowProgress(table);
-      },
-      (row, error) => {
-        incrementCounter(skipped, table);
-        processed += 1;
-        reportRowProgress(table);
-        console.warn(`[Migration] skipped ${table}#${row.source.id || "-"}: ${error instanceof Error ? error.message : String(error)}`);
+      async (row, error) => {
+        const existingId = row.existingWhere ? await findExistingId(table, row.existingWhere) : null;
+        if (existingId) recordMapped(table, reused, row.oldId, existingId);
+        else recordSkip(table, row.source, error);
       },
     );
     reportRowProgress(table, true);
   }
 
-  const criticalSkipped = Object.entries(skipped)
-    .filter(([table, count]) => count > 0 && !BEST_EFFORT_MIGRATION_TABLES.has(table as MigrationTableName));
+  const criticalSkipped = Object.entries(skipped).filter(([t, count]) => count > 0 && !BEST_EFFORT_MIGRATION_TABLES.has(t as MigrationTableName));
   if (criticalSkipped.length > 0) {
-    warnings.push(`部分关键数据未能导入：${criticalSkipped.map(([table, count]) => `${table} ${count} 条`).join("，")}。其余数据已经导入，请先检查结果，不要重复提交同一备份。`);
+    warnings.push(`部分关键数据未能导入：${criticalSkipped.map(([t, c]) => `${t} ${c} 条`).join("，")}。其余数据已经导入，请先检查结果，不要重复提交同一备份。`);
   }
-
-  onImportedIds?.({
-    hosts: Object.fromEntries(maps.hosts || []),
-    tunnels: Object.fromEntries(maps.tunnels || []),
-    forwardRules: Object.fromEntries(maps.forward_rules || []),
-  });
+  onImportedIds?.({ hosts: Object.fromEntries(maps.hosts || []), tunnels: Object.fromEntries(maps.tunnels || []), forwardRules: Object.fromEntries(maps.forward_rules || []) });
 
   const runPostImportStep = async (label: string, task: () => Promise<void>) => {
-    try {
-      await task();
-    } catch (error) {
+    try { await task(); } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       warnings.push(`${label}未完全完成：${detail}`);
       console.warn(`[Migration] ${label} failed after rows were imported: ${detail}`);
@@ -1560,91 +810,38 @@ export async function importMigrationSnapshot(
     if (targetPanelUrl) await setSetting("panelPublicUrl", normalizePanelUrl(targetPanelUrl));
   });
   invalidatePanelDataSummaryCache();
-  const [
-    { invalidateAgentAuthTokenCandidates },
-    { clearAllHostOccupiedPorts },
-    { clearLinkAccessScopeCache },
-    { displayQueries },
-    { dashboardSummaries, operationsSummaries },
-    { resetMultiDeviceLoginSettingCache },
-  ] = await Promise.all([
-    import("./repositories/tokenRepository"),
-    import("./hostOccupiedPorts"),
-    import("./linkAccessView"),
-    import("./displayQueryCache"),
-    import("./backgroundSummaryCache"),
-    import("./_core/context"),
+  const [{ invalidateAgentAuthTokenCandidates }, { clearAllHostOccupiedPorts }, { clearLinkAccessScopeCache }, { displayQueries }, { dashboardSummaries, operationsSummaries }] = await Promise.all([
+    import("./repositories/tokenRepository"), import("./hostOccupiedPorts"), import("./linkAccessView"), import("./displayQueryCache"), import("./backgroundSummaryCache"),
   ]);
-  invalidateAgentAuthTokenCandidates();
-  clearAllHostOccupiedPorts();
-  clearLinkAccessScopeCache();
-  displayQueries.invalidate();
-  dashboardSummaries.clear();
-  operationsSummaries.clear();
-  resetMultiDeviceLoginSettingCache();
+  invalidateAgentAuthTokenCandidates(); clearAllHostOccupiedPorts(); clearLinkAccessScopeCache(); displayQueries.invalidate(); dashboardSummaries.clear(); operationsSummaries.clear();
 
   onProgress?.(96, "正在重建流量汇总缓存");
   const importedTrafficBuckets = (snapshot.tables.traffic_stat_buckets?.length || 0) > 0;
-  const importedTrafficCounters = (snapshot.tables.forward_rule_traffic_counters?.length || 0) > 0
-    || (snapshot.tables.user_traffic_counters?.length || 0) > 0;
-  const rebuildCombinedTrafficBuckets = mode === "incremental"
-    && dataScope === "full"
-    && (snapshot.tables.traffic_stats?.length || 0) > 0;
+  const importedTrafficCounters = (snapshot.tables.forward_rule_traffic_counters?.length || 0) > 0 || (snapshot.tables.user_traffic_counters?.length || 0) > 0;
+  const rebuildCombined = mode === "incremental" && dataScope === "full" && (snapshot.tables.traffic_stats?.length || 0) > 0;
   await ensureTrafficStatBucketsBackfilled({
-    preserveExisting: !rebuildCombinedTrafficBuckets && (mode === "incremental" || importedTrafficBuckets),
+    preserveExisting: !rebuildCombined && (mode === "incremental" || importedTrafficBuckets),
     force: dataScope === "full" && (snapshot.tables.traffic_stats?.length || 0) > 0,
-  }).catch((error) => {
-    console.warn("[TrafficSummary] Post-migration bucket backfill skipped:", error instanceof Error ? error.message : String(error));
-  });
-  await ensureUserTrafficCountersBackfilled({
-    preserveExisting: mode === "incremental" || importedTrafficCounters,
-    force: true,
-  }).catch((error) => {
-    console.warn("[TrafficCounter] Post-migration cumulative counter backfill skipped:", error instanceof Error ? error.message : String(error));
-  });
+  }).catch((e) => console.warn("[TrafficSummary] Post-migration bucket backfill skipped:", e instanceof Error ? e.message : String(e)));
+  await ensureUserTrafficCountersBackfilled({ preserveExisting: mode === "incremental" || importedTrafficCounters, force: true })
+    .catch((e) => console.warn("[TrafficCounter] Post-migration cumulative counter backfill skipped:", e instanceof Error ? e.message : String(e)));
 
   onProgress?.(97, "正在优化数据库查询性能");
-  await maintainCurrentPostgresqlDatabase({ forceAnalyze: true }).catch((error) => {
-    console.warn("[PostgreSQL] Post-migration maintenance skipped:", error instanceof Error ? error.message : String(error));
-  });
-  await maintainCurrentMysqlDatabase({ forceAnalyze: true }).catch((error) => {
-    console.warn("[MySQL] Post-migration maintenance skipped:", error instanceof Error ? error.message : String(error));
-  });
+  await maintainCurrentPostgresqlDatabase({ forceAnalyze: true }).catch((e) => console.warn("[PostgreSQL] Post-migration maintenance skipped:", e instanceof Error ? e.message : String(e)));
+  await maintainCurrentMysqlDatabase({ forceAnalyze: true }).catch((e) => console.warn("[MySQL] Post-migration maintenance skipped:", e instanceof Error ? e.message : String(e)));
 
-  const countRows = (counts: Record<string, number>) => Object.values(counts)
-    .reduce((sum, count) => sum + Math.max(0, Number(count) || 0), 0);
-  const insertedRows = countRows(inserted);
-  const updatedRows = countRows(updated);
-  const reusedRows = countRows(reused);
-  const skippedRows = countRows(skipped);
-
+  const sumCounts = (c: Record<string, number>) => Object.values(c).reduce((s, n) => s + Math.max(0, Number(n) || 0), 0);
   return {
-    success: true,
-    mode,
-    partial: criticalSkipped.length > 0 || warnings.length > 0,
-    warnings,
-    insertedRows,
-    updatedRows,
-    reusedRows,
-    skippedRows,
+    success: true, mode, partial: criticalSkipped.length > 0 || warnings.length > 0, warnings,
+    insertedRows: sumCounts(inserted), updatedRows: sumCounts(updated), reusedRows: sumCounts(reused), skippedRows: sumCounts(skipped),
     summary,
     existingData: {
-      hasExistingData: existingData.hasExistingData,
-      businessDataCount: existingData.businessDataCount,
-      userCount: existingData.userCount,
-      hostCount: existingData.hostCount,
-      ruleCount: existingData.ruleCount,
-      tunnelCount: existingData.tunnelCount,
-      forwardGroupCount: existingData.forwardGroupCount,
+      hasExistingData: existingData.hasExistingData, businessDataCount: existingData.businessDataCount, userCount: existingData.userCount,
+      hostCount: existingData.hostCount, ruleCount: existingData.ruleCount, tunnelCount: existingData.tunnelCount, forwardGroupCount: existingData.forwardGroupCount,
     },
-    inserted,
-    updated,
-    reused,
-    skipped,
+    inserted, updated, reused, skipped,
     hostCount: maps.hosts?.size || summary.hostCount,
     panelUrl: targetPanelUrl ? normalizePanelUrl(targetPanelUrl) : undefined,
-    dataScope,
-    transferMode: "structured",
+    dataScope, transferMode: "structured",
   };
 }
-

@@ -109,7 +109,7 @@ test("generated install script contains zero fxp, nginx, mimic, or panelMigratio
   }
 });
 
-test("standalone scripts/install-agent.sh parses --version and dynamically resolves latest release via API or redirect with accelerator fallback", (t) => {
+test("standalone scripts/install-agent.sh parses --version and dynamically resolves latest release via GitHub/CNB latency probe with fallback", (t) => {
   if (!bash) {
     t.skip("Bash unavailable");
     return;
@@ -128,10 +128,11 @@ test("standalone scripts/install-agent.sh parses --version and dynamically resol
     const runSnippet = (body: string) =>
       spawnSync(bash, ["-euo", "pipefail", "-c", `
 GITHUB_REPO="https://github.com/crazy0x70/JustForward"
+CNB_REPO="https://cnb.cool/crazy0x70/JustForward"
+SELECTED_RELEASE_SOURCE=""
 RELEASE_VERSION=""
-GITHUB_ACCELERATOR_URL=""
-GITHUB_ACCELERATOR_ENABLED="false"
 JUSTFORWARD_CURL_CONNECT_TIMEOUT=5
+JUSTFORWARD_SOURCE_PROBE_TIMEOUT=2
 CONFIG_DIR="${tmpDir}/cfg"
 LEGACY_CONFIG_DIR="${tmpDir}/legacy"
 PANEL_EXPLICIT="false"
@@ -150,16 +151,15 @@ printf '%s' "$RELEASE_VERSION"
     assert.equal(explicit.status, 0, explicit.stderr);
     assert.equal(explicit.stdout, "2.1.0-rc.1");
 
-    // 2. Dynamic API resolution with accelerator fallback to direct GitHub
-    const apiFallback = runSnippet(`
-GITHUB_ACCELERATOR_URL="https://mirror.example.com"
-GITHUB_ACCELERATOR_ENABLED="true"
+    // 2. When CNB probe wins but CNB release lookup fails, falls back cleanly to GitHub API
+    const cnbFallback = runSnippet(`
+SELECTED_RELEASE_SOURCE="cnb"
 curl() {
   local url=""
   for arg in "$@"; do
     case "$arg" in http://*|https://*) url="$arg" ;; esac
   done
-  if [[ "$url" == https://mirror.example.com/* ]]; then return 22; fi
+  if [[ "$url" == https://cnb.cool/* ]]; then return 22; fi
   if [[ "$url" == "https://api.github.com/repos/crazy0x70/JustForward/releases/latest" ]]; then
     printf '{"tag_name":"v1.8.0"}'
     return 0
@@ -169,11 +169,12 @@ curl() {
 ensure_release_version
 printf '%s' "$RELEASE_VERSION"
 `);
-    assert.equal(apiFallback.status, 0, apiFallback.stderr);
-    assert.equal(apiFallback.stdout, "1.8.0");
+    assert.equal(cnbFallback.status, 0, cnbFallback.stderr);
+    assert.equal(cnbFallback.stdout, "1.8.0");
 
     // 3. Redirect /releases/latest resolves without hitting api.github.com
     const redirectFallback = runSnippet(`
+SELECTED_RELEASE_SOURCE="github"
 curl() {
   local url=""
   for arg in "$@"; do
@@ -194,11 +195,12 @@ printf '%s' "$RELEASE_VERSION"
 
     // 4. Pre-release-only repo falls back to /releases?per_page=15 (skipping runtime-v* and drafts)
     const prereleasePayload = JSON.stringify([
-      { tag_name: "runtime-v3.3.3-justforward.1", draft: false, prerelease: false },
+      { tag_name: "runtime-v3.3.3-justforward.2", draft: false, prerelease: false },
       { tag_name: "v0.2.0-rc.1", draft: true, prerelease: true },
       { tag_name: "v0.1.0-rc.1", draft: false, prerelease: true },
     ]);
     const prereleaseFallback = runSnippet(`
+SELECTED_RELEASE_SOURCE="github"
 curl() {
   local url=""
   for arg in "$@"; do
@@ -242,15 +244,15 @@ test("generated POSIX sh agent install script passes sh -n and resolves pre-rele
   assert.ok(helperStart >= 0 && helperEnd > helperStart);
   const helpers = script.slice(helperStart, helperEnd);
   const payload = JSON.stringify([
-    { tag_name: "runtime-v3.3.3-justforward.1", draft: false },
+    { tag_name: "runtime-v3.3.3-justforward.2", draft: false },
     { tag_name: "v0.2.0-rc.1", draft: true },
     { tag_name: "v0.1.0-rc.1", draft: false, prerelease: true },
   ]);
   const res = spawnSync("/bin/sh", ["-e", "-c", `
 GITHUB_REPO="https://github.com/crazy0x70/JustForward"
+CNB_REPO=""
+SELECTED_RELEASE_SOURCE="github"
 RELEASE_VERSION=""
-GITHUB_ACCELERATOR_ENABLED="false"
-GITHUB_ACCELERATOR_URL=""
 JUSTFORWARD_CURL_CONNECT_TIMEOUT=5
 ${helpers}
 curl() {
@@ -450,8 +452,8 @@ TOKEN_EXPLICIT="false"
 PROXY_EXPLICIT="false"
 NO_SERVICE="false"
 RELEASE_VERSION=""
-GITHUB_ACCELERATOR_URL=""
-GITHUB_ACCELERATOR_ENABLED="false"
+GITHUB_REPO="https://github.com/crazy0x70/JustForward"
+CNB_REPO=""
 show_help() { echo "HELP"; }
 ${parseSection}
 configure_options_and_proxy "$@"
@@ -599,7 +601,7 @@ test("install-agent.sh remove_service_by_name still removes systemd units under 
     fs.writeFileSync(unitFile, "[Unit]\nDescription=Test\n");
 
     const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
-    const trimFn = sliceBetween(installSh, "trim_trailing_slashes() {", "github_url() {");
+    const trimFn = sliceBetween(installSh, "trim_trailing_slashes() {", "cnb_mirror_active() {");
     const removeFn = sliceBetween(installSh, "remove_service_by_name() {", "json_escape() {")
       .replaceAll("/run/systemd/system", systemdRunDir.replace(/\\/g, "/"))
       .replaceAll("/etc/systemd/system/", `${unitDir.replace(/\\/g, "/")}/`)
@@ -705,64 +707,48 @@ echo OK
   }
 });
 
-test("install_realm pins v2.9.6 SHA-256 per arch, rejects mismatches before tar extraction, and requires JUSTFORWARD_REALM_SHA256 on version override", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-realm-sha256-"));
+test("install_realm downloads branded JustForward release realm-<arch> via download_release_binary, enforces realm_self_check, and never fetches zhboner/realm", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-realm-release-"));
   try {
     const generated = generateInstallScript("https://panel.example.com", { defaultToken: "tok" });
     const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
 
-    const x64Hash = "b1cc335547bea8bb2a88178bef12ec7f2363e36200e7ea1d4e1e67627929bf65";
-    const arm64Hash = "f4c0318dd86854da483dcb7645b4f39cae2cc3f91c688fef969d53220b949488";
     for (const content of [generated, installSh]) {
-      assert.ok(content.includes(x64Hash), "must pin v2.9.6 x86_64-unknown-linux-musl SHA-256");
-      assert.ok(content.includes(arm64Hash), "must pin v2.9.6 aarch64-unknown-linux-musl SHA-256");
+      assert.match(content, /REALM_VERSION="\$\{JUSTFORWARD_REALM_VERSION:-2\.9\.6-justforward\.1\}"/);
+      assert.doesNotMatch(content, /github\.com\/zhboner\/realm\/releases\/download/);
+      assert.match(content, /index\(cmd, agent_run_dir "\/realm-api\/"\) > 0/);
     }
 
-    // Create a real tar.gz archive containing a mock `realm` binary so we test actual tar extraction too.
-    const srcPayloadDir = path.join(dir, "payload");
-    fs.mkdirSync(srcPayloadDir, { recursive: true });
-    fs.writeFileSync(path.join(srcPayloadDir, "realm"), "#!/bin/sh\necho realm-ok\n", { mode: 0o755 });
-    const archivePath = path.join(dir, "valid-realm.tar.gz");
-    const tarCreate = spawnSync("tar", ["-czf", archivePath, "-C", srcPayloadDir, "realm"], { encoding: "utf8" });
-    assert.equal(tarCreate.status, 0, tarCreate.stderr);
-    const archiveSha256 = crypto.createHash("sha256").update(fs.readFileSync(archivePath)).digest("hex");
-
-    const tamperedPath = path.join(dir, "tampered-realm.tar.gz");
-    fs.writeFileSync(tamperedPath, "tampered-not-matching-sha256");
+    const brandedRealm = '#!/bin/sh\ncase "$1" in -v|--version) echo "justforward-realm 2.9.6-justforward.1 [brutal][proxy][balance][transport]";; -h) echo "-c <config> --api-unix <path>";; esac\n';
+    const upstreamRealm = '#!/bin/sh\ncase "$1" in -v|--version) echo "realm 2.9.6";; -h) echo "-c <config>";; esac\n';
+    const validPath = path.join(dir, "valid-realm");
+    const upstreamPath = path.join(dir, "upstream-realm");
+    fs.writeFileSync(validPath, brandedRealm, { mode: 0o755 });
+    fs.writeFileSync(upstreamPath, upstreamRealm, { mode: 0o755 });
 
     const buildRealmSection = (src: string) => [
-      sliceBetween(src, "is_enabled_value() {", "http_get_stdout() {"),
-      sliceBetween(src, "compute_sha256() {", "fetch_expected_sha256() {"),
+      sliceBetween(src, "realm_self_check() {", "install_go_agent() {"),
       sliceBetween(src, "install_realm() {", "is_alpine_host() {"),
     ].join("\n");
     const genSection = buildRealmSection(generated);
     const repoSection = buildRealmSection(installSh);
 
     for (const [label, snippet] of [["generated", genSection], ["repo", repoSection]] as const) {
-      const runCase = (envVars: Record<string, string>, mockBody = "") => {
+      const runCase = (envVars: Record<string, string>) => {
         const destBin = path.join(dir, `realm-${label}-${Math.random().toString(16).slice(2)}`);
-        const tarLog = path.join(dir, `tar-${label}-${Math.random().toString(16).slice(2)}.log`);
-        const urlsLog = path.join(dir, `urls-${label}-${Math.random().toString(16).slice(2)}.log`);
+        const downloadsLog = path.join(dir, `dl-${label}-${Math.random().toString(16).slice(2)}.log`);
         const res = spawnSync("/bin/sh", ["-e", "-c", `
-GITHUB_ACCELERATOR_ENABLED="false"
-GITHUB_ACCELERATOR_URL=""
-JUSTFORWARD_REALM_VERSION="2.9.6"
-JUSTFORWARD_REALM_SHA256=""
+REALM_VERSION="2.9.6-justforward.1"
 REALM_BIN="${destBin.replace(/\\/g, "/")}"
 ${snippet}
-uname() { printf '%s\\n' "\${MOCK_ARCH:-x86_64}"; }
-elf_binary_healthy() { [ -s "$1" ]; }
+detect_arch() { printf '%s\\n' "\${MOCK_ARCH:-amd64}"; }
+ensure_release_version() { RELEASE_VERSION="1.0.0"; }
 restore_selinux_context() { :; }
-http_download_file() {
-  printf '%s\\n' "$1" >> "${urlsLog.replace(/\\/g, "/")}"
-  cp "\${MOCK_ARCHIVE}" "$2"
+download_release_binary() {
+  printf '%s\\t%s\\n' "$1" "$4" >> "${downloadsLog.replace(/\\/g, "/")}"
+  cp "\${MOCK_BINARY}" "$2"
+  chmod 0755 "$2"
 }
-real_tar="$(command -v tar)"
-tar() {
-  printf 'TAR_CALLED\\n' >> "${tarLog.replace(/\\/g, "/")}"
-  "$real_tar" "$@"
-}
-${mockBody}
 install_realm
 `], {
           encoding: "utf8",
@@ -772,71 +758,25 @@ install_realm
         return {
           res,
           installed: fs.existsSync(destBin),
-          tarCalled: fs.existsSync(tarLog),
-          urls: fs.existsSync(urlsLog) ? fs.readFileSync(urlsLog, "utf8").trim().split("\n").filter(Boolean) : [],
+          downloads: fs.existsSync(downloadsLog) ? fs.readFileSync(downloadsLog, "utf8").trim().split("\n").filter(Boolean) : [],
         };
       };
 
-      // 1. Default v2.9.6 rejects tampered tarball BEFORE calling tar -xzf.
-      const mismatch = runCase({ MOCK_ARCHIVE: tamperedPath });
-      assert.notEqual(mismatch.res.status, 0, `${label}: tampered v2.9.6 archive must fail`);
-      assert.equal(mismatch.tarCalled, false, `${label}: tar must NOT run when SHA-256 mismatches`);
-      assert.equal(mismatch.installed, false);
-      assert.deepEqual(mismatch.urls, ["https://github.com/zhboner/realm/releases/download/v2.9.6/realm-x86_64-unknown-linux-musl.tar.gz"]);
+      // 1. Upstream unpatched binary is rejected by realm_self_check before installing.
+      const rejected = runCase({ MOCK_BINARY: upstreamPath, MOCK_ARCH: "amd64" });
+      assert.notEqual(rejected.res.status, 0, `${label}: upstream realm binary must fail self-check`);
+      assert.equal(rejected.installed, false);
+      assert.deepEqual(rejected.downloads, ["realm-amd64"]);
 
-      // 2. Default v2.9.6 succeeds when computed SHA-256 matches pinned digest (mocking compute_sha256 for our synthetic tar.gz).
-      const defaultOk = runCase(
-        { MOCK_ARCHIVE: archivePath, MOCK_ARCH: "aarch64" },
-        `compute_sha256() { printf '%s\\n' "${arm64Hash}"; }`,
-      );
-      assert.equal(defaultOk.res.status, 0, `${label}: pinned arm64 v2.9.6 failed: ${defaultOk.res.stderr}\n${defaultOk.res.stdout}`);
-      assert.equal(defaultOk.tarCalled, true);
-      assert.equal(defaultOk.installed, true);
-      assert.deepEqual(defaultOk.urls, ["https://github.com/zhboner/realm/releases/download/v2.9.6/realm-aarch64-unknown-linux-musl.tar.gz"]);
-
-      // 3. Custom JUSTFORWARD_REALM_VERSION without JUSTFORWARD_REALM_SHA256 fails closed BEFORE downloading.
-      const customNoHash = runCase(
-        { MOCK_ARCHIVE: archivePath },
-        `JUSTFORWARD_REALM_VERSION="2.9.5"\nJUSTFORWARD_REALM_SHA256=""`,
-      );
-      assert.notEqual(customNoHash.res.status, 0, `${label}: custom version without SHA-256 must fail closed`);
-      assert.equal(customNoHash.urls.length, 0, `${label}: must fail before network download`);
-      assert.equal(customNoHash.tarCalled, false);
-      assert.match(customNoHash.res.stderr, /JUSTFORWARD_REALM_SHA256/);
-
-      // 4. Custom JUSTFORWARD_REALM_VERSION with matching JUSTFORWARD_REALM_SHA256 (uppercase/whitespace tolerated) succeeds.
-      const customWithHash = runCase(
-        { MOCK_ARCHIVE: archivePath },
-        `JUSTFORWARD_REALM_VERSION="v2.9.5"\nJUSTFORWARD_REALM_SHA256="  ${archiveSha256.toUpperCase()}  "`,
-      );
-      assert.equal(customWithHash.res.status, 0, `${label}: custom version with valid SHA-256 failed: ${customWithHash.res.stderr}`);
-      assert.equal(customWithHash.installed, true);
-      assert.deepEqual(customWithHash.urls, ["https://github.com/zhboner/realm/releases/download/v2.9.5/realm-x86_64-unknown-linux-musl.tar.gz"]);
-
-      // 5. Tampered accelerator payload falls back to direct GitHub URL and verifies SHA-256 fail-closed.
-      const accelFallback = runCase(
-        { MOCK_ARCHIVE: archivePath },
-        `
-GITHUB_ACCELERATOR_ENABLED="true"
-GITHUB_ACCELERATOR_URL="https://mirror.example.com"
-JUSTFORWARD_REALM_VERSION="2.9.5"
-JUSTFORWARD_REALM_SHA256="${archiveSha256}"
-http_download_file() {
-  printf '%s\\n' "$1" >> "\${URLS_LOG}"
-  case "$1" in
-    https://mirror.example.com/*) cp "${tamperedPath.replace(/\\/g, "/")}" "$2" ;;
-    *) cp "${archivePath.replace(/\\/g, "/")}" "$2" ;;
-  esac
-}
-`.replace("${URLS_LOG}", path.join(dir, `accel-urls-${label}.log`).replace(/\\/g, "/")),
-      );
-      assert.equal(accelFallback.res.status, 0, `${label}: accelerator fallback failed: ${accelFallback.res.stderr}`);
-      assert.equal(accelFallback.installed, true);
-      const accelTried = fs.readFileSync(path.join(dir, `accel-urls-${label}.log`), "utf8").trim().split("\n");
-      assert.deepEqual(accelTried, [
-        "https://mirror.example.com/https://github.com/zhboner/realm/releases/download/v2.9.5/realm-x86_64-unknown-linux-musl.tar.gz",
-        "https://github.com/zhboner/realm/releases/download/v2.9.5/realm-x86_64-unknown-linux-musl.tar.gz",
-      ]);
+      // 2. Branded JustForward arm64 binary passes self-check and forwards arch SHA-256 override.
+      const okArm64 = runCase({
+        MOCK_BINARY: validPath,
+        MOCK_ARCH: "arm64",
+        JUSTFORWARD_REALM_ARM64_SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      });
+      assert.equal(okArm64.res.status, 0, `${label}: branded arm64 install failed: ${okArm64.res.stderr}`);
+      assert.equal(okArm64.installed, true);
+      assert.deepEqual(okArm64.downloads, ["realm-arm64\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -925,13 +865,20 @@ while true; do sleep 1; done
       fs.writeFileSync(goAgentBin, "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n", { mode: 0o755 });
       fs.writeFileSync(runtimeBin, `#!/bin/sh
 case "\${1:-}" in
-  -V|--version) echo "justforward-runtime 3.3.3-justforward.1 (linux/amd64)"; exit 0 ;;
+  -V|--version) echo "justforward-runtime 3.3.3-justforward.2 (linux/amd64)"; exit 0 ;;
   -h|--help) echo "Usage: -L -F"; exit 0 ;;
 esac
 trap 'exit 0' TERM INT
 while true; do sleep 1; done
 `, { mode: 0o755 });
-      fs.writeFileSync(realmBin, "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n", { mode: 0o755 });
+      fs.writeFileSync(realmBin, `#!/bin/sh
+case "\${1:-}" in
+  -v|--version) echo "justforward-realm 2.9.6-justforward.1 [brutal][proxy][balance][transport]"; exit 0 ;;
+  -h|--help) echo "Usage: -c <config> --api-unix <path>"; exit 0 ;;
+esac
+trap 'exit 0' TERM INT
+while true; do sleep 1; done
+`, { mode: 0o755 });
       fs.writeFileSync(socatBin, "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n", { mode: 0o755 });
 
       // Mock system tools so package managers/root/ELF checks don't touch the host.
@@ -1143,13 +1090,19 @@ while true; do sleep 1; done
       fs.writeFileSync(goAgentBin, "#!/bin/sh\ntrap '' TERM\nwhile true; do sleep 1; done\n", { mode: 0o755 });
       fs.writeFileSync(runtimeBin, `#!/bin/sh
 case "\${1:-}" in
-  -V|--version) echo "justforward-runtime 3.3.3-justforward.1 (linux/amd64)"; exit 0 ;;
+  -V|--version) echo "justforward-runtime 3.3.3-justforward.2 (linux/amd64)"; exit 0 ;;
   -h|--help) echo "Usage: -L -F"; exit 0 ;;
 esac
 trap 'exit 0' TERM INT
 while true; do sleep 1; done
 `, { mode: 0o755 });
-      fs.writeFileSync(realmBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      fs.writeFileSync(realmBin, `#!/bin/sh
+case "\${1:-}" in
+  -v|--version) echo "justforward-realm 2.9.6-justforward.1 [brutal][proxy][balance][transport]"; exit 0 ;;
+  -h|--help) echo "Usage: -c <config> --api-unix <path>"; exit 0 ;;
+esac
+exit 0
+`, { mode: 0o755 });
 
       for (const noop of ["apk", "apt-get", "dnf", "yum", "zypper", "pacman", "sysctl", "restorecon", "systemctl", "rc-service", "rc-update"]) {
         fs.writeFileSync(path.join(mockBinDir, noop), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
@@ -1443,7 +1396,7 @@ while true; do sleep 1; done
       const runtimePayloadPath = path.join(dir, "runtime-release-payload");
       fs.writeFileSync(runtimePayloadPath, `#!/bin/sh
 case "\${1:-}" in
-  -V|--version) echo "justforward-runtime 3.3.3-justforward.1 (linux/amd64)"; exit 0 ;;
+  -V|--version) echo "justforward-runtime 3.3.3-justforward.2 (linux/amd64)"; exit 0 ;;
   -h|--help) echo "Usage: -L -F"; exit 0 ;;
 esac
 trap 'exit 0' TERM INT
@@ -1453,7 +1406,14 @@ while true; do sleep 1; done
 
       const realmBin = path.join(usrLocalBin, "realm");
       const socatBin = path.join(mockBinDir, "socat");
-      fs.writeFileSync(realmBin, "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n", { mode: 0o755 });
+      fs.writeFileSync(realmBin, `#!/bin/sh
+case "\${1:-}" in
+  -v|--version) echo "justforward-realm 2.9.6-justforward.1 [brutal][proxy][balance][transport]"; exit 0 ;;
+  -h|--help) echo "Usage: -c <config> --api-unix <path>"; exit 0 ;;
+esac
+trap 'exit 0' TERM INT
+while true; do sleep 1; done
+`, { mode: 0o755 });
       fs.writeFileSync(socatBin, "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n", { mode: 0o755 });
 
       const proxyEnvLog = path.join(dir, "proxy-env.log");
@@ -1921,20 +1881,22 @@ exit 0
   const runtimePayloadPath = path.join(dir, "runtime-release-payload");
   fs.writeFileSync(runtimePayloadPath, `#!/bin/sh
 case "\${1:-}" in
-  -V|--version) echo "justforward-runtime 3.3.3-justforward.1 (linux/amd64)"; exit 0 ;;
+  -V|--version) echo "justforward-runtime 3.3.3-justforward.2 (linux/amd64)"; exit 0 ;;
   -h|--help) echo "Usage: -L -F"; exit 0 ;;
 esac
 exit 0
 `, { mode: 0o755 });
   const runtimeSha = crypto.createHash("sha256").update(fs.readFileSync(runtimePayloadPath)).digest("hex");
 
-  const realmSrcDir = path.join(dir, "realm-src");
-  fs.mkdirSync(realmSrcDir, { recursive: true });
-  fs.writeFileSync(path.join(realmSrcDir, "realm"), "#!/bin/sh\necho realm-ok\n", { mode: 0o755 });
-  const realmArchivePath = path.join(dir, "realm.tar.gz");
-  const tarRes = spawnSync("tar", ["-czf", realmArchivePath, "-C", realmSrcDir, "realm"], { encoding: "utf8" });
-  assert.equal(tarRes.status, 0, tarRes.stderr);
-  const realmArchiveSha = crypto.createHash("sha256").update(fs.readFileSync(realmArchivePath)).digest("hex");
+  const realmPayloadPath = path.join(dir, "realm-release-payload");
+  fs.writeFileSync(realmPayloadPath, `#!/bin/sh
+case "\${1:-}" in
+  -v|--version) echo "justforward-realm 2.9.6-justforward.1 [brutal][proxy][balance][transport]"; exit 0 ;;
+  -h|--help) echo "Usage: -c <config> --api-unix <path>"; exit 0 ;;
+esac
+exit 0
+`, { mode: 0o755 });
+  const realmSha = crypto.createHash("sha256").update(fs.readFileSync(realmPayloadPath)).digest("hex");
 
   for (const noop of ["apk", "dnf", "yum", "zypper", "pacman", "sysctl", "restorecon", "rc-service", "rc-update", "nft", "iptables", "ip6tables", "ipset"]) {
     fs.writeFileSync(path.join(mockBinDir, noop), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
@@ -1976,7 +1938,7 @@ done
 printf 'curl url=%s proxy=%s\\n' "$url" "\${JUSTFORWARD_AGENT_PROXY:-}" >> "${curlLog.replace(/\\/g, "/")}"
 if [ -n "$dest" ]; then
   case "$url" in
-    *realm-*.tar.gz*) cp "${realmArchivePath.replace(/\\/g, "/")}" "$dest"; exit 0 ;;
+    *realm-*) cp "${realmPayloadPath.replace(/\\/g, "/")}" "$dest"; exit 0 ;;
     *gost-*) cp "${runtimePayloadPath.replace(/\\/g, "/")}" "$dest"; exit 0 ;;
     *) cp "${agentPayloadPath.replace(/\\/g, "/")}" "$dest"; exit 0 ;;
   esac
@@ -1992,11 +1954,11 @@ exit 1
     ...process.env,
     PATH: `${mockBinDir}:${process.env.PATH || "/usr/bin:/bin"}`,
     JUSTFORWARD_ASSUME_ROOT: "1",
+    JUSTFORWARD_CNB_REPO: "",
     JUSTFORWARD_INSTALLER_LOCK_DIR: lockDir,
     JUSTFORWARD_AGENT_AMD64_SHA256: agentSha,
     JUSTFORWARD_GOST_AMD64_SHA256: runtimeSha,
-    JUSTFORWARD_REALM_VERSION: "2.9.5",
-    JUSTFORWARD_REALM_SHA256: realmArchiveSha,
+    JUSTFORWARD_REALM_AMD64_SHA256: realmSha,
     GO_AGENT_BIN: primaryAgentBin,
     RUNTIME_BIN: primaryRuntimeBin,
     REALM_BIN: realmBin,
@@ -2161,7 +2123,7 @@ test("interactive menu entry, EOF safety, non-TTY help fallback, one-click defau
   }
 });
 
-test("interactive menu Option 1 guided install validates URL/token/proxy/accelerator/version across repo and generated scripts", () => {
+test("interactive menu Option 1 guided install validates URL/token/proxy/version across repo and generated scripts", () => {
   const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
   const generatedSh = generateInstallScript("https://panel-default.example.com", { releaseVersion: "1.5.0" });
 
@@ -2178,8 +2140,6 @@ test("interactive menu Option 1 guided install validates URL/token/proxy/acceler
         "tok_guided_123",
         "ftp://bad-proxy:8080", // invalid proxy -> rejected
         "socks5://127.0.0.1:1080", // normalized to socks5h://
-        "not-http-accel", // invalid accelerator -> rejected
-        "https://mirror.example.com///",
         "not-a-semver", // invalid version -> rejected
         "v1.7.2",
         "0",
@@ -2190,7 +2150,6 @@ test("interactive menu Option 1 guided install validates URL/token/proxy/acceler
       assert.match(run.out, /面板地址必须以 http:\/\/ 或 https:\/\//);
       assert.match(run.out, /节点 Token 不能为空/);
       assert.match(run.out, /代理地址无效/);
-      assert.match(run.out, /GitHub 加速地址必须以 http:\/\/ 或 https:\/\//);
       assert.match(run.out, /无效的 Release 版本号/);
 
       const cfg = JSON.parse(fs.readFileSync(path.join(sb.primaryCfgDir, "config.json"), "utf8"));
@@ -2200,7 +2159,7 @@ test("interactive menu Option 1 guided install validates URL/token/proxy/acceler
       assert.equal(fs.existsSync(sb.lockDir), false, `${label}: installer lock must be released after menu install`);
 
       const curls = fs.readFileSync(sb.curlLog, "utf8");
-      assert.match(curls, /https:\/\/mirror\.example\.com\/https:\/\/github\.com\/crazy0x70\/JustForward\/releases\/download\/v1\.7\.2\/justforward-agent-linux-amd64/);
+      assert.match(curls, /https:\/\/github\.com\/crazy0x70\/JustForward\/releases\/download\/v1\.7\.2\/justforward-agent-linux-amd64/);
       assert.match(curls, /proxy=socks5h:\/\/127\.0\.0\.1:1080/);
       // Updated live status header on menu redraw must show the newly installed slot.
       assert.match(run.out, new RegExp(`justforward-agent -> ${expectedPanel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
@@ -2228,13 +2187,12 @@ test("interactive menu Options 2, 3, 4, 5, 6 support multi-slot selection, tool 
       fs.writeFileSync(path.join(slotA.logDir, "justforward-agent-stderr.log"), "agent-a-log-line-1\nagent-a-log-line-2\n");
       fs.writeFileSync(path.join(slotB.logDir, `${svcB}-stderr.log`), "agent-b-log-line-1\n");
 
-      // Option 2: upgrade specific slot (slot 2 = Panel B) with explicit version + accelerator, then upgrade all ('a').
+      // Option 2: upgrade specific slot (slot 2 = Panel B) with explicit version, then upgrade all ('a').
       const upgSingle = sb.runMenu(content, [
         "2",
         "99", // invalid slot -> re-prompt
         "2",  // select Panel B
         "v1.8.0",
-        "https://accel.example.com/",
         "0",
       ].join("\n") + "\n");
       assert.equal(upgSingle.res.status, 0, `${label} Option 2 single failed:\n${upgSingle.res.stderr}\n${upgSingle.out}`);
@@ -2245,14 +2203,13 @@ test("interactive menu Options 2, 3, 4, 5, 6 support multi-slot selection, tool 
       assert.match(scSingle, new RegExp(`systemctl restart ${svcB}`));
       assert.doesNotMatch(scSingle, /systemctl restart justforward-agent\n/);
       const curlSingle = fs.readFileSync(sb.curlLog, "utf8");
-      assert.match(curlSingle, /https:\/\/accel\.example\.com\/https:\/\/github\.com\/crazy0x70\/JustForward\/releases\/download\/v1\.8\.0\//);
+      assert.match(curlSingle, /https:\/\/github\.com\/crazy0x70\/JustForward\/releases\/download\/v1\.8\.0\//);
 
       fs.rmSync(sb.systemctlLog, { force: true });
       const upgAll = sb.runMenu(content, [
         "2",
         "a", // upgrade all instances
         "v1.8.1",
-        "",
         "0",
       ].join("\n") + "\n");
       assert.equal(upgAll.res.status, 0, `${label} Option 2 all failed:\n${upgAll.res.stderr}`);
@@ -2373,17 +2330,16 @@ fi
       assert.equal(dashMissingRes.status, 1, `${label}: expected clean exit 1 on missing TTY_IN, got ${dashMissingRes.status}: ${dashMissingRes.stderr}`);
       assert.match(dashMissingRes.stderr, /当前终端不支持交互模式|无法打开交互终端/);
 
-      // 2. Option 1 cancel via 'q' on panel URL, proxy, accelerator, and version prompts — must return cleanly without installing
+      // 2. Option 1 cancel via 'q' on panel URL, proxy, and version prompts — must return cleanly without installing
       const cancelOpt1 = sb.runMenu(content, [
         "1", "q",
         "1", "https://panel-cancel.example.com", "tok_cancel", "q",
         "1", "https://panel-cancel.example.com", "tok_cancel", "", "Q",
-        "1", "https://panel-cancel.example.com", "tok_cancel", "", "", "q",
         "0",
       ].join("\n") + "\n");
       assert.equal(cancelOpt1.res.status, 0, `${label} Option 1 cancel failed:\n${cancelOpt1.res.stderr}`);
       assert.equal(fs.existsSync(path.join(sb.primaryCfgDir, "config.json")), false, `${label}: canceled Option 1 must not write config`);
-      assert.equal((cancelOpt1.out.match(/已返回主菜单/g) || []).length, 4, `${label}: expected 4 cancel notices`);
+      assert.equal((cancelOpt1.out.match(/已返回主菜单/g) || []).length, 3, `${label}: expected 3 cancel notices`);
 
       // 3. Double-v release version rejection (vv0.0.4, vV0.0.4, VV0.0.4) in Option 1, Option 2, and CLI --version
       const doubleVCli = sb.runMenu(content, null, ["--panel", "https://panel-vv.example.com", "--token", "tok_vv", "--version", "vV0.0.4", "--no-service"]);
@@ -2395,12 +2351,11 @@ fi
         "https://panel-doublev.example.com",
         "tok_doublev",
         "socks5://127.0.0.1:1080",
-        "https://mirror-opt1.example.com/",
         "vv0.0.4",
         "vV0.0.4",
         "VV0.0.4",
         "v1.6.0",
-        "2", "", "", // Subsequent Option 2 (Enter defaults) in SAME session must NOT inherit Option 1's mirror or v1.6.0!
+        "2", "", // Subsequent Option 2 (Enter default) in SAME session must NOT inherit Option 1's v1.6.0!
         "0",
       ].join("\n") + "\n", [], { JUSTFORWARD_AGENT_RELEASE_VERSION: "1.5.0" });
       assert.equal(doubleVOpt1.res.status, 0, `${label} Option 1 double-v test failed:\n${doubleVOpt1.res.stderr}`);
@@ -2408,15 +2363,14 @@ fi
       assert.match(doubleVOpt1.out, /无效的 Release 版本号: vV0\.0\.4/);
       assert.match(doubleVOpt1.out, /无效的 Release 版本号: VV0\.0\.4/);
       const opt1Curls = fs.readFileSync(sb.curlLog, "utf8");
-      assert.match(opt1Curls, /https:\/\/mirror-opt1\.example\.com\/https:\/\/github\.com\/crazy0x70\/JustForward\/releases\/download\/v1\.6\.0\/justforward-agent-linux-amd64 proxy=socks5h:\/\/127\.0\.0\.1:1080/);
-      assert.match(opt1Curls, /^curl url=https:\/\/github\.com\/crazy0x70\/JustForward\/releases\/download\/v1\.5\.0\/justforward-agent-linux-amd64 proxy=socks5h:\/\/127\.0\.0\.1:1080$/m, `${label}: Option 1 mirror/version must NOT leak into subsequent Option 2:\n${opt1Curls}`);
+      assert.match(opt1Curls, /https:\/\/github\.com\/crazy0x70\/JustForward\/releases\/download\/v1\.6\.0\/justforward-agent-linux-amd64 proxy=socks5h:\/\/127\.0\.0\.1:1080/);
+      assert.match(opt1Curls, /^curl url=https:\/\/github\.com\/crazy0x70\/JustForward\/releases\/download\/v1\.5\.0\/justforward-agent-linux-amd64 proxy=socks5h:\/\/127\.0\.0\.1:1080$/m, `${label}: Option 1 version must NOT leak into subsequent Option 2:\n${opt1Curls}`);
 
-      // 4. Single-slot Option 2 cancel via 'q' on version & accelerator prompts + double-v rejection in Option 2
+      // 4. Single-slot Option 2 cancel via 'q' on version prompt + double-v rejection in Option 2
       fs.rmSync(sb.systemctlLog, { force: true });
       fs.rmSync(sb.curlLog, { force: true });
       const singleOpt2Cancel = sb.runMenu(content, [
         "2", "vv1.9.0", "vV1.9.0", "q",
-        "2", "v1.9.0", "Q",
         "0",
       ].join("\n") + "\n");
       assert.equal(singleOpt2Cancel.res.status, 0, `${label} single-slot Option 2 cancel failed:\n${singleOpt2Cancel.res.stderr}`);
@@ -2439,7 +2393,7 @@ echo "mock systemctl failure" >&2
 exit 1
 `, { mode: 0o755 });
       const errRecovery = sb.runMenu(content, [
-        "2", "", "",       // fails because JUSTFORWARD_AGENT_PROXY is invalid
+        "2", "",           // fails because JUSTFORWARD_AGENT_PROXY is invalid
         "4", "1",          // fails because mocked systemctl restart exits 1
         "0",               // menu must STILL be alive to exit cleanly with 0!
       ].join("\n") + "\n", [], {
@@ -2482,12 +2436,10 @@ exec 4>&-
   }
 });
 
-test("interactive menu hardens URL validation, targets broken-config slots by slot ID, supports upgrade accelerator 'off', and aligns IPv6 legacy migration", () => {
+test("interactive menu hardens URL validation, targets broken-config slots by slot ID, and aligns IPv6 legacy migration", () => {
   const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
   const generatedSh = generateInstallScript("https://panel-default.example.com", {
     releaseVersion: "1.5.0",
-    githubAcceleratorEnabled: true,
-    githubAcceleratorUrl: "https://default-accel.example.com",
   });
   const migrateSh = fs.readFileSync("scripts/migrate-agent-legacy.sh", "utf8");
 
@@ -2510,9 +2462,9 @@ set -eu
 RELEASE_VERSION="V1.5.0"
 FALLBACK_RELEASE_VERSION=""
 GITHUB_REPO="https://github.com/crazy0x70/JustForward"
-GITHUB_ACCELERATOR_ENABLED="false"
-GITHUB_ACCELERATOR_URL=""
-${sliceBetween(generatedSh, "github_url() {", "github_repo_slug() {")}
+CNB_REPO=""
+SELECTED_RELEASE_SOURCE="github"
+${sliceBetween(generatedSh, "trim_trailing_slashes() {", "github_repo_slug() {")}
 ${sliceBetween(generatedSh, "download_release_binary() {", "runtime_self_check() {")}
 fetch_expected_sha256() { return 1; }
 download_url_binary() { echo "SHOULD_NOT_DOWNLOAD:$1"; return 0; }
@@ -2545,7 +2497,7 @@ echo "URL_VALIDATOR_OK"
     assert.match(urlCheck.stdout, /URL_VALIDATOR_OK/);
   }
 
-  // 4. Multi-slot broken-config targeting (Option 2 upgrade, Option 3 gost, Option 6 uninstall) & Option 2 accelerator 'off'
+  // 4. Multi-slot broken-config targeting (Option 2 upgrade, Option 3 gost, Option 6 uninstall)
   const panelB = "https://panel-healthy.example.com";
   const panelBKey = crypto.createHash("sha256").update(panelB).digest("hex").slice(0, 12);
   const svcB = `justforward-agent-${panelBKey}`;
@@ -2565,13 +2517,12 @@ echo "URL_VALIDATOR_OK"
       assert.equal(fs.existsSync(sb.primaryRuntimeBin), true, `${label}: primary runtime must be installed`);
       assert.equal(fs.existsSync(slotB.runtimeBin), false, `${label}: sibling slot B runtime must stay untouched`);
 
-      // Option 2 upgrade -> select slot 2 (Panel B) with 'off' clears default accelerator (generated script has default-accel.example.com!)
+      // Option 2 upgrade -> select slot 2 (Panel B)
       fs.rmSync(sb.curlLog, { force: true });
       fs.rmSync(sb.systemctlLog, { force: true });
-      const upgOff = sb.runMenu(content, ["2", "2", "v1.6.1", "off", "0"].join("\n") + "\n");
-      assert.equal(upgOff.res.status, 0, `${label} Option 2 off failed: ${upgOff.res.stderr}`);
+      const upgOne = sb.runMenu(content, ["2", "2", "v1.6.1", "0"].join("\n") + "\n");
+      assert.equal(upgOne.res.status, 0, `${label} Option 2 failed: ${upgOne.res.stderr}`);
       const curls = fs.readFileSync(sb.curlLog, "utf8");
-      assert.doesNotMatch(curls, /default-accel\.example\.com/, `${label}: typing 'off' must bypass default accelerator`);
       assert.match(curls, /https:\/\/github\.com\/crazy0x70\/JustForward\/releases\/download\/v1\.6\.1\/justforward-agent-linux-amd64/);
 
       // Option 6 uninstall -> select slot 1 (broken empty panelUrl) uninstalls ONLY primary and preserves slot B
@@ -2608,12 +2559,10 @@ echo "URL_VALIDATOR_OK"
   }
 });
 
-test("interactive menu Option 1 preserves default GitHub accelerator on Enter and clears it on 'off', Option 2 preserves config.json without rewriting, and subshell installs signal traps", () => {
+test("interactive menu Option 2 preserves config.json without rewriting and subshell installs signal traps", () => {
   const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
   const generatedSh = generateInstallScript("https://panel-default.example.com", {
     releaseVersion: "1.5.0",
-    githubAcceleratorEnabled: true,
-    githubAcceleratorUrl: "https://default-accel.example.com",
   });
 
   for (const [label, content] of [["repo", installSh], ["generated", generatedSh]] as const) {
@@ -2623,57 +2572,24 @@ test("interactive menu Option 1 preserves default GitHub accelerator on Enter an
     assert.match(menuActionFn, /trap 'cleanup_tmp; exit 130' INT/, `${label}: missing INT trap in am_run_menu_action`);
     assert.match(menuActionFn, /trap 'cleanup_tmp; exit 143' TERM HUP/, `${label}: missing TERM/HUP trap in am_run_menu_action`);
 
-    const sb = createInteractiveMenuSandbox(`jf-menu-accel-keep-${label}-`);
+    const sb = createInteractiveMenuSandbox(`jf-menu-cfg-keep-${label}-`);
     try {
-      const envWithDefaultAccel: Record<string, string> = label === "repo"
-        ? {
-            GITHUB_ACCELERATOR_ENABLED: "true",
-            GITHUB_ACCELERATOR_URL: "https://default-accel.example.com",
-          }
-        : {};
-
-      // 2. Option 1 pressing Enter keeps default accelerator
-      const opt1Keep = sb.runMenu(
+      const opt1 = sb.runMenu(
         content,
         [
           "1",
           "https://panel-opt1.example.com",
           "tok_opt1_keep",
           "", // direct proxy
-          "", // Enter -> preserve default accelerator
           "v1.6.2",
           "0",
         ].join("\n") + "\n",
-        [],
-        envWithDefaultAccel,
       );
-      assert.equal(opt1Keep.res.status, 0, `${label} Option 1 keep accel failed: ${opt1Keep.res.stderr}`);
-      assert.match(opt1Keep.out, /当前: https:\/\/default-accel\.example\.com/);
-      const curlsKeep = fs.readFileSync(sb.curlLog, "utf8");
-      assert.match(curlsKeep, /https:\/\/default-accel\.example\.com\/https:\/\/github\.com\/crazy0x70\/JustForward\/releases\/download\/v1\.6\.2\/justforward-agent-linux-amd64/);
+      assert.equal(opt1.res.status, 0, `${label} Option 1 failed: ${opt1.res.stderr}`);
+      const curls = fs.readFileSync(sb.curlLog, "utf8");
+      assert.match(curls, /https:\/\/github\.com\/crazy0x70\/JustForward\/releases\/download\/v1\.6\.2\/justforward-agent-linux-amd64/);
 
-      // 3. Option 1 typing 'off' forces direct download even when default accelerator is configured
-      fs.rmSync(sb.curlLog, { force: true });
-      const opt1Off = sb.runMenu(
-        content,
-        [
-          "1",
-          "https://panel-opt1.example.com",
-          "tok_opt1_keep",
-          "", // direct proxy
-          "off", // clear default accelerator
-          "v1.6.3",
-          "0",
-        ].join("\n") + "\n",
-        [],
-        envWithDefaultAccel,
-      );
-      assert.equal(opt1Off.res.status, 0, `${label} Option 1 off accel failed: ${opt1Off.res.stderr}`);
-      const curlsOff = fs.readFileSync(sb.curlLog, "utf8");
-      assert.doesNotMatch(curlsOff, /default-accel\.example\.com/, `${label}: Option 1 'off' must bypass default accelerator`);
-      assert.match(curlsOff, /https:\/\/github\.com\/crazy0x70\/JustForward\/releases\/download\/v1\.6\.3\/justforward-agent-linux-amd64/);
-
-      // 4. Option 2 single-slot upgrade preserves extra keys in config.json without needless rewrite
+      // Option 2 single-slot upgrade preserves extra keys in config.json without needless rewrite
       const cfgPath = path.join(sb.primaryCfgDir, "config.json");
       const rawWithExtra = JSON.stringify({
         panelUrl: "https://panel-opt1.example.com",
@@ -2681,7 +2597,7 @@ test("interactive menu Option 1 preserves default GitHub accelerator on Enter an
         customComment: "preserve-me-on-upgrade",
       });
       fs.writeFileSync(cfgPath, rawWithExtra, { mode: 0o600 });
-      const opt2Upg = sb.runMenu(content, ["2", "v1.6.4", "off", "0"].join("\n") + "\n");
+      const opt2Upg = sb.runMenu(content, ["2", "v1.6.4", "0"].join("\n") + "\n");
       assert.equal(opt2Upg.res.status, 0, `${label} Option 2 single-slot upgrade failed: ${opt2Upg.res.stderr}`);
       assert.equal(fs.readFileSync(cfgPath, "utf8"), rawWithExtra, `${label}: Option 2 upgrade must not unnecessarily rewrite config.json`);
     } finally {
@@ -2767,7 +2683,6 @@ test("interactive menu displays pinned release version and supports 'latest', do
           "https://panel-ver.example.com",
           "tok_ver_latest",
           "", // direct proxy
-          "", // default accel
           "latest",
           "0",
         ].join("\n") + "\n",
@@ -2784,8 +2699,8 @@ test("interactive menu displays pinned release version and supports 'latest', do
       const opt2Ver = sb.runMenu(
         content,
         [
-          "2", "", "",        // Enter -> keep default v1.5.0
-          "2", "latest", "",  // 'latest' -> resolve v1.9.0
+          "2", "",        // Enter -> keep default v1.5.0
+          "2", "latest",  // 'latest' -> resolve v1.9.0
           "0",
         ].join("\n") + "\n",
         [],
@@ -2907,8 +2822,6 @@ test("esbuild-bundled agentInstallScripts generates valid scripts without script
           `import { generateInstallScript } from ${JSON.stringify(outUrl)};
 process.stdout.write(generateInstallScript("https://bundled-panel.example.com", {
   defaultToken: "tok_bundled_1",
-  githubAcceleratorEnabled: true,
-  githubAcceleratorUrl: "https://mirror.example.com/",
 }));`,
         ],
         { cwd: dir, env, encoding: "utf8", timeout: 15_000 },
@@ -2923,8 +2836,7 @@ process.stdout.write(generateInstallScript("https://bundled-panel.example.com", 
     assert.ok(bundledScript.includes("TOKEN_DEFAULT='tok_bundled_1'"));
     assert.ok(bundledScript.includes('RELEASE_VERSION="${JUSTFORWARD_AGENT_RELEASE_VERSION:-2.3.4}"'));
     assert.ok(bundledScript.includes('FALLBACK_RELEASE_VERSION="${FALLBACK_RELEASE_VERSION:-2.3.3}"'));
-    assert.ok(bundledScript.includes('GITHUB_ACCELERATOR_DEFAULT_ENABLED="true"'));
-    assert.ok(bundledScript.includes("GITHUB_ACCELERATOR_DEFAULT_URL='https://mirror.example.com'"));
+    assert.equal(bundledScript.includes("GITHUB_ACCELERATOR"), false);
     const syntax = spawnSync("/bin/sh", ["-n"], { input: bundledScript, encoding: "utf8", timeout: 5000 });
     assert.equal(syntax.status, 0, syntax.stderr);
 
@@ -3027,8 +2939,8 @@ cleanup_previous_host_forwarding_state
   }
 });
 
-test("download_release_binary and fetch_expected_sha256 fall back to direct GitHub when accelerator fails or returns tampered payload", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-accel-fallback-"));
+test("download_release_binary and fetch_expected_sha256 fall back to secondary source when faster primary source fails or returns tampered payload", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-source-fallback-"));
   try {
     const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
     const helpers = [
@@ -3047,22 +2959,30 @@ test("download_release_binary and fetch_expected_sha256 fall back to direct GitH
 
     const res = spawnSync("/bin/sh", ["-e", "-c", `
 GITHUB_REPO="https://github.com/crazy0x70/JustForward"
+CNB_REPO="https://cnb.cool/crazy0x70/JustForward"
+SELECTED_RELEASE_SOURCE=""
 RELEASE_VERSION="1.5.0"
 FALLBACK_RELEASE_VERSION=""
-GITHUB_ACCELERATOR_ENABLED="true"
-GITHUB_ACCELERATOR_URL="https://mirror.example.com"
+JUSTFORWARD_SOURCE_PROBE_TIMEOUT=2
 SHA256_CACHE_DIR="${path.join(dir, "cache").replace(/\\/g, "/")}"
 mkdir -p "$SHA256_CACHE_DIR"
 ${helpers}
+http_probe_url() {
+  case "$1" in
+    https://cnb.cool/*) return 0 ;;
+    https://github.com/*) sleep 0.3; return 0 ;;
+  esac
+  return 1
+}
 elf_binary_healthy() { [ -s "$1" ]; }
 restore_selinux_context() { :; }
 http_get_stdout() { return 1; }
 http_download_file() {
   printf '%s\\n' "$1" >> "${urlsLog.replace(/\\/g, "/")}"
   case "$1" in
-    https://mirror.example.com/*/SHA256SUMS) return 22 ;;
+    https://cnb.cool/*/SHA256SUMS) return 22 ;;
     https://github.com/*/SHA256SUMS) cp "${sumsFile.replace(/\\/g, "/")}" "$2"; return 0 ;;
-    https://mirror.example.com/*) cp "${tamperedBin.replace(/\\/g, "/")}" "$2"; return 0 ;;
+    https://cnb.cool/*) cp "${tamperedBin.replace(/\\/g, "/")}" "$2"; return 0 ;;
     https://github.com/*) cp "${validBin.replace(/\\/g, "/")}" "$2"; return 0 ;;
   esac
   return 1
@@ -3074,9 +2994,60 @@ download_release_binary "justforward-agent-linux-amd64" "${destBin.replace(/\\/g
     assert.equal(fs.existsSync(destBin), true);
     const tried = fs.readFileSync(urlsLog, "utf8").trim().split("\n");
     assert.deepEqual(tried, [
-      "https://mirror.example.com/https://github.com/crazy0x70/JustForward/releases/download/v1.5.0/SHA256SUMS",
+      "https://cnb.cool/crazy0x70/JustForward/-/releases/download/v1.5.0/SHA256SUMS",
       "https://github.com/crazy0x70/JustForward/releases/download/v1.5.0/SHA256SUMS",
-      "https://mirror.example.com/https://github.com/crazy0x70/JustForward/releases/download/v1.5.0/justforward-agent-linux-amd64",
+      "https://github.com/crazy0x70/JustForward/releases/download/v1.5.0/justforward-agent-linux-amd64",
+    ]);
+
+    // Case 2: CNB and GitHub publish independently built binaries with DIFFERENT SHA256SUMS;
+    // CNB SHA256SUMS succeeds but CNB binary download returns tampered/failed payload -> fallback to GitHub
+    // must fetch GitHub's own SHA256SUMS (per-source cache) and verify GitHub's valid binary against GitHub's hash.
+    const cnbBin = path.join(dir, "cnb-agent");
+    fs.writeFileSync(cnbBin, "#!/bin/sh\necho cnb-build\n", { mode: 0o755 });
+    const cnbSha = crypto.createHash("sha256").update(fs.readFileSync(cnbBin)).digest("hex");
+    assert.notEqual(cnbSha, validSha);
+    const cnbSums = path.join(dir, "SHA256SUMS.cnb");
+    fs.writeFileSync(cnbSums, `${cnbSha}  justforward-agent-linux-amd64\n`);
+    const destDivergent = path.join(dir, "out-divergent", "justforward-agent");
+    const urlsDivergent = path.join(dir, "urls-divergent.log");
+    const resDivergent = spawnSync("/bin/sh", ["-e", "-c", `
+GITHUB_REPO="https://github.com/crazy0x70/JustForward"
+CNB_REPO="https://cnb.cool/crazy0x70/JustForward"
+SELECTED_RELEASE_SOURCE=""
+RELEASE_VERSION="1.5.0"
+FALLBACK_RELEASE_VERSION=""
+JUSTFORWARD_SOURCE_PROBE_TIMEOUT=2
+SHA256_CACHE_DIR="${path.join(dir, "cache-divergent").replace(/\\/g, "/")}"
+mkdir -p "$SHA256_CACHE_DIR"
+${helpers}
+http_probe_url() {
+  case "$1" in
+    https://cnb.cool/*) return 0 ;;
+    https://github.com/*) sleep 0.3; return 0 ;;
+  esac
+  return 1
+}
+elf_binary_healthy() { [ -s "$1" ]; }
+restore_selinux_context() { :; }
+http_get_stdout() { return 1; }
+http_download_file() {
+  printf '%s\\n' "$1" >> "${urlsDivergent.replace(/\\/g, "/")}"
+  case "$1" in
+    https://cnb.cool/*/SHA256SUMS) cp "${cnbSums.replace(/\\/g, "/")}" "$2"; return 0 ;;
+    https://github.com/*/SHA256SUMS) cp "${sumsFile.replace(/\\/g, "/")}" "$2"; return 0 ;;
+    https://cnb.cool/*) cp "${tamperedBin.replace(/\\/g, "/")}" "$2"; return 0 ;;
+    https://github.com/*) cp "${validBin.replace(/\\/g, "/")}" "$2"; return 0 ;;
+  esac
+  return 1
+}
+download_release_binary "justforward-agent-linux-amd64" "${destDivergent.replace(/\\/g, "/")}" "JustForward Agent" ""
+`], { encoding: "utf8", timeout: 10_000 });
+    assert.equal(resDivergent.status, 0, `${resDivergent.stdout}\n${resDivergent.stderr}`);
+    assert.equal(fs.readFileSync(destDivergent, "utf8"), fs.readFileSync(validBin, "utf8"));
+    assert.deepEqual(fs.readFileSync(urlsDivergent, "utf8").trim().split("\n"), [
+      "https://cnb.cool/crazy0x70/JustForward/-/releases/download/v1.5.0/SHA256SUMS",
+      "https://cnb.cool/crazy0x70/JustForward/-/releases/download/v1.5.0/justforward-agent-linux-amd64",
+      "https://github.com/crazy0x70/JustForward/releases/download/v1.5.0/SHA256SUMS",
       "https://github.com/crazy0x70/JustForward/releases/download/v1.5.0/justforward-agent-linux-amd64",
     ]);
   } finally {
@@ -3084,8 +3055,8 @@ download_release_binary "justforward-agent-linux-amd64" "${destBin.replace(/\\/g
   }
 });
 
-test("install-agent.sh supports --cnb / CNB mirror URL translation for latest release discovery, SHA256SUMS, and binaries while keeping third-party repos direct", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-install-cnb-test-"));
+test("install-agent.sh automatically selects lower-latency CNB vs GitHub mirror for release discovery, SHA256SUMS, and binaries", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jf-install-cnb-race-test-"));
   try {
     const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
     const helpers = [
@@ -3097,22 +3068,31 @@ test("install-agent.sh supports --cnb / CNB mirror URL translation for latest re
     const validSha = crypto.createHash("sha256").update(fs.readFileSync(validBin)).digest("hex");
     const sumsFile = path.join(dir, "SHA256SUMS");
     fs.writeFileSync(sumsFile, `${validSha}  justforward-agent-linux-amd64\n`);
-    const destBin = path.join(dir, "out", "justforward-agent");
-    const urlsLog = path.join(dir, "urls.log");
 
-    const res = spawnSync("/bin/sh", ["-e", "-c", `
+    // Case 1: CNB faster -> selects CNB and downloads exclusively from CNB
+    const destCnb = path.join(dir, "out-cnb", "justforward-agent");
+    const logCnb = path.join(dir, "cnb.log");
+    const resCnb = spawnSync("/bin/sh", ["-e", "-c", `
 GITHUB_REPO="https://github.com/crazy0x70/JustForward"
+CNB_REPO="https://cnb.cool/crazy0x70/JustForward"
+SELECTED_RELEASE_SOURCE=""
 RELEASE_VERSION=""
 FALLBACK_RELEASE_VERSION=""
-GITHUB_ACCELERATOR_ENABLED="true"
-GITHUB_ACCELERATOR_URL="https://cnb.cool/crazy0x70/JustForward"
-SHA256_CACHE_DIR="${path.join(dir, "cache").replace(/\\/g, "/")}"
+JUSTFORWARD_SOURCE_PROBE_TIMEOUT=2
+SHA256_CACHE_DIR="${path.join(dir, "cache-cnb").replace(/\\/g, "/")}"
 mkdir -p "$SHA256_CACHE_DIR"
 ${helpers}
+http_probe_url() {
+  case "$1" in
+    https://cnb.cool/*) return 0 ;;
+    https://github.com/*) sleep 0.3; return 0 ;;
+  esac
+  return 1
+}
 elf_binary_healthy() { [ -s "$1" ]; }
 restore_selinux_context() { :; }
 http_get_stdout() {
-  printf 'GET %s ACCEPT=%s\\n' "$1" "\${2:-}" >> "${urlsLog.replace(/\\/g, "/")}"
+  printf 'GET %s ACCEPT=%s\\n' "$1" "\${2:-}" >> "${logCnb.replace(/\\/g, "/")}"
   if [ "$1" = "https://cnb.cool/crazy0x70/JustForward/-/releases" ] && [ "\${2:-}" = "application/json" ]; then
     printf '[{"tag_name":"v0.0.7","draft":false,"prerelease":false}]'
     return 0
@@ -3121,7 +3101,7 @@ http_get_stdout() {
 }
 http_get_effective_url() { return 22; }
 http_download_file() {
-  printf 'DL %s\\n' "$1" >> "${urlsLog.replace(/\\/g, "/")}"
+  printf 'DL %s\\n' "$1" >> "${logCnb.replace(/\\/g, "/")}"
   case "$1" in
     https://cnb.cool/crazy0x70/JustForward/-/releases/download/v0.0.7/SHA256SUMS)
       cp "${sumsFile.replace(/\\/g, "/")}" "$2"; return 0 ;;
@@ -3131,20 +3111,68 @@ http_download_file() {
   return 22
 }
 ensure_release_version
-printf 'VER=%s\\n' "$RELEASE_VERSION"
-printf 'REALM=%s\\n' "$(github_url "https://github.com/zhboner/realm/releases/download/v2.9.6/realm.tar.gz")"
-download_release_binary "justforward-agent-linux-amd64" "${destBin.replace(/\\/g, "/")}" "JustForward Agent" ""
+printf 'VER=%s SRC=%s\\n' "$RELEASE_VERSION" "$SELECTED_RELEASE_SOURCE"
+download_release_binary "justforward-agent-linux-amd64" "${destCnb.replace(/\\/g, "/")}" "JustForward Agent" ""
 `], { encoding: "utf8", timeout: 10_000 });
 
-    assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`);
-    assert.match(res.stdout, /^VER=0\.0\.7$/m);
-    assert.match(res.stdout, /^REALM=https:\/\/github\.com\/zhboner\/realm\/releases\/download\/v2\.9\.6\/realm\.tar\.gz$/m);
-    assert.equal(fs.existsSync(destBin), true);
-    const logLines = fs.readFileSync(urlsLog, "utf8").trim().split("\n");
-    assert.deepEqual(logLines, [
+    assert.equal(resCnb.status, 0, `${resCnb.stdout}\n${resCnb.stderr}`);
+    assert.match(resCnb.stdout, /^VER=0\.0\.7 SRC=cnb$/m);
+    assert.equal(fs.existsSync(destCnb), true);
+    assert.deepEqual(fs.readFileSync(logCnb, "utf8").trim().split("\n"), [
       "GET https://cnb.cool/crazy0x70/JustForward/-/releases ACCEPT=application/json",
       "DL https://cnb.cool/crazy0x70/JustForward/-/releases/download/v0.0.7/SHA256SUMS",
       "DL https://cnb.cool/crazy0x70/JustForward/-/releases/download/v0.0.7/justforward-agent-linux-amd64",
+    ]);
+
+    // Case 2: GitHub faster -> selects GitHub and downloads exclusively from GitHub
+    const destGh = path.join(dir, "out-gh", "justforward-agent");
+    const logGh = path.join(dir, "gh.log");
+    const resGh = spawnSync("/bin/sh", ["-e", "-c", `
+GITHUB_REPO="https://github.com/crazy0x70/JustForward"
+CNB_REPO="https://cnb.cool/crazy0x70/JustForward"
+SELECTED_RELEASE_SOURCE=""
+RELEASE_VERSION=""
+FALLBACK_RELEASE_VERSION=""
+JUSTFORWARD_SOURCE_PROBE_TIMEOUT=2
+SHA256_CACHE_DIR="${path.join(dir, "cache-gh").replace(/\\/g, "/")}"
+mkdir -p "$SHA256_CACHE_DIR"
+${helpers}
+http_probe_url() {
+  case "$1" in
+    https://github.com/*) return 0 ;;
+    https://cnb.cool/*) sleep 0.3; return 0 ;;
+  esac
+  return 1
+}
+elf_binary_healthy() { [ -s "$1" ]; }
+restore_selinux_context() { :; }
+http_get_stdout() { return 22; }
+http_get_effective_url() {
+  printf 'REDIR %s\\n' "$1" >> "${logGh.replace(/\\/g, "/")}"
+  printf 'https://github.com/crazy0x70/JustForward/releases/tag/v0.0.7'
+}
+http_download_file() {
+  printf 'DL %s\\n' "$1" >> "${logGh.replace(/\\/g, "/")}"
+  case "$1" in
+    https://github.com/crazy0x70/JustForward/releases/download/v0.0.7/SHA256SUMS)
+      cp "${sumsFile.replace(/\\/g, "/")}" "$2"; return 0 ;;
+    https://github.com/crazy0x70/JustForward/releases/download/v0.0.7/justforward-agent-linux-amd64)
+      cp "${validBin.replace(/\\/g, "/")}" "$2"; return 0 ;;
+  esac
+  return 22
+}
+ensure_release_version
+printf 'VER=%s SRC=%s\\n' "$RELEASE_VERSION" "$SELECTED_RELEASE_SOURCE"
+download_release_binary "justforward-agent-linux-amd64" "${destGh.replace(/\\/g, "/")}" "JustForward Agent" ""
+`], { encoding: "utf8", timeout: 10_000 });
+
+    assert.equal(resGh.status, 0, `${resGh.stdout}\n${resGh.stderr}`);
+    assert.match(resGh.stdout, /^VER=0\.0\.7 SRC=github$/m);
+    assert.equal(fs.existsSync(destGh), true);
+    assert.deepEqual(fs.readFileSync(logGh, "utf8").trim().split("\n"), [
+      "REDIR https://github.com/crazy0x70/JustForward/releases/latest",
+      "DL https://github.com/crazy0x70/JustForward/releases/download/v0.0.7/SHA256SUMS",
+      "DL https://github.com/crazy0x70/JustForward/releases/download/v0.0.7/justforward-agent-linux-amd64",
     ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

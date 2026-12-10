@@ -11,7 +11,7 @@
 
 正式部署推荐单面板实例。数据库默认使用本地 SQLite（`./data/justforward.db`），也支持在线迁移切换至外部 MySQL（8.0.13+）或 PostgreSQL（12+）；使用外部数据库不会自动获得多副本部署能力。
 
-文档对应当前源码，面板镜像发布至 `ghcr.io/crazy0x70/justforward`（`linux/amd64` / `linux/arm64`），Agent 与 GOST 运行时二进制发布在 GitHub Releases。
+文档对应当前源码，面板镜像同步发布至 `ghcr.io/crazy0x70/justforward` 与 `docker.cnb.cool/crazy0x70/justforward`（`linux/amd64` / `linux/arm64`）；Agent、加固 GOST（`gost-amd64` / `gost-arm64`）与加固 Realm（`realm-amd64` / `realm-arm64`）运行时二进制及 `SHA256SUMS`（共 7 项发布资产）同步发布在 GitHub Releases 与 CNB Releases，面板更新检查、节点安装与自升级会自动测试 GitHub / CNB 延迟择优下载并自动回退。
 
 ## 推荐顺序
 

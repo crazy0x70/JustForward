@@ -29,97 +29,40 @@ EOF
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --apply)
-      APPLY=true
-      shift
-      ;;
-    --config-dir)
-      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
-        echo "[ERROR] --config-dir requires a directory" >&2
-        exit 1
-      fi
-      CONFIG_DIR="$2"
-      shift 2
-      ;;
-    --config-dir=*)
-      CONFIG_DIR="${1#--config-dir=}"
-      if [ -z "$CONFIG_DIR" ]; then
-        echo "[ERROR] --config-dir requires a directory" >&2
-        exit 1
-      fi
-      shift
-      ;;
-    --legacy-dir)
-      if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
-        echo "[ERROR] --legacy-dir requires a directory" >&2
-        exit 1
-      fi
-      LEGACY_CONFIG_DIR="$2"
-      shift 2
-      ;;
-    --legacy-dir=*)
-      LEGACY_CONFIG_DIR="${1#--legacy-dir=}"
-      if [ -z "$LEGACY_CONFIG_DIR" ]; then
-        echo "[ERROR] --legacy-dir requires a directory" >&2
-        exit 1
-      fi
-      shift
-      ;;
-    --help|-h)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "[ERROR] Unknown option: $1" >&2
-      usage >&2
-      exit 1
-      ;;
+    --apply) APPLY=true; shift ;;
+    --config-dir) [ "$#" -ge 2 ] && [ -n "${2:-}" ] || { echo "[ERROR] --config-dir requires a directory" >&2; exit 1; }; CONFIG_DIR="$2"; shift 2 ;;
+    --config-dir=*) CONFIG_DIR="${1#--config-dir=}"; [ -n "$CONFIG_DIR" ] || { echo "[ERROR] --config-dir requires a directory" >&2; exit 1; }; shift ;;
+    --legacy-dir) [ "$#" -ge 2 ] && [ -n "${2:-}" ] || { echo "[ERROR] --legacy-dir requires a directory" >&2; exit 1; }; LEGACY_CONFIG_DIR="$2"; shift 2 ;;
+    --legacy-dir=*) LEGACY_CONFIG_DIR="${1#--legacy-dir=}"; [ -n "$LEGACY_CONFIG_DIR" ] || { echo "[ERROR] --legacy-dir requires a directory" >&2; exit 1; }; shift ;;
+    --help|-h) usage; exit 0 ;;
+    *) echo "[ERROR] Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
 
 is_json_object_file() {
   _ijof_file="$1"
   [ -f "$_ijof_file" ] || return 1
-  if command -v jq >/dev/null 2>&1; then
-    jq -e 'type == "object"' "$_ijof_file" >/dev/null 2>&1
-    return $?
-  fi
+  if command -v jq >/dev/null 2>&1; then jq -e 'type == "object"' "$_ijof_file" >/dev/null 2>&1; return $?; fi
   if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import json,sys; d=json.load(open(sys.argv[1], "r", encoding="utf-8")); sys.exit(0 if isinstance(d, dict) else 1)' "$_ijof_file" >/dev/null 2>&1
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1],"r",encoding="utf-8")); sys.exit(0 if isinstance(d,dict) else 1)' "$_ijof_file" >/dev/null 2>&1
     return $?
   fi
   LC_ALL=C awk '
-    function skip_ws() {
-      while (pos <= slen) {
-        c = substr(src, pos, 1)
-        if (c == " " || c == "\t" || c == "\r" || c == "\n") pos++
-        else break
-      }
-    }
-    function is_hex(ch) {
-      return index("0123456789abcdefABCDEF", ch) > 0
-    }
-    function parse_str(   ch, i, code) {
+    function skip_ws() { while (pos <= slen && index(" \t\r\n", substr(src, pos, 1)) > 0) pos++ }
+    function parse_str(ch, i) {
       if (substr(src, pos, 1) != "\"") return 0
       pos++
       while (pos <= slen) {
         ch = substr(src, pos, 1)
         if (ch == "\"") { pos++; return 1 }
         if (ch == "\\") {
-          pos++
-          if (pos > slen) return 0
+          pos++; if (pos > slen) return 0
           ch = substr(src, pos, 1)
-          if (index("\"\\/bfnrt", ch) > 0) {
+          if (index("\"\\/bfnrt", ch) > 0) pos++
+          else if (ch == "u") {
             pos++
-          } else if (ch == "u") {
-            pos++
-            for (i = 0; i < 4; i++) {
-              if (pos > slen || !is_hex(substr(src, pos, 1))) return 0
-              pos++
-            }
-          } else {
-            return 0
-          }
+            for (i = 0; i < 4; i++) { if (pos > slen || index("0123456789abcdefABCDEF", substr(src, pos, 1)) == 0) return 0; pos++ }
+          } else return 0
           continue
         }
         if (ch == "\n" || ch == "\r" || ch == "\t") return 0
@@ -127,41 +70,31 @@ is_json_object_file() {
       }
       return 0
     }
-    function parse_num(   start, digits) {
+    function parse_num(start, d) {
       start = pos
       if (substr(src, pos, 1) == "-") pos++
       if (pos > slen) return 0
-      if (substr(src, pos, 1) == "0") {
-        pos++
-      } else if (substr(src, pos, 1) ~ /^[1-9]$/) {
-        while (pos <= slen && substr(src, pos, 1) ~ /^[0-9]$/) pos++
-      } else {
-        return 0
-      }
+      if (substr(src, pos, 1) == "0") pos++
+      else if (substr(src, pos, 1) ~ /^[1-9]$/) { while (pos <= slen && substr(src, pos, 1) ~ /^[0-9]$/) pos++ }
+      else return 0
       if (pos <= slen && substr(src, pos, 1) == ".") {
-        pos++
-        digits = 0
-        while (pos <= slen && substr(src, pos, 1) ~ /^[0-9]$/) { pos++; digits++ }
-        if (digits == 0) return 0
+        pos++; d = 0; while (pos <= slen && substr(src, pos, 1) ~ /^[0-9]$/) { pos++; d++ }
+        if (d == 0) return 0
       }
       if (pos <= slen && (substr(src, pos, 1) == "e" || substr(src, pos, 1) == "E")) {
-        pos++
-        if (pos <= slen && (substr(src, pos, 1) == "+" || substr(src, pos, 1) == "-")) pos++
-        digits = 0
-        while (pos <= slen && substr(src, pos, 1) ~ /^[0-9]$/) { pos++; digits++ }
-        if (digits == 0) return 0
+        pos++; if (pos <= slen && (substr(src, pos, 1) == "+" || substr(src, pos, 1) == "-")) pos++
+        d = 0; while (pos <= slen && substr(src, pos, 1) ~ /^[0-9]$/) { pos++; d++ }
+        if (d == 0) return 0
       }
       return pos > start
     }
     function parse_arr() {
       if (substr(src, pos, 1) != "[") return 0
-      pos++
-      skip_ws()
+      pos++; skip_ws()
       if (pos <= slen && substr(src, pos, 1) == "]") { pos++; return 1 }
       while (1) {
         if (!parse_val()) return 0
-        skip_ws()
-        if (pos > slen) return 0
+        skip_ws(); if (pos > slen) return 0
         if (substr(src, pos, 1) == "]") { pos++; return 1 }
         if (substr(src, pos, 1) != ",") return 0
         pos++
@@ -169,26 +102,20 @@ is_json_object_file() {
     }
     function parse_obj() {
       if (substr(src, pos, 1) != "{") return 0
-      pos++
-      skip_ws()
+      pos++; skip_ws()
       if (pos <= slen && substr(src, pos, 1) == "}") { pos++; return 1 }
       while (1) {
-        skip_ws()
-        if (!parse_str()) return 0
-        skip_ws()
-        if (pos > slen || substr(src, pos, 1) != ":") return 0
-        pos++
-        if (!parse_val()) return 0
-        skip_ws()
-        if (pos > slen) return 0
+        skip_ws(); if (!parse_str()) return 0
+        skip_ws(); if (pos > slen || substr(src, pos, 1) != ":") return 0
+        pos++; if (!parse_val()) return 0
+        skip_ws(); if (pos > slen) return 0
         if (substr(src, pos, 1) == "}") { pos++; return 1 }
         if (substr(src, pos, 1) != ",") return 0
         pos++
       }
     }
-    function parse_val(   ch) {
-      skip_ws()
-      if (pos > slen) return 0
+    function parse_val(ch) {
+      skip_ws(); if (pos > slen) return 0
       ch = substr(src, pos, 1)
       if (ch == "{") return parse_obj()
       if (ch == "[") return parse_arr()
@@ -198,19 +125,8 @@ is_json_object_file() {
       if (substr(src, pos, 4) == "null") { pos += 4; return 1 }
       return parse_num()
     }
-    {
-      if (NR > 1) src = src "\n"
-      src = src $0
-    }
-    END {
-      slen = length(src)
-      pos = 1
-      skip_ws()
-      if (pos > slen || !parse_obj()) exit 1
-      skip_ws()
-      if (pos <= slen) exit 1
-      exit 0
-    }
+    { src = (NR > 1 ? src "\n" : "") $0 }
+    END { slen = length(src); pos = 1; skip_ws(); if (pos > slen || !parse_obj()) exit 1; skip_ws(); exit (pos <= slen ? 1 : 0) }
   ' "$_ijof_file" 2>/dev/null
 }
 
@@ -218,13 +134,12 @@ json_escape() {
   printf '%s' "$1" | awk '
     BEGIN { ORS=""; first=1 }
     {
-      if (!first) printf "\\n"
-      first=0
-      gsub(/\\/, "\\\\")
-      gsub(/"/, "\\\"")
-      gsub(/\t/, "\\t")
-      gsub(/\r/, "\\r")
-      printf "%s", $0
+      if (!first) printf "\\n"; first=0; out=""
+      for (i = 1; i <= length($0); i++) {
+        c = substr($0, i, 1)
+        out = out (c == "\\" ? "\\\\" : c == "\"" ? "\\\"" : c == "\t" ? "\\t" : c == "\r" ? "\\r" : c == "\b" ? "\\b" : c == "\f" ? "\\f" : c)
+      }
+      printf "%s", out
     }
   '
 }
@@ -242,93 +157,52 @@ read_panel_url_canonical() {
   fi
   [ -n "$_rpuc_raw" ] || return 0
   printf '%s' "$_rpuc_raw" | awk '
-    function norm_ipv6(raw,    ip, dbl, left, right, nl, nr, lparts, rparts, total, g, i, bestS, bestL, curS, curL, out) {
+    function norm_ipv6(raw, ip, dbl, left, right, nl, nr, lparts, rparts, total, g, i, bestS, bestL, curS, curL, out) {
       if (substr(raw, 1, 1) != "[" || substr(raw, length(raw), 1) != "]") return raw
       ip = tolower(substr(raw, 2, length(raw) - 2))
       if (ip == "" || index(ip, ":::") > 0) return raw
-      dbl = index(ip, "::")
-      total = 0
+      dbl = index(ip, "::"); total = 0
       if (dbl > 0) {
-        left = substr(ip, 1, dbl - 1)
-        right = substr(ip, dbl + 2)
+        left = substr(ip, 1, dbl - 1); right = substr(ip, dbl + 2)
         if (index(right, "::") > 0) return raw
-        nl = (left == "" ? 0 : split(left, lparts, ":"))
-        nr = (right == "" ? 0 : split(right, rparts, ":"))
+        nl = (left == "" ? 0 : split(left, lparts, ":")); nr = (right == "" ? 0 : split(right, rparts, ":"))
         if (nl + nr > 7) return raw
         for (i = 1; i <= nl; i++) g[++total] = lparts[i]
         for (i = 1; i <= 8 - nl - nr; i++) g[++total] = "0"
         for (i = 1; i <= nr; i++) g[++total] = rparts[i]
-      } else {
-        if (split(ip, g, ":") != 8) return raw
-        total = 8
-      }
+      } else { if (split(ip, g, ":") != 8) return raw }
       for (i = 1; i <= 8; i++) {
         if (g[i] !~ /^[0-9a-f][0-9a-f]?[0-9a-f]?[0-9a-f]?$/) return raw
-        sub(/^0+/, "", g[i])
-        if (g[i] == "") g[i] = "0"
+        sub(/^0+/, "", g[i]); if (g[i] == "") g[i] = "0"
       }
-      if (g[1] == "0" && g[2] == "0" && g[3] == "0" && g[4] == "0" && g[5] == "0" && g[6] == "ffff") return raw
+      if (g[1]=="0" && g[2]=="0" && g[3]=="0" && g[4]=="0" && g[5]=="0" && g[6]=="ffff") return raw
       bestS = 0; bestL = 1; curS = 0; curL = 0
       for (i = 1; i <= 8; i++) {
-        if (g[i] == "0") {
-          if (curL == 0) curS = i
-          curL++
-          if (curL > bestL) { bestL = curL; bestS = curS }
-        } else {
-          curL = 0
-        }
+        if (g[i] == "0") { if (curL == 0) curS = i; curL++; if (curL > bestL) { bestL = curL; bestS = curS } }
+        else curL = 0
       }
-      if (bestS == 0) {
-        out = g[1]
-        for (i = 2; i <= 8; i++) out = out ":" g[i]
-        return "[" out "]"
-      }
+      if (bestS == 0) { out = g[1]; for (i = 2; i <= 8; i++) out = out ":" g[i]; return "[" out "]" }
       out = ""
       for (i = 1; i < bestS; i++) out = (out == "" ? g[i] : out ":" g[i])
       out = out "::"
-      for (i = bestS + bestL; i <= 8; i++) {
-        if (i == bestS + bestL) out = out g[i]
-        else out = out ":" g[i]
-      }
+      for (i = bestS + bestL; i <= 8; i++) out = out (i == bestS + bestL ? "" : ":") g[i]
       return "[" out "]"
     }
     {
-      s = $0
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
-      if (s == "") exit
+      s = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); if (s == "") exit
       if (s !~ /^[A-Za-z][A-Za-z0-9+.-]*:\/\//) s = "http://" s
-      idx = index(s, "://")
-      scheme = tolower(substr(s, 1, idx - 1))
-      rest = substr(s, idx + 3)
+      idx = index(s, "://"); scheme = tolower(substr(s, 1, idx - 1)); rest = substr(s, idx + 3)
       slash = index(rest, "/")
-      if (slash > 0) {
-        hostport = substr(rest, 1, slash - 1)
-        path = substr(rest, slash)
-      } else {
-        hostport = rest
-        path = ""
-      }
-      while (length(path) > 0 && substr(path, length(path), 1) == "/") {
-        path = substr(path, 1, length(path) - 1)
-      }
-      host = ""; port = ""
+      if (slash > 0) { hostport = substr(rest, 1, slash - 1); path = substr(rest, slash) } else { hostport = rest; path = "" }
+      sub(/\/+$/, "", path); host = ""; port = ""
       if (substr(hostport, 1, 1) == "[") {
         rb = index(hostport, "]")
-        if (rb > 0) {
-          host = norm_ipv6(tolower(substr(hostport, 1, rb)))
-          after = substr(hostport, rb + 1)
-          if (substr(after, 1, 1) == ":") port = substr(after, 2)
-        } else {
-          host = tolower(hostport)
-        }
+        if (rb > 0) { host = norm_ipv6(tolower(substr(hostport, 1, rb))); after = substr(hostport, rb + 1); if (substr(after, 1, 1) == ":") port = substr(after, 2) }
+        else host = tolower(hostport)
       } else {
         colon = index(hostport, ":")
-        if (colon > 0 && index(substr(hostport, colon + 1), ":") == 0) {
-          host = tolower(substr(hostport, 1, colon - 1))
-          port = substr(hostport, colon + 1)
-        } else {
-          host = tolower(hostport)
-        }
+        if (colon > 0 && index(substr(hostport, colon + 1), ":") == 0) { host = tolower(substr(hostport, 1, colon - 1)); port = substr(hostport, colon + 1) }
+        else host = tolower(hostport)
       }
       if ((scheme == "http" && port == "80") || (scheme == "https" && port == "443")) port = ""
       if (port != "") printf "%s://%s:%s%s", scheme, host, port, path
@@ -339,9 +213,7 @@ read_panel_url_canonical() {
 
 _mal_strip_slashes() {
   _mss_val="$1"
-  while [ "${_mss_val%/}" != "$_mss_val" ] && [ "$_mss_val" != "/" ]; do
-    _mss_val="${_mss_val%/}"
-  done
+  while [ "${_mss_val%/}" != "$_mss_val" ] && [ "$_mss_val" != "/" ]; do _mss_val="${_mss_val%/}"; done
   printf '%s' "$_mss_val"
 }
 
@@ -349,13 +221,8 @@ if [ -z "$EXPLICIT_STATE_DIR" ]; then
   _mal_clean_cfg="$(_mal_strip_slashes "$CONFIG_DIR")"
   case "$_mal_clean_cfg" in
     */instances/*/agent)
-      _mal_tmp="${_mal_clean_cfg%/agent}"
-      _mal_slot_key="${_mal_tmp##*/}"
-      case "$_mal_slot_key" in
-        ''|*[!A-Za-z0-9_-]*) ;;
-        *) STATE_ROOT="/var/lib/justforward-agent-${_mal_slot_key}" ;;
-      esac
-      ;;
+      _mal_slot_key="${_mal_clean_cfg%/agent}"; _mal_slot_key="${_mal_slot_key##*/}"
+      case "$_mal_slot_key" in ''|*[!A-Za-z0-9_-]*) ;; *) STATE_ROOT="/var/lib/justforward-agent-${_mal_slot_key}" ;; esac ;;
   esac
 fi
 
@@ -408,7 +275,7 @@ if [ -n "$_mal_legacy_panel" ]; then
   if [ -d "$_mal_instances_dir" ]; then
     for _mal_slot_cfg in "$_mal_instances_dir"/*/agent/config.json; do
       [ -f "$_mal_slot_cfg" ] || continue
-      [ "$_mal_slot_cfg" = "$_mal_target_norm" ] && continue
+      if [ "$_mal_slot_cfg" = "$_mal_target_norm" ]; then continue; fi
       _mal_slot_panel="$(read_panel_url_canonical "$_mal_slot_cfg")"
       if [ -n "$_mal_slot_panel" ] && [ "$_mal_slot_panel" = "$_mal_legacy_panel" ]; then
         echo "[INFO] Panel ${_mal_legacy_panel} is already managed by named slot: ${_mal_slot_cfg}"

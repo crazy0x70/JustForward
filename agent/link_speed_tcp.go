@@ -54,7 +54,9 @@ func (m *speedMeter) add(n int) {
 	}
 }
 func (m *speedMeter) sample() {
-	now := time.Now()
+	m.sampleAt(time.Now())
+}
+func (m *speedMeter) sampleAt(now time.Time) {
 	elapsed := now.Sub(m.last).Seconds()
 	if elapsed <= 0 {
 		return
@@ -70,12 +72,20 @@ func (m *speedMeter) sample() {
 	m.lastBytes = m.bytes
 }
 func (m *speedMeter) result() speedMeasurement {
-	m.sample()
-	duration := time.Since(m.start).Milliseconds()
+	now := time.Now()
+	if now.Sub(m.last) >= speedSampleInterval {
+		m.sampleAt(now)
+	}
+	duration := now.Sub(m.start).Milliseconds()
 	if duration < 1 {
 		duration = 1
 	}
-	return speedMeasurement{Bytes: m.bytes, DurationMs: duration, Mbps: float64(m.bytes) * 8 / float64(duration) / 1000, PeakMbps: m.peak}
+	mbps := float64(m.bytes) * 8 / float64(duration) / 1000
+	peak := m.peak
+	if peak == 0 {
+		peak = mbps
+	}
+	return speedMeasurement{Bytes: m.bytes, DurationMs: duration, Mbps: mbps, PeakMbps: peak}
 }
 
 type speedTCPUpdate struct {

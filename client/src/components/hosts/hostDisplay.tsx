@@ -11,18 +11,12 @@ function readJsonCache<T>(key: string, fallback: T): T {
   try {
     const raw = window.localStorage.getItem(key);
     return raw ? JSON.parse(raw) as T : fallback;
-  } catch {
-    return fallback;
-  }
+  } catch { return fallback; }
 }
 
 function writeJsonCache(key: string, value: unknown) {
   if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // Cached UI data is optional; ignore storage failures.
-  }
+  try { window.localStorage.setItem(key, JSON.stringify(value)); } catch {}
 }
 
 export function readCachedHostMetrics(hostId: number | string) {
@@ -30,54 +24,32 @@ export function readCachedHostMetrics(hostId: number | string) {
   return Array.isArray(metrics) ? metrics : [];
 }
 
-export function writeCachedHostMetrics(hostId: number | string, metrics: any[]) {
-  writeJsonCache(`${HOST_METRICS_CACHE_PREFIX}${hostId}`, metrics.slice(0, 2));
-}
-
-export function metricUsageIndicatorClass(isOnline: boolean) {
-  return isOnline ? "bg-kumo-brand" : "bg-kumo-interact";
-}
+export const writeCachedHostMetrics = (hostId: number | string, metrics: any[]) => writeJsonCache(`${HOST_METRICS_CACHE_PREFIX}${hostId}`, metrics.slice(0, 2));
+export const metricUsageIndicatorClass = (isOnline: boolean) => (isOnline ? "bg-kumo-brand" : "bg-kumo-interact");
 
 export function formatUptime(seconds: number | null | undefined): string {
   if (!seconds) return "-";
-  const d = Math.floor(seconds / 86400);
-  const h = Math.floor((seconds % 86400) / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
+  const d = Math.floor(seconds / 86400), h = Math.floor((seconds % 86400) / 3600), m = Math.floor((seconds % 3600) / 60);
   if (d > 0) return translateText("{0}天 {1}小时", [d, h]);
   if (h > 0) return translateText("{0}小时 {1}分", [h, m]);
   return translateText("{0}分钟", [m]);
 }
 
 export function formatHostPortRange(host: any): string {
-  const start = host?.portRangeStart;
-  const end = host?.portRangeEnd;
   const allowlist = String(host?.portAllowlist || "").trim();
-  const rangePart = start != null || end != null
-    ? `${start ?? 1}-${end ?? 65535}`
-    : "";
+  const rangePart = host?.portRangeStart != null || host?.portRangeEnd != null ? `${host?.portRangeStart ?? 1}-${host?.portRangeEnd ?? 65535}` : "";
   if (rangePart && allowlist) return `${rangePart} (+${allowlist})`;
-  if (rangePart) return rangePart;
-  if (allowlist) return allowlist;
-  return translateText("不限");
-}
-
-function normalizeVersion(version: string | null | undefined) {
-  return String(version || "").trim().replace(/^v/i, "");
+  return rangePart || allowlist || translateText("不限");
 }
 
 export function compareVersions(a: string | null | undefined, b: string | null | undefined) {
   const splitVer = (raw: string | null | undefined) => {
-    const norm = normalizeVersion(raw);
-    const dashIdx = norm.indexOf("-");
-    const coreStr = dashIdx >= 0 ? norm.slice(0, dashIdx) : norm;
-    const preStr = dashIdx >= 0 ? norm.slice(dashIdx + 1) : "";
-    const core = coreStr.split(".").map((x) => Number.parseInt(x, 10) || 0);
-    return { core, pre: preStr };
+    const norm = String(raw || "").trim().replace(/^v/i, "");
+    const dash = norm.indexOf("-");
+    return { core: (dash >= 0 ? norm.slice(0, dash) : norm).split(".").map((x) => Number.parseInt(x, 10) || 0), pre: dash >= 0 ? norm.slice(dash + 1) : "" };
   };
-  const va = splitVer(a);
-  const vb = splitVer(b);
-  const len = Math.max(va.core.length, vb.core.length);
-  for (let i = 0; i < len; i++) {
+  const va = splitVer(a), vb = splitVer(b);
+  for (let i = 0; i < Math.max(va.core.length, vb.core.length); i++) {
     const diff = (va.core[i] || 0) - (vb.core[i] || 0);
     if (diff !== 0) return diff > 0 ? 1 : -1;
   }
@@ -87,10 +59,8 @@ export function compareVersions(a: string | null | undefined, b: string | null |
   return va.pre.localeCompare(vb.pre, undefined, { numeric: true });
 }
 
-export function isAgentVersionBehind(version: string | null | undefined, target: string | null | undefined) {
-  if (!version || !target) return false;
-  return compareVersions(version, target) < 0;
-}
+export const isAgentVersionBehind = (version: string | null | undefined, target: string | null | undefined) =>
+  Boolean(version && target && compareVersions(version, target) < 0);
 
 export function isAgentUpgradeTimedOut(host: any) {
   if (!host?.agentUpgradeRequested || !host.agentUpgradeRequestedAt) return false;
@@ -98,59 +68,28 @@ export function isAgentUpgradeTimedOut(host: any) {
   return Number.isFinite(requestedAt) && Date.now() - requestedAt > AGENT_UPGRADE_TIMEOUT_MS;
 }
 
-function isPrimaryAddressFallbackVisible(value: unknown) {
-  const text = String(value || "").trim();
-  return !!text && text !== "unknown" && !text.includes(":");
-}
-
-export function hostAddressLines(host: any) {
-  const rows: Array<{ label: string; value: string }> = [];
-  if (host.ipv4) rows.push({ label: "IPv4", value: host.ipv4 });
-  if (host.ipv6) rows.push({ label: "IPv6", value: host.ipv6 });
-  if (rows.length === 0 && host.ip && host.ip !== "unknown") rows.push({ label: "IP", value: host.ip });
-  if (rows.length === 0) rows.push({ label: "IP", value: "-" });
-  return rows;
-}
-
 export function hostPrimaryAddressLines(host: any) {
-  const rows: Array<{ label: string; value: string }> = [];
   const entryIp = String(host?.entryIp || "").trim();
-  if (entryIp) {
-    rows.push({ label: translateText("入口"), value: entryIp });
-    return rows;
-  }
-  if (host?.ipv4) rows.push({ label: "IPv4", value: host.ipv4 });
-  if (rows.length === 0 && isPrimaryAddressFallbackVisible(host?.ip)) rows.push({ label: "IP", value: host.ip });
-  if (rows.length === 0 && host?.ipv6) rows.push({ label: "IPv6", value: host.ipv6 });
-  if (rows.length === 0) rows.push({ label: "IP", value: "-" });
-  return rows;
-}
-
-export function agentDetectedIpText(host: any) {
-  return hostAddressText(host);
+  if (entryIp) return [{ label: translateText("入口"), value: entryIp }];
+  if (host?.ipv4) return [{ label: "IPv4", value: host.ipv4 }];
+  const ip = String(host?.ip || "").trim();
+  if (ip && ip !== "unknown" && !ip.includes(":")) return [{ label: "IP", value: host.ip }];
+  if (host?.ipv6) return [{ label: "IPv6", value: host.ipv6 }];
+  return [{ label: "IP", value: "-" }];
 }
 
 export function hostAddressText(host: any) {
-  const parts: string[] = [];
-  if (host?.ipv4) parts.push(`IPv4 ${host.ipv4}`);
-  if (host?.ipv6) parts.push(`IPv6 ${host.ipv6}`);
+  const parts = [host?.ipv4 ? `IPv4 ${host.ipv4}` : "", host?.ipv6 ? `IPv6 ${host.ipv6}` : ""].filter(Boolean);
   if (parts.length === 0 && host?.ip && host.ip !== "unknown") parts.push(`IP ${host.ip}`);
   return parts.join("  /  ") || "-";
 }
 
 export function hostPrimaryAddressText(host: any) {
   const entryIp = String(host?.entryIp || "").trim();
-  if (entryIp) return entryIp;
-  const rows = hostPrimaryAddressLines(host);
-  return rows.map((row) => `${row.label} ${row.value}`).join("  /  ") || "-";
+  return entryIp || hostPrimaryAddressLines(host).map((r) => `${r.label} ${r.value}`).join("  /  ") || "-";
 }
 
-export function hostRegionText(host: any) {
-  const parts = [host?.geoCountryName || host?.geoCountryCode, host?.geoRegion]
-    .map((value) => String(value || "").trim())
-    .filter(Boolean);
-  return parts.join(" / ");
-}
+export const hostRegionText = (host: any) => [host?.geoCountryName || host?.geoCountryCode, host?.geoRegion].map((v) => String(v || "").trim()).filter(Boolean).join(" / ");
 
 export function HostRegionBadge({ host, compact = false }: { host: any; compact?: boolean }) {
   const countryCode = String(host?.geoCountryCode || "").trim().toLowerCase();
@@ -158,12 +97,8 @@ export function HostRegionBadge({ host, compact = false }: { host: any; compact?
   const fallbackCode = countryCode.toUpperCase();
   const regionText = hostRegionText(host);
   const hasGeo = !!(flagUrl || regionText);
-  const title = hasGeo ? [fallbackCode, regionText].filter(Boolean).join(" ") : translateText("地区获取中");
   return (
-    <span
-      className={`inline-flex min-w-0 max-w-full shrink items-center gap-1 text-muted-foreground ${hasGeo ? "" : "opacity-70"} ${compact ? "text-[11px]" : "text-xs"}`}
-      title={title}
-    >
+    <span className={`inline-flex min-w-0 max-w-full shrink items-center gap-1 text-muted-foreground ${hasGeo ? "" : "opacity-70"} ${compact ? "text-[11px]" : "text-xs"}`} title={hasGeo ? [fallbackCode, regionText].filter(Boolean).join(" ") : translateText("地区获取中")}>
       {flagUrl && (
         <>
           <img
@@ -172,9 +107,9 @@ export function HostRegionBadge({ host, compact = false }: { host: any; compact?
             loading="lazy"
             referrerPolicy="no-referrer"
             className={`${compact ? "h-3 w-4" : "h-3.5 w-5"} shrink-0 rounded-[2px] object-cover`}
-            onError={(event) => {
-              event.currentTarget.style.display = "none";
-              const fallback = event.currentTarget.nextElementSibling as HTMLElement | null;
+            onError={(e) => {
+              e.currentTarget.style.display = "none";
+              const fallback = e.currentTarget.nextElementSibling as HTMLElement | null;
               if (fallback) fallback.style.display = "inline";
             }}
           />

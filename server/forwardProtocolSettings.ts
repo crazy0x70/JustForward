@@ -47,11 +47,6 @@ export function isTunnelProtocolEnabled(settings: ForwardProtocolSettings, tunne
   return key !== null && isForwardProtocolKeyEnabled(settings, key);
 }
 
-export function isRuleProtocolEnabled(settings: ForwardProtocolSettings, rule: any, tunnel?: any | null) {
-  if ((rule?.forwardType === "gost" || rule?.forwardType === "realm") && rule?.tunnelId && tunnel && !getTunnelProtocolKey(tunnel)) return false;
-  return isForwardProtocolKeyEnabled(settings, getRuleProtocolKey(rule, tunnel));
-}
-
 export function disabledProtocolError(key: ForwardProtocolKey | null) {
   const label = key ? FORWARD_PROTOCOL_LABELS[key] : "该协议";
   return `${label} ${UNSUPPORTED_FORWARD_PROTOCOL_MESSAGE}`;

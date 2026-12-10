@@ -4,104 +4,48 @@ import type { SqliteDatabase } from "./databaseDrivers";
 import { getDatabaseKind, getPool, getPostgresPool, getSqlite } from "./dbRuntime";
 
 export type ColumnType = "id" | "text" | "longtext" | "varchar" | "int" | "bigint" | "real" | "bool" | "epoch";
-
-export type ColumnDef = {
-  name: string;
-  type: ColumnType;
-  notNull?: boolean;
-  default?: string | number | boolean | null | "now";
-  length?: number;
-};
-
-export type TableDef = {
-  name: string;
-  columns: ColumnDef[];
-  unique?: string[][];
-  indexes?: string[][];
-};
+export type ColumnDef = { name: string; type: ColumnType; notNull?: boolean; primaryKey?: boolean; default?: string | number | boolean | null | "now"; length?: number };
+export type TableDef = { name: string; columns: ColumnDef[]; unique?: string[][]; indexes?: string[][] };
 
 const c = (name: string, type: ColumnType, opts: Omit<ColumnDef, "name" | "type"> = {}): ColumnDef => ({ name, type, ...opts });
 
 export const MIGRATION_TABLES = [
-  "users",
-  "hosts",
-  "agent_installations",
-  "tunnels",
-  "tunnel_exit_nodes",
-  "tunnel_hops",
-  "forward_rule_tunnel_exits",
-  "forward_rules",
-  "forward_groups",
-  "forward_group_members",
-  "forward_group_events",
-  "host_metrics",
-  "host_traffic_counters",
-  "user_traffic_counters",
-  "forward_rule_traffic_counters",
-  "resource_traffic_baselines",
-  "traffic_stats",
-  "traffic_stat_buckets",
-  "operations_traffic_daily",
-  "operations_source_daily",
-  "operations_source_status",
-  "operations_ip_geo",
-  "agent_traffic_reports",
-  "tunnel_latency_stats",
-  "forward_group_latency_stats",
-  "ip_geo_cache",
-  "tcping_stats",
-  "probe_counter_snapshots",
-  "forward_tests",
-  "user_host_permissions",
-  "user_tunnel_permissions",
-  "user_forward_group_permissions",
-  "system_settings",
-  "config_audit_events",
+  "users", "hosts", "agent_installations", "tunnels", "tunnel_exit_nodes", "tunnel_hops",
+  "forward_rule_tunnel_exits", "forward_rules", "forward_groups", "forward_group_members", "forward_group_events",
+  "host_metrics", "host_traffic_counters", "user_traffic_counters", "forward_rule_traffic_counters",
+  "resource_traffic_baselines", "traffic_stats", "traffic_stat_buckets",
+  "operations_traffic_daily", "operations_source_daily", "operations_source_status", "operations_ip_geo",
+  "agent_traffic_reports", "tunnel_latency_stats", "forward_group_latency_stats", "ip_geo_cache",
+  "tcping_stats", "probe_counter_snapshots", "forward_tests",
+  "user_host_permissions", "user_tunnel_permissions", "user_forward_group_permissions",
+  "system_settings", "config_audit_events",
 ] as const;
 
 const LAST_AUTO_TRAFFIC_RESET_BACKFILL_MARKER = "last-auto-traffic-reset-backfill-v1";
 
 function backfillSqliteLastAutoTrafficReset(sqlite: SqliteDatabase) {
-  const migrate = sqlite.transaction(() => {
-    const claimed = sqlite.prepare(
-      "INSERT OR IGNORE INTO system_settings (key, value, updatedAt) VALUES (?, '1', unixepoch())",
-    ).run(LAST_AUTO_TRAFFIC_RESET_BACKFILL_MARKER);
+  sqlite.transaction(() => {
+    const claimed = sqlite.prepare("INSERT OR IGNORE INTO system_settings (key, value, updatedAt) VALUES (?, '1', unixepoch())")
+      .run(LAST_AUTO_TRAFFIC_RESET_BACKFILL_MARKER);
     if (claimed.changes === 0) return;
-    sqlite.exec(
-      'UPDATE "users" SET "lastAutoTrafficReset" = "lastTrafficReset" WHERE "lastAutoTrafficReset" IS NULL AND "lastTrafficReset" IS NOT NULL',
-    );
-  });
-  migrate();
+    sqlite.exec('UPDATE "users" SET "lastAutoTrafficReset" = "lastTrafficReset" WHERE "lastAutoTrafficReset" IS NULL AND "lastTrafficReset" IS NOT NULL');
+  })();
 }
 
 async function backfillMysqlLastAutoTrafficReset(pool: Pool) {
-  const [rows] = await pool.query<any[]>(
-    "SELECT `key` FROM `system_settings` WHERE `key` = ? LIMIT 1",
-    [LAST_AUTO_TRAFFIC_RESET_BACKFILL_MARKER],
-  );
+  const [rows] = await pool.query<any[]>("SELECT `key` FROM `system_settings` WHERE `key` = ? LIMIT 1", [LAST_AUTO_TRAFFIC_RESET_BACKFILL_MARKER]);
   if (rows.length > 0) return;
-  await pool.query(
-    'UPDATE `users` SET `lastAutoTrafficReset` = `lastTrafficReset` WHERE `lastAutoTrafficReset` IS NULL AND `lastTrafficReset` IS NOT NULL',
-  );
-  await pool.execute(
-    "INSERT INTO system_settings (`key`, value, updatedAt) VALUES (?, '1', UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE `key` = `key`",
-    [LAST_AUTO_TRAFFIC_RESET_BACKFILL_MARKER],
-  );
+  await pool.query('UPDATE `users` SET `lastAutoTrafficReset` = `lastTrafficReset` WHERE `lastAutoTrafficReset` IS NULL AND `lastTrafficReset` IS NOT NULL');
+  await pool.execute("INSERT INTO system_settings (`key`, value, updatedAt) VALUES (?, '1', UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE `key` = `key`", [LAST_AUTO_TRAFFIC_RESET_BACKFILL_MARKER]);
 }
 
 async function backfillPostgresqlLastAutoTrafficReset(pool: pg.Pool) {
   await pool.query(
     `WITH claimed AS (
-       INSERT INTO "system_settings" ("key", value, "updatedAt")
-       VALUES ($1, '1', EXTRACT(EPOCH FROM NOW())::INT)
-       ON CONFLICT ("key") DO NOTHING
-       RETURNING "key"
+       INSERT INTO "system_settings" ("key", value, "updatedAt") VALUES ($1, '1', EXTRACT(EPOCH FROM NOW())::INT) ON CONFLICT ("key") DO NOTHING RETURNING "key"
      )
-     UPDATE "users"
-     SET "lastAutoTrafficReset" = "lastTrafficReset"
-     WHERE "lastAutoTrafficReset" IS NULL
-       AND "lastTrafficReset" IS NOT NULL
-       AND EXISTS (SELECT 1 FROM claimed)`,
+     UPDATE "users" SET "lastAutoTrafficReset" = "lastTrafficReset"
+     WHERE "lastAutoTrafficReset" IS NULL AND "lastTrafficReset" IS NOT NULL AND EXISTS (SELECT 1 FROM claimed)`,
     [LAST_AUTO_TRAFFIC_RESET_BACKFILL_MARKER],
   );
 }
@@ -181,7 +125,7 @@ const tables: TableDef[] = [
       c("createdAt", "epoch", { notNull: true, default: "now" }), c("lastSeenAt", "epoch", { notNull: true, default: "now" }),
     ],
     unique: [["sid"]],
-    indexes: [["userId"], ["userId", "kind"], ["expiresAt"]],
+    indexes: [["userId"], ["userId", "kind"], ["expiresAt"], ["revokedAt"]],
   },
   {
     name: "hosts",
@@ -384,88 +328,55 @@ const tables: TableDef[] = [
   { name: "user_host_permissions", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("hostId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "hostId"]], indexes: [["hostId"]] },
   { name: "user_tunnel_permissions", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("tunnelId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "tunnelId"]], indexes: [["tunnelId"]] },
   { name: "user_forward_group_permissions", columns: [c("id", "id"), c("userId", "int", { notNull: true }), c("forwardGroupId", "int", { notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], unique: [["userId", "forwardGroupId"]], indexes: [["forwardGroupId"]] },
-  { name: "system_settings", columns: [c("key", "varchar", { length: 191, notNull: true }), c("value", "longtext"), c("updatedAt", "epoch", { notNull: true, default: "now" })], unique: [["key"]] },
+  { name: "system_settings", columns: [c("key", "varchar", { length: 191, notNull: true, primaryKey: true }), c("value", "longtext"), c("updatedAt", "epoch", { notNull: true, default: "now" })] },
   { name: "config_audit_events", columns: [c("id", "id"), c("resourceType", "varchar", { length: 32, notNull: true }), c("resourceId", "int", { notNull: true }), c("hostId", "int"), c("action", "varchar", { length: 32, notNull: true }), c("source", "varchar", { length: 64, notNull: true, default: "system" }), c("actorUserId", "int"), c("actorName", "text"), c("requestId", "varchar", { length: 64 }), c("requestPath", "text"), c("beforeJson", "text"), c("afterJson", "text"), c("diffJson", "text"), c("configHash", "varchar", { length: 64, notNull: true }), c("createdAt", "epoch", { notNull: true, default: "now" })], indexes: [["resourceType", "resourceId", "id"], ["hostId", "id"], ["actorUserId", "id"]] },
 ];
 
 const seedSettings = [
-  ["authCaptchaEnabled", "true"],
-  ["authCaptchaProvider", "random"],
-  ["lookingGlassUserEnabled", "true"],
-  ["allowMultiDeviceLogin", "false"],
-  ["allowPrivateRuleTargets", "false"],
-  ["sequentialPortAllocation", "true"],
+  ["authCaptchaEnabled", "true"], ["authCaptchaProvider", "random"],
+  ["allowPrivateRuleTargets", "false"], ["sequentialPortAllocation", "true"],
 ] as const;
 
-export function getDatabaseTableDefs(): readonly TableDef[] {
-  return tables;
-}
+export const getDatabaseTableDefs = (): readonly TableDef[] => tables;
 
 type SchemaKind = "mysql" | "sqlite" | "postgresql";
-
-function quote(kind: SchemaKind, id: string) {
-  if (kind === "mysql") return `\`${id.replace(/`/g, "``")}\``;
-  return `"${id.replace(/"/g, "\"\"")}"`;
-}
+const quote = (kind: SchemaKind, id: string) => (kind === "mysql" ? `\`${id.replace(/`/g, "``")}\`` : `"${id.replace(/"/g, "\"\"")}"`);
+const indexName = (prefix: string, table: string, cols: string[]) => `${prefix}_${table}_${cols.join("_")}`.slice(0, 60);
 
 function defaultSql(kind: SchemaKind, value: ColumnDef["default"], columnType?: ColumnType) {
-  if (value === undefined || value === null) return "";
-  if (kind === "mysql" && (columnType === "text" || columnType === "longtext")) return "";
+  if (value === undefined || value === null || (kind === "mysql" && (columnType === "text" || columnType === "longtext"))) return "";
   if (value === "now") {
-    if (kind === "mysql") return " DEFAULT (UNIX_TIMESTAMP())";
-    if (kind === "postgresql") return " DEFAULT (EXTRACT(EPOCH FROM NOW())::INT)";
-    return " DEFAULT (unixepoch())";
+    return kind === "mysql" ? " DEFAULT (UNIX_TIMESTAMP())" : kind === "postgresql" ? " DEFAULT (EXTRACT(EPOCH FROM NOW())::INT)" : " DEFAULT (unixepoch())";
   }
-  if (typeof value === "boolean") {
-    return kind === "postgresql" ? ` DEFAULT ${value ? "TRUE" : "FALSE"}` : ` DEFAULT ${value ? 1 : 0}`;
-  }
-  if (typeof value === "number") return ` DEFAULT ${value}`;
-  return ` DEFAULT '${String(value).replace(/'/g, "''")}'`;
+  if (typeof value === "boolean") return kind === "postgresql" ? ` DEFAULT ${value ? "TRUE" : "FALSE"}` : ` DEFAULT ${value ? 1 : 0}`;
+  return typeof value === "number" ? ` DEFAULT ${value}` : ` DEFAULT '${String(value).replace(/'/g, "''")}'`;
 }
 
 function columnSql(kind: SchemaKind, column: ColumnDef, forAlter = false) {
   const name = quote(kind, column.name);
   if (column.type === "id") {
     if (forAlter) return "";
-    if (kind === "mysql") return `${name} BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY`;
-    if (kind === "postgresql") return `${name} BIGSERIAL PRIMARY KEY`;
-    return `${name} INTEGER PRIMARY KEY AUTOINCREMENT`;
+    return kind === "mysql" ? `${name} BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY`
+      : kind === "postgresql" ? `${name} BIGSERIAL PRIMARY KEY`
+      : `${name} INTEGER PRIMARY KEY AUTOINCREMENT`;
   }
+  const varchar = `VARCHAR(${column.length || 191})`;
   const type = kind === "sqlite"
     ? (column.type === "varchar" || column.type === "text" || column.type === "longtext" ? "TEXT" : column.type === "real" ? "REAL" : "INTEGER")
     : kind === "postgresql"
-      ? ({
-        text: "TEXT",
-        longtext: "TEXT",
-        varchar: `VARCHAR(${column.length || 191})`,
-        int: "INTEGER",
-        bigint: "BIGINT",
-        real: "DOUBLE PRECISION",
-        bool: "BOOLEAN",
-        epoch: "INTEGER",
-      } as Record<ColumnType, string>)[column.type]
-    : ({
-      text: "TEXT",
-      longtext: "LONGTEXT",
-      varchar: `VARCHAR(${column.length || 191})`,
-      int: "INT",
-      bigint: "BIGINT",
-      real: "DOUBLE",
-      bool: "BOOLEAN",
-      epoch: "INT",
-    } as Record<ColumnType, string>)[column.type];
-  return `${name} ${type}${column.notNull ? " NOT NULL" : ""}${defaultSql(kind, column.default, column.type)}`;
+      ? ({ text: "TEXT", longtext: "TEXT", varchar, int: "INTEGER", bigint: "BIGINT", real: "DOUBLE PRECISION", bool: "BOOLEAN", epoch: "INTEGER" } as Record<ColumnType, string>)[column.type]
+      : ({ text: "TEXT", longtext: "LONGTEXT", varchar, int: "INT", bigint: "BIGINT", real: "DOUBLE", bool: "BOOLEAN", epoch: "INT" } as Record<ColumnType, string>)[column.type];
+  return `${name} ${type}${column.notNull ? " NOT NULL" : ""}${defaultSql(kind, column.default, column.type)}${!forAlter && column.primaryKey ? " PRIMARY KEY" : ""}`;
 }
 
 function mysqlKey(table: string, prefix: string, cols: string[]) {
-  const rawName = `${prefix}_${table}_${cols.join("_")}`.slice(0, 60);
-  const name = quote("mysql", rawName);
+  const rawName = indexName(prefix, table, cols);
   const expr = cols.map((col) => {
     const def = tables.find((t) => t.name === table)?.columns.find((c) => c.name === col);
     const q = quote("mysql", col);
     return def?.type === "text" || def?.type === "longtext" ? `${q}(191)` : q;
   }).join(", ");
-  return { name, expr, rawName };
+  return { name: quote("mysql", rawName), expr, rawName };
 }
 
 async function mysqlSchemaQuery(pool: Pool, sql: string, context: string, duplicateCode?: string) {
@@ -474,8 +385,6 @@ async function mysqlSchemaQuery(pool: Pool, sql: string, context: string, duplic
   } catch (error) {
     const code = String((error as { code?: unknown })?.code || "");
     const errno = Number((error as { errno?: unknown })?.errno);
-    // Concurrent initializers may have already added this exact column/index.
-    // Permission, data, storage and lock errors must fail initialization.
     if (duplicateCode && (code === duplicateCode || errno === (duplicateCode === "ER_DUP_FIELDNAME" ? 1060 : 1061))) return;
     console.error(`[DatabaseSchema] MySQL migration failed ${context} code=${/^[A-Z0-9_]+$/.test(code) ? code : "UNKNOWN"}`);
     throw error;
@@ -483,49 +392,31 @@ async function mysqlSchemaQuery(pool: Pool, sql: string, context: string, duplic
 }
 
 async function ensureMysqlSchema(pool: Pool) {
-  let addedColumns = 0;
-  let addedIndexes = 0;
-  let widenedColumns = 0;
+  let addedColumns = 0, addedIndexes = 0, widenedColumns = 0;
   for (const table of tables) {
     const columns = table.columns.map((column) => columnSql("mysql", column)).filter(Boolean);
-    const unique = (table.unique || []).map((cols) => {
-      const key = mysqlKey(table.name, "uniq", cols);
-      return `UNIQUE KEY ${key.name} (${key.expr})`;
-    });
-    const indexes = (table.indexes || []).map((cols) => {
-      const key = mysqlKey(table.name, "idx", cols);
-      return `KEY ${key.name} (${key.expr})`;
-    });
-    await mysqlSchemaQuery(pool,
-      `CREATE TABLE IF NOT EXISTS ${quote("mysql", table.name)} (${[...columns, ...unique, ...indexes].join(", ")}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`,
-      `operation=create-table table=${table.name}`,
-    );
+    const unique = (table.unique || []).map((cols) => { const k = mysqlKey(table.name, "uniq", cols); return `UNIQUE KEY ${k.name} (${k.expr})`; });
+    const indexes = (table.indexes || []).map((cols) => { const k = mysqlKey(table.name, "idx", cols); return `KEY ${k.name} (${k.expr})`; });
+    await mysqlSchemaQuery(pool, `CREATE TABLE IF NOT EXISTS ${quote("mysql", table.name)} (${[...columns, ...unique, ...indexes].join(", ")}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`, `operation=create-table table=${table.name}`);
     const columnResult = await mysqlSchemaQuery(pool, `SHOW COLUMNS FROM ${quote("mysql", table.name)}`, `operation=inspect-columns table=${table.name}`);
-    const existingColumns = new Map((columnResult![0] as Array<{ Field: string; Type: string }>).map(row => [row.Field, row.Type]));
+    const existingColumns = new Map((columnResult![0] as Array<{ Field: string; Type: string }>).map((row) => [row.Field, row.Type]));
     const indexResult = await mysqlSchemaQuery(pool, `SHOW INDEX FROM ${quote("mysql", table.name)}`, `operation=inspect-indexes table=${table.name}`);
-    const existingIndexes = new Set((indexResult![0] as Array<{ Key_name: string }>).map(row => row.Key_name));
+    const existingIndexes = new Set((indexResult![0] as Array<{ Key_name: string }>).map((row) => row.Key_name));
     for (const column of table.columns) {
       if (column.type === "id") continue;
       if (!existingColumns.has(column.name)) {
-        await mysqlSchemaQuery(pool, `ALTER TABLE ${quote("mysql", table.name)} ADD COLUMN ${columnSql("mysql", column, true)}`,
-          `operation=add-column table=${table.name} column=${column.name}`, "ER_DUP_FIELDNAME");
+        await mysqlSchemaQuery(pool, `ALTER TABLE ${quote("mysql", table.name)} ADD COLUMN ${columnSql("mysql", column, true)}`, `operation=add-column table=${table.name} column=${column.name}`, "ER_DUP_FIELDNAME");
         addedColumns++;
-      }
-      // Existing LONGTEXT columns need no ALTER on every startup. In
-      // particular, avoid taking needless metadata locks on busy old tables.
-      if (column.type === "longtext" && existingColumns.has(column.name) && existingColumns.get(column.name)?.toLowerCase() !== "longtext") {
-        const definition = columnSql("mysql", column, true);
-        await mysqlSchemaQuery(pool, `ALTER TABLE ${quote("mysql", table.name)} MODIFY COLUMN ${definition}${column.notNull ? "" : " NULL"}`,
-          `operation=widen-column table=${table.name} column=${column.name}`);
+      } else if (column.type === "longtext" && existingColumns.get(column.name)?.toLowerCase() !== "longtext") {
+        await mysqlSchemaQuery(pool, `ALTER TABLE ${quote("mysql", table.name)} MODIFY COLUMN ${columnSql("mysql", column, true)}${column.notNull ? "" : " NULL"}`, `operation=widen-column table=${table.name} column=${column.name}`);
         widenedColumns++;
       }
     }
-    for (const cols of [...(table.indexes || []), ...(table.unique || [])]) {
-      const uniquePrefix = (table.unique || []).some((u) => u.join("|") === cols.join("|")) ? "uniq" : "idx";
-      const key = mysqlKey(table.name, uniquePrefix, cols);
-      if (!existingIndexes.has(key.rawName)) {
-        await mysqlSchemaQuery(pool, `ALTER TABLE ${quote("mysql", table.name)} ADD ${uniquePrefix === "uniq" ? "UNIQUE " : ""}INDEX ${key.name} (${key.expr})`,
-          `operation=add-index table=${table.name} index=${key.rawName}`, "ER_DUP_KEYNAME");
+    for (const [prefix, groups] of [["idx", table.indexes || []], ["uniq", table.unique || []]] as const) {
+      for (const cols of groups) {
+        const key = mysqlKey(table.name, prefix, cols);
+        if (existingIndexes.has(key.rawName)) continue;
+        await mysqlSchemaQuery(pool, `ALTER TABLE ${quote("mysql", table.name)} ADD ${prefix === "uniq" ? "UNIQUE " : ""}INDEX ${key.name} (${key.expr})`, `operation=add-index table=${table.name} index=${key.rawName}`, "ER_DUP_KEYNAME");
         addedIndexes++;
         existingIndexes.add(key.rawName);
       }
@@ -535,59 +426,43 @@ async function ensureMysqlSchema(pool: Pool) {
     console.info(`[DatabaseSchema] MySQL schema updated columns=${addedColumns} indexes=${addedIndexes} widened=${widenedColumns}`);
   }
   for (const [key, value] of seedSettings) {
-    await pool.execute(
-      "INSERT INTO system_settings (`key`, value, updatedAt) VALUES (?, ?, UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE `key` = `key`",
-      [key, value],
-    );
+    await pool.execute("INSERT INTO system_settings (`key`, value, updatedAt) VALUES (?, ?, UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE `key` = `key`", [key, value]);
   }
   await backfillMysqlLastAutoTrafficReset(pool);
 }
 
-function indexName(prefix: string, table: string, cols: string[]) {
-  return `${prefix}_${table}_${cols.join("_")}`.slice(0, 60);
-}
-
 async function ensurePostgresqlSchema(pool: pg.Pool) {
-  // Resolve through the same search_path as unqualified DDL, including quoted,
-  // case-sensitive names. Inspect once instead of using duplicate-column
-  // exceptions as a normal startup path (roughly a thousand failed ALTERs).
-  const names = tables.map(table => table.name);
+  const names = tables.map((table) => table.name);
   const readColumns = async (tableNames: string[]) => (await pool.query<{ table_name: string; column_name: string }>(
-    `SELECT t.table_name, a.attname AS column_name
-     FROM unnest($1::text[]) AS t(table_name)
+    `SELECT t.table_name, a.attname AS column_name FROM unnest($1::text[]) AS t(table_name)
      JOIN pg_catalog.pg_attribute a ON a.attrelid = pg_catalog.to_regclass(pg_catalog.quote_ident(t.table_name))
      WHERE a.attnum > 0 AND NOT a.attisdropped`, [tableNames],
   )).rows;
-  const existingColumns = new Map<string, Set<string>>();
-  for (const row of await readColumns(names)) {
-    if (!existingColumns.has(row.table_name)) existingColumns.set(row.table_name, new Set());
-    existingColumns.get(row.table_name)!.add(row.column_name);
-  }
-  const existingIndexes = new Map<string, Set<string>>();
-  const indexes = await pool.query<{ table_name: string; index_name: string }>(
-    `SELECT t.table_name, c.relname AS index_name
-     FROM unnest($1::text[]) AS t(table_name)
+  const groupByTable = <T extends { table_name: string }>(rows: T[], pick: (r: T) => string) => {
+    const map = new Map<string, Set<string>>();
+    for (const row of rows) {
+      let set = map.get(row.table_name);
+      if (!set) { set = new Set(); map.set(row.table_name, set); }
+      set.add(pick(row));
+    }
+    return map;
+  };
+  const existingColumns = groupByTable(await readColumns(names), (r) => r.column_name);
+  const existingIndexes = groupByTable((await pool.query<{ table_name: string; index_name: string }>(
+    `SELECT t.table_name, c.relname AS index_name FROM unnest($1::text[]) AS t(table_name)
      JOIN pg_catalog.pg_index i ON i.indrelid = pg_catalog.to_regclass(pg_catalog.quote_ident(t.table_name))
      JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid`, [names],
-  );
-  for (const row of indexes.rows) {
-    if (!existingIndexes.has(row.table_name)) existingIndexes.set(row.table_name, new Set());
-    existingIndexes.get(row.table_name)!.add(row.index_name);
-  }
+  )).rows, (r) => r.index_name);
+
   let addedTables = 0, addedColumns = 0, addedIndexes = 0;
   for (const table of tables) {
     if (!existingColumns.has(table.name)) {
-      const columns = table.columns.map((column) => columnSql("postgresql", column)).filter(Boolean);
-      const unique = (table.unique || []).map((cols) => `UNIQUE (${cols.map((col) => quote("postgresql", col)).join(", ")})`);
-      await pool.query(`CREATE TABLE IF NOT EXISTS ${quote("postgresql", table.name)} (${[...columns, ...unique].join(", ")})`);
-      // Another instance may have created an older shape since inspection.
-      existingColumns.set(table.name, new Set((await readColumns([table.name])).map(row => row.column_name)));
+      await pool.query(`CREATE TABLE IF NOT EXISTS ${quote("postgresql", table.name)} (${table.columns.map((col) => columnSql("postgresql", col)).filter(Boolean).join(", ")})`);
+      existingColumns.set(table.name, new Set((await readColumns([table.name])).map((row) => row.column_name)));
       addedTables++;
     }
     for (const column of table.columns) {
       if (column.type === "id" || existingColumns.get(table.name)!.has(column.name)) continue;
-      // IF NOT EXISTS handles a concurrent upgrade; permission, lock, data and
-      // storage failures must abort initialization instead of being swallowed.
       await pool.query(`ALTER TABLE ${quote("postgresql", table.name)} ADD COLUMN IF NOT EXISTS ${columnSql("postgresql", column, true)}`);
       existingColumns.get(table.name)!.add(column.name);
       addedColumns++;
@@ -606,53 +481,37 @@ async function ensurePostgresqlSchema(pool: pg.Pool) {
   }
   if (seedSettings.length) {
     const values = seedSettings.map((_, index) => `($${index * 2 + 1}, $${index * 2 + 2}, EXTRACT(EPOCH FROM NOW())::INT)`).join(", ");
-    await pool.query(
-      `INSERT INTO system_settings ("key", value, "updatedAt") VALUES ${values} ON CONFLICT ("key") DO NOTHING`,
-      seedSettings.flatMap(([key, value]) => [key, value]),
-    );
+    await pool.query(`INSERT INTO system_settings ("key", value, "updatedAt") VALUES ${values} ON CONFLICT ("key") DO NOTHING`, seedSettings.flatMap(([k, v]) => [k, v]));
   }
   await backfillPostgresqlLastAutoTrafficReset(pool);
 }
 
 function ensureSqliteSchema(sqlite: SqliteDatabase) {
   for (const table of tables) {
-    const columns = table.columns.map((column) => columnSql("sqlite", column)).filter(Boolean);
-    const unique = (table.unique || []).map((cols) => `UNIQUE (${cols.map((col) => quote("sqlite", col)).join(", ")})`);
-    sqlite.exec(`CREATE TABLE IF NOT EXISTS ${quote("sqlite", table.name)} (${[...columns, ...unique].join(", ")})`);
-    const existingColumns = new Set(
-      (sqlite.prepare(`PRAGMA table_info(${quote("sqlite", table.name)})`).all() as Array<{ name?: string }>)
-        .map((row) => String(row?.name || "")),
-    );
+    sqlite.exec(`CREATE TABLE IF NOT EXISTS ${quote("sqlite", table.name)} (${table.columns.map((col) => columnSql("sqlite", col)).filter(Boolean).join(", ")})`);
+    const existingColumns = new Set((sqlite.prepare(`PRAGMA table_info(${quote("sqlite", table.name)})`).all() as Array<{ name?: string }>).map((row) => String(row?.name || "")));
     for (const column of table.columns) {
       if (column.type === "id" || existingColumns.has(column.name)) continue;
       sqlite.exec(`ALTER TABLE ${quote("sqlite", table.name)} ADD COLUMN ${columnSql("sqlite", column, true)}`);
       existingColumns.add(column.name);
     }
-    for (const cols of [...(table.indexes || []), ...(table.unique || [])]) {
-      const uniquePrefix = (table.unique || []).some((u) => u.join("|") === cols.join("|")) ? "UNIQUE " : "";
-      const indexName = quote("sqlite", `${uniquePrefix ? "uniq" : "idx"}_${table.name}_${cols.join("_")}`.slice(0, 60));
-      sqlite.exec(`CREATE ${uniquePrefix}INDEX IF NOT EXISTS ${indexName} ON ${quote("sqlite", table.name)} (${cols.map((col) => quote("sqlite", col)).join(", ")})`);
+    for (const [prefix, groups] of [["idx", table.indexes || []], ["uniq", table.unique || []]] as const) {
+      for (const cols of groups) {
+        sqlite.exec(`CREATE ${prefix === "uniq" ? "UNIQUE " : ""}INDEX IF NOT EXISTS ${quote("sqlite", indexName(prefix, table.name, cols))} ON ${quote("sqlite", table.name)} (${cols.map((col) => quote("sqlite", col)).join(", ")})`);
+      }
     }
   }
   for (const [key, value] of seedSettings) {
-    sqlite.prepare(
-      "INSERT OR IGNORE INTO system_settings (key, value, updatedAt) VALUES (?, ?, unixepoch())",
-    ).run(key, value);
+    sqlite.prepare("INSERT OR IGNORE INTO system_settings (key, value, updatedAt) VALUES (?, ?, unixepoch())").run(key, value);
   }
   backfillSqliteLastAutoTrafficReset(sqlite);
 }
 
 export async function ensureDatabaseSchema(target?: Pool | pg.Pool | SqliteDatabase) {
-  if (target && "prepare" in target) {
-    ensureSqliteSchema(target as SqliteDatabase);
-    return;
-  }
-  if (target && "getConnection" in target) {
-    await ensureMysqlSchema(target as unknown as Pool);
-    return;
-  }
   if (target) {
-    await ensurePostgresqlSchema(target as pg.Pool);
+    if ("prepare" in target) ensureSqliteSchema(target as SqliteDatabase);
+    else if ("getConnection" in target) await ensureMysqlSchema(target as unknown as Pool);
+    else await ensurePostgresqlSchema(target as pg.Pool);
     return;
   }
   const kind = getDatabaseKind();
@@ -660,15 +519,13 @@ export async function ensureDatabaseSchema(target?: Pool | pg.Pool | SqliteDatab
     const sqlite = getSqlite();
     if (!sqlite) throw new Error("SQLite database is not connected");
     ensureSqliteSchema(sqlite);
-    return;
-  }
-  if (kind === "postgresql") {
+  } else if (kind === "postgresql") {
     const pool = getPostgresPool();
     if (!pool) throw new Error("PostgreSQL database is not connected");
     await ensurePostgresqlSchema(pool);
-    return;
+  } else {
+    const pool = getPool();
+    if (!pool) throw new Error("MySQL database is not connected");
+    await ensureMysqlSchema(pool);
   }
-  const pool = getPool();
-  if (!pool) throw new Error("MySQL database is not connected");
-  await ensureMysqlSchema(pool);
 }

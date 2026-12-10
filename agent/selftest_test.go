@@ -1,25 +1,38 @@
 package main
 
 import (
+	"net"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
-func TestSelfTestUDPAlwaysUsesICMP(t *testing.T) {
+func TestSelfTestProbeMethodDefaultsToTCPAndConnectForUDP(t *testing.T) {
 	for _, test := range []selfTest{
 		{Protocol: "udp"},
 		{Protocol: "UDP", Method: "tcp"},
 		{Protocol: "UDP", Method: "tcping"},
+		{Protocol: "UDP", Method: "connect"},
+		{Method: "udp"},
+		{Method: "connect"},
+		{Protocol: "tcp", Method: "connect"},
+		{Protocol: "both", Method: "connect"},
+	} {
+		if got := selfTestProbeMethod(test); got != "connect" {
+			t.Fatalf("%+v selected %s, want connect", test, got)
+		}
+	}
+	for _, test := range []selfTest{
 		{Protocol: "ping"},
 		{Protocol: "ping", Method: "ping"},
 		{Protocol: "tcp", Method: "ping"},
 		{Protocol: "both", Method: "ping"},
+		{Protocol: "udp", Method: "ping"},
 		{Method: "ping"},
-		{Method: "udp"},
 	} {
 		if got := selfTestProbeMethod(test); got != "ping" {
-			t.Fatalf("%+v selected %s", test, got)
+			t.Fatalf("%+v selected %s, want ping", test, got)
 		}
 	}
 	for _, test := range []selfTest{
@@ -36,8 +49,56 @@ func TestSelfTestUDPAlwaysUsesICMP(t *testing.T) {
 		{},
 	} {
 		if got := selfTestProbeMethod(test); got != "tcp" {
-			t.Fatalf("%+v selected %s", test, got)
+			t.Fatalf("%+v selected %s, want tcp", test, got)
 		}
+	}
+}
+
+func TestFormatSelfTestConnectMessageAndExecution(t *testing.T) {
+	if got := formatSelfTestConnectMessage(selfTest{TargetIP: "198.51.100.1", TargetPort: 51820}, true, 18, "198.51.100.1"); got != "目标 198.51.100.1:51820 连接可达，延迟 18ms" {
+		t.Fatalf("unexpected reachable IP message: %q", got)
+	}
+	if got := formatSelfTestConnectMessage(selfTest{TargetIP: "udp.example.com", TargetPort: 51820}, true, 22, "198.51.100.2"); got != "目标 udp.example.com:51820 连接可达，延迟 22ms，解析到 198.51.100.2" {
+		t.Fatalf("unexpected reachable domain message: %q", got)
+	}
+	if got := formatSelfTestConnectMessage(selfTest{TargetIP: "198.51.100.1", TargetPort: 0}, true, 9, "198.51.100.1"); got != "目标 198.51.100.1 连接可达，延迟 9ms" {
+		t.Fatalf("unexpected portless reachable message: %q", got)
+	}
+	if got := formatSelfTestConnectMessage(selfTest{TargetIP: "198.51.100.1", TargetPort: 51820}, false, 0, ""); got != "目标 198.51.100.1:51820 连接不可达或超时" {
+		t.Fatalf("unexpected unreachable message: %q", got)
+	}
+	if got := formatSelfTestConnectMessage(selfTest{TargetIP: "198.51.100.1", TargetPort: 0}, false, 0, ""); got != "目标 198.51.100.1 连接不可达或超时" {
+		t.Fatalf("unexpected portless unreachable message: %q", got)
+	}
+
+	originalDial := dialNetworkTimeout
+	t.Cleanup(func() { dialNetworkTimeout = originalDial })
+
+	// Connect self-test succeeds on TCP RST (ECONNREFUSED) and uses port 22 when TargetPort == 0.
+	var dialed string
+	dialNetworkTimeout = func(network, address string, _ time.Duration) (net.Conn, error) {
+		dialed = network + ":" + address
+		return nil, syscall.ECONNREFUSED
+	}
+	latency, reachable, resolved, target, msg := runSelfTestTCPOrConnect(selfTest{
+		TestID: 1, TargetIP: "198.51.100.9", TargetPort: 0, Protocol: "udp", Method: "connect",
+	}, "connect")
+	if !reachable || latency < 1 || resolved != "198.51.100.9" || target != "198.51.100.9" || dialed != "tcp:198.51.100.9:22" {
+		t.Fatalf("unexpected portless connect self-test result: latency=%d reachable=%v resolved=%q target=%q dialed=%q msg=%q", latency, reachable, resolved, target, dialed, msg)
+	}
+	if !strings.HasPrefix(msg, "目标 198.51.100.9 连接可达，延迟 ") {
+		t.Fatalf("unexpected connect self-test reachable message: %q", msg)
+	}
+
+	// Unroutable connect self-test returns unreachable with zero latency.
+	dialNetworkTimeout = func(string, string, time.Duration) (net.Conn, error) {
+		return nil, syscall.ENETUNREACH
+	}
+	latency, reachable, resolved, target, msg = runSelfTestTCPOrConnect(selfTest{
+		TestID: 2, TargetIP: "198.51.100.9", TargetPort: 51820, Protocol: "udp", Method: "connect",
+	}, "connect")
+	if reachable || latency != 0 || resolved != "" || target != "198.51.100.9:51820" || msg != "目标 198.51.100.9:51820 连接不可达或超时" {
+		t.Fatalf("unexpected unreachable connect self-test result: latency=%d reachable=%v resolved=%q target=%q msg=%q", latency, reachable, resolved, target, msg)
 	}
 }
 

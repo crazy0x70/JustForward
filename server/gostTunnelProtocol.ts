@@ -47,19 +47,6 @@ function relayComponent(username: string, passwordSeed: string, mode?: unknown):
   };
 }
 
-export function planGostTunnelHopRelay(input: {
-  tunnelId: number;
-  secretSeed: string;
-  mode?: unknown;
-}): GostComponent {
-  const tunnelId = Math.max(0, Math.trunc(Number(input.tunnelId) || 0));
-  return relayComponent(
-    `jf-hop-${tunnelId}`,
-    `justforward-gost-hop-relay:v1|${String(input.secretSeed || "")}|${tunnelId}`,
-    input.mode,
-  );
-}
-
 export type GostTunnelRuleProtocolPlan = {
   protocol: "tcp" | "udp" | "both";
   entryNeedsTarget: boolean;

@@ -84,7 +84,7 @@ Agent 使用一次性挑战认证与端到端加密信封（`server/agentCrypto.
 - 流量与累计计数。
 - 规则和隧道延迟探测。
 - 链路自测与测速。
-- Agent 安装脚本与结构化升级指令（安装脚本统一源自 `scripts/install-agent.sh`，编译期内联至服务端产物；二进制直接从 GitHub Releases 下载并校验 SHA-256）。
+- Agent 安装脚本与结构化升级指令（安装脚本统一源自 `scripts/install-agent.sh`，编译期内联至服务端产物；Agent、加固 GOST `gost-amd64`/`gost-arm64` 与加固 Realm `realm-amd64`/`realm-arm64` 运行时二进制及 `SHA256SUMS` 同步发布至 GitHub Releases 与 CNB Releases，安装与自升级自动探测双源延迟并按 `SHA256SUMS` 校验，失败自动回退）。
 
 SSE 不是唯一正确性来源。连接中断时，周期心跳仍会收敛期望状态；面板重启、Agent 重启或动作失败后，期望状态对账会补发缺失配置。
 

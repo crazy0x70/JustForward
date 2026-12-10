@@ -10,15 +10,17 @@ import (
 	"time"
 )
 
-const selfTestWorkerConcurrency = 16
-const selfTestQueueCapacity = 256
-const selfTestRuntimeReadinessWindow = 20 * time.Second
-const selfTestActionWaitWindow = 4 * time.Second
-const selfTestPostActionReadinessWindow = 5 * time.Second
-const selfTestTCPAttemptTimeout = 1500 * time.Millisecond
-const selfTestPingTimeout = 1500 * time.Millisecond
-const selfTestRetryBaseDelay = 250 * time.Millisecond
-const selfTestRetryMaxDelay = 750 * time.Millisecond
+const (
+	selfTestWorkerConcurrency         = 16
+	selfTestQueueCapacity             = 256
+	selfTestRuntimeReadinessWindow    = 20 * time.Second
+	selfTestActionWaitWindow          = 4 * time.Second
+	selfTestPostActionReadinessWindow = 5 * time.Second
+	selfTestTCPAttemptTimeout         = 1500 * time.Millisecond
+	selfTestPingTimeout               = 1500 * time.Millisecond
+	selfTestRetryBaseDelay            = 250 * time.Millisecond
+	selfTestRetryMaxDelay             = 750 * time.Millisecond
+)
 
 type selfTestJob struct {
 	cfg  Config
@@ -91,9 +93,7 @@ func enqueueSelfTest(cfg Config, t selfTest) {
 	case selfTestQueue <- selfTestJob{cfg: cfg, test: t}:
 	default:
 		releaseSelfTest(t.TestID)
-		if shouldLogAgentReport("selftest-queue-full", agentReportLogInterval) {
-			logf("selftest queue full; dropping test=%d target=%s", t.TestID, t.TargetIP)
-		}
+		logRateLimited("selftest-queue-full", agentReportLogInterval, "selftest queue full; dropping test=%d target=%s", t.TestID, t.TargetIP)
 	}
 }
 
@@ -170,6 +170,23 @@ func handleSelfTest(cfg Config, t selfTest) {
 		}
 		return
 	}
+	latency, reachable, resolvedTarget, target, msg := runSelfTestTCPOrConnect(t, method)
+	payload := map[string]any{
+		"testId":          t.TestID,
+		"targetReachable": reachable,
+		"latencyMs":       latency,
+		"message":         msg,
+	}
+	if resolvedTarget != "" {
+		payload["resolvedTargetIp"] = resolvedTarget
+	}
+	logf("selftest result test=%d rule=%d method=%s target=%s reachable=%v latency=%dms resolved=%s", t.TestID, t.RuleID, method, target, reachable, latency, resolvedTarget)
+	if err := post(cfg, "/api/agent/selftest-result", payload, &map[string]any{}); err != nil {
+		logSelfTestReportError(t.TestID, target, err)
+	}
+}
+
+func runSelfTestTCPOrConnect(t selfTest, method string) (int, bool, string, string, string) {
 	latency, reachable, resolvedTarget := 0, false, ""
 	minimumAttempts := selfTestTCPAttempts(t)
 	readinessWindow := selfTestTCPReadinessWindow(t)
@@ -198,7 +215,11 @@ func handleSelfTest(cfg Config, t selfTest) {
 				attemptTimeout = remaining
 			}
 		}
-		latency, reachable, resolvedTarget = tcpLatencyResolved(t.TargetIP, t.TargetPort, attemptTimeout)
+		if method == "connect" {
+			latency, reachable, resolvedTarget = connectLatencyResolved(t.TargetIP, t.TargetPort, attemptTimeout)
+		} else {
+			latency, reachable, resolvedTarget = tcpLatencyResolved(t.TargetIP, t.TargetPort, attemptTimeout)
+		}
 		if reachable {
 			break
 		}
@@ -207,8 +228,16 @@ func handleSelfTest(cfg Config, t selfTest) {
 		}
 	}
 	target := net.JoinHostPort(t.TargetIP, strconv.Itoa(t.TargetPort))
+	if method == "connect" {
+		target = selfTestConnectTargetLabel(t)
+	}
 	msg := ""
-	if reachable {
+	if method == "connect" {
+		if !reachable {
+			latency = 0
+		}
+		msg = formatSelfTestConnectMessage(t, reachable, latency, resolvedTarget)
+	} else if reachable {
 		msg = fmt.Sprintf("目标 %s TCP可达，延迟 %dms", target, latency)
 		if resolvedTarget != "" && resolvedTarget != normalizeNetworkTargetHost(t.TargetIP) {
 			msg = fmt.Sprintf("%s，解析到 %s", msg, resolvedTarget)
@@ -217,19 +246,26 @@ func handleSelfTest(cfg Config, t selfTest) {
 		latency = 0
 		msg = fmt.Sprintf("目标 %s TCP不可达或超时", target)
 	}
-	payload := map[string]any{
-		"testId":          t.TestID,
-		"targetReachable": reachable,
-		"latencyMs":       latency,
-		"message":         msg,
+	return latency, reachable, resolvedTarget, target, msg
+}
+
+func selfTestConnectTargetLabel(t selfTest) string {
+	if t.TargetPort > 0 {
+		return net.JoinHostPort(t.TargetIP, strconv.Itoa(t.TargetPort))
 	}
-	if resolvedTarget != "" {
-		payload["resolvedTargetIp"] = resolvedTarget
+	return t.TargetIP
+}
+
+func formatSelfTestConnectMessage(t selfTest, reachable bool, latency int, resolvedTarget string) string {
+	target := selfTestConnectTargetLabel(t)
+	if reachable {
+		msg := fmt.Sprintf("目标 %s 连接可达，延迟 %dms", target, latency)
+		if resolvedTarget != "" && resolvedTarget != normalizeNetworkTargetHost(t.TargetIP) {
+			msg = fmt.Sprintf("%s，解析到 %s", msg, resolvedTarget)
+		}
+		return msg
 	}
-	logf("selftest result test=%d rule=%d method=tcp target=%s reachable=%v latency=%dms resolved=%s", t.TestID, t.RuleID, target, reachable, latency, resolvedTarget)
-	if err := post(cfg, "/api/agent/selftest-result", payload, &map[string]any{}); err != nil {
-		logSelfTestReportError(t.TestID, target, err)
-	}
+	return fmt.Sprintf("目标 %s 连接不可达或超时", target)
 }
 
 func formatSelfTestPingMessage(t selfTest, reachable bool, latency int, detail string) string {
@@ -243,34 +279,34 @@ func formatSelfTestPingMessage(t selfTest, reachable bool, latency int, detail s
 }
 
 func selfTestProbeMethod(t selfTest) string {
+	rawMethod := strings.ToLower(strings.TrimSpace(t.Method))
+	rawProto := strings.ToLower(strings.TrimSpace(t.Protocol))
+	if rawMethod == "ping" || (rawMethod == "" && rawProto == "ping") {
+		return "ping"
+	}
 	// An explicit UDP rule must never inherit an old TCP probe selection.
 	if normalizeRuntimeProtocol(t.Protocol) == "udp" {
-		return "ping"
+		return "connect"
 	}
-	method := strings.ToLower(strings.TrimSpace(t.Method))
-	if method == "" {
-		method = strings.ToLower(strings.TrimSpace(t.Protocol))
+	effective := rawMethod
+	if effective == "" {
+		effective = rawProto
 	}
-	switch method {
-	case "ping", "udp":
+	switch effective {
+	case "connect", "udp":
+		return "connect"
+	case "ping":
 		return "ping"
-	case "tcp", "tcping":
-		return "tcp"
 	default:
-		if normalizeRuntimeProtocol(method) == "udp" {
-			return "ping"
-		}
 		return "tcp"
 	}
 }
 
 func selfTestTCPAttempts(t selfTest) int {
-	switch strings.ToLower(strings.TrimSpace(t.Kind)) {
-	case "tunnel", "tunnel-hop", "forward-via-tunnel", "forward-via-tunnel-entry", "forward-chain":
+	if selfTestDependsOnRuntime(t) {
 		return 4
-	default:
-		return 1
 	}
+	return 1
 }
 
 func selfTestDependsOnRuntime(t selfTest) bool {
@@ -283,24 +319,20 @@ func selfTestDependsOnRuntime(t selfTest) bool {
 }
 
 func selfTestTCPReadinessWindow(t selfTest) time.Duration {
-	if selfTestDependsOnRuntime(t) {
-		if t.runtimeActionsWaited {
-			return selfTestPostActionReadinessWindow
-		}
-		return selfTestRuntimeReadinessWindow
+	if !selfTestDependsOnRuntime(t) {
+		return 0
 	}
-	return 0
+	if t.runtimeActionsWaited {
+		return selfTestPostActionReadinessWindow
+	}
+	return selfTestRuntimeReadinessWindow
 }
 
 func selfTestRetryDelay(attempt int) time.Duration {
 	if attempt < 1 {
 		return 0
 	}
-	delay := time.Duration(attempt) * selfTestRetryBaseDelay
-	if delay > selfTestRetryMaxDelay {
-		return selfTestRetryMaxDelay
-	}
-	return delay
+	return min(time.Duration(attempt)*selfTestRetryBaseDelay, selfTestRetryMaxDelay)
 }
 
 func logSelfTestReportError(testID int, target string, err error) {
@@ -308,7 +340,5 @@ func logSelfTestReportError(testID int, target string, err error) {
 		logAgentCommError("selftest-result", err)
 		return
 	}
-	if shouldLogAgentReport("selftest-report-failed", agentReportLogInterval) {
-		logf("selftest report failed test=%d target=%s: %v", testID, target, err)
-	}
+	logRateLimited("selftest-report-failed", agentReportLogInterval, "selftest report failed test=%d target=%s: %v", testID, target, err)
 }

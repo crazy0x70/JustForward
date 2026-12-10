@@ -4,6 +4,7 @@ export type TableColumn<Id extends string = string> = {
   width: number;
   min: number;
   max: number;
+  autoMax?: number;
   required?: boolean;
   adminOnly?: boolean;
 };

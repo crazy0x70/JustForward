@@ -261,14 +261,14 @@ func TestPlanAndApplyGostDeltaInPlacePutDeleteAddAndRollback(t *testing.T) {
 	}
 	wantOrder := []string{
 		"DELETE /config/services/svc-del",
-		"DELETE /config/chains/chain-del",
-		"DELETE /config/limiters/lim-del",
+		"POST /config/limiters",
 		"PUT /config/limiters/lim-update",
+		"POST /config/chains",
 		"PUT /config/chains/chain-update",
 		"PUT /config/services/svc-update",
-		"POST /config/limiters",
-		"POST /config/chains",
 		"POST /config/services",
+		"DELETE /config/chains/chain-del",
+		"DELETE /config/limiters/lim-del",
 	}
 	if len(calls) != len(wantOrder) {
 		t.Fatalf("calls=%v want=%v", calls, wantOrder)
@@ -278,16 +278,36 @@ func TestPlanAndApplyGostDeltaInPlacePutDeleteAddAndRollback(t *testing.T) {
 			t.Fatalf("call[%d]=%q want=%q (all=%v)", i, calls[i], wantOrder[i], calls)
 		}
 	}
+	calls = nil
 	if restore == nil || !restore() {
 		t.Fatal("delta restore callback failed")
 	}
+	wantRestoreOrder := []string{
+		"POST /config/limiters",
+		"POST /config/chains",
+		"DELETE /config/services/svc-add",
+		"PUT /config/services/svc-update",
+		"PUT /config/chains/chain-update",
+		"DELETE /config/chains/chain-add",
+		"PUT /config/limiters/lim-update",
+		"DELETE /config/limiters/lim-add",
+		"POST /config/services",
+	}
+	if len(calls) != len(wantRestoreOrder) {
+		t.Fatalf("restore calls=%v want=%v", calls, wantRestoreOrder)
+	}
+	for i := range wantRestoreOrder {
+		if calls[i] != wantRestoreOrder[i] {
+			t.Fatalf("restore call[%d]=%q want=%q (all=%v)", i, calls[i], wantRestoreOrder[i], calls)
+		}
+	}
 
-	// Verify mid-flight failure rolls back applied mutations cleanly.
+	// Verify mid-flight failure rolls back applied mutations in exact reverse order.
 	var failCalls []string
 	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		entry := r.Method + " " + r.URL.Path
 		failCalls = append(failCalls, entry)
-		if entry == "POST /config/services" {
+		if entry == "POST /config/services" && len(failCalls) <= 7 {
 			w.WriteHeader(500)
 			_, _ = io.WriteString(w, `{"msg":"bind failed"}`)
 			return
@@ -301,17 +321,28 @@ func TestPlanAndApplyGostDeltaInPlacePutDeleteAddAndRollback(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected applyGostDelta error on POST /config/services failure")
 	}
-	joined := strings.Join(failCalls, "\n")
-	for _, wantRollback := range []string{
-		"DELETE /config/chains/chain-add",
-		"DELETE /config/limiters/lim-add",
-		"PUT /config/services/svc-update",
+	wantFailCalls := []string{
+		"DELETE /config/services/svc-del",
 		"POST /config/limiters",
+		"PUT /config/limiters/lim-update",
 		"POST /config/chains",
+		"PUT /config/chains/chain-update",
+		"PUT /config/services/svc-update",
 		"POST /config/services",
-	} {
-		if !strings.Contains(joined, wantRollback) {
-			t.Fatalf("rollback missing %q; calls:\n%s", wantRollback, joined)
+		"DELETE /config/services/svc-add",
+		"PUT /config/services/svc-update",
+		"PUT /config/chains/chain-update",
+		"DELETE /config/chains/chain-add",
+		"PUT /config/limiters/lim-update",
+		"DELETE /config/limiters/lim-add",
+		"POST /config/services",
+	}
+	if len(failCalls) != len(wantFailCalls) {
+		t.Fatalf("failCalls=%v want=%v", failCalls, wantFailCalls)
+	}
+	for i := range wantFailCalls {
+		if failCalls[i] != wantFailCalls[i] {
+			t.Fatalf("failCall[%d]=%q want=%q (all=%v)", i, failCalls[i], wantFailCalls[i], failCalls)
 		}
 	}
 }

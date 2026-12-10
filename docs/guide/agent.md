@@ -4,14 +4,14 @@ Agent 安装在负责转发的 Linux 主机上。安装后可在面板「主机�
 
 ## 交互式管理菜单与首次安装
 
-在目标 Linux 主机以 root 零参数执行 `install-agent.sh`，会自动进入多实例感知的交互式管理菜单（默认直接从 GitHub Releases 下载并校验 SHA-256，不依赖面板中转安装）：
+在目标 Linux 主机以 root 零参数执行 `install-agent.sh`，会自动进入多实例感知的交互式管理菜单（默认自动测试 GitHub Releases 与 CNB Releases 延迟，择优下载 Agent、加固 GOST `gost-amd64`/`gost-arm64` 与加固 Realm `realm-amd64`/`realm-arm64` 二进制并按 `SHA256SUMS` 校验，失败时自动回退备用源，不依赖面板中转安装）：
 
 ```bash
 curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | sh
 ```
 
 菜单会自动列出本机已安装的所有 JustForward Agent 实例及其状态，支持按编号执行：
-1. **安装 / 接入面板节点**（引导输入面板地址、节点 Token、可选代理/GitHub 加速与版本）
+1. **安装 / 接入面板节点**（引导输入面板地址、节点 Token、可选代理与版本，自动测速选择 GitHub / CNB 下载源）
 2. **升级已安装的 Agent**（多实例主机可按编号选择单个实例或选择 `a` 升级全部）
 3. **安装 / 补装转发组件**（编号选择 `gost`、`realm`、`nftables`、`iptables`、`socat`）
 4. **启动 / 停止 / 重启 Agent 服务**（支持单实例或全部实例批量控制）
@@ -24,9 +24,9 @@ curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts
 curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
   sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
 
-# 中国大陆主机使用 CNB 国内源加速下载（等价于 --github-accelerator https://cnb.cool/crazy0x70/JustForward）
+# 中国大陆主机可直接从 CNB 拉取安装脚本（脚本内自动测试 GitHub / CNB 延迟并选择较快源）
 curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | \
-  sh -s -- --cnb --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
+  sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
 ```
 
 首次安装需要 Linux 主机、root 权限，以及主机能够访问面板和下载源。Agent 不支持安装在 Windows 上。

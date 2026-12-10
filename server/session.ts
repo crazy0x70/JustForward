@@ -6,6 +6,8 @@ export const SESSION_TOKEN_TTL_MS = 10 * 24 * 60 * 60 * 1000;
 export const SESSION_TOKEN_TTL_SECONDS = Math.floor(SESSION_TOKEN_TTL_MS / 1000);
 export const SESSION_TOUCH_INTERVAL_MS = 30 * 1000;
 
+export const ALL_SESSION_KINDS: readonly SessionKind[] = ["browser", "mobile", "telegram"];
+
 export const SESSION_KIND_FIELDS = {
   browser: "browserSessionToken",
   mobile: "mobileSessionToken",
@@ -59,6 +61,15 @@ export function isSessionLeaseActive(lease: SessionLease | null, now = Date.now(
 
 export function isSessionLeaseOwnedByAnother(lease: SessionLease | null, sid: string, now = Date.now()) {
   return isSessionLeaseActive(lease, now) && lease?.sid !== sid;
+}
+
+export function hasOtherUserSessionLease(user: Record<string, any> | null | undefined, sid: string) {
+  if (!user || !sid) return false;
+  for (const kind of ALL_SESSION_KINDS) {
+    const lease = parseSessionLease(String(user[getSessionKindField(kind)] || ""));
+    if (lease?.sid && lease.sid !== sid) return true;
+  }
+  return false;
 }
 
 export function getReplacedSessionSidForLogin(lease: SessionLease | null, sid: string, now = Date.now()) {

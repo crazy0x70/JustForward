@@ -25,7 +25,7 @@ export default function OperationsPage() {
   const autoRefresh = useOperationsRefresh(user?.id);
   const refreshInterval = autoRefresh.interval;
   const refreshOptions = operationsRefreshOptions(refreshInterval);
-  const [userScope, setUserScope] = useState("self");
+  const [userScope, setUserScope] = useState("all");
   const today = operationsDate();
   const minimum = operationsDate(Date.now() / 1000 - 29 * 86400);
   const [from, setFrom] = useState(today);
@@ -48,6 +48,14 @@ export default function OperationsPage() {
     { title: t("当前在线主机"), value: `${online}/${hostCount}`, icon: HardDrivesIcon, hint: t("实时状态，不随日期范围变化") },
   ];
 
+  const axisProps = { tick: { fontSize: 11, fill: "var(--text-color-kumo-subtle)" }, axisLine: { stroke: "var(--color-kumo-hairline)" }, tickLine: false };
+  const rankings = [
+    { title: t("用户流量排行"), rows: overview.data?.users || [] },
+    { title: t("主机流量排行"), rows: overview.data?.hosts || [] },
+    { title: t("规则流量排行"), rows: overview.data?.rules || [], ruleLabels: true },
+    { title: t("资源流量排行"), rows: overview.data?.resources || [] },
+  ];
+
   return (
     <DashboardLayout>
       <div className="w-full min-w-0 space-y-6">
@@ -59,8 +67,7 @@ export default function OperationsPage() {
           <div className="pearl-toolbar flex flex-wrap items-center gap-2">
             <OperationsRefreshSelect seconds={autoRefresh.seconds} onChange={autoRefresh.onChange} />
             <Button variant="outline" onClick={refresh} disabled={overview.isFetching}>
-              <ArrowsClockwiseIcon className="size-4" />
-              {t("刷新")}
+              <ArrowsClockwiseIcon className="size-4" />{t("刷新")}
             </Button>
           </div>
         </div>
@@ -70,36 +77,27 @@ export default function OperationsPage() {
           </p>
         )}
         <OperationsDateFilter
-          from={from}
-          to={to}
-          minimum={minimum}
-          today={today}
-          onFromChange={setFrom}
-          onToChange={setTo}
-          onApply={() => { setDates({ from, to }); }}
-          onToday={() => { const value = operationsDate(); setFrom(value); setTo(value); setDates({ from: value, to: value }); }}
+          from={from} to={to} minimum={minimum} today={today} onFromChange={setFrom} onToChange={setTo}
+          onApply={() => setDates({ from, to })}
+          onToday={() => { const v = operationsDate(); setFrom(v); setTo(v); setDates({ from: v, to: v }); }}
           onMonth={() => { setFrom(minimum); setTo(today); setDates({ from: minimum, to: today }); }}
         >
           <div className="min-w-0 space-y-2 lg:w-56">
             <Label htmlFor="operations-user" className="block leading-5">{t("用户")}</Label>
             <UserSelect
-              id="operations-user"
-              className="h-9"
-              value={userScope}
-              excludeUserId={user?.id}
+              id="operations-user" className="h-9" value={userScope} excludeUserId={user?.id}
               specialOptions={[{ value: "all", label: t("所有用户") }, { value: "self", label: t("管理员") }]}
-              onValueChange={value => { setUserScope(value); }}
+              onValueChange={setUserScope}
             />
           </div>
         </OperationsDateFilter>
         {overview.error && (
           <div role="alert" className="flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
-            <WarningCircleIcon className="size-4 shrink-0" />
-            {overview.error.message}
+            <WarningCircleIcon className="size-4 shrink-0" />{overview.error.message}
           </div>
         )}
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-          {cards.map(card => <SummaryMetricCard key={card.title} {...card} value={overview.isLoading ? "—" : card.value} />)}
+          {cards.map((card) => <SummaryMetricCard key={card.title} {...card} value={overview.isLoading ? "—" : card.value} />)}
         </div>
         <Card>
           <CardHeader>
@@ -116,27 +114,11 @@ export default function OperationsPage() {
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={trend}>
                     <CartesianGrid strokeDasharray="3 3" stroke="var(--color-kumo-hairline)" vertical={false} />
-                    <XAxis
-                      dataKey="date"
-                      tick={{ fontSize: 11, fill: "var(--text-color-kumo-subtle)" }}
-                      axisLine={{ stroke: "var(--color-kumo-hairline)" }}
-                      tickLine={false}
-                    />
-                    <YAxis
-                      tickFormatter={bytes}
-                      width={80}
-                      tick={{ fontSize: 11, fill: "var(--text-color-kumo-subtle)" }}
-                      axisLine={{ stroke: "var(--color-kumo-hairline)" }}
-                      tickLine={false}
-                    />
+                    <XAxis dataKey="date" {...axisProps} />
+                    <YAxis tickFormatter={bytes} width={80} {...axisProps} />
                     <Tooltip
-                      formatter={value => bytes(value)}
-                      contentStyle={{
-                        backgroundColor: "var(--color-kumo-overlay)",
-                        borderColor: "var(--color-kumo-line)",
-                        borderRadius: "0.5rem",
-                        color: "var(--text-color-kumo-default)",
-                      }}
+                      formatter={(value) => bytes(value)}
+                      contentStyle={{ backgroundColor: "var(--color-kumo-overlay)", borderColor: "var(--color-kumo-line)", borderRadius: "0.5rem", color: "var(--text-color-kumo-default)" }}
                       labelStyle={{ color: "var(--text-color-kumo-subtle)" }}
                     />
                     <Area isAnimationActive={motionEnabled} type="monotone" dataKey="bytesIn" name={t("入向流量")} stroke="var(--chart-1)" fill="var(--chart-1)" fillOpacity={0.15} />
@@ -150,10 +132,7 @@ export default function OperationsPage() {
           </CardContent>
         </Card>
         <div className="grid items-start gap-4 md:grid-cols-2 xl:grid-cols-4">
-          <Ranking title={t("用户流量排行")} rows={overview.data?.users || []} />
-          <Ranking title={t("主机流量排行")} rows={overview.data?.hosts || []} />
-          <Ranking title={t("规则流量排行")} rows={overview.data?.rules || []} ruleLabels />
-          <Ranking title={t("资源流量排行")} rows={overview.data?.resources || []} />
+          {rankings.map((r) => <Ranking key={r.title} {...r} />)}
         </div>
       </div>
     </DashboardLayout>

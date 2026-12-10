@@ -188,7 +188,8 @@ test("chained tunnel-to-port-forward, tunnel-to-tunnel-to-port-forward, same-hos
       assert.equal(Number(stats1[0].latencyMs), 56);
 
       // Scenario 2: Cross-host Tunnel -> iptables Port Forward (102 -> 201)
-      // Current rule probe method is ICMP ping (does not traverse TCP DNAT), so each hop measures its own segment cleanly.
+      // With TCP probing, the bridge hop traverses kernel DNAT to the downstream target,
+      // so raw latency (80ms = 30ms hop + 50ms downstream) has downstream 50ms subtracted cleanly.
       await runtime.insertAndGetId("forward_rules", {
         id: 102, userId: 1, hostId: 1, tunnelId: 10, name: "深港DNAT专线",
         forwardType: "gost-tunnel", protocol: "tcp", sourcePort: 10002, targetIp: "198.51.100.3", targetPort: 20002, isEnabled: true,
@@ -196,13 +197,15 @@ test("chained tunnel-to-port-forward, tunnel-to-tunnel-to-port-forward, same-hos
       const start2 = await adminCaller.startSelfTest({ ruleId: 102 });
       const batch2 = await rowsForBatch((await db.getForwardTestById(start2.id)).batchId);
       assert.equal(batch2.length, 3);
+      assert.equal(JSON.parse(batch2[1].requestMessage).method, "tcp");
+      assert.equal(JSON.parse(batch2[1].requestMessage).dnatPassthrough, true);
       for (const r of batch2) await agentRequest("/api/agent/selftest-pull", r.hostId);
       await reportRow(batch2[0], 12);
-      await reportRow(batch2[1], 30);
+      await reportRow(batch2[1], 80);
       await reportRow(batch2[2], 50);
       const done2 = await adminCaller.latestTest({ ruleId: 102, includeActive: false });
       assert.equal(done2.status, "success");
-      assert.equal(done2.latencyMs, 92, "ICMP ping hops do not traverse TCP DNAT: 12 + 30 + 50 = 92");
+      assert.equal(done2.latencyMs, 92, "TCP DNAT passthrough subtracts downstream 50ms: 12 + (80 - 50) + 50 = 92");
       assert.deepEqual(JSON.parse(done2.message).details.map((d) => d.latencyMs), [12, 30, 50]);
 
       // Scenario 3: Multi-stage Tunnel 1 -> Tunnel 2 -> Port Forward (103 -> 104 -> 200)
@@ -314,6 +317,82 @@ test("chained tunnel-to-port-forward, tunnel-to-tunnel-to-port-forward, same-hos
       assert.equal(lastSegment.toHostId, null, "must not bind final target to unauthorized admin-only host");
       assert.equal(lastSegment.to, "目标 198.51.100.5:9443", "must not leak unauthorized admin host name");
       assert.equal(aliceChainedTopo.nodeMeta["5"], undefined, "must not expose unauthorized admin host metadata");
+
+      // Scenario 6: Chained UDP Tunnel -> UDP Forward Chain preserves "connect" method on chain hops
+      await runtime.insertAndGetId("forward_groups", {
+        id: 23, userId: 1, name: "日美UDP转发链", groupMode: "chain", groupType: "host",
+        forwardType: "realm", targetIp: "8.8.8.8", targetPort: 53, isEnabled: true,
+      });
+      await runtime.insertAndGetId("forward_group_members", { id: 231, groupId: 23, memberType: "host", hostId: 3, priority: 0, isEnabled: true });
+      await runtime.insertAndGetId("forward_group_members", { id: 232, groupId: 23, memberType: "host", hostId: 4, priority: 1, isEnabled: true });
+      await runtime.insertAndGetId("forward_rules", {
+        id: 500, userId: 1, hostId: 3, name: "UDP链模板", forwardGroupId: 23, isForwardGroupTemplate: true,
+        forwardType: "realm", protocol: "udp", sourcePort: 20500, targetIp: "8.8.8.8", targetPort: 53, isEnabled: true,
+      });
+      await runtime.insertAndGetId("forward_rules", {
+        id: 5001, userId: 1, hostId: 3, name: "UDP链-1", forwardGroupId: 23, forwardGroupRuleId: 500, forwardGroupMemberId: 231,
+        isForwardGroupTemplate: false, forwardType: "realm", protocol: "udp", sourcePort: 20500, targetIp: "198.51.100.4", targetPort: 20500, isEnabled: true,
+      });
+      await runtime.insertAndGetId("forward_rules", {
+        id: 5002, userId: 1, hostId: 4, name: "UDP链-2", forwardGroupId: 23, forwardGroupRuleId: 500, forwardGroupMemberId: 232,
+        isForwardGroupTemplate: false, forwardType: "realm", protocol: "udp", sourcePort: 20500, targetIp: "8.8.8.8", targetPort: 53, isEnabled: true,
+      });
+      await runtime.insertAndGetId("forward_rules", {
+        id: 501, userId: 1, hostId: 1, tunnelId: 10, name: "UDP隧道串联链",
+        forwardType: "gost-tunnel", protocol: "udp", sourcePort: 10501, targetIp: "198.51.100.3", targetPort: 20500, isEnabled: true,
+      });
+      const udpChainTopo = await adminCaller.linkTopology({ ruleId: 501 });
+      assert.equal(udpChainTopo.isChained, true);
+      assert.deepEqual(
+        udpChainTopo.plannedSegments.map((s) => s.method),
+        ["tcp", "connect", "connect", "connect"],
+        "tunnel hop uses tcp while UDP bridge, chain hop, and final target preserve connect",
+      );
+
+      // Scenario 7 (#23): External entryGroup on a chain with [host 3, host 5] where upstream targets ONLY host 3
+      // must NOT append an unrelated hop-0 edge from host 5 -> chain hop.
+      await runtime.insertAndGetId("forward_groups", {
+        id: 24, userId: 1, name: "多入口组", groupMode: "entry", groupType: "host",
+        forwardType: "realm", targetIp: "0.0.0.0", isEnabled: true,
+      });
+      await runtime.insertAndGetId("forward_group_members", { id: 241, groupId: 24, memberType: "host", hostId: 3, priority: 0, isEnabled: true });
+      await runtime.insertAndGetId("forward_group_members", { id: 242, groupId: 24, memberType: "host", hostId: 5, priority: 1, isEnabled: true });
+      await runtime.insertAndGetId("forward_groups", {
+        id: 25, userId: 1, name: "外部入口转发链", groupMode: "chain", groupType: "host", entryGroupId: 24,
+        forwardType: "realm", targetIp: "1.1.1.1", targetPort: 443, isEnabled: true,
+      });
+      await runtime.insertAndGetId("forward_group_members", { id: 251, groupId: 25, memberType: "host", hostId: 4, priority: 0, isEnabled: true });
+      await runtime.insertAndGetId("forward_rules", {
+        id: 600, userId: 1, hostId: 3, name: "外部入口链模板", forwardGroupId: 25, isForwardGroupTemplate: true,
+        forwardType: "realm", protocol: "tcp", sourcePort: 20600, targetIp: "1.1.1.1", targetPort: 443, isEnabled: true,
+      });
+      await runtime.insertAndGetId("forward_rules", {
+        id: 6001, userId: 1, hostId: 3, name: "外部入口-3", forwardGroupId: 25, forwardGroupRuleId: 600, forwardGroupMemberId: 241,
+        isForwardGroupTemplate: false, forwardType: "realm", protocol: "tcp", sourcePort: 20600, targetIp: "198.51.100.4", targetPort: 20600, isEnabled: true,
+      });
+      await runtime.insertAndGetId("forward_rules", {
+        id: 6002, userId: 1, hostId: 5, name: "外部入口-5", forwardGroupId: 25, forwardGroupRuleId: 600, forwardGroupMemberId: 242,
+        isForwardGroupTemplate: false, forwardType: "realm", protocol: "tcp", sourcePort: 20600, targetIp: "198.51.100.4", targetPort: 20600, isEnabled: true,
+      });
+      await runtime.insertAndGetId("forward_rules", {
+        id: 6003, userId: 1, hostId: 4, name: "链出口-4", forwardGroupId: 25, forwardGroupRuleId: 600, forwardGroupMemberId: 251,
+        isForwardGroupTemplate: false, forwardType: "realm", protocol: "tcp", sourcePort: 20600, targetIp: "1.1.1.1", targetPort: 443, isEnabled: true,
+      });
+      await runtime.insertAndGetId("forward_rules", {
+        id: 601, userId: 1, hostId: 1, tunnelId: 10, name: "仅指向入口3的串联规则",
+        forwardType: "gost-tunnel", protocol: "tcp", sourcePort: 10601, targetIp: "198.51.100.3", targetPort: 20600, isEnabled: true,
+      });
+      const extEntryTopo = await adminCaller.linkTopology({ ruleId: 601 });
+      assert.equal(extEntryTopo.isChained, true);
+      assert.equal(
+        extEntryTopo.plannedSegments.some((s) => s.fromHostId === 5 || s.toHostId === 5),
+        false,
+        "unrelated entry-group host 5 must not be appended to host 3's chained topology",
+      );
+      assert.deepEqual(
+        extEntryTopo.plannedSegments.map((s) => [s.fromHostId, s.toHostId]),
+        [[1, 2], [2, 3], [3, 4], [4, null]],
+      );
     } finally {
       await runtime.closeDatabase();
     }

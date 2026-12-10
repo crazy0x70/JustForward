@@ -18,9 +18,8 @@ test("real database startup leaves expired traffic for background maintenance", 
     runtime.writeDatabaseConfig({ type: "sqlite", sqlite: { path: process.env.SQLITE_PATH } });
     await runtime.connectDatabase();
     await ensureDatabaseSchema();
-    // A panel upgraded from the previous release already has these backfills.
+    // A panel upgraded from the previous release already has this backfill.
     await setSetting("trafficStatBucketsBackfilled", "v3");
-    await setSetting("traffic-billing-rule-usage-v1", "1");
     await runtime.withSqliteExclusive(sqlite => {
       const insert = sqlite.prepare("INSERT INTO traffic_stats (ruleId, hostId, bytesIn, bytesOut, recordedAt) VALUES (1, 1, 10, 20, 1)");
       sqlite.transaction(() => { for (let i = 0; i < 6001; i++) insert.run(); })();

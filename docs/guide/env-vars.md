@@ -2,7 +2,7 @@
 
 JustForward Docker 镜像已将所有常规运行参数直接固化在容器内并默认启用双端口隔离（`NODE_ENV=production`、Web 管理端口 `54321`、Agent 通信端口 `54322`、SQLite 路径 `/data/justforward.db`、数据库配置 `/data/database.json`、内部会话密钥 `/data/jwt.secret` 与日志目录 `/data/logs`）。
 
-**常规 Docker Compose 部署不需要配置任何 `environment:`**，只需在 `docker-compose.yml` 中设置 `ports` 宿主机映射与 `./data:/data` 挂载；系统设置、面板后端地址、人机验证、GitHub 加速与数据库切换均可在面板网页后台完成并自动持久化到 `./data`。
+**常规 Docker Compose 部署不需要配置任何 `environment:`**，只需在 `docker-compose.yml` 中设置 `ports` 宿主机映射与 `./data:/data` 挂载；系统设置、面板后端地址、人机验证与数据库切换均可在面板网页后台完成并自动持久化到 `./data`。
 
 本页仅作为进阶排障或特殊环境下的可选环境变量参考。
 
@@ -50,7 +50,7 @@ docker compose up -d --force-recreate justforward
 
 ## 可选外部数据库环境变量（推荐优先使用后台在线切换）
 
-默认自动使用本地 SQLite（`./data/justforward.db`），登录后前往「系统设置 → 数据库配置」即可在线测试并一键迁移至 MySQL / PostgreSQL（自动持久化到 `./data/database.json`）。如需在首次启动前强制通过环境变量指定外部数据库，可使用以下变量：
+默认自动使用本地 SQLite（`./data/justforward.db`），登录后前往「系统设置 → 备份恢复 → 数据库在线切换」即可在线测试并一键迁移至 MySQL / PostgreSQL（自动持久化到 `./data/database.json`）。如需在首次启动前强制通过环境变量指定外部数据库，可使用以下变量：
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -70,13 +70,12 @@ MySQL 和 PostgreSQL 连接池由面板按主机数量自动管理（`16/24/32` 
 | `JUSTFORWARD_DB_HEALTH_TIMEOUT_MS` | `6000` | 独立连接建立和探测 SQL 各自的超时预算，`1000`–`60000` 毫秒。 |
 | `JUSTFORWARD_DB_HEALTH_FAILURE_THRESHOLD` | `3` | 连续失败确认次数，`1`–`10`；`1` 表示首次失败立即判定。 |
 
-## GitHub 下载加速
+## 自动下载源测速（GitHub / CNB）
 
-面板内的加速开关在「系统设置 → 系统配置 → GitHub 下载加速」中配置（持久化到数据库）：
+面板更新检查、Docker 热升级镜像拉取、Agent 安装脚本与 Agent 在线自升级均会在各自所在主机自动测试 GitHub 与 CNB（`cnb.cool/crazy0x70/JustForward`）的延迟，优先从低延迟源下载并在失败时自动回退备用源，无需额外配置加速地址环境变量：
 
-- 填写加速地址并开启 **「启用 GitHub 加速地址」** 后，面板生成的 Agent 安装指令以及 Agent 在线自升级下载会优先使用该地址。
-- 在此基础上同时开启 **「面板更新使用加速站」** 后，面板的版本检查与 Release 查询也会优先使用该地址，请求加速站失败时自动回退直连 GitHub。
-- GitHub 加速不会作用于 `ghcr.io` Docker 镜像拉取；需要更换镜像源请直接修改 `docker-compose.yml` 中的 `image` 地址。
+- 官方镜像仓库 `ghcr.io/crazy0x70/justforward` 与 `docker.cnb.cool/crazy0x70/justforward` 会根据面板测速结果自动择优与回退；若使用自定义私有仓库，通过 `JUSTFORWARD_IMAGE` 指定即可。
+- 节点主机执行 `scripts/install-agent.sh` 时会自动探测 GitHub 与 CNB 延迟；如需在受限网络走代理，可使用 `--proxy` 参数或 `JUSTFORWARD_AGENT_PROXY`。
 
 ## Agent 安装脚本相关变量
 
@@ -86,8 +85,8 @@ MySQL 和 PostgreSQL 连接池由面板按主机数量自动管理（`16/24/32` 
 | --- | --- | --- |
 | `JUSTFORWARD_AGENT_RELEASE_VERSION` | 自动解析最新 Release | 指定 Agent 安装器下载资产所在的 GitHub Release 标签（等同 `--version vX.Y.Z`）。 |
 | `JUSTFORWARD_AGENT_PROXY` | 未指定时读取 Agent 配置 | 安装器的显式代理覆盖，推荐使用 `--proxy URL` / `--no-proxy`。详见 [Agent 代理](./agent-proxy-manager.md)。 |
-| `JUSTFORWARD_REALM_VERSION` | `2.9.6` | Realm 版本；覆盖非默认版本时必须同时提供 64 位 `JUSTFORWARD_REALM_SHA256`。 |
-| `JUSTFORWARD_REALM_SHA256` | 内置默认版本校验值 | 当覆盖 `JUSTFORWARD_REALM_VERSION` 时必填的 SHA-256 校验值。 |
+| `JUSTFORWARD_REALM_VERSION` | `2.9.6-justforward.1` | 加固 Realm 运行时版本（随 JustForward Release 一同发布 `realm-amd64` / `realm-arm64` 并通过 `SHA256SUMS` 校验）。 |
+| `JUSTFORWARD_REALM_SHA256` | 自动从 Release `SHA256SUMS` 获取 | 可选，显式覆盖 `realm-<arch>` 资产的 64 位 SHA-256 校验值（也可按架构设置 `JUSTFORWARD_REALM_AMD64_SHA256` / `JUSTFORWARD_REALM_ARM64_SHA256`）。 |
 | `JUSTFORWARD_CURL_CONNECT_TIMEOUT` | `15` | 下载连接超时时间（秒）。 |
 | `JUSTFORWARD_CURL_LOW_SPEED_LIMIT` | `1024` | 下载低速判断阈值（字节/秒）。 |
 | `JUSTFORWARD_CURL_LOW_SPEED_TIME` | `180` | 下载允许低速持续时间（秒）。 |

@@ -31,7 +31,6 @@ const provinces: Record<string, string[]> = {
   新疆: ["xinjiang"], 香港: ["hong kong"], 澳门: ["macao", "macau"], 台湾: ["taiwan"],
 };
 export const CHINA_PROVINCES = Object.keys(provinces);
-export function provinceAliases(name: string) { return provinces[name] ? [name, ...provinces[name]] : []; }
 export function chinaProvince(country: string, region: string) {
   const code = String(country || "").toUpperCase();
   if (code === "HK") return "香港";

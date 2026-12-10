@@ -29,20 +29,6 @@ export function latencyTimeRangeLabel(hours: number) {
   return option?.label || `${hours}H`;
 }
 
-export function filterLatencySeriesByTimeRange<T extends { recordedAt: string | Date }>(
-  series: T[] | null | undefined,
-  hours: number,
-  now = Date.now(),
-) {
-  if (!series?.length) return [];
-  const rangeMs = Math.max(0.5, Number(hours) || DEFAULT_LATENCY_TIME_RANGE_HOURS) * 60 * 60 * 1000;
-  const cutoff = now - rangeMs;
-  return series.filter((item) => {
-    const time = new Date(item.recordedAt).getTime();
-    return Number.isFinite(time) && time >= cutoff && time <= now;
-  });
-}
-
 export function LatencyTimeRangeSelect({
   value,
   onChange,

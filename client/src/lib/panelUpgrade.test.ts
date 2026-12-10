@@ -2,39 +2,43 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 
-import { getPanelChangelogUrl, PANEL_UPGRADE_REFRESH_KEY, readPanelUpgradeRefresh, startPanelUpgradeRefresh } from "./panelUpgrade";
+import {
+  getPanelChangelogUrl,
+  isManualUpdateCheckPending,
+  isPanelUpgradeStartPending,
+  isTerminalFailedPanelUpgradeStatus,
+  PANEL_UPGRADE_REFRESH_KEY,
+  pickLatestUpdateInfo,
+  readPanelUpgradeRefresh,
+  setManualUpdateCheckPending,
+  startPanelUpgradeRefresh,
+} from "./panelUpgrade";
 import { getLanguagePreference, initializeLanguage, setLanguagePreference, t } from "@/i18n";
 
-const enabledAccelerator = {
-  enabled: true,
-  panelUpdateEnabled: true,
-  url: "https://mirror.example.com",
-};
-
-test("builds a direct changelog URL unless panel update acceleration is fully enabled", () => {
+test("builds direct changelog URLs from version tags or supplied release URLs", () => {
   const directUrl = "https://github.com/crazy0x70/JustForward/releases/tag/v2.3.275";
+  const cnbUrl = "https://cnb.cool/crazy0x70/JustForward/-/releases/tag/v2.3.275";
 
   assert.equal(getPanelChangelogUrl("2.3.275"), directUrl);
-  assert.equal(
-    getPanelChangelogUrl("2.3.275", null, { ...enabledAccelerator, panelUpdateEnabled: false }),
-    directUrl,
-  );
-  assert.equal(
-    getPanelChangelogUrl("2.3.275", null, { ...enabledAccelerator, enabled: false }),
-    directUrl,
-  );
-  assert.equal(
-    getPanelChangelogUrl("2.3.275", null, { ...enabledAccelerator, url: "not-a-url" }),
-    directUrl,
-  );
+  assert.equal(getPanelChangelogUrl("v2.3.275"), directUrl);
+  assert.equal(getPanelChangelogUrl(null, cnbUrl), cnbUrl);
+  assert.equal(getPanelChangelogUrl(), "https://github.com/crazy0x70/JustForward/releases");
 });
 
-test("accelerates generated and supplied GitHub release URLs", () => {
-  const releaseUrl = "https://github.com/crazy0x70/JustForward/releases/tag/v2.3.275";
-  const acceleratedUrl = `https://mirror.example.com/${releaseUrl}`;
+test("pickLatestUpdateInfo selects newer checkedAt and manual pending state toggles cleanly", () => {
+  const older = { latestVersion: "v0.0.6", checkedAt: "2026-12-09T01:00:00Z" };
+  const newer = { latestVersion: "v0.0.7", checkedAt: "2026-12-09T02:00:00Z" };
+  assert.equal(pickLatestUpdateInfo(older, newer), newer);
+  assert.equal(pickLatestUpdateInfo(newer, older), newer);
+  assert.equal(pickLatestUpdateInfo(older, null), older);
+  assert.equal(pickLatestUpdateInfo(null, newer), newer);
+  assert.equal(pickLatestUpdateInfo(null, null), null);
 
-  assert.equal(getPanelChangelogUrl("2.3.275", null, enabledAccelerator), acceleratedUrl);
-  assert.equal(getPanelChangelogUrl(null, releaseUrl, enabledAccelerator), acceleratedUrl);
+  assert.equal(isManualUpdateCheckPending(), false);
+  setManualUpdateCheckPending(true);
+  assert.equal(isManualUpdateCheckPending(), true);
+  setManualUpdateCheckPending(false);
+  assert.equal(isManualUpdateCheckPending(), false);
 });
 
 function refreshHarness(deadline = 9000, initialNow = 1000) {
@@ -126,6 +130,26 @@ test("upgrade status observers allow background polling and the layout handles r
   assert.match(layout, /const upgradeEnabled = !!upgradeStatus\?\.upgradeEnabled;/);
   assert.doesNotMatch(layout, /useDockerUpgradeScript|isPanelRollbackTask/);
   assert.doesNotMatch(layout, /upgradeStatus\?\.upgradeEnabled === false/);
+  assert.match(layout, /isPanelUpgradeStartPending\(data\)/);
+  assert.match(layout, /!isPanelVersionTaskVisible && Boolean\(effectiveUpdateInfo\?\.pendingReason\)/);
+  assert.match(layout, /isTerminalFailedPanelUpgradeStatus\(upgradeStatus\?\.job\?\.status\)/);
+  assert.match(layout, /utils\.system\.upgradeStatus\.setData\(undefined,/);
+});
+
+test("isPanelUpgradeStartPending and isTerminalFailedPanelUpgradeStatus detect pending and failed states", () => {
+  assert.equal(isPanelUpgradeStartPending({ success: false, pendingReason: "Docker image still building" }), true);
+  assert.equal(isPanelUpgradeStartPending({ success: false }), true);
+  assert.equal(isPanelUpgradeStartPending({ success: true, pendingReason: "Waiting for assets" }), true);
+  assert.equal(isPanelUpgradeStartPending({ success: true, pendingReason: null }), false);
+  assert.equal(isPanelUpgradeStartPending({ success: true }), false);
+  assert.equal(isPanelUpgradeStartPending(null), false);
+
+  assert.equal(isTerminalFailedPanelUpgradeStatus("error"), true);
+  assert.equal(isTerminalFailedPanelUpgradeStatus("waiting_assets"), true);
+  assert.equal(isTerminalFailedPanelUpgradeStatus("running"), false);
+  assert.equal(isTerminalFailedPanelUpgradeStatus("success"), false);
+  assert.equal(isTerminalFailedPanelUpgradeStatus("idle"), false);
+  assert.equal(isTerminalFailedPanelUpgradeStatus(undefined), false);
 });
 
 test("English panel upgrade dialog copy interpolates cleanly without Chinese or stray punctuation", async () => {

@@ -190,6 +190,15 @@ test("forward self-test leases recover lost deliveries and give claimed work a f
       );
       const latestActive = await tests.getLatestForwardTest(20);
       assert.equal(Number(latestActive?.id), 9, "active rows with equal timestamps must prefer the larger id");
+
+      await runtime.executeRaw(
+        'INSERT INTO "forward_tests" ("id", "ruleId", "hostId", "userId", "status", "message", "createdAt", "updatedAt", "firstDispatchedAt") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [10, 0, 21, 1, "running", JSON.stringify({ kind: "tunnel", tunnelId: 10 }), "invalid-ts", now - 15, now - 15],
+      );
+      const nanTimedOut = await metrics.timeoutStaleForwardTests(8, () => 45);
+      assert.deepEqual(nanTimedOut, [], "non-numeric createdAt must not force lifetime timeout when running lease is still fresh");
+      const row10 = (await runtime.queryRaw('SELECT "status" FROM "forward_tests" WHERE "id" = ?', [10]))[0];
+      assert.equal(row10.status, "running");
     } finally {
       await runtime.closeDatabase();
     }
@@ -202,4 +211,14 @@ test("forward self-test leases recover lost deliveries and give claimed work a f
   });
   fs.rmSync(directory, { recursive: true, force: true });
   assert.equal(result.status, 0, result.stderr || result.stdout);
+});
+
+test("inChunks clamps non-positive, fractional, and non-finite sizes without looping", async () => {
+  const { inChunks } = await import("./repositories/repositoryUtils");
+  assert.deepEqual(inChunks([], 0), []);
+  assert.deepEqual(inChunks([1, 2, 3], 0), [[1], [2], [3]]);
+  assert.deepEqual(inChunks([1, 2, 3], -5), [[1], [2], [3]]);
+  assert.deepEqual(inChunks([1, 2, 3], Number.NaN), [[1], [2], [3]]);
+  assert.deepEqual(inChunks([1, 2, 3], Number.POSITIVE_INFINITY), [[1], [2], [3]]);
+  assert.deepEqual(inChunks([1, 2, 3, 4, 5], 2.9), [[1, 2], [3, 4], [5]]);
 });

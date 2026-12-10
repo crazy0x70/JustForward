@@ -59,7 +59,18 @@ func (s *justForwardFailoverSelector) Select(ctx context.Context, nodes ...*chai
 	if len(candidates) == 0 {
 		candidates = all
 	}
-	candidates = BackupFilter[*chain.Node]().Filter(ctx, candidates...)
+	// Order primaries before backups without dropping backups so backup nodes
+	// are not starved on the all-failed fallback rotation path.
+	primaries := make([]*chain.Node, 0, len(candidates))
+	backups := make([]*chain.Node, 0, len(candidates))
+	for _, node := range candidates {
+		if md := node.Metadata(); md != nil && mdutil.GetBool(md, "backup") {
+			backups = append(backups, node)
+		} else {
+			primaries = append(primaries, node)
+		}
+	}
+	ordered := append(primaries, backups...)
 	i := atomic.AddUint64(&s.retry, 1) - 1
-	return candidates[i%uint64(len(candidates))]
+	return ordered[i%uint64(len(ordered))]
 }

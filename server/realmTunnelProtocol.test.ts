@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  formatRealmBalance,
   isRealmTunnelMode,
   planRealmTunnelTransport,
   realmTunnelSupportsUdp,
@@ -43,8 +44,19 @@ describe("realmTunnelProtocol", () => {
       { listenPort: 22001, remoteAddr: "127.0.0.1:9", listenTransport: "tls;servername=www.bing.com" },
       { listenPort: 22002, remoteAddr: "198.51.100.10:443", listenTransport: "tls;servername=www.bing.com" },
     ]);
+    assert.match(toml, /tcp_timeout = 5/);
     assert.match(toml, /listen = "\[::0\]:22001"/);
     assert.match(toml, /remote = "198\.51\.100\.10:443"/);
     assert.match(toml, /listen_transport = "tls;servername=www\.bing\.com"/);
+  });
+
+  it("maps fallback/HA failover strategies to hardened Realm ha strategy while preserving roundrobin and iphash", () => {
+    assert.equal(formatRealmBalance("fallback", 2), "ha: 1, 1");
+    assert.equal(formatRealmBalance("fifo", 3), "ha: 1, 1, 1");
+    assert.equal(formatRealmBalance("ha", 2), "ha: 1, 1");
+    assert.equal(formatRealmBalance("failover", 2), "ha: 1, 1");
+    assert.equal(formatRealmBalance("ip_hash", 2), "iphash: 1, 1");
+    assert.equal(formatRealmBalance("round_robin", 2), "roundrobin: 1, 1");
+    assert.equal(formatRealmBalance("fallback", 1), "");
   });
 });

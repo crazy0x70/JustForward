@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -477,4 +479,275 @@ func TestCleanupNonGostBackendsAndDirectRemoveReclaimBoundOrphanPorts(t *testing
 	} else {
 		_ = ln.Close()
 	}
+}
+
+func TestSocatNarrowingReapsDroppedLaneAndPreservesDisjointSiblings(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process supervisor test")
+	}
+
+	t.Run("cleanupStaleRuntimeBeforeApply reaps dropped socat lane while keeping surviving lane and disjoint siblings", func(t *testing.T) {
+		prevStateDir := agentStateDir
+		prevReadinessFn := readLocalRuntimeReadinessFn
+		prevListOS := listOSProcessesFn
+		agentStateDir = t.TempDir()
+		listOSProcessesFn = func() []osProcessEntry { return nil }
+		t.Cleanup(func() {
+			agentStateDir = prevStateDir
+			readLocalRuntimeReadinessFn = prevReadinessFn
+			listOSProcessesFn = prevListOS
+			invalidateLocalRuntimeReadinessCache()
+		})
+
+		port := reserveFreeTCPPort(t)
+		siblingPort := reserveFreeTCPPort(t)
+		for siblingPort == port {
+			siblingPort = reserveFreeTCPPort(t)
+		}
+
+		readLocalRuntimeReadinessFn = func() localRuntimeReadiness {
+			return localRuntimeReadiness{
+				serviceActiveCache: map[string]bool{},
+				listenSnapshot: &runtimeListenSnapshot{
+					tcpPorts: map[int][]string{
+						port:        {fmt.Sprintf(`tcp LISTEN 0 128 *:%d *:* users:(("socat",pid=11,fd=3))`, port)},
+						siblingPort: {fmt.Sprintf(`tcp LISTEN 0 128 *:%d *:* users:(("socat",pid=12,fd=3))`, siblingPort)},
+					},
+					udpPorts: map[int][]string{
+						port:        {fmt.Sprintf(`udp UNCONN 0 0 *:%d *:* users:(("socat",pid=13,fd=3))`, port)},
+						siblingPort: {fmt.Sprintf(`udp UNCONN 0 0 *:%d *:* users:(("socat",pid=14,fd=3))`, siblingPort)},
+					},
+					usable: true,
+				},
+			}
+		}
+
+		tcpSvc := socatProcessName(port, "tcp")
+		udpSvc := socatProcessName(port, "udp")
+		sibTCPSvc := socatProcessName(siblingPort, "tcp")
+		t.Cleanup(func() {
+			processSupervisor.stop(tcpSvc)
+			processSupervisor.stop(udpSvc)
+			processSupervisor.stop(sibTCPSvc)
+			unmarkSocatPortOwned(port)
+			unmarkSocatPortOwned(siblingPort)
+		})
+
+		// 1. Narrowing both -> tcp must reap udp while keeping tcp active without restart.
+		if err := processSupervisor.startOrUpdate(tcpSvc, "/bin/sh", []string{"-c", "sleep 30"}, "sig-tcp"); err != nil {
+			t.Fatalf("start %s: %v", tcpSvc, err)
+		}
+		if err := processSupervisor.startOrUpdate(udpSvc, "/bin/sh", []string{"-c", "sleep 30"}, "sig-udp"); err != nil {
+			t.Fatalf("start %s: %v", udpSvc, err)
+		}
+		markSocatPortOwned(port)
+		writeState(action{Op: "apply", RuleID: 77, ForwardType: "socat", Protocol: "both", SourcePort: port, TargetIP: "127.0.0.1", TargetPort: 8080})
+		invalidateLocalRuntimeReadinessCache()
+
+		tcpGenBefore, ok := processSupervisor.generation(tcpSvc)
+		if !ok || !processSupervisor.isActive(udpSvc) {
+			t.Fatalf("expected both socat lanes active before narrowing (tcpOK=%v udpActive=%v)", ok, processSupervisor.isActive(udpSvc))
+		}
+		res := cleanupStaleRuntimeBeforeApply(Config{}, action{
+			Op: "apply", RuleID: 77, ForwardType: "socat", Protocol: "tcp", SourcePort: port, TargetIP: "127.0.0.1", TargetPort: 8080,
+		}, &actionMessage{}, nil)
+		if !res.ok {
+			t.Fatal("expected cleanupStaleRuntimeBeforeApply to succeed")
+		}
+		if processSupervisor.isActive(udpSvc) {
+			t.Fatalf("expected dropped udp lane %s to be stopped when narrowing socat both -> tcp", udpSvc)
+		}
+		tcpGenAfter, tcpStillActive := processSupervisor.generation(tcpSvc)
+		if !tcpStillActive || tcpGenAfter != tcpGenBefore {
+			t.Fatalf("expected surviving tcp lane %s to stay active untouched (active=%v gen %d -> %d)", tcpSvc, tcpStillActive, tcpGenBefore, tcpGenAfter)
+		}
+		if !isPortTrackedByThisInstance(port) {
+			t.Fatalf("expected socat port %d ownership preserved while tcp lane remains active", port)
+		}
+
+		// 2. Narrowing both -> udp must reap tcp while keeping udp active without restart.
+		if err := processSupervisor.startOrUpdate(udpSvc, "/bin/sh", []string{"-c", "sleep 30"}, "sig-udp-2"); err != nil {
+			t.Fatalf("restart %s: %v", udpSvc, err)
+		}
+		writeState(action{Op: "apply", RuleID: 77, ForwardType: "socat", Protocol: "both", SourcePort: port, TargetIP: "127.0.0.1", TargetPort: 8080})
+		invalidateLocalRuntimeReadinessCache()
+		udpGenBefore, _ := processSupervisor.generation(udpSvc)
+
+		res = cleanupStaleRuntimeBeforeApply(Config{}, action{
+			Op: "apply", RuleID: 77, ForwardType: "socat", Protocol: "udp", SourcePort: port, TargetIP: "127.0.0.1", TargetPort: 8080,
+		}, &actionMessage{}, nil)
+		if !res.ok {
+			t.Fatal("expected cleanupStaleRuntimeBeforeApply (both -> udp) to succeed")
+		}
+		if processSupervisor.isActive(tcpSvc) {
+			t.Fatalf("expected dropped tcp lane %s to be stopped when narrowing socat both -> udp", tcpSvc)
+		}
+		udpGenAfter, udpStillActive := processSupervisor.generation(udpSvc)
+		if !udpStillActive || udpGenAfter != udpGenBefore {
+			t.Fatalf("expected surviving udp lane %s to stay active untouched (active=%v gen %d -> %d)", udpSvc, udpStillActive, udpGenBefore, udpGenAfter)
+		}
+
+		// 3. Applying a disjoint UDP sibling rule on the same port must preserve the existing TCP rule's lane untouched.
+		if err := processSupervisor.startOrUpdate(sibTCPSvc, "/bin/sh", []string{"-c", "sleep 30"}, "sig-sib-tcp"); err != nil {
+			t.Fatalf("start %s: %v", sibTCPSvc, err)
+		}
+		writeState(action{Op: "apply", RuleID: 88, ForwardType: "socat", Protocol: "tcp", SourcePort: siblingPort, TargetIP: "127.0.0.1", TargetPort: 8081})
+		invalidateLocalRuntimeReadinessCache()
+		sibTCPGenBefore, _ := processSupervisor.generation(sibTCPSvc)
+
+		res = cleanupStaleRuntimeBeforeApply(Config{}, action{
+			Op: "apply", RuleID: 89, ForwardType: "socat", Protocol: "udp", SourcePort: siblingPort, TargetIP: "127.0.0.1", TargetPort: 8082,
+		}, &actionMessage{}, nil)
+		if !res.ok {
+			t.Fatal("expected disjoint sibling cleanup to succeed")
+		}
+		sibTCPGenAfter, sibTCPStillActive := processSupervisor.generation(sibTCPSvc)
+		if !sibTCPStillActive || sibTCPGenAfter != sibTCPGenBefore {
+			t.Fatalf("disjoint sibling TCP lane must remain untouched when applying UDP sibling: active=%v gen %d -> %d",
+				sibTCPStillActive, sibTCPGenBefore, sibTCPGenAfter)
+		}
+	})
+
+	t.Run("reconcileOrphanedManagedProcesses tracks port+proto for socat and realm", func(t *testing.T) {
+		realmDir := t.TempDir()
+		prevRealmDir := orphanManagedRealmConfigDir
+		prevStateDir := agentStateDir
+		prevList := listOSProcessesFn
+		orphanManagedRealmConfigDir = realmDir
+		agentStateDir = t.TempDir()
+		desiredRunningRuleMu.Lock()
+		prevByPort := desiredRunningRulesByPort
+		prevByRulePort := desiredRunningRulesByRulePort
+		desiredRunningRulesByPort = map[string]runningRule{}
+		desiredRunningRulesByRulePort = map[string]runningRule{}
+		desiredRunningRuleMu.Unlock()
+		t.Cleanup(func() {
+			orphanManagedRealmConfigDir = prevRealmDir
+			agentStateDir = prevStateDir
+			listOSProcessesFn = prevList
+			desiredRunningRuleMu.Lock()
+			desiredRunningRulesByPort = prevByPort
+			desiredRunningRulesByRulePort = prevByRulePort
+			desiredRunningRuleMu.Unlock()
+		})
+
+		narrowPort := reserveFreeTCPPort(t)
+		siblingPort := reserveFreeTCPPort(t)
+		for siblingPort == narrowPort {
+			siblingPort = reserveFreeTCPPort(t)
+		}
+		mixedPort := reserveFreeTCPPort(t)
+		for mixedPort == narrowPort || mixedPort == siblingPort {
+			mixedPort = reserveFreeTCPPort(t)
+		}
+
+		// Supervised socat services for narrowed port (both running, only tcp desired).
+		narrowTCP := socatProcessName(narrowPort, "tcp")
+		narrowUDP := socatProcessName(narrowPort, "udp")
+		// Supervised socat services for disjoint sibling port (both tcp and udp desired via separate rules).
+		sibTCP := socatProcessName(siblingPort, "tcp")
+		sibUDP := socatProcessName(siblingPort, "udp")
+		// Supervised socat services for mixed port (realm tcp + socat udp desired; socat tcp is stale).
+		mixedSocatTCP := socatProcessName(mixedPort, "tcp")
+		mixedSocatUDP := socatProcessName(mixedPort, "udp")
+		t.Cleanup(func() {
+			for _, name := range []string{narrowTCP, narrowUDP, sibTCP, sibUDP, mixedSocatTCP, mixedSocatUDP} {
+				processSupervisor.stop(name)
+			}
+			unmarkSocatPortOwned(narrowPort)
+			unmarkSocatPortOwned(siblingPort)
+			unmarkSocatPortOwned(mixedPort)
+		})
+
+		for _, name := range []string{narrowTCP, narrowUDP, sibTCP, sibUDP, mixedSocatTCP, mixedSocatUDP} {
+			if err := processSupervisor.startOrUpdate(name, "/bin/sh", []string{"-c", "sleep 30"}, "sig-"+name); err != nil {
+				t.Fatalf("start %s: %v", name, err)
+			}
+		}
+		markSocatPortOwned(narrowPort)
+		markSocatPortOwned(siblingPort)
+		markSocatPortOwned(mixedPort)
+
+		orphanNarrowSocatUDPPID, _, _ := startRealOrphanPortHolder(t)
+		orphanMixedRealmTCPPID, _, _ := startRealOrphanPortHolder(t)
+		orphanMixedRealmUDPPID, _, _ := startRealOrphanPortHolder(t)
+		orphanMixedRealmBothPID, _, _ := startRealOrphanPortHolder(t)
+
+		keptRealmToml := filepath.Join(realmDir, fmt.Sprintf("realm-%d-tcp.toml", mixedPort))
+		staleRealmUDPToml := filepath.Join(realmDir, fmt.Sprintf("realm-%d-udp.toml", mixedPort))
+		staleRealmBothToml := filepath.Join(realmDir, fmt.Sprintf("realm-%d-both.toml", mixedPort))
+		for _, path := range []string{keptRealmToml, staleRealmUDPToml, staleRealmBothToml} {
+			if err := os.WriteFile(path, []byte("[[endpoints]]\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		listOSProcessesFn = func() []osProcessEntry {
+			return []osProcessEntry{
+				{PID: orphanNarrowSocatUDPPID, Args: []string{"/usr/bin/socat", fmt.Sprintf("UDP4-LISTEN:%d,fork,reuseaddr", narrowPort), "UDP:127.0.0.1:53"}},
+				{PID: orphanMixedRealmTCPPID, Args: []string{"/usr/local/bin/realm", "-c", keptRealmToml}},
+				{PID: orphanMixedRealmUDPPID, Args: []string{"/usr/local/bin/realm", "-c", staleRealmUDPToml}},
+				{PID: orphanMixedRealmBothPID, Args: []string{"/usr/local/bin/realm", "-c", staleRealmBothToml}},
+			}
+		}
+
+		reconcileOrphanedManagedProcesses(
+			[]runningRule{
+				{RuleID: 101, SourcePort: narrowPort, ForwardType: "socat", Protocol: "tcp"},
+				{RuleID: 102, SourcePort: siblingPort, ForwardType: "socat", Protocol: "tcp"},
+				{RuleID: 103, SourcePort: siblingPort, ForwardType: "socat", Protocol: "udp"},
+				{RuleID: 104, SourcePort: mixedPort, ForwardType: "realm", Protocol: "tcp"},
+				{RuleID: 105, SourcePort: mixedPort, ForwardType: "socat", Protocol: "udp"},
+			},
+			nil,
+			nil,
+			nil,
+		)
+
+		// Narrowed socat port: UDP supervised + orphan reaped, TCP kept, ownership kept.
+		if processSupervisor.isActive(narrowUDP) {
+			t.Fatalf("expected stale supervised %s to be reaped on narrowed socat port %s", narrowUDP, strconv.Itoa(narrowPort))
+		}
+		if isOSPIDRunningDefault(orphanNarrowSocatUDPPID) {
+			t.Fatal("expected orphaned UDP socat process on narrowed port to be killed")
+		}
+		if !processSupervisor.isActive(narrowTCP) {
+			t.Fatalf("expected desired supervised %s to remain active", narrowTCP)
+		}
+		if !isPortTrackedByThisInstance(narrowPort) {
+			t.Fatal("expected narrowed socat port ownership preserved while TCP lane stays desired")
+		}
+
+		// Disjoint TCP + UDP socat sibling rules on same port: BOTH remain intact.
+		if !processSupervisor.isActive(sibTCP) || !processSupervisor.isActive(sibUDP) {
+			t.Fatalf("expected disjoint sibling socat lanes to remain active: tcp=%v udp=%v",
+				processSupervisor.isActive(sibTCP), processSupervisor.isActive(sibUDP))
+		}
+
+		// Mixed realm(tcp) + socat(udp) on same port: stale lanes & tomls reaped, desired lanes kept.
+		if processSupervisor.isActive(mixedSocatTCP) {
+			t.Fatalf("expected stale supervised %s to be reaped when only socat udp is desired", mixedSocatTCP)
+		}
+		if !processSupervisor.isActive(mixedSocatUDP) {
+			t.Fatalf("expected desired supervised %s to remain active", mixedSocatUDP)
+		}
+		if !isOSPIDRunningDefault(orphanMixedRealmTCPPID) {
+			t.Fatal("expected desired realm tcp process to remain alive")
+		}
+		if isOSPIDRunningDefault(orphanMixedRealmUDPPID) {
+			t.Fatal("expected stale realm udp process to be killed")
+		}
+		if isOSPIDRunningDefault(orphanMixedRealmBothPID) {
+			t.Fatal("expected stale realm both process to be killed when only realm tcp is desired")
+		}
+		if _, err := os.Stat(keptRealmToml); err != nil {
+			t.Fatalf("expected desired %s kept: %v", keptRealmToml, err)
+		}
+		if _, err := os.Stat(staleRealmUDPToml); !os.IsNotExist(err) {
+			t.Fatalf("expected stale %s removed, err=%v", staleRealmUDPToml, err)
+		}
+		if _, err := os.Stat(staleRealmBothToml); !os.IsNotExist(err) {
+			t.Fatalf("expected stale %s removed, err=%v", staleRealmBothToml, err)
+		}
+	})
 }

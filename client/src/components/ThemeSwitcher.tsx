@@ -1,4 +1,5 @@
 import { CheckIcon, MoonIcon, SunIcon } from "@phosphor-icons/react";
+import { IconSwitch } from "@/components/ui/icon-switch";
 import { useTheme, type Theme } from "@/contexts/ThemeContext";
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -26,7 +27,6 @@ export function ThemeSwitcher({
   className?: string;
 }) {
   const { theme, resolvedTheme, setTheme } = useTheme();
-  const ThemeIcon = resolvedTheme === "dark" ? MoonIcon : SunIcon;
   const activeOption = THEME_OPTIONS.find((item) => item.value === theme) ?? THEME_OPTIONS[0];
   const triggerTitle = t(activeOption.label);
 
@@ -43,7 +43,11 @@ export function ThemeSwitcher({
             className,
           )}
         >
-          <ThemeIcon className="h-4 w-4" aria-hidden="true" />
+          <IconSwitch
+            active={resolvedTheme === "dark"}
+            activeIcon={<MoonIcon className="h-4 w-4" />}
+            inactiveIcon={<SunIcon className="h-4 w-4" />}
+          />
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent

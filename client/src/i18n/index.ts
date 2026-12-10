@@ -1,11 +1,12 @@
+import { useSyncExternalStore } from "react";
 import { browserLanguage, interpolate, LANGUAGE_STORAGE_KEY, parseLanguagePreference, resolveLanguage, type Language, type LanguagePreference } from "./language";
 
 export { LANGUAGE_STORAGE_KEY, type Language, type LanguagePreference } from "./language";
 
 let englishDict: Record<string, string> | null = null;
-let englishLoadPromise: Promise<Record<string, string>> | null = null;
+let englishLoadPromise: Promise<Record<string, string> | null> | null = null;
 
-async function ensureEnglishDictionary(): Promise<Record<string, string>> {
+async function ensureEnglishDictionary(): Promise<Record<string, string> | null> {
   if (englishDict) return englishDict;
   if (!englishLoadPromise) {
     englishLoadPromise = import("./en.json")
@@ -15,7 +16,7 @@ async function ensureEnglishDictionary(): Promise<Record<string, string>> {
       })
       .catch(() => {
         englishLoadPromise = null;
-        return {} as Record<string, string>;
+        return null;
       });
   }
   return englishLoadPromise;
@@ -41,6 +42,24 @@ function getBrowserLanguages(): readonly string[] {
 let preference = readPreference();
 let language: Language = resolveLanguage(preference, getBrowserLanguages());
 let initializationVersion = 0;
+let snapshotVersion = 0;
+const languageListeners = new Set<() => void>();
+
+function getSnapshotVersion() { return snapshotVersion; }
+function emitLanguageChange() {
+  snapshotVersion += 1;
+  for (const listener of languageListeners) listener();
+}
+
+export function subscribeLanguage(listener: () => void) {
+  languageListeners.add(listener);
+  return () => { languageListeners.delete(listener); };
+}
+
+export function useLanguage(): Language {
+  useSyncExternalStore(subscribeLanguage, getSnapshotVersion, getSnapshotVersion);
+  return language;
+}
 
 export function getLanguage() { return language; }
 export function getLanguagePreference() { return preference; }
@@ -90,10 +109,15 @@ export async function initializeLanguage(panelBase = "") {
   }
   if (version !== initializationVersion) return;
   const resolvedLanguage: Language = resolveLanguage(preference, browserLanguages, country);
+  const hadEnglishDict = englishDict !== null;
+  let effectiveLanguage: Language = resolvedLanguage;
   if (resolvedLanguage === "en") {
-    await ensureEnglishDictionary();
+    const loaded = await ensureEnglishDictionary();
     if (version !== initializationVersion) return;
+    if (!loaded) effectiveLanguage = "zh-CN";
   }
-  language = resolvedLanguage;
-  if (typeof document !== "undefined") document.documentElement.lang = language;
+  const changed = language !== effectiveLanguage || (effectiveLanguage === "en" && !hadEnglishDict);
+  language = effectiveLanguage;
+  if (typeof document !== "undefined" && document.documentElement) document.documentElement.lang = language;
+  if (changed) emitLanguageChange();
 }

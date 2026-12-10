@@ -1,10 +1,11 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { toast } from "@/lib/localizedToast";
 import { CheckCircleIcon, SpinnerGapIcon, WarningCircleIcon, XIcon } from "@phosphor-icons/react";
+import { IconMorph } from "@/components/ui/icon-switch";
 import { Progress } from "@/components/ui/progress";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { trpc } from "@/lib/trpc";
-import { t } from "@/i18n";
+import { t, useLanguage } from "@/i18n";
 import { configureRuleTasks, dismissRuleTask, ruleTaskScope, ruleTaskTracker, updateRuleTasks, type TrackedRuleTask } from "@/lib/ruleTaskTracker";
 import type { RuleTaskSnapshot } from "@shared/ruleTaskQueue";
 
@@ -23,16 +24,25 @@ function summarizeTaskFailures(results: RuleTaskSnapshot["results"]) {
 }
 
 export function RuleTaskProgress({ task, lost, onStop, onDismiss }: { task: RuleTaskSnapshot; lost?: boolean; onStop?: () => void; onDismiss?: () => void }) {
+  useLanguage();
   const done = !!task.finishedAt || lost;
   const processed = task.completed - task.cancelled;
   const percent = task.total ? Math.min(100, Math.floor(processed * 100 / task.total)) : 0;
   const failed = lost || task.failed > 0 || task.cancelled > 0;
-  const Icon = done ? failed ? WarningCircleIcon : CheckCircleIcon : SpinnerGapIcon;
+  const iconState = done ? (failed ? "failed" : "success") : "running";
   const status = lost ? t("任务状态待核对") : task.state === "cancelled" ? t("已停止") : done ? task.failed ? t(task.failed === task.total ? "执行失败" : "部分执行失败") : task.skipped === task.total ? t("处理完成") : t("执行成功") : task.state === "queued" ? t("排队中") : t("执行中");
   const failureSummary = done && task.failed > 0 ? summarizeTaskFailures(task.results) : null;
   return <div className="w-[min(356px,calc(100vw-2rem))] rounded-xl border border-kumo-line bg-kumo-base p-4 text-kumo-default shadow-lg" role="status">
     <div className="flex items-start gap-2.5">
-      <Icon className={`mt-0.5 size-4 shrink-0 ${done ? failed ? "text-amber-500" : "text-emerald-500" : "text-primary motion-safe:animate-spin"}`} />
+      <IconMorph
+        className="mt-0.5 shrink-0"
+        activeKey={iconState}
+        items={[
+          { key: "running", icon: <SpinnerGapIcon className={`size-4 text-primary ${iconState === "running" ? "motion-safe:animate-spin" : ""}`} /> },
+          { key: "success", icon: <CheckCircleIcon className="size-4 text-emerald-500" /> },
+          { key: "failed", icon: <WarningCircleIcon className="size-4 text-amber-500" /> },
+        ]}
+      />
       <div className="min-w-0 flex-1">
         <div className="truncate text-sm font-medium">{t(task.title)}</div>
         <div className="mt-1 flex items-center justify-between gap-3 text-xs text-muted-foreground"><span>{status} {processed} / {task.total}</span><span className="tabular-nums">{percent}%</span></div>

@@ -1,5 +1,5 @@
 #!/bin/sh
-# JustForward Agent standalone installer (POSIX /bin/sh compatible; downloads release assets from GitHub Releases)
+# JustForward Agent standalone installer (POSIX /bin/sh compatible; auto-selects lower-latency GitHub/CNB Release mirror)
 
 # Alpine minimal bootstrap: install bash/curl/ca-certificates/jq when available before continuing.
 if [ -f /etc/alpine-release ] && command -v apk >/dev/null 2>&1; then
@@ -31,21 +31,26 @@ PANEL_URL_DEFAULT="${PANEL_URL_DEFAULT:-}"
 TOKEN_DEFAULT="${TOKEN_DEFAULT:-}"
 RELEASE_VERSION="${JUSTFORWARD_AGENT_RELEASE_VERSION:-}"
 FALLBACK_RELEASE_VERSION="${FALLBACK_RELEASE_VERSION:-}"
-GITHUB_ACCELERATOR_DEFAULT_ENABLED="${GITHUB_ACCELERATOR_DEFAULT_ENABLED:-false}"
-GITHUB_ACCELERATOR_DEFAULT_URL="${GITHUB_ACCELERATOR_DEFAULT_URL:-}"
-RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.1}"
+RUNTIME_VERSION="${JUSTFORWARD_RUNTIME_VERSION:-3.3.3-justforward.2}"
+REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-2.9.6-justforward.1}"
 # --- END JUSTFORWARD PANEL DEFAULTS ---
 
 PANEL_URL_ENV_EXPLICIT="false"
-[ "${PANEL_URL+x}" = "x" ] && [ -n "${PANEL_URL:-}" ] && PANEL_URL_ENV_EXPLICIT="true"
+if [ "${PANEL_URL+x}" = "x" ] && [ -n "${PANEL_URL:-}" ]; then PANEL_URL_ENV_EXPLICIT="true"; fi
 PROXY_ENV_EXPLICIT="false"
-[ "${JUSTFORWARD_AGENT_PROXY+x}" = "x" ] && PROXY_ENV_EXPLICIT="true"
+if [ "${JUSTFORWARD_AGENT_PROXY+x}" = "x" ]; then PROXY_ENV_EXPLICIT="true"; fi
 PANEL_URL="${PANEL_URL:-$PANEL_URL_DEFAULT}"
 AGENT_TOKEN="${AGENT_TOKEN:-$TOKEN_DEFAULT}"
-GITHUB_REPO="${JUSTFORWARD_GITHUB_REPO:-https://github.com/crazy0x70/JustForward}"
-GITHUB_ACCELERATOR_ENABLED="${GITHUB_ACCELERATOR_ENABLED:-$GITHUB_ACCELERATOR_DEFAULT_ENABLED}"
-GITHUB_ACCELERATOR_URL="${GITHUB_ACCELERATOR_URL:-$GITHUB_ACCELERATOR_DEFAULT_URL}"
-JUSTFORWARD_REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-2.9.6}"
+DEFAULT_GITHUB_REPO="https://github.com/crazy0x70/JustForward"
+GITHUB_REPO="${JUSTFORWARD_GITHUB_REPO:-$DEFAULT_GITHUB_REPO}"
+if [ "${JUSTFORWARD_CNB_REPO+x}" = "x" ]; then
+  CNB_REPO="$JUSTFORWARD_CNB_REPO"
+else
+  CNB_REPO="https://cnb.cool/crazy0x70/JustForward"
+fi
+SELECTED_RELEASE_SOURCE="${JUSTFORWARD_RELEASE_SOURCE:-}"
+JUSTFORWARD_SOURCE_PROBE_TIMEOUT="${JUSTFORWARD_SOURCE_PROBE_TIMEOUT:-3}"
+JUSTFORWARD_REALM_VERSION="${JUSTFORWARD_REALM_VERSION:-$REALM_VERSION}"
 JUSTFORWARD_REALM_SHA256="${JUSTFORWARD_REALM_SHA256:-}"
 JUSTFORWARD_AGENT_PROXY="${JUSTFORWARD_AGENT_PROXY:-}"
 JUSTFORWARD_CURL_CONNECT_TIMEOUT="${JUSTFORWARD_CURL_CONNECT_TIMEOUT:-15}"
@@ -128,88 +133,91 @@ trim_trailing_slashes() {
   printf '%s' "$_tts_val"
 }
 
-cnb_repo_base_for_accelerator() {
-  _crb_accel="$(trim_trailing_slashes "${1:-}")"
-  case "$_crb_accel" in
-    https://cnb.cool|http://cnb.cool|https://cnb.build|http://cnb.build)
-      printf '%s/%s' "$_crb_accel" "$(github_repo_slug)"
-      return 0
-      ;;
-    https://cnb.cool/*|http://cnb.cool/*|https://cnb.build/*|http://cnb.build/*)
-      _crb_proto="${_crb_accel%%://*}"
-      _crb_rest="${_crb_accel#*://}"
-      _crb_host="${_crb_rest%%/*}"
-      _crb_path="${_crb_rest#*/}"
-      _crb_path="${_crb_path%%/-/*}"
-      _crb_owner="${_crb_path%%/*}"
-      _crb_after_owner="${_crb_path#*/}"
-      [ "$_crb_after_owner" != "$_crb_path" ] || return 1
-      _crb_repo="${_crb_after_owner%%/*}"
-      _crb_repo="${_crb_repo%.git}"
-      [ -n "$_crb_owner" ] && [ -n "$_crb_repo" ] || return 1
-      printf '%s://%s/%s/%s' "$_crb_proto" "$_crb_host" "$_crb_owner" "$_crb_repo"
-      return 0
-      ;;
-  esac
+cnb_mirror_active() {
+  _cma_cnb="$(trim_trailing_slashes "${CNB_REPO:-}")"
+  [ -n "$_cma_cnb" ] || return 1
+  if [ -n "${JUSTFORWARD_CNB_REPO:-}" ]; then
+    return 0
+  fi
+  _cma_gh="$(trim_trailing_slashes "${GITHUB_REPO:-}")"
+  [ "$_cma_gh" = "https://github.com/crazy0x70/JustForward" ] || return 1
+  [ -z "${JUSTFORWARD_GITHUB_API_URL:-}" ] || return 1
+  [ -z "${JUSTFORWARD_GITHUB_LATEST_URL:-}" ] || return 1
+  return 0
+}
+
+http_probe_url() {
+  _hpu_url="$1"; _hpu_mode="${2:-head}"; _hpu_accept="${3:-}"; _hpu_timeout="${JUSTFORWARD_SOURCE_PROBE_TIMEOUT:-3}"
+  if command -v curl >/dev/null 2>&1; then
+    if [ "$_hpu_mode" = "head" ]; then
+      curl -fsSI --connect-timeout "$_hpu_timeout" --max-time "$_hpu_timeout" -o /dev/null "$_hpu_url" >/dev/null 2>&1
+    elif [ -n "$_hpu_accept" ]; then
+      curl -fsS --connect-timeout "$_hpu_timeout" --max-time "$_hpu_timeout" -H "Accept: $_hpu_accept" -o /dev/null "$_hpu_url" >/dev/null 2>&1
+    else
+      curl -fsS --connect-timeout "$_hpu_timeout" --max-time "$_hpu_timeout" -o /dev/null "$_hpu_url" >/dev/null 2>&1
+    fi
+    return $?
+  fi
+  if command -v wget >/dev/null 2>&1; then
+    if [ -n "$_hpu_accept" ]; then
+      run_wget -q -T "$_hpu_timeout" --header="Accept: $_hpu_accept" -O /dev/null "$_hpu_url" >/dev/null 2>&1
+    else
+      run_wget -q -T "$_hpu_timeout" --spider "$_hpu_url" >/dev/null 2>&1
+    fi
+    return $?
+  fi
   return 1
 }
 
-github_url() {
-  _gu_raw="$1"
-  if is_enabled_value "$GITHUB_ACCELERATOR_ENABLED" && [ -n "$GITHUB_ACCELERATOR_URL" ]; then
-    _gu_accel="$(trim_trailing_slashes "$GITHUB_ACCELERATOR_URL")"
-    if _gu_cnb_base="$(cnb_repo_base_for_accelerator "$_gu_accel")"; then
-      _gu_cnb_rest="${_gu_cnb_base#*://}"
-      _gu_cnb_slug="${_gu_cnb_rest#*/}"
-      _gu_cnb_slug_lc="$(printf '%s' "$_gu_cnb_slug" | tr '[:upper:]' '[:lower:]')"
-      case "$_gu_raw" in
-        https://github.com/*/releases/download/*|http://github.com/*/releases/download/*)
-          _gu_path="${_gu_raw#*github.com/}"
-          _gu_slug="${_gu_path%%/releases/download/*}"
-          _gu_tail="${_gu_path#*/releases/download/}"
-          _gu_slug_lc="$(printf '%s' "$_gu_slug" | tr '[:upper:]' '[:lower:]')"
-          if [ "$_gu_slug_lc" = "$_gu_cnb_slug_lc" ]; then
-            printf '%s/-/releases/download/%s' "$_gu_cnb_base" "$_gu_tail"
-            return 0
-          fi
-          ;;
-        https://raw.githubusercontent.com/*|http://raw.githubusercontent.com/*)
-          _gu_path="${_gu_raw#*raw.githubusercontent.com/}"
-          _gu_owner="${_gu_path%%/*}"
-          _gu_after_owner="${_gu_path#*/}"
-          _gu_repo="${_gu_after_owner%%/*}"
-          _gu_tail="${_gu_after_owner#*/}"
-          _gu_slug_lc="$(printf '%s/%s' "$_gu_owner" "$_gu_repo" | tr '[:upper:]' '[:lower:]')"
-          if [ "$_gu_slug_lc" = "$_gu_cnb_slug_lc" ] && [ "$_gu_tail" != "$_gu_after_owner" ]; then
-            printf '%s/-/git/raw/%s' "$_gu_cnb_base" "$_gu_tail"
-            return 0
-          fi
-          ;;
-        https://api.github.com/repos/*/releases|https://api.github.com/repos/*/releases/latest|https://api.github.com/repos/*/releases\?*)
-          _gu_path="${_gu_raw#*api.github.com/repos/}"
-          _gu_slug="${_gu_path%%/releases*}"
-          _gu_slug_lc="$(printf '%s' "$_gu_slug" | tr '[:upper:]' '[:lower:]')"
-          if [ "$_gu_slug_lc" = "$_gu_cnb_slug_lc" ]; then
-            printf '%s/-/releases' "$_gu_cnb_base"
-            return 0
-          fi
-          ;;
-      esac
-      printf '%s' "$_gu_raw"
-      return 0
-    fi
-    printf '%s/%s' "$_gu_accel" "$_gu_raw"
+select_fastest_release_source() {
+  case "${SELECTED_RELEASE_SOURCE:-}" in github|cnb) return 0 ;; esac
+  if ! cnb_mirror_active; then SELECTED_RELEASE_SOURCE="github"; return 0; fi
+  _sfrs_gh_repo="$(trim_trailing_slashes "${GITHUB_REPO:-https://github.com/crazy0x70/JustForward}")"
+  _sfrs_cnb_repo="$(trim_trailing_slashes "${CNB_REPO:-}")"
+  _sfrs_dir="$(mktemp -d /tmp/justforward-probe.XXXXXX 2>/dev/null || mktemp -d)"
+  ( http_probe_url "${_sfrs_gh_repo}/releases/latest" "head" && { printf 'github\n' > "${_sfrs_dir}/w.github"; mv "${_sfrs_dir}/w.github" "${_sfrs_dir}/winner" 2>/dev/null || true; }; : > "${_sfrs_dir}/done.github" ) &
+  _sfrs_pid_gh=$!
+  ( http_probe_url "${_sfrs_cnb_repo}/-/releases" "get" "application/json" && { printf 'cnb\n' > "${_sfrs_dir}/w.cnb"; mv "${_sfrs_dir}/w.cnb" "${_sfrs_dir}/winner" 2>/dev/null || true; }; : > "${_sfrs_dir}/done.cnb" ) &
+  _sfrs_pid_cnb=$!
+
+  _sfrs_max_ticks=$(( (${JUSTFORWARD_SOURCE_PROBE_TIMEOUT:-3} + 1) * 20 ))
+  _sfrs_tick=0
+  while [ "$_sfrs_tick" -lt "$_sfrs_max_ticks" ]; do
+    if [ -s "${_sfrs_dir}/winner" ]; then break; fi
+    if [ -f "${_sfrs_dir}/done.github" ] && [ -f "${_sfrs_dir}/done.cnb" ]; then break; fi
+    sleep 0.05 2>/dev/null || { sleep 1; _sfrs_tick=$((_sfrs_tick + 19)); }
+    _sfrs_tick=$((_sfrs_tick + 1))
+  done
+
+  _sfrs_win=""
+  if [ -s "${_sfrs_dir}/winner" ]; then _sfrs_win="$(tr -d '[:space:]' < "${_sfrs_dir}/winner" 2>/dev/null || true)"; fi
+  kill "$_sfrs_pid_gh" "$_sfrs_pid_cnb" 2>/dev/null || true
+  wait "$_sfrs_pid_gh" 2>/dev/null || true; wait "$_sfrs_pid_cnb" 2>/dev/null || true
+  rm -rf "$_sfrs_dir" 2>/dev/null || true
+
+  case "$_sfrs_win" in
+    cnb) SELECTED_RELEASE_SOURCE="cnb"; echo "[信息] 自动测速选择下载源: CNB (${_sfrs_cnb_repo})" >&2 ;;
+    github) SELECTED_RELEASE_SOURCE="github"; echo "[信息] 自动测速选择下载源: GitHub (${_sfrs_gh_repo})" >&2 ;;
+    *) SELECTED_RELEASE_SOURCE="github" ;;
+  esac
+  return 0
+}
+
+ordered_release_sources() {
+  select_fastest_release_source
+  if cnb_mirror_active; then
+    [ "$SELECTED_RELEASE_SOURCE" = "cnb" ] && printf 'cnb github' || printf 'github cnb'
   else
-    printf '%s' "$_gu_raw"
+    printf 'github'
   fi
 }
 
-release_asset_url() {
-  _rau_tag="$1"
-  _rau_asset="$2"
-  _rau_repo="$GITHUB_REPO"
-  while [ "${_rau_repo%/}" != "$_rau_repo" ]; do _rau_repo="${_rau_repo%/}"; done
-  github_url "${_rau_repo}/releases/download/${_rau_tag}/${_rau_asset}"
+release_download_base_for_source() {
+  if [ "$1" = "cnb" ]; then
+    printf '%s/-/releases/download/%s' "$(trim_trailing_slashes "${CNB_REPO:-}")" "$2"
+  else
+    printf '%s/releases/download/%s' "$(trim_trailing_slashes "${GITHUB_REPO:-https://github.com/crazy0x70/JustForward}")" "$2"
+  fi
 }
 
 github_repo_slug() {
@@ -314,82 +322,46 @@ http_download_file() {
 
 extract_release_tags_from_json() {
   if command -v jq >/dev/null 2>&1; then
-    jq -r '
-      if type == "array" then
-        .[] | select(type == "object" and .draft != true) | .tag_name // empty
-      elif type == "object" and .draft != true then
-        .tag_name // empty
-      else
-        empty
-      end
-    ' 2>/dev/null || true
+    jq -r 'if type == "array" then .[] | select(type == "object" and .draft != true) | .tag_name // empty elif type == "object" and .draft != true then .tag_name // empty else empty end' 2>/dev/null || true
     return 0
   fi
   awk '
-    BEGIN {
-      in_str = 0; esc = 0; depth = 0; arr = 0; root_set = 0; top_arr = 0
-      want_val = 0; cur_key = ""; bare = ""; tok = ""; tag = ""; draft = ""; keep = 0
-    }
+    BEGIN { in_str=0; esc=0; depth=0; arr=0; root_set=0; top_arr=0; want_val=0; cur_key=""; bare=""; tok=""; tag=""; draft=""; keep=0 }
     {
-      line = $0 "\n"
-      n = length(line)
+      line = $0 "\n"; n = length(line)
       for (i = 1; i <= n; i++) {
         c = substr(line, i, 1)
         if (in_str) {
           if (esc) { if (keep) tok = tok c; esc = 0 }
-          else if (c == "\\") { esc = 1 }
+          else if (c == "\\") esc = 1
           else if (c == "\"") {
             in_str = 0
             if (depth == 1 && arr == top_arr) {
-              if (want_val) {
-                if (cur_key == "tag_name") tag = tok
-                want_val = 0; cur_key = ""
-              } else {
-                cur_key = tok
-              }
+              if (want_val) { if (cur_key == "tag_name") tag = tok; want_val = 0; cur_key = "" }
+              else cur_key = tok
             }
             tok = ""; keep = 0
-          } else if (keep) {
-            tok = tok c
-          }
+          } else if (keep) tok = tok c
           continue
         }
         if (c == " " || c == "\t" || c == "\r" || c == "\n") continue
-        if (!root_set) {
-          root_set = 1
-          top_arr = (c == "[") ? 1 : 0
-        }
-        if (c == "\"") {
-          in_str = 1; tok = ""
-          keep = (depth == 1 && arr == top_arr && (!want_val || cur_key == "tag_name")) ? 1 : 0
-          continue
-        }
-        if (c == "{") {
-          depth++
-          if (depth == 1 && arr == top_arr) {
-            tag = ""; draft = ""; want_val = 0; cur_key = ""; bare = ""
-          }
-          continue
-        }
+        if (!root_set) { root_set = 1; top_arr = (c == "[") ? 1 : 0 }
+        if (c == "\"") { in_str = 1; tok = ""; keep = (depth == 1 && arr == top_arr && (!want_val || cur_key == "tag_name")) ? 1 : 0; continue }
+        if (c == "{") { depth++; if (depth == 1 && arr == top_arr) { tag=""; draft=""; want_val=0; cur_key=""; bare="" }; continue }
         if (c == "}") {
           if (depth == 1 && arr == top_arr) {
             if (want_val && cur_key == "draft") draft = bare
             if (tag != "" && draft != "true") print tag
-            tag = ""; draft = ""; want_val = 0; cur_key = ""; bare = ""
+            tag=""; draft=""; want_val=0; cur_key=""; bare=""
           }
-          if (depth > 0) depth--
-          continue
+          if (depth > 0) depth--; continue
         }
         if (c == "[") { arr++; continue }
         if (c == "]") { if (arr > 0) arr--; continue }
         if (depth == 1 && arr == top_arr) {
           if (c == ":") { want_val = 1; bare = "" }
-          else if (c == ",") {
-            if (want_val && cur_key == "draft") draft = bare
-            want_val = 0; cur_key = ""; bare = ""
-          } else if (want_val) {
-            bare = bare c
-          }
+          else if (c == ",") { if (want_val && cur_key == "draft") draft = bare; want_val = 0; cur_key = ""; bare = "" }
+          else if (want_val) bare = bare c
         }
       }
     }
@@ -397,33 +369,21 @@ extract_release_tags_from_json() {
 }
 
 release_tag_from_api_url() {
-  _rtfa_url="$1"
-  _rtfa_cand=""
-  _rtfa_accept="application/vnd.github+json"
+  _rtfa_url="$1"; _rtfa_accept="application/vnd.github+json"
   case "$_rtfa_url" in
-    https://cnb.cool/*|http://cnb.cool/*|https://cnb.build/*|http://cnb.build/*)
-      _rtfa_accept="application/json"
-      ;;
+    https://cnb.cool/*|http://cnb.cool/*|https://cnb.build/*|http://cnb.build/*|*/-/releases|*/-/releases\?*) _rtfa_accept="application/json" ;;
   esac
-  http_get_stdout "$_rtfa_url" "$_rtfa_accept" \
-    | extract_release_tags_from_json \
-    | while IFS= read -r _rtfa_cand; do
-      if is_valid_release_version "$_rtfa_cand"; then
-        printf '%s' "${_rtfa_cand#[vV]}"
-        break
-      fi
-    done || true
+  http_get_stdout "$_rtfa_url" "$_rtfa_accept" | extract_release_tags_from_json | while IFS= read -r _rtfa_cand; do
+    if is_valid_release_version "$_rtfa_cand"; then printf '%s' "${_rtfa_cand#[vV]}"; break; fi
+  done || true
 }
 
 release_tag_from_redirect_url() {
-  _rtfr_url="$1"
-  _rtfr_eff="$(http_get_effective_url "$_rtfr_url" || true)"
+  _rtfr_eff="$(http_get_effective_url "$1" || true)"
   case "$_rtfr_eff" in
     */releases/tag/*)
       _rtfr_tag="$(printf '%s' "${_rtfr_eff##*/releases/tag/}" | sed -E 's/[?#\/].*$//')"
-      if is_valid_release_version "$_rtfr_tag"; then
-        printf '%s' "${_rtfr_tag#[vV]}"
-      fi
+      is_valid_release_version "$_rtfr_tag" && printf '%s' "${_rtfr_tag#[vV]}" || true
       ;;
   esac
 }
@@ -431,173 +391,91 @@ release_tag_from_redirect_url() {
 resolve_latest_release_version() {
   _rlrv_slug="$(github_repo_slug)"
   _rlrv_repo="$(trim_trailing_slashes "$GITHUB_REPO")"
+  _rlrv_cnb_repo="$(trim_trailing_slashes "${CNB_REPO:-}")"
   _rlrv_api="${JUSTFORWARD_GITHUB_API_URL:-https://api.github.com/repos/${_rlrv_slug}/releases/latest}"
   _rlrv_latest="${JUSTFORWARD_GITHUB_LATEST_URL:-${_rlrv_repo}/releases/latest}"
-  _rlrv_warned="false"
-  _rlrv_tag=""
+  _rlrv_sources="$(ordered_release_sources)"
+  _rlrv_tried=0
 
-  # 0. When using CNB mirror (which serves JSON at /-/releases rather than GitHub's
-  # /releases/latest redirect), query CNB first to avoid waiting on blocked GitHub hosts.
-  _rlrv_accel_api="$(github_url "$_rlrv_api")"
-  _rlrv_accel_latest="$(github_url "$_rlrv_latest")"
-  if [ "$_rlrv_accel_api" != "$_rlrv_api" ] && [ "$_rlrv_accel_latest" = "$_rlrv_latest" ]; then
-    _rlrv_tag="$(release_tag_from_api_url "$_rlrv_accel_api")"
-    if is_valid_release_version "$_rlrv_tag"; then
-      printf '%s' "${_rlrv_tag#[vV]}"
-      return 0
-    fi
-    echo "[警告] CNB 镜像通道获取最新版本失败，回退到直连 GitHub" >&2
-    _rlrv_warned="true"
-  fi
-
-  # 1. Try /releases/latest HTTP redirect first when using default GitHub API URL (avoids 60/hr API rate limit).
-  if [ -z "${JUSTFORWARD_GITHUB_API_URL:-}" ] || [ -n "${JUSTFORWARD_GITHUB_LATEST_URL:-}" ]; then
-    if [ "$_rlrv_accel_latest" != "$_rlrv_latest" ]; then
-      _rlrv_tag="$(release_tag_from_redirect_url "$_rlrv_accel_latest")"
-      if is_valid_release_version "$_rlrv_tag"; then
-        printf '%s' "${_rlrv_tag#[vV]}"
-        return 0
+  for _rlrv_src in $_rlrv_sources; do
+    _rlrv_tried=$((_rlrv_tried + 1))
+    if [ "$_rlrv_src" = "cnb" ]; then
+      if [ -n "$_rlrv_cnb_repo" ]; then
+        _rlrv_tag="$(release_tag_from_api_url "${_rlrv_cnb_repo}/-/releases")"
+        if is_valid_release_version "$_rlrv_tag"; then printf '%s' "${_rlrv_tag#[vV]}"; return 0; fi
+        echo "[警告] CNB 源获取最新版本失败，回退到备用源" >&2
       fi
-      echo "[警告] GitHub 加速通道获取最新版本失败，回退到直连 GitHub" >&2
-      _rlrv_warned="true"
+      continue
     fi
-    _rlrv_tag="$(release_tag_from_redirect_url "$_rlrv_latest")"
-    if is_valid_release_version "$_rlrv_tag"; then
-      printf '%s' "${_rlrv_tag#[vV]}"
-      return 0
+    if [ -z "${JUSTFORWARD_GITHUB_API_URL:-}" ] || [ -n "${JUSTFORWARD_GITHUB_LATEST_URL:-}" ]; then
+      _rlrv_tag="$(release_tag_from_redirect_url "$_rlrv_latest")"
+      if is_valid_release_version "$_rlrv_tag"; then printf '%s' "${_rlrv_tag#[vV]}"; return 0; fi
     fi
-  fi
-
-  # 2. Try GitHub REST API /releases/latest (respects JUSTFORWARD_GITHUB_API_URL for tests/mirrors).
-  if [ "$_rlrv_accel_api" != "$_rlrv_api" ] && [ "$_rlrv_warned" != "true" ]; then
-    _rlrv_tag="$(release_tag_from_api_url "$_rlrv_accel_api")"
-    if is_valid_release_version "$_rlrv_tag"; then
-      printf '%s' "${_rlrv_tag#[vV]}"
-      return 0
+    _rlrv_tag="$(release_tag_from_api_url "$_rlrv_api")"
+    if is_valid_release_version "$_rlrv_tag"; then printf '%s' "${_rlrv_tag#[vV]}"; return 0; fi
+    _rlrv_releases=""
+    case "$_rlrv_api" in
+      */releases/latest) _rlrv_releases="${_rlrv_api%/latest}?per_page=15" ;;
+      *) if [ -z "${JUSTFORWARD_GITHUB_API_URL:-}" ]; then _rlrv_releases="https://api.github.com/repos/${_rlrv_slug}/releases?per_page=15"; fi ;;
+    esac
+    if [ -n "$_rlrv_releases" ]; then
+      _rlrv_tag="$(release_tag_from_api_url "$_rlrv_releases")"
+      if is_valid_release_version "$_rlrv_tag"; then printf '%s' "${_rlrv_tag#[vV]}"; return 0; fi
     fi
-    echo "[警告] GitHub 加速通道获取最新版本失败，回退到直连 GitHub" >&2
-    _rlrv_warned="true"
-  fi
-  _rlrv_tag="$(release_tag_from_api_url "$_rlrv_api")"
-  if is_valid_release_version "$_rlrv_tag"; then
-    printf '%s' "${_rlrv_tag#[vV]}"
-    return 0
-  fi
-
-  # 3. Fall back to /releases?per_page=15 for pre-release-only repositories (skipping drafts and runtime-v*).
-  _rlrv_releases=""
-  case "$_rlrv_api" in
-    */releases/latest) _rlrv_releases="${_rlrv_api%/latest}?per_page=15" ;;
-    *)
-      if [ -z "${JUSTFORWARD_GITHUB_API_URL:-}" ]; then
-        _rlrv_releases="https://api.github.com/repos/${_rlrv_slug}/releases?per_page=15"
-      fi
-      ;;
-  esac
-  if [ -n "$_rlrv_releases" ]; then
-    _rlrv_accel_releases="$(github_url "$_rlrv_releases")"
-    if [ "$_rlrv_accel_releases" != "$_rlrv_releases" ]; then
-      _rlrv_tag="$(release_tag_from_api_url "$_rlrv_accel_releases")"
-      if is_valid_release_version "$_rlrv_tag"; then
-        printf '%s' "${_rlrv_tag#[vV]}"
-        return 0
-      fi
-    fi
-    _rlrv_tag="$(release_tag_from_api_url "$_rlrv_releases")"
-    if is_valid_release_version "$_rlrv_tag"; then
-      printf '%s' "${_rlrv_tag#[vV]}"
-      return 0
-    fi
-  fi
-
-  echo "[错误] 无法从 GitHub Releases 自动解析最新版本，请使用 --version 指定版本或检查网络" >&2
+    if [ "$_rlrv_tried" -eq 1 ] && [ "$_rlrv_sources" != "github" ]; then echo "[警告] GitHub 源获取最新版本失败，回退到备用源" >&2; fi
+  done
+  echo "[错误] 无法从 GitHub / CNB Releases 自动解析最新版本，请使用 --version 指定版本或检查网络" >&2
   return 1
 }
 
 ensure_release_version() {
   if [ -n "$RELEASE_VERSION" ]; then
-    if ! is_valid_release_version "$RELEASE_VERSION"; then
-      echo "[错误] 无效的 Release 版本号: ${RELEASE_VERSION}" >&2
-      return 1
-    fi
+    is_valid_release_version "$RELEASE_VERSION" || { echo "[错误] 无效的 Release 版本号: ${RELEASE_VERSION}" >&2; return 1; }
     RELEASE_VERSION="${RELEASE_VERSION#[vV]}"
     return 0
   fi
+  select_fastest_release_source
   RELEASE_VERSION="$(resolve_latest_release_version)"
 }
 
 read_json_string_field() {
-  _rjsf_file="$1"
-  _rjsf_key="$2"
+  _rjsf_file="$1"; _rjsf_key="$2"
   [ -f "$_rjsf_file" ] || return 1
   if command -v jq >/dev/null 2>&1; then
     jq -er "if type == \"object\" and (.${_rjsf_key} == null or (.${_rjsf_key} | type == \"string\")) then (.${_rjsf_key} // \"\") else error(\"invalid config\") end" "$_rjsf_file" 2>/dev/null
     return $?
   fi
   if command -v python3 >/dev/null 2>&1; then
-    python3 -c '
-import json, sys
-with open(sys.argv[1], "r", encoding="utf-8") as f:
-    d = json.load(f)
-if not isinstance(d, dict):
-    sys.exit(1)
-v = d.get(sys.argv[2], "")
-if v is None:
-    v = ""
-if not isinstance(v, str):
-    sys.exit(1)
-sys.stdout.write(v)
-' "$_rjsf_file" "$_rjsf_key" 2>/dev/null
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); v=d.get(sys.argv[2],"") if isinstance(d,dict) else None; v="" if v is None and isinstance(d,dict) else v; sys.exit(1) if not isinstance(d,dict) or not isinstance(v,str) else sys.stdout.write(v)' "$_rjsf_file" "$_rjsf_key" 2>/dev/null
     return $?
   fi
   LC_ALL=C awk -v target="$_rjsf_key" '
-    function hexval(ch,   idx) {
-      idx = index("0123456789abcdef", tolower(ch))
-      return idx > 0 ? idx - 1 : -1
-    }
-    function decode_u4(s,   d0, d1, d2, d3, cp, b1, b2, b3) {
+    function hexval(ch, idx) { idx = index("0123456789abcdef", tolower(ch)); return idx > 0 ? idx - 1 : -1 }
+    function decode_u4(s, d0, d1, d2, d3, cp) {
       if (length(s) != 4) return ""
-      d0 = hexval(substr(s, 1, 1)); d1 = hexval(substr(s, 2, 1))
-      d2 = hexval(substr(s, 3, 1)); d3 = hexval(substr(s, 4, 1))
-      if (d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0) return ""
-      cp = ((d0 * 16 + d1) * 16 + d2) * 16 + d3
+      d0=hexval(substr(s,1,1)); d1=hexval(substr(s,2,1)); d2=hexval(substr(s,3,1)); d3=hexval(substr(s,4,1))
+      if (d0<0 || d1<0 || d2<0 || d3<0) return ""
+      cp = ((d0*16 + d1)*16 + d2)*16 + d3
       if (cp == 0) return ""
       if (cp < 128) return sprintf("%c", cp)
-      if (cp < 2048) {
-        b1 = 192 + int(cp / 64)
-        b2 = 128 + (cp % 64)
-        return sprintf("%c%c", b1, b2)
-      }
-      b1 = 224 + int(cp / 4096)
-      b2 = 128 + (int(cp / 64) % 64)
-      b3 = 128 + (cp % 64)
-      return sprintf("%c%c%c", b1, b2, b3)
+      if (cp < 2048) return sprintf("%c%c", 192+int(cp/64), 128+(cp%64))
+      return sprintf("%c%c%c", 224+int(cp/4096), 128+(int(cp/64)%64), 128+(cp%64))
     }
-    BEGIN {
-      in_str=0; esc=0; u_rem=0; u_buf=""; depth=0; arr=0; seen_obj=0
-      want_val=0; cur_key=""; tok=""; keep=0; found=0; res=""; valid=1
-      val_kind=""; bare=""
-    }
+    BEGIN { in_str=0; esc=0; u_rem=0; u_buf=""; depth=0; arr=0; seen_obj=0; want_val=0; cur_key=""; tok=""; keep=0; found=0; res=""; valid=1; val_kind=""; bare="" }
     {
       line = $0 "\n"; n = length(line)
       for (i = 1; i <= n; i++) {
         c = substr(line, i, 1)
         if (in_str) {
           if (u_rem > 0) {
-            u_buf = u_buf c
-            u_rem--
+            u_buf = u_buf c; u_rem--
             if (u_rem == 0) {
-              if (keep) {
-                dec = decode_u4(u_buf)
-                if (dec == "") { valid = 0; exit 1 }
-                tok = tok dec
-              }
+              if (keep) { dec = decode_u4(u_buf); if (dec == "") { valid = 0; exit 1 }; tok = tok dec }
               u_buf = ""
             }
           } else if (esc) {
-            if (c == "u") {
-              u_rem = 4; u_buf = ""
-            } else {
+            if (c == "u") { u_rem = 4; u_buf = "" }
+            else {
               if (keep) {
                 if (c == "n") tok = tok "\n"
                 else if (c == "r") tok = tok "\r"
@@ -607,87 +485,52 @@ sys.stdout.write(v)
                 else if (c == "\"" || c == "\\" || c == "/") tok = tok c
                 else { valid = 0; exit 1 }
               }
-              esc = 0
-              continue
+              esc = 0; continue
             }
             esc = 0
-          } else if (c == "\\") {
-            esc = 1
-          } else if (c == "\"") {
+          } else if (c == "\\") esc = 1
+          else if (c == "\"") {
             in_str = 0
             if (depth == 1 && arr == 0) {
-              if (want_val) {
-                val_kind = "str"
-                if (cur_key == target) { res = tok; found = 1 }
-              } else {
-                cur_key = tok
-              }
+              if (want_val) { val_kind = "str"; if (cur_key == target) { res = tok; found = 1 } }
+              else cur_key = tok
             }
             tok = ""; keep = 0
-          } else if (keep) {
-            tok = tok c
-          }
+          } else if (keep) tok = tok c
           continue
         }
         if (c == " " || c == "\t" || c == "\r" || c == "\n") continue
-        if (!seen_obj) {
-          if (c != "{") { valid = 0; exit 1 }
-          seen_obj = 1
-        } else if (depth == 0) {
-          valid = 0; exit 1
-        }
+        if (!seen_obj) { if (c != "{") { valid = 0; exit 1 }; seen_obj = 1 }
+        else if (depth == 0) { valid = 0; exit 1 }
         if (c == "\"") {
           if (depth == 1 && arr == 0 && want_val && val_kind != "") { valid = 0; exit 1 }
-          in_str = 1; tok = ""
-          keep = (depth == 1 && arr == 0 && (!want_val || cur_key == target)) ? 1 : 0
-          continue
+          in_str = 1; tok = ""; keep = (depth == 1 && arr == 0 && (!want_val || cur_key == target)) ? 1 : 0; continue
         }
         if (c == "{") {
-          if (depth == 1 && arr == 0 && want_val && cur_key == target) { valid = 0; exit 1 }
-          if (depth == 1 && arr == 0 && want_val) val_kind = "obj"
-          depth++
-          continue
+          if (depth == 1 && arr == 0 && want_val) { if (cur_key == target) { valid = 0; exit 1 }; val_kind = "obj" }
+          depth++; continue
         }
         if (c == "}") {
-          if (depth == 1 && arr == 0 && want_val && cur_key == target && val_kind == "") {
-            if (bare != "null") { valid = 0; exit 1 }
-            res = ""; found = 1
-          }
+          if (depth == 1 && arr == 0 && want_val && cur_key == target && val_kind == "") { if (bare != "null") { valid = 0; exit 1 }; res = ""; found = 1 }
           if (depth > 0) depth--
           if (depth == 1 && arr == 0) { want_val = 0; cur_key = ""; bare = ""; val_kind = "" }
           continue
         }
         if (c == "[") {
-          if (depth == 1 && arr == 0 && want_val && cur_key == target) { valid = 0; exit 1 }
-          if (depth == 1 && arr == 0 && want_val) val_kind = "arr"
-          arr++
-          continue
+          if (depth == 1 && arr == 0 && want_val) { if (cur_key == target) { valid = 0; exit 1 }; val_kind = "arr" }
+          arr++; continue
         }
-        if (c == "]") {
-          if (arr > 0) arr--
-          continue
-        }
+        if (c == "]") { if (arr > 0) arr--; continue }
         if (depth == 1 && arr == 0) {
-          if (c == ":") {
-            if (want_val) { valid = 0; exit 1 }
-            want_val = 1; bare = ""; val_kind = ""
-          } else if (c == ",") {
-            if (want_val && cur_key == target && val_kind == "") {
-              if (bare != "null") { valid = 0; exit 1 }
-              res = ""; found = 1
-            }
+          if (c == ":") { if (want_val) { valid = 0; exit 1 }; want_val = 1; bare = ""; val_kind = "" }
+          else if (c == ",") {
+            if (want_val && cur_key == target && val_kind == "") { if (bare != "null") { valid = 0; exit 1 }; res = ""; found = 1 }
             want_val = 0; cur_key = ""; bare = ""; val_kind = ""
-          } else if (want_val) {
-            if (val_kind != "") { valid = 0; exit 1 }
-            bare = bare c
-          }
+          } else if (want_val) { if (val_kind != "") { valid = 0; exit 1 }; bare = bare c }
         }
       }
     }
-    END {
-      if (in_str || esc || u_rem > 0 || !valid || !seen_obj || depth != 0 || arr != 0) exit 1
-      if (found) printf "%s", res
-    }
+    END { if (in_str || esc || u_rem > 0 || !valid || !seen_obj || depth != 0 || arr != 0) exit 1; if (found) printf "%s", res }
   ' "$_rjsf_file" 2>/dev/null
 }
 
@@ -742,7 +585,7 @@ configure_proxy_env() {
 configure_options_and_proxy() {
   _cop_argc="${INITIAL_ARGC:-$#}"
   _cop_val="${JUSTFORWARD_AGENT_PROXY:-}"
-  [ "${PROXY_ENV_EXPLICIT:-false}" = "true" ] && PROXY_EXPLICIT="true"
+  if [ "${PROXY_ENV_EXPLICIT:-false}" = "true" ]; then PROXY_EXPLICIT="true"; fi
   ACTION=""
   AGENT_TOKEN="${AGENT_TOKEN:-${TOKEN_DEFAULT:-}}"
   TOOL_TARGET=""
@@ -769,9 +612,6 @@ configure_options_and_proxy() {
       --token=*) AGENT_TOKEN="${1#*=}"; TOKEN_EXPLICIT="true"; shift ;;
       --version) [ "$#" -ge 2 ] && [ -n "$2" ] || return 1; RELEASE_VERSION="$2"; shift 2 ;;
       --version=*) RELEASE_VERSION="${1#*=}"; [ -n "$RELEASE_VERSION" ] || return 1; shift ;;
-      --github-accelerator) [ "$#" -ge 2 ] && [ -n "$2" ] || return 1; GITHUB_ACCELERATOR_URL="$2"; GITHUB_ACCELERATOR_ENABLED="true"; shift 2 ;;
-      --github-accelerator=*) GITHUB_ACCELERATOR_URL="${1#*=}"; GITHUB_ACCELERATOR_ENABLED="true"; shift ;;
-      --cnb) GITHUB_ACCELERATOR_URL="https://cnb.cool/crazy0x70/JustForward"; GITHUB_ACCELERATOR_ENABLED="true"; shift ;;
       --proxy) [ "$#" -ge 2 ] && [ -n "$2" ] || return 1; _cop_val="$2"; PROXY_EXPLICIT="true"; shift 2 ;;
       --proxy=*) _cop_val="${1#*=}"; PROXY_EXPLICIT="true"; shift ;;
       --no-proxy) _cop_val=""; PROXY_EXPLICIT="true"; shift ;;
@@ -793,9 +633,7 @@ configure_options_and_proxy() {
   done
   PANEL_URL="$(trim_trailing_slashes "${PANEL_URL:-}")"
   GITHUB_REPO="$(trim_trailing_slashes "${GITHUB_REPO:-}")"
-  if [ -n "${GITHUB_ACCELERATOR_URL:-}" ]; then
-    GITHUB_ACCELERATOR_URL="$(trim_trailing_slashes "$GITHUB_ACCELERATOR_URL")"
-  fi
+  CNB_REPO="$(trim_trailing_slashes "${CNB_REPO:-}")"
   if [ -z "$ACTION" ]; then
     if [ -n "$AGENT_TOKEN" ]; then
       ACTION="install"
@@ -860,9 +698,7 @@ show_help() {
   menu / --menu / -i        显式进入交互式管理菜单
   --panel URL               面板地址（支持同机接入多个不同面板，按规范化面板地址自动隔离实例）
   --token TOKEN             节点 Agent Token
-  --version VERSION         指定安装的 Release 版本（默认自动解析最新 GitHub Release）
-  --github-accelerator URL  GitHub 下载加速地址（支持填写 https://cnb.cool/crazy0x70/JustForward）
-  --cnb                     使用 CNB 国内源加速下载（中国大陆主机推荐）
+  --version VERSION         指定安装的 Release 版本（默认自动测试 GitHub / CNB 延迟并解析最新正式版）
   --proxy URL               安装/运行/升级使用代理，例如 socks5h://127.0.0.1:1080
   --no-proxy                保存为直连；升级默认保留配置中的 proxyUrl
   --no-service              仅写入配置并注册，不创建或启动系统服务（适合容器前台模式）
@@ -892,58 +728,44 @@ detect_arch() {
 }
 
 install_pkg_with_fallback() {
-  _ipwf_mgr="$1"
-  shift
+  _ipwf_mgr="$1"; shift
   case "$_ipwf_mgr" in
     apk)
       apk add --no-cache "$@" >/dev/null 2>&1 && return 0
-      for _ipwf_pkg in "$@"; do apk add --no-cache "$_ipwf_pkg" >/dev/null 2>&1 || true; done
-      ;;
+      for _ipwf_pkg in "$@"; do apk add --no-cache "$_ipwf_pkg" >/dev/null 2>&1 || true; done ;;
     apt)
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null 2>&1 && return 0
-      for _ipwf_pkg in "$@"; do DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$_ipwf_pkg" >/dev/null 2>&1 || true; done
-      ;;
-    dnf)
-      dnf install -y -q "$@" >/dev/null 2>&1 && return 0
-      for _ipwf_pkg in "$@"; do dnf install -y -q "$_ipwf_pkg" >/dev/null 2>&1 || true; done
-      ;;
-    yum)
-      yum install -y -q "$@" >/dev/null 2>&1 && return 0
-      for _ipwf_pkg in "$@"; do yum install -y -q "$_ipwf_pkg" >/dev/null 2>&1 || true; done
-      ;;
+      for _ipwf_pkg in "$@"; do DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$_ipwf_pkg" >/dev/null 2>&1 || true; done ;;
+    dnf|yum)
+      "$_ipwf_mgr" install -y -q "$@" >/dev/null 2>&1 && return 0
+      for _ipwf_pkg in "$@"; do "$_ipwf_mgr" install -y -q "$_ipwf_pkg" >/dev/null 2>&1 || true; done ;;
     zypper)
       zypper --non-interactive install -y "$@" >/dev/null 2>&1 && return 0
-      for _ipwf_pkg in "$@"; do zypper --non-interactive install -y "$_ipwf_pkg" >/dev/null 2>&1 || true; done
-      ;;
+      for _ipwf_pkg in "$@"; do zypper --non-interactive install -y "$_ipwf_pkg" >/dev/null 2>&1 || true; done ;;
     pacman)
       pacman -Sy --noconfirm --needed "$@" >/dev/null 2>&1 && return 0
-      for _ipwf_pkg in "$@"; do pacman -S --noconfirm --needed "$_ipwf_pkg" >/dev/null 2>&1 || true; done
-      ;;
+      for _ipwf_pkg in "$@"; do pacman -S --noconfirm --needed "$_ipwf_pkg" >/dev/null 2>&1 || true; done ;;
   esac
 }
 
 install_deps() {
   # Avoid dnf/yum curl vs curl-minimal conflicts when curl is already installed.
-  _id_curl_pkg=""
-  if ! command -v curl >/dev/null 2>&1; then
-    _id_curl_pkg="curl"
-  fi
+  _id_curl_pkg=""; command -v curl >/dev/null 2>&1 || _id_curl_pkg="curl"
+  _id_common="ca-certificates jq socat iptables nftables ipset coreutils openssl"
   if [ -f /etc/alpine-release ] && command -v apk >/dev/null 2>&1; then
-    install_pkg_with_fallback apk bash ca-certificates curl jq socat iptables ip6tables nftables ipset conntrack-tools iproute2 coreutils openssl
+    install_pkg_with_fallback apk bash curl ip6tables conntrack-tools iproute2 $_id_common
   elif command -v apt-get >/dev/null 2>&1; then
     DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
-    install_pkg_with_fallback apt ca-certificates curl jq socat iptables nftables ipset conntrack iproute2 coreutils openssl
+    install_pkg_with_fallback apt curl conntrack iproute2 $_id_common
   elif command -v dnf >/dev/null 2>&1; then
-    install_pkg_with_fallback dnf ca-certificates ${_id_curl_pkg:+$_id_curl_pkg} jq socat iptables nftables ipset conntrack-tools iproute coreutils openssl
+    install_pkg_with_fallback dnf ${_id_curl_pkg:+$_id_curl_pkg} conntrack-tools iproute $_id_common
   elif command -v yum >/dev/null 2>&1; then
-    if ! command -v jq >/dev/null 2>&1; then
-      yum install -y -q epel-release >/dev/null 2>&1 || true
-    fi
-    install_pkg_with_fallback yum ca-certificates ${_id_curl_pkg:+$_id_curl_pkg} jq socat iptables nftables ipset conntrack-tools iproute coreutils openssl
+    command -v jq >/dev/null 2>&1 || yum install -y -q epel-release >/dev/null 2>&1 || true
+    install_pkg_with_fallback yum ${_id_curl_pkg:+$_id_curl_pkg} conntrack-tools iproute $_id_common
   elif command -v zypper >/dev/null 2>&1; then
-    install_pkg_with_fallback zypper ca-certificates curl jq socat iptables nftables ipset conntrack-tools iproute2 coreutils openssl
+    install_pkg_with_fallback zypper curl conntrack-tools iproute2 $_id_common
   elif command -v pacman >/dev/null 2>&1; then
-    install_pkg_with_fallback pacman ca-certificates curl jq socat iptables nftables ipset conntrack-tools iproute2 coreutils openssl
+    install_pkg_with_fallback pacman curl conntrack-tools iproute2 $_id_common
   fi
 }
 
@@ -1025,51 +847,58 @@ fetch_expected_sha256() {
   _fes_tag="$1"
   _fes_asset="$2"
   _fes_env_hash="${3:-}"
+  _fes_only_src="${4:-}"
   if [ -n "$_fes_env_hash" ]; then
     printf '%s' "$_fes_env_hash" | tr '[:upper:]' '[:lower:]'
     return 0
   fi
-  if [ -z "$SHA256_CACHE_DIR" ]; then
+  _fes_own_cache="false"
+  if [ -z "${SHA256_CACHE_DIR:-}" ]; then
     SHA256_CACHE_DIR="$(mktemp -d /tmp/justforward-sha.XXXXXX 2>/dev/null || mktemp -d)"
+    _fes_own_cache="true"
   fi
   _fes_safe_tag="$(printf '%s' "$_fes_tag" | tr -c 'A-Za-z0-9._-' '_')"
-  _fes_sums_file="$SHA256_CACHE_DIR/SHA256SUMS-${_fes_safe_tag}"
-  _fes_repo="$GITHUB_REPO"
-  while [ "${_fes_repo%/}" != "$_fes_repo" ]; do _fes_repo="${_fes_repo%/}"; done
-  if [ ! -s "$_fes_sums_file" ]; then
-    _fes_direct_sums_url="${_fes_repo}/releases/download/${_fes_tag}/SHA256SUMS"
-    _fes_sums_url="$(release_asset_url "$_fes_tag" "SHA256SUMS")"
-    if ! http_download_file "$_fes_sums_url" "$_fes_sums_file" || [ ! -s "$_fes_sums_file" ]; then
-      rm -f "$_fes_sums_file"
-      if [ "$_fes_sums_url" != "$_fes_direct_sums_url" ]; then
-        http_download_file "$_fes_direct_sums_url" "$_fes_sums_file" || rm -f "$_fes_sums_file"
+  if [ -n "$_fes_only_src" ]; then
+    _fes_sources="$_fes_only_src"
+  else
+    _fes_sources="$(ordered_release_sources)"
+  fi
+  for _fes_src in $_fes_sources; do
+    _fes_sums_file="$SHA256_CACHE_DIR/SHA256SUMS-${_fes_src}-${_fes_safe_tag}"
+    if [ ! -s "$_fes_sums_file" ]; then
+      _fes_sums_url="$(release_download_base_for_source "$_fes_src" "$_fes_tag")/SHA256SUMS"
+      if ! http_download_file "$_fes_sums_url" "$_fes_sums_file" || [ ! -s "$_fes_sums_file" ]; then
+        rm -f "$_fes_sums_file"
       fi
     fi
-  fi
-  if [ -s "$_fes_sums_file" ]; then
-    _fes_expected="$(tr -d '\r' < "$_fes_sums_file" | awk -v target="$_fes_asset" '
-      $2 == target || $2 == ("*" target) {
-        h = tolower($1)
-        if (found != "" && found != h) { conflict = 1; exit 2 }
-        found = h
+    if [ -s "$_fes_sums_file" ]; then
+      _fes_expected="$(tr -d '\r' < "$_fes_sums_file" | awk -v target="$_fes_asset" '
+        $2 == target || $2 == ("*" target) {
+          h = tolower($1)
+          if (found != "" && found != h) { conflict = 1; exit 2 }
+          found = h
+        }
+        END { if (conflict) exit 2; if (found != "") print found }
+      ')" || {
+        echo "[错误] SHA256SUMS 中存在冲突的 ${_fes_asset} 校验项（fail-closed）" >&2
+        [ "$_fes_own_cache" = "true" ] && rm -rf "$SHA256_CACHE_DIR" 2>/dev/null || true
+        return 1
       }
-      END { if (conflict) exit 2; if (found != "") print found }
-    ')" || { echo "[错误] SHA256SUMS 中存在冲突的 ${_fes_asset} 校验项（fail-closed）" >&2; return 1; }
+      if [ -n "$_fes_expected" ]; then
+        printf '%s' "$_fes_expected"
+        [ "$_fes_own_cache" = "true" ] && rm -rf "$SHA256_CACHE_DIR" 2>/dev/null || true
+        return 0
+      fi
+    fi
+    _fes_single_url="$(release_download_base_for_source "$_fes_src" "$_fes_tag")/${_fes_asset}.sha256"
+    _fes_expected="$(http_get_stdout "$_fes_single_url" | tr -d '\r' | awk '{print tolower($1); exit}' || true)"
     if [ -n "$_fes_expected" ]; then
       printf '%s' "$_fes_expected"
+      [ "$_fes_own_cache" = "true" ] && rm -rf "$SHA256_CACHE_DIR" 2>/dev/null || true
       return 0
     fi
-  fi
-  _fes_direct_single_url="${_fes_repo}/releases/download/${_fes_tag}/${_fes_asset}.sha256"
-  _fes_single_url="$(release_asset_url "$_fes_tag" "${_fes_asset}.sha256")"
-  _fes_expected="$(http_get_stdout "$_fes_single_url" | tr -d '\r' | awk '{print tolower($1); exit}')"
-  if [ -z "$_fes_expected" ] && [ "$_fes_single_url" != "$_fes_direct_single_url" ]; then
-    _fes_expected="$(http_get_stdout "$_fes_direct_single_url" | tr -d '\r' | awk '{print tolower($1); exit}')"
-  fi
-  if [ -n "$_fes_expected" ]; then
-    printf '%s' "$_fes_expected"
-    return 0
-  fi
+  done
+  [ "$_fes_own_cache" = "true" ] && rm -rf "$SHA256_CACHE_DIR" 2>/dev/null || true
   return 1
 }
 
@@ -1124,26 +953,29 @@ download_release_binary() {
   _drb_env_hash="${4:-}"
   _drb_primary_tag="${RELEASE_VERSION:+v${RELEASE_VERSION#[vV]}}"
   _drb_fallback_tag="${FALLBACK_RELEASE_VERSION:+v${FALLBACK_RELEASE_VERSION#[vV]}}"
-  _drb_repo="$GITHUB_REPO"
-  while [ "${_drb_repo%/}" != "$_drb_repo" ]; do _drb_repo="${_drb_repo%/}"; done
+  if [ -z "${_drb_env_hash:-}" ] && [ -z "${SHA256_CACHE_DIR:-}" ]; then
+    SHA256_CACHE_DIR="$(mktemp -d /tmp/justforward-sha.XXXXXX 2>/dev/null || mktemp -d)"
+  fi
+  select_fastest_release_source
+  _drb_sources="$(ordered_release_sources)"
   for _drb_tag in "$_drb_primary_tag" "$_drb_fallback_tag"; do
     [ -n "$_drb_tag" ] || continue
-    _drb_expected="$(fetch_expected_sha256 "$_drb_tag" "$_drb_asset" "$_drb_env_hash" || true)"
-    if [ -z "$_drb_expected" ]; then
-      echo "[警告] 未获取到 ${_drb_tag}/${_drb_asset} 的 SHA-256 校验值（fail-closed），跳过下载" >&2
-      continue
-    fi
-    _drb_direct_url="${_drb_repo}/releases/download/${_drb_tag}/${_drb_asset}"
-    _drb_accel_url="$(release_asset_url "$_drb_tag" "$_drb_asset")"
-    if download_url_binary "$_drb_accel_url" "$_drb_dest" "$_drb_label" "$_drb_expected"; then
-      return 0
-    fi
-    if [ "$_drb_accel_url" != "$_drb_direct_url" ]; then
-      echo "[警告] GitHub 加速通道下载 ${_drb_label} 失败，回退到直连 GitHub" >&2
-      if download_url_binary "$_drb_direct_url" "$_drb_dest" "$_drb_label" "$_drb_expected"; then
-        return 0
+    _drb_attempt=0
+    for _drb_src in $_drb_sources; do
+      _drb_attempt=$((_drb_attempt + 1))
+      _drb_expected="$(fetch_expected_sha256 "$_drb_tag" "$_drb_asset" "$_drb_env_hash" "$_drb_src" || true)"
+      if [ -z "$_drb_expected" ]; then
+        echo "[警告] 未从 ${_drb_src} 获取到 ${_drb_tag}/${_drb_asset} 的 SHA-256 校验值（fail-closed），跳过该源" >&2
+      else
+        _drb_url="$(release_download_base_for_source "$_drb_src" "$_drb_tag")/${_drb_asset}"
+        if download_url_binary "$_drb_url" "$_drb_dest" "$_drb_label" "$_drb_expected"; then
+          return 0
+        fi
       fi
-    fi
+      if [ "$_drb_attempt" -eq 1 ] && [ "$_drb_sources" != "$_drb_src" ]; then
+        echo "[警告] 从 ${_drb_src} 下载 ${_drb_label} 失败，回退到备用源" >&2
+      fi
+    done
   done
   return 1
 }
@@ -1151,12 +983,23 @@ download_release_binary() {
 runtime_self_check() {
   _rsc_bin="$1"
   [ -x "$_rsc_bin" ] || return 1
-  _rsc_target_version="${RUNTIME_VERSION:-3.3.3-justforward.1}"
+  _rsc_target_version="${RUNTIME_VERSION:-3.3.3-justforward.2}"
   _rsc_out="$("$_rsc_bin" -V 2>&1 || "$_rsc_bin" --version 2>&1 || true)"
   _rsc_help="$("$_rsc_bin" -h 2>&1 || true)"
   echo "$_rsc_help" | grep -qi -- "-l" || return 1
   echo "$_rsc_help" | grep -qi -- "-f" || return 1
   printf '%s\n' "$_rsc_out" | grep -Fq "justforward-runtime ${_rsc_target_version} (" || return 1
+}
+
+realm_self_check() {
+  _rlsc_bin="$1"
+  [ -x "$_rlsc_bin" ] || return 1
+  _rlsc_target_version="${REALM_VERSION:-2.9.6-justforward.1}"
+  _rlsc_out="$("$_rlsc_bin" -v 2>&1 || "$_rlsc_bin" --version 2>&1 || true)"
+  _rlsc_help="$("$_rlsc_bin" -h 2>&1 || true)"
+  printf '%s\n' "$_rlsc_help" | grep -Fq -- "-c" || return 1
+  printf '%s\n' "$_rlsc_help" | grep -Fq -- "--api-unix" || return 1
+  printf '%s\n' "$_rlsc_out" | grep -Fq "justforward-realm ${_rlsc_target_version} " || return 1
 }
 
 install_go_agent() {
@@ -1208,76 +1051,32 @@ install_runtime() {
 }
 
 install_realm() {
+  _irl_arch="$(detect_arch)" || { echo "[错误] 当前架构 $(uname -m 2>/dev/null || true) 不支持预编译 Realm 二进制" >&2; return 1; }
   _irl_dest="${REALM_BIN:-/usr/local/bin/realm}"
-  [ -x "$_irl_dest" ] && return 0
-  _irl_target=""
-  _irl_pinned_sha=""
-  _irl_installed="false"
-  case "$(uname -m 2>/dev/null || true)" in
-    x86_64|amd64)
-      _irl_target="x86_64-unknown-linux-musl"
-      _irl_pinned_sha="b1cc335547bea8bb2a88178bef12ec7f2363e36200e7ea1d4e1e67627929bf65"
-      ;;
-    aarch64|arm64)
-      _irl_target="aarch64-unknown-linux-musl"
-      _irl_pinned_sha="f4c0318dd86854da483dcb7645b4f39cae2cc3f91c688fef969d53220b949488"
-      ;;
-    *) echo "[错误] 当前架构 $(uname -m 2>/dev/null || true) 不支持预编译 Realm 二进制" >&2; return 1 ;;
-  esac
-  _irl_ver="${JUSTFORWARD_REALM_VERSION#[vV]}"
-  case "$_irl_ver" in
-    ''|*[!0-9A-Za-z._+-]*|*..*)
-      echo "[错误] 无效的 Realm 版本号: ${JUSTFORWARD_REALM_VERSION}" >&2
-      return 1
-      ;;
-  esac
-  _irl_expected_sha="$(printf '%s' "${JUSTFORWARD_REALM_SHA256:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-  if [ -z "$_irl_expected_sha" ]; then
-    if [ "$_irl_ver" = "2.9.6" ]; then
-      _irl_expected_sha="$_irl_pinned_sha"
-    else
-      echo "[错误] 自定义 JUSTFORWARD_REALM_VERSION=${JUSTFORWARD_REALM_VERSION} 时必须显式提供 JUSTFORWARD_REALM_SHA256（fail-closed）" >&2
-      return 1
+  if [ -x "$_irl_dest" ] && realm_self_check "$_irl_dest"; then
+    echo "[信息] Realm 运行时已就绪: ${_irl_dest}"
+    return 0
+  fi
+  mkdir -p "$(dirname "$_irl_dest")"
+  ensure_release_version
+  if [ "$_irl_arch" = "amd64" ]; then
+    _irl_env_hash="${JUSTFORWARD_REALM_AMD64_SHA256:-${JUSTFORWARD_REALM_SHA256:-}}"
+  else
+    _irl_env_hash="${JUSTFORWARD_REALM_ARM64_SHA256:-${JUSTFORWARD_REALM_SHA256:-}}"
+  fi
+  _irl_staged="$(mktemp "${_irl_dest}.candidate.XXXXXX")" || return 1
+  rm -f "$_irl_staged"
+  if download_release_binary "realm-${_irl_arch}" "$_irl_staged" "Realm runtime" "$_irl_env_hash"; then
+    if realm_self_check "$_irl_staged" && mv -f "$_irl_staged" "$_irl_dest"; then
+      chmod 0755 "$_irl_dest" 2>/dev/null || true
+      if command -v restore_selinux_context >/dev/null 2>&1; then restore_selinux_context; fi
+      echo "[信息] Realm 运行时安装完成: ${_irl_dest}"
+      return 0
     fi
   fi
-  case "$_irl_expected_sha" in
-    *[!0-9a-f]*|'') echo "[错误] 无效的 Realm SHA-256 校验值（fail-closed）" >&2; return 1 ;;
-  esac
-  if [ "${#_irl_expected_sha}" -ne 64 ]; then
-    echo "[错误] Realm SHA-256 校验值长度必须为 64 位十六进制字符（fail-closed）" >&2
-    return 1
-  fi
-  _irl_direct_url="https://github.com/zhboner/realm/releases/download/v${_irl_ver}/realm-${_irl_target}.tar.gz"
-  _irl_accel_url="$(github_url "$_irl_direct_url")"
-  _irl_tmp_dir="$(mktemp -d /tmp/justforward-realm.XXXXXX 2>/dev/null || mktemp -d)"
-  _irl_tried_direct="false"
-  for _irl_url in "$_irl_accel_url" "$_irl_direct_url"; do
-    [ -n "$_irl_url" ] || continue
-    if [ "$_irl_url" = "$_irl_direct_url" ]; then
-      [ "$_irl_tried_direct" = "true" ] && continue
-      _irl_tried_direct="true"
-    fi
-    rm -f "$_irl_tmp_dir/realm.tar.gz" "$_irl_tmp_dir/realm"
-    if http_download_file "$_irl_url" "$_irl_tmp_dir/realm.tar.gz" && [ -s "$_irl_tmp_dir/realm.tar.gz" ]; then
-      if verify_binary_sha256 "$_irl_tmp_dir/realm.tar.gz" "$_irl_expected_sha" "Realm (${_irl_target})"; then
-        if tar -xzf "$_irl_tmp_dir/realm.tar.gz" -C "$_irl_tmp_dir" realm 2>/dev/null && elf_binary_healthy "$_irl_tmp_dir/realm"; then
-          mkdir -p "$(dirname "$_irl_dest")"
-          if install -m 0755 "$_irl_tmp_dir/realm" "$_irl_dest" 2>/dev/null || { chmod 0755 "$_irl_tmp_dir/realm" && mv -f "$_irl_tmp_dir/realm" "$_irl_dest"; }; then
-            if command -v restore_selinux_context >/dev/null 2>&1; then restore_selinux_context; fi
-            echo "[信息] Realm 安装完成: ${_irl_dest}"
-            _irl_installed="true"
-            break
-          fi
-        fi
-      fi
-    fi
-  done
-  rm -rf "$_irl_tmp_dir"
-  if [ "$_irl_installed" != "true" ]; then
-    echo "[错误] Realm 下载、SHA-256 校验或安装失败: ${_irl_direct_url}" >&2
-    return 1
-  fi
-  return 0
+  rm -f "$_irl_staged"
+  echo "[错误] Realm 运行时安装或自检失败" >&2
+  return 1
 }
 
 is_alpine_host() {
@@ -1547,11 +1346,19 @@ json_escape() {
     {
       if (!first) printf "\\n"
       first=0
-      gsub(/\\/, "\\\\")
-      gsub(/"/, "\\\"")
-      gsub(/\t/, "\\t")
-      gsub(/\r/, "\\r")
-      printf "%s", $0
+      n = length($0)
+      out = ""
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (c == "\\") out = out "\\\\"
+        else if (c == "\"") out = out "\\\""
+        else if (c == "\t") out = out "\\t"
+        else if (c == "\r") out = out "\\r"
+        else if (c == "\b") out = out "\\b"
+        else if (c == "\f") out = out "\\f"
+        else out = out c
+      }
+      printf "%s", out
     }
   '
 }
@@ -1633,7 +1440,7 @@ resolve_installer_lock_dir() {
 }
 
 acquire_installer_lock() {
-  [ "${INSTALLER_LOCK_HELD:-false}" = "true" ] && return 0
+  if [ "${INSTALLER_LOCK_HELD:-false}" = "true" ]; then return 0; fi
   INSTALLER_LOCK_DIR="$(resolve_installer_lock_dir)"
   mkdir -p "$(dirname "$INSTALLER_LOCK_DIR")" 2>/dev/null || true
   if mkdir "$INSTALLER_LOCK_DIR" 2>/dev/null; then
@@ -1675,7 +1482,11 @@ list_process_commands() {
       case "$_lpc_pid" in ''|*[!0-9]*) continue ;; esac
       _lpc_exe=""
       if [ -L "$_lpc_entry/exe" ]; then
-        _lpc_exe="$(readlink "$_lpc_entry/exe" 2>/dev/null || ls -l "$_lpc_entry/exe" 2>/dev/null | sed -n 's/.* -> //p')"
+        if command -v readlink >/dev/null 2>&1; then
+          _lpc_exe="$(readlink "$_lpc_entry/exe" 2>/dev/null || true)"
+        else
+          _lpc_exe="$(ls -l "$_lpc_entry/exe" 2>/dev/null | sed -n 's/.* -> //p' || true)"
+        fi
         _lpc_exe="${_lpc_exe% (deleted)}"
       fi
       _lpc_cmd=""
@@ -2015,105 +1826,56 @@ find_forwarding_pids() {
   _ffp_owned_ports="$(collect_slot_owned_ports)"
   _ffp_socat_bin="$(command -v socat 2>/dev/null || printf '/usr/bin/socat')"
   list_process_commands | awk -F '\t' \
-    -v self_pid="$$" \
-    -v parent_pid="${PPID:-0}" \
-    -v slot_id="${ACTIVE_SLOT_ID:-primary}" \
-    -v runtime_bin="$RUNTIME_BIN" \
-    -v runtime_cfg_dir="$RUNTIME_CONFIG_DIR" \
-    -v agent_run_dir="$AGENT_RUN_DIR" \
-    -v realm_bin="${REALM_BIN:-/usr/local/bin/realm}" \
-    -v realm_cfg_dir="$REALM_CONFIG_DIR" \
-    -v socat_bin="$_ffp_socat_bin" \
-    -v instances_dir="$JF_INSTANCES_DIR" \
-    -v lib_bin_root="$JF_LIB_BIN_ROOT" \
-    -v other_count="$_ffp_other_count" \
-    -v owned_ports="$_ffp_owned_ports" '
-    function is_shell(tok) {
-      return tok == "sh" || tok == "bash" || tok == "dash" || tok == "ash" || tok == "zsh" ||
-        tok ~ /\/(sh|bash|dash|ash|zsh)$/
-    }
-    function first_exec_tok(cmd,   n, parts) {
-      n = split(cmd, parts, " ")
-      if (n < 1) return ""
-      if (is_shell(parts[1]) && n >= 2) return parts[2]
-      return parts[1]
+    -v self_pid="$$" -v parent_pid="${PPID:-0}" -v slot_id="${ACTIVE_SLOT_ID:-primary}" \
+    -v runtime_bin="$RUNTIME_BIN" -v runtime_cfg_dir="$RUNTIME_CONFIG_DIR" -v agent_run_dir="$AGENT_RUN_DIR" \
+    -v realm_bin="${REALM_BIN:-/usr/local/bin/realm}" -v realm_cfg_dir="$REALM_CONFIG_DIR" \
+    -v socat_bin="$_ffp_socat_bin" -v instances_dir="$JF_INSTANCES_DIR" -v lib_bin_root="$JF_LIB_BIN_ROOT" \
+    -v other_count="$_ffp_other_count" -v owned_ports="$_ffp_owned_ports" '
+    function is_shell(tok) { return tok ~ /(^|\/)(sh|bash|dash|ash|zsh)$/ }
+    function first_exec_tok(cmd, n, parts) { n = split(cmd, parts, " "); return n < 1 ? "" : (is_shell(parts[1]) && n >= 2 ? parts[2] : parts[1]) }
+    function match_socat(cmd, require_owned, n_tok, s_parts, s_off, lspec) {
+      n_tok = split(cmd, s_parts, " ")
+      s_off = (n_tok >= 2 && is_shell(s_parts[1])) ? 2 : 1
+      if ((n_tok - s_off + 1) != 3) return 0
+      if (s_parts[s_off + 1] !~ /^(TCP4|TCP6|TCP|UDP4|UDP6|UDP)-LISTEN:[0-9]+,.*fork,reuseaddr/ ||
+          s_parts[s_off + 2] !~ /^(TCP|TCP6|UDP|UDP6):.+:[0-9]+$/) return 0
+      if (!require_owned) return 1
+      lspec = s_parts[s_off + 1]; sub(/^[A-Z0-9]+-LISTEN:/, "", lspec); sub(/,.*$/, "", lspec)
+      return (lspec ~ /^[0-9]+$/ && index(owned_ports, "," lspec ",") > 0) ? 1 : 0
     }
     $1 ~ /^[0-9]+$/ {
       pid = $1 + 0
       if (pid <= 1 || pid == self_pid + 0 || pid == parent_pid + 0 || seen[pid]) next
-      exe = $2
-      cmd = $3
-      sub(/^[[:space:]]+/, "", cmd)
-      sub(/[[:space:]]+$/, "", cmd)
+      exe = $2; cmd = $3; sub(/^[[:space:]]+/, "", cmd); sub(/[[:space:]]+$/, "", cmd)
       if (cmd ~ /install-agent\.sh/) next
-      bin = first_exec_tok(cmd)
-      matched = 0
+      bin = first_exec_tok(cmd); matched = 0
       is_rt = (exe == runtime_bin || exe ~ /\/justforward-runtime$/ || bin == runtime_bin || bin == "justforward-runtime" || bin ~ /\/justforward-runtime$/)
       is_gost = (exe ~ /\/gost$/ || bin == "gost" || bin ~ /\/gost$/)
-      is_realm = (exe == realm_bin || bin == realm_bin || bin == "realm" || index(cmd, realm_cfg_dir "/") > 0)
+      is_realm = (exe == realm_bin || bin == realm_bin || bin == "realm" || index(cmd, realm_cfg_dir "/") > 0 || index(cmd, agent_run_dir "/realm-api/") > 0)
       is_socat = (exe == socat_bin || bin == socat_bin || bin == "socat" || bin == "/usr/bin/socat" || bin == "/bin/socat" || bin == "/usr/local/bin/socat")
       if (slot_id == "primary") {
         in_named = ((lib_bin_root != "" && (index(exe, lib_bin_root "/") == 1 || index(cmd, lib_bin_root "/") > 0)) ||
                     (instances_dir != "" && index(cmd, instances_dir "/") > 0) ||
-                    cmd ~ /justforward-agent-[0-9a-fA-F]{6,}/)
+                    cmd ~ /justforward-agent-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]+/)
         if (!in_named) {
           if (is_rt) {
-            if (exe == runtime_bin || bin == runtime_bin || index(cmd, runtime_cfg_dir "/") > 0 || index(cmd, agent_run_dir "/") > 0 ||
-                (runtime_cfg_dir == "/etc/justforward/runtime" && (index(cmd, "/etc/justforward-runtime") > 0 || index(cmd, "/etc/justforward-tunnel-runtime") > 0))) {
-              matched = 1
-            }
+            matched = (exe == runtime_bin || bin == runtime_bin || index(cmd, runtime_cfg_dir "/") > 0 || index(cmd, agent_run_dir "/") > 0 ||
+                       (runtime_cfg_dir == "/etc/justforward/runtime" && (index(cmd, "/etc/justforward-runtime") > 0 || index(cmd, "/etc/justforward-tunnel-runtime") > 0)))
           } else if (is_gost) {
-            if (index(cmd, runtime_cfg_dir "/") > 0 ||
-                (runtime_cfg_dir == "/etc/justforward/runtime" && (index(cmd, "/etc/justforward-runtime") > 0 || index(cmd, "/etc/justforward-gost") > 0 || index(cmd, "/etc/justforward-tunnels") > 0))) {
-              matched = 1
-            }
+            matched = (index(cmd, runtime_cfg_dir "/") > 0 ||
+                       (runtime_cfg_dir == "/etc/justforward/runtime" && (index(cmd, "/etc/justforward-runtime") > 0 || index(cmd, "/etc/justforward-gost") > 0 || index(cmd, "/etc/justforward-tunnels") > 0)))
           } else if (is_realm) {
-            if (index(cmd, realm_cfg_dir "/") > 0 || (other_count + 0 == 0 && cmd ~ /(^|[[:space:]])-l([[:space:]]|$)/)) {
-              matched = 1
-            }
+            matched = (index(cmd, realm_cfg_dir "/") > 0 || index(cmd, agent_run_dir "/realm-api/") > 0 || (other_count + 0 == 0 && cmd ~ /(^|[[:space:]])-l([[:space:]]|$)/))
           } else if (is_socat) {
-            n_tok = split(cmd, s_parts, " ")
-            s_off = (n_tok >= 2 && is_shell(s_parts[1])) ? 2 : 1
-            if ((n_tok - s_off + 1) == 3 &&
-                s_parts[s_off + 1] ~ /^(TCP4|TCP6|TCP|UDP4|UDP6|UDP)-LISTEN:[0-9]+,.*fork,reuseaddr/ &&
-                s_parts[s_off + 2] ~ /^(TCP|TCP6|UDP|UDP6):.+:[0-9]+$/) {
-              if (other_count + 0 == 0) {
-                matched = 1
-              } else {
-                lspec = s_parts[s_off + 1]
-                sub(/^[A-Z0-9]+-LISTEN:/, "", lspec)
-                sub(/,.*$/, "", lspec)
-                if (lspec ~ /^[0-9]+$/ && index(owned_ports, "," lspec ",") > 0) matched = 1
-              }
-            }
+            matched = match_socat(cmd, other_count + 0 != 0)
           }
         }
       } else {
-        if (is_rt || is_gost) {
-          if (exe == runtime_bin || bin == runtime_bin || index(cmd, runtime_cfg_dir "/") > 0 || index(cmd, agent_run_dir "/") > 0) {
-            matched = 1
-          }
-        } else if (is_realm) {
-          if (index(cmd, realm_cfg_dir "/") > 0) {
-            matched = 1
-          }
-        } else if (is_socat) {
-          n_tok = split(cmd, s_parts, " ")
-          s_off = (n_tok >= 2 && is_shell(s_parts[1])) ? 2 : 1
-          if ((n_tok - s_off + 1) == 3 &&
-              s_parts[s_off + 1] ~ /^(TCP4|TCP6|TCP|UDP4|UDP6|UDP)-LISTEN:[0-9]+,.*fork,reuseaddr/ &&
-              s_parts[s_off + 2] ~ /^(TCP|TCP6|UDP|UDP6):.+:[0-9]+$/) {
-            lspec = s_parts[s_off + 1]
-            sub(/^[A-Z0-9]+-LISTEN:/, "", lspec)
-            sub(/,.*$/, "", lspec)
-            if (lspec ~ /^[0-9]+$/ && index(owned_ports, "," lspec ",") > 0) matched = 1
-          }
-        }
+        if (is_rt || is_gost) matched = (exe == runtime_bin || bin == runtime_bin || index(cmd, runtime_cfg_dir "/") > 0 || index(cmd, agent_run_dir "/") > 0)
+        else if (is_realm) matched = (index(cmd, realm_cfg_dir "/") > 0 || index(cmd, agent_run_dir "/realm-api/") > 0)
+        else if (is_socat) matched = match_socat(cmd, 1)
       }
-      if (matched) {
-        seen[pid] = 1
-        print pid
-      }
+      if (matched) { seen[pid] = 1; print pid }
     }
   '
 }
@@ -2184,7 +1946,7 @@ stop_all_agent_processes() {
   if [ -n "$_saap_found" ]; then
     _saap_pids="${_saap_pids:+$_saap_pids }$_saap_found"
   fi
-  [ -n "$_saap_pids" ] && terminate_pids_gracefully $_saap_pids
+  if [ -n "$_saap_pids" ]; then terminate_pids_gracefully $_saap_pids; fi
   rm -f "$PID_FILE"
 }
 
@@ -2206,7 +1968,7 @@ cleanup_previous_host_forwarding_state() {
   fi
 
   _cph_fwd_pids="$(find_forwarding_pids | tr '\n' ' ')"
-  [ -n "$_cph_fwd_pids" ] && terminate_pids_gracefully $_cph_fwd_pids
+  if [ -n "$_cph_fwd_pids" ]; then terminate_pids_gracefully $_cph_fwd_pids; fi
 
   if [ "${ACTIVE_SLOT_ID:-primary}" = "primary" ]; then
     _cph_jump_re='-j JF_(ID|PD)_[0-9a-f]{20}$'
@@ -2251,7 +2013,7 @@ cleanup_previous_host_forwarding_state() {
       fam != "" && tbl != "" && chn != "" {
         if (tbl == "justforward" || tbl ~ /^justforward_/ || tbl ~ /^jf_connlimit_/) next
         if (index($0, "comment \"" pfx "hostfw-") == 0 && index($0, "comment \"" pfx "rule-") == 0) next
-        if (is_primary == "1" && $0 ~ /comment "jf-[0-9a-f]{6}-(hostfw|rule)-/) next
+        if (is_primary == "1" && $0 ~ /comment "jf-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-(hostfw|rule)-/) next
         pos = index($0, "# handle ")
         if (pos > 0) {
           hdl = substr($0, pos + 9)
@@ -2338,6 +2100,10 @@ uninstall_active_slot() {
   rmdir "$JF_ETC_ROOT" 2>/dev/null || true
 }
 
+find_slots_for_panel() {
+  printf '%s\n' "$1" | awk -F '\t' -v p="$2" 'NF >= 2 && $2 == p { out = (out == "" ? $1 : out " " $1) } END { printf "%s", out }'
+}
+
 do_install() {
   require_root
   _di_token="${1:-${AGENT_TOKEN:-}}"
@@ -2349,32 +2115,14 @@ do_install() {
 
   acquire_installer_lock
 
-  _di_target_slot=""
-  _di_dup_slots=""
-  _di_primary_occupied="false"
   _di_slots_snapshot="$(list_installed_slots)"
-  if [ -n "$_di_slots_snapshot" ]; then
-    _di_old_ifs="$IFS"
-    IFS='
-'
-    for _di_row in $_di_slots_snapshot; do
-      [ -n "$_di_row" ] || continue
-      _di_slot="$(printf '%s' "$_di_row" | awk -F '\t' '{print $1}')"
-      _di_slot_canon="$(printf '%s' "$_di_row" | awk -F '\t' '{print $2}')"
-      if [ "$_di_slot" = "primary" ]; then
-        _di_primary_occupied="true"
-      fi
-      if [ -n "$_di_slot_canon" ] && [ "$_di_slot_canon" = "$_di_canon_panel" ]; then
-        if [ -z "$_di_target_slot" ]; then
-          _di_target_slot="$_di_slot"
-        else
-          _di_dup_slots="${_di_dup_slots:+$_di_dup_slots }$_di_slot"
-        fi
-      fi
-    done
-    IFS="$_di_old_ifs"
-  fi
-  if [ "$_di_primary_occupied" != "true" ] && primary_slot_has_service_unit; then
+  _di_matched="$(find_slots_for_panel "$_di_slots_snapshot" "$_di_canon_panel")"
+  _di_target_slot=""; _di_dup_slots=""
+  for _di_s in $_di_matched; do
+    if [ -z "$_di_target_slot" ]; then _di_target_slot="$_di_s"; else _di_dup_slots="${_di_dup_slots:+$_di_dup_slots }$_di_s"; fi
+  done
+  _di_primary_occupied="false"
+  if printf '%s\n' "$_di_slots_snapshot" | awk -F '\t' '$1 == "primary" { found = 1 } END { exit(found ? 0 : 1) }' || primary_slot_has_service_unit; then
     _di_primary_occupied="true"
   fi
   if [ -z "$_di_target_slot" ]; then
@@ -2385,13 +2133,11 @@ do_install() {
     fi
   fi
 
-  if [ -n "$_di_dup_slots" ]; then
-    for _di_dup in $_di_dup_slots; do
-      echo "[信息] 检测到同一面板地址 (${_di_canon_panel}) 存在重复实例槽位 ${_di_dup}，正在合并清理..."
-      activate_slot "$_di_dup"
-      uninstall_active_slot
-    done
-  fi
+  for _di_dup in $_di_dup_slots; do
+    echo "[信息] 检测到同一面板地址 (${_di_canon_panel}) 存在重复实例槽位 ${_di_dup}，正在合并清理..."
+    activate_slot "$_di_dup"
+    uninstall_active_slot
+  done
 
   activate_slot "$_di_target_slot"
   refresh_slot_proxy_env || exit 1
@@ -2402,18 +2148,14 @@ do_install() {
   _di_prev_token="${EXISTING_TOKEN:-}"
   _di_identity_changed="false"
   if [ -n "$_di_prev_token" ] || [ -n "$_di_prev_panel" ]; then
-    if [ "$_di_prev_token" != "$_di_token" ] || [ "$_di_prev_panel" != "$PANEL_URL" ]; then
-      _di_identity_changed="true"
-    fi
+    [ "$_di_prev_token" != "$_di_token" ] || [ "$_di_prev_panel" != "$PANEL_URL" ] && _di_identity_changed="true"
   elif [ -d "$RUNTIME_CONFIG_DIR" ] || [ -d "$REALM_CONFIG_DIR" ] || [ -d "$STATE_DIR" ] || [ -d "$AGENT_RUN_DIR" ]; then
     _di_identity_changed="true"
   fi
 
   stop_all_agent_processes
   if [ "$_di_identity_changed" = "true" ]; then
-    if [ -n "$_di_prev_token" ] || [ -n "$_di_prev_panel" ]; then
-      echo "[信息] 检测到面板地址或 Agent Token 变更 (${SERVICE_NAME})，正在清理当前实例的转发进程、规则与本地状态..."
-    fi
+    if [ -n "$_di_prev_token" ] || [ -n "$_di_prev_panel" ]; then echo "[信息] 检测到面板地址或 Agent Token 变更 (${SERVICE_NAME})，正在清理当前实例的转发进程、规则与本地状态..."; fi
     cleanup_previous_host_forwarding_state
   fi
 
@@ -2422,9 +2164,7 @@ do_install() {
   install_runtime
 
   mkdir -p "$CONFIG_DIR" "$RUNTIME_CONFIG_DIR" "$REALM_CONFIG_DIR" "$STATE_DIR"
-  if [ "$_di_identity_changed" = "true" ]; then
-    rm -rf "$CONFIG_DIR/installation.json" "$CONFIG_DIR/retired-installations"
-  fi
+  if [ "$_di_identity_changed" = "true" ]; then rm -rf "$CONFIG_DIR/installation.json" "$CONFIG_DIR/retired-installations"; fi
   write_agent_config_json "$CONFIG_DIR/config.json" "$PANEL_URL" "$_di_token" "${JUSTFORWARD_AGENT_PROXY:-}"
   chmod 600 "$CONFIG_DIR/config.json" 2>/dev/null || true
   restore_selinux_context
@@ -2452,52 +2192,28 @@ upgrade_active_slot() {
   [ -n "$_uas_panel" ] && [ -n "$_uas_token" ] || { echo "[错误] 未找到现有 Agent 配置 (${CONFIG_DIR}/config.json)" >&2; exit 1; }
 
   install_go_agent
+  install_realm || true
   install_runtime
 
   _du_cfg_src="$CONFIG_DIR/config.json"
   if [ ! -f "$_du_cfg_src" ] && [ -f "$LEGACY_CONFIG_DIR/config.json" ]; then
-    mkdir -p "$CONFIG_DIR"
-    cp -p "$LEGACY_CONFIG_DIR/config.json" "$_du_cfg_src"
-    chmod 600 "$_du_cfg_src" 2>/dev/null || true
+    mkdir -p "$CONFIG_DIR"; cp -p "$LEGACY_CONFIG_DIR/config.json" "$_du_cfg_src"; chmod 600 "$_du_cfg_src" 2>/dev/null || true
   fi
   if { [ "$PROXY_EXPLICIT" = "true" ] || [ "$PANEL_URL_EXPLICIT" = "true" ] || [ "$TOKEN_EXPLICIT" = "true" ]; } && [ -f "$_du_cfg_src" ]; then
     _du_tmp_cfg="$(mktemp "$CONFIG_DIR/.upgrade-config.XXXXXX")"
     if command -v jq >/dev/null 2>&1; then
-      if jq \
-        --arg proxy "${JUSTFORWARD_AGENT_PROXY:-}" \
-        --arg panel "$_uas_panel" \
-        --arg token "$_uas_token" \
-        --arg setProxy "$PROXY_EXPLICIT" \
-        --arg setPanel "$PANEL_URL_EXPLICIT" \
-        --arg setToken "$TOKEN_EXPLICIT" \
-        'if type == "object" then
-           (if $setProxy == "true" then .proxyUrl = $proxy else . end)
-           | (if $setPanel == "true" then .panelUrl = $panel else . end)
-           | (if $setToken == "true" then .token = $token else . end)
-         else error("invalid config") end' \
-        "$_du_cfg_src" > "$_du_tmp_cfg" && chmod 600 "$_du_tmp_cfg" && mv -f "$_du_tmp_cfg" "$_du_cfg_src"; then
-        :
-      else
-        rm -f "$_du_tmp_cfg"
-        echo "[错误] 更新 Agent 配置文件失败: $_du_cfg_src" >&2
-        exit 1
-      fi
+      jq --arg proxy "${JUSTFORWARD_AGENT_PROXY:-}" --arg panel "$_uas_panel" --arg token "$_uas_token" \
+        --arg setProxy "$PROXY_EXPLICIT" --arg setPanel "$PANEL_URL_EXPLICIT" --arg setToken "$TOKEN_EXPLICIT" \
+        'if type == "object" then (if $setProxy == "true" then .proxyUrl = $proxy else . end) | (if $setPanel == "true" then .panelUrl = $panel else . end) | (if $setToken == "true" then .token = $token else . end) else error("invalid config") end' \
+        "$_du_cfg_src" > "$_du_tmp_cfg" && chmod 600 "$_du_tmp_cfg" && mv -f "$_du_tmp_cfg" "$_du_cfg_src" \
+        || { rm -f "$_du_tmp_cfg"; echo "[错误] 更新 Agent 配置文件失败: $_du_cfg_src" >&2; exit 1; }
     else
       _du_proxy="${JUSTFORWARD_AGENT_PROXY:-}"
       if [ "$PROXY_EXPLICIT" != "true" ]; then
-        if ! _du_proxy="$(read_json_string_field "$_du_cfg_src" "proxyUrl")"; then
-          rm -f "$_du_tmp_cfg"
-          echo "[错误] 读取 Agent 代理配置失败: $_du_cfg_src" >&2
-          exit 1
-        fi
+        _du_proxy="$(read_json_string_field "$_du_cfg_src" "proxyUrl")" || { rm -f "$_du_tmp_cfg"; echo "[错误] 读取 Agent 代理配置失败: $_du_cfg_src" >&2; exit 1; }
       fi
-      if write_agent_config_json "$_du_tmp_cfg" "$_uas_panel" "$_uas_token" "$_du_proxy" && chmod 600 "$_du_tmp_cfg" && mv -f "$_du_tmp_cfg" "$_du_cfg_src"; then
-        :
-      else
-        rm -f "$_du_tmp_cfg"
-        echo "[错误] 更新 Agent 配置文件失败: $_du_cfg_src" >&2
-        exit 1
-      fi
+      write_agent_config_json "$_du_tmp_cfg" "$_uas_panel" "$_uas_token" "$_du_proxy" && chmod 600 "$_du_tmp_cfg" && mv -f "$_du_tmp_cfg" "$_du_cfg_src" \
+        || { rm -f "$_du_tmp_cfg"; echo "[错误] 更新 Agent 配置文件失败: $_du_cfg_src" >&2; exit 1; }
     fi
   fi
 
@@ -2512,108 +2228,54 @@ do_upgrade() {
   require_root
   _du_cli_token="${1:-${AGENT_TOKEN:-}}"
   acquire_installer_lock
-
   _du_slots_snapshot="$(list_installed_slots)"
   _du_total="$(count_installed_slots)"
-  if [ "$_du_total" -eq 0 ]; then
-    echo "[错误] 未找到现有 Agent 配置" >&2
-    exit 1
-  fi
+  [ "$_du_total" -gt 0 ] || { echo "[错误] 未找到现有 Agent 配置" >&2; exit 1; }
 
   if [ -n "${TARGET_SLOT_ID:-}" ]; then
-    activate_slot "$TARGET_SLOT_ID"
-    refresh_slot_proxy_env || exit 1
-    install_deps
-    upgrade_active_slot "$_du_cli_token"
-    return 0
-  fi
-
-  if [ "$PANEL_URL_EXPLICIT" = "true" ]; then
-    _du_target_canon="$(canonical_panel_url "${PANEL_URL:-}")"
-    _du_matched=""
-    _du_old_ifs="$IFS"
-    IFS='
-'
-    for _du_row in $_du_slots_snapshot; do
-      [ -n "$_du_row" ] || continue
-      _du_slot="$(printf '%s' "$_du_row" | awk -F '\t' '{print $1}')"
-      _du_canon="$(printf '%s' "$_du_row" | awk -F '\t' '{print $2}')"
-      if [ "$_du_canon" = "$_du_target_canon" ]; then
-        _du_matched="${_du_matched:+$_du_matched }$_du_slot"
-      fi
-    done
-    IFS="$_du_old_ifs"
-    if [ -z "$_du_matched" ]; then
-      echo "[错误] 未找到匹配面板地址 (${PANEL_URL:-}) 的现有 Agent 实例" >&2
-      print_installed_slots_stderr
-      exit 1
+    _du_targets="$TARGET_SLOT_ID"
+  elif [ "$PANEL_URL_EXPLICIT" = "true" ]; then
+    _du_targets="$(find_slots_for_panel "$_du_slots_snapshot" "$(canonical_panel_url "${PANEL_URL:-}")")"
+    [ -n "$_du_targets" ] || { echo "[错误] 未找到匹配面板地址 (${PANEL_URL:-}) 的现有 Agent 实例" >&2; print_installed_slots_stderr; exit 1; }
+  else
+    if [ "$_du_total" -gt 1 ] && [ "$TOKEN_EXPLICIT" = "true" ]; then
+      echo "[错误] 当前主机存在多个 Agent 实例，指定 --token 升级时必须同时通过 --panel <URL> 指定目标面板" >&2
+      print_installed_slots_stderr; exit 1
     fi
-    for _du_first in $_du_matched; do
-      activate_slot "$_du_first"
-      refresh_slot_proxy_env || exit 1
-      break
-    done
-    install_deps
-    for _du_s in $_du_matched; do
-      activate_slot "$_du_s"
-      upgrade_active_slot "$_du_cli_token"
-    done
-    return 0
+    _du_targets="$(printf '%s\n' "$_du_slots_snapshot" | awk -F '\t' 'NF > 0 {print $1}')"
   fi
-
-  if [ "$_du_total" -gt 1 ] && [ "$TOKEN_EXPLICIT" = "true" ]; then
-    echo "[错误] 当前主机存在多个 Agent 实例，指定 --token 升级时必须同时通过 --panel <URL> 指定目标面板" >&2
-    print_installed_slots_stderr
-    exit 1
-  fi
-
-  _du_slot_ids="$(printf '%s\n' "$_du_slots_snapshot" | awk -F '\t' 'NF > 0 {print $1}')"
-  if [ "$_du_total" -eq 1 ]; then
-    for _du_only in $_du_slot_ids; do
-      activate_slot "$_du_only"
-      refresh_slot_proxy_env || exit 1
-      break
-    done
+  if [ -n "${TARGET_SLOT_ID:-}" ] || [ "$PANEL_URL_EXPLICIT" = "true" ] || [ "$_du_total" -eq 1 ]; then
+    for _du_first in $_du_targets; do activate_slot "$_du_first"; refresh_slot_proxy_env || exit 1; break; done
   fi
   install_deps
-  for _du_s in $_du_slot_ids; do
-    activate_slot "$_du_s"
-    upgrade_active_slot "$_du_cli_token"
-  done
+  for _du_s in $_du_targets; do activate_slot "$_du_s"; upgrade_active_slot "$_du_cli_token"; done
 }
 
 do_install_tool() {
   require_root
   acquire_installer_lock
-  _dit_slot="primary"
-  _dit_matched=""
+  _dit_slot="primary"; _dit_matched=""
   _dit_slots_snapshot="$(list_installed_slots)"
+  _dit_total="$(count_installed_slots)"
   if [ -n "${TARGET_SLOT_ID:-}" ]; then
     _dit_slot="$TARGET_SLOT_ID"
-  elif [ "${PANEL_URL_EXPLICIT:-false}" = "true" ] && [ -n "${PANEL_URL:-}" ]; then
-    _dit_canon="$(canonical_panel_url "$PANEL_URL")"
-    _dit_matched="$(printf '%s\n' "$_dit_slots_snapshot" | awk -F '\t' -v p="$_dit_canon" 'NF >= 2 && $2 == p { print $1; exit }')"
-    if [ -n "$_dit_matched" ]; then
-      _dit_slot="$_dit_matched"
-    elif [ "$(count_installed_slots)" -gt 0 ]; then
-      echo "[错误] 未找到面板 ${_dit_canon} 对应的已安装 Agent 实例" >&2
-      exit 1
-    fi
   elif [ -n "${PANEL_URL:-}" ]; then
     _dit_canon="$(canonical_panel_url "$PANEL_URL")"
     _dit_matched="$(printf '%s\n' "$_dit_slots_snapshot" | awk -F '\t' -v p="$_dit_canon" 'NF >= 2 && $2 == p { print $1; exit }')"
     if [ -n "$_dit_matched" ]; then
       _dit_slot="$_dit_matched"
-    elif [ "$(count_installed_slots)" = "1" ]; then
+    elif [ "${PANEL_URL_EXPLICIT:-false}" = "true" ] && [ "$_dit_total" -gt 0 ]; then
+      echo "[错误] 未找到面板 ${_dit_canon} 对应的已安装 Agent 实例" >&2; exit 1
+    elif [ "$_dit_total" = "1" ]; then
       _dit_only="$(printf '%s\n' "$_dit_slots_snapshot" | awk -F '\t' 'NF > 0 { print $1; exit }')"
-      [ -n "$_dit_only" ] && _dit_slot="$_dit_only"
+      if [ -n "$_dit_only" ]; then _dit_slot="$_dit_only"; fi
     fi
-  elif [ "$(count_installed_slots)" = "1" ]; then
+  elif [ "$_dit_total" = "1" ]; then
     _dit_only="$(printf '%s\n' "$_dit_slots_snapshot" | awk -F '\t' 'NF > 0 { print $1; exit }')"
-    [ -n "$_dit_only" ] && _dit_slot="$_dit_only"
+    if [ -n "$_dit_only" ]; then _dit_slot="$_dit_only"; fi
   fi
   activate_slot "$_dit_slot"
-  if [ "$PROXY_EXPLICIT" = "false" ] && { [ -n "${TARGET_SLOT_ID:-}" ] || [ -n "${_dit_matched:-}" ] || [ "$(count_installed_slots)" -le 1 ]; }; then
+  if [ "$PROXY_EXPLICIT" = "false" ] && { [ -n "${TARGET_SLOT_ID:-}" ] || [ -n "${_dit_matched:-}" ] || [ "$_dit_total" -le 1 ]; }; then
     refresh_slot_proxy_env || exit 1
   fi
   _dit_tool="$1"
@@ -2626,103 +2288,53 @@ do_install_tool() {
         apk add --no-cache "$_dit_tool"
       elif command -v apt-get >/dev/null 2>&1; then
         DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$_dit_tool"
-      elif command -v dnf >/dev/null 2>&1; then
-        dnf install -y -q "$_dit_tool"
-      elif command -v yum >/dev/null 2>&1; then
-        yum install -y -q "$_dit_tool"
-      elif command -v zypper >/dev/null 2>&1; then
-        zypper --non-interactive install -y "$_dit_tool"
-      elif command -v pacman >/dev/null 2>&1; then
-        pacman -Sy --noconfirm --needed "$_dit_tool"
-      else
-        echo "[错误] 无法自动安装 $_dit_tool" >&2
-        return 1
-      fi
+      elif command -v dnf >/dev/null 2>&1; then dnf install -y -q "$_dit_tool"
+      elif command -v yum >/dev/null 2>&1; then yum install -y -q "$_dit_tool"
+      elif command -v zypper >/dev/null 2>&1; then zypper --non-interactive install -y "$_dit_tool"
+      elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm --needed "$_dit_tool"
+      else echo "[错误] 无法自动安装 $_dit_tool" >&2; return 1; fi
       ;;
-    *)
-      echo "[错误] 不支持的转发组件: ${_dit_tool}（仅支持 iptables/nftables/realm/socat/gost）" >&2
-      return 1
-      ;;
+    *) echo "[错误] 不支持的转发组件: ${_dit_tool}（仅支持 iptables/nftables/realm/socat/gost）" >&2; return 1 ;;
   esac
 }
 
 do_uninstall() {
   require_root
   acquire_installer_lock
-  echo "======================================"
-  echo "  JustForward Agent 卸载程序"
-  echo "======================================"
-
+  printf '======================================\n  JustForward Agent 卸载程序\n======================================\n'
   _dun_slots_snapshot="$(list_installed_slots)"
   _dun_total="$(count_installed_slots)"
 
   if [ "$ALL_INSTANCES" = "true" ]; then
-    _dun_named_ids="$(printf '%s\n' "$_dun_slots_snapshot" | awk -F '\t' 'NF > 0 && $1 != "primary" {print $1}')"
-    for _dun_s in $_dun_named_ids; do
-      activate_slot "$_dun_s"
-      uninstall_active_slot
-      echo "[完成] Agent 实例 (${SERVICE_NAME}) 已卸载"
+    for _dun_s in $(printf '%s\n' "$_dun_slots_snapshot" | awk -F '\t' 'NF > 0 && $1 != "primary" {print $1}'); do
+      activate_slot "$_dun_s"; uninstall_active_slot; echo "[完成] Agent 实例 (${SERVICE_NAME}) 已卸载"
     done
-    activate_slot "primary"
-    uninstall_active_slot
-    echo "[完成] 全部 JustForward Agent 实例已卸载"
-    return 0
+    activate_slot "primary"; uninstall_active_slot; echo "[完成] 全部 JustForward Agent 实例已卸载"; return 0
   fi
-
   if [ -n "${TARGET_SLOT_ID:-}" ]; then
-    activate_slot "$TARGET_SLOT_ID"
-    uninstall_active_slot
-    echo "[完成] Agent 实例 (${SERVICE_NAME}) 已卸载"
-    return 0
+    activate_slot "$TARGET_SLOT_ID"; uninstall_active_slot; echo "[完成] Agent 实例 (${SERVICE_NAME}) 已卸载"; return 0
   fi
-
   if [ "$PANEL_URL_EXPLICIT" = "true" ]; then
-    _dun_target_canon="$(canonical_panel_url "${PANEL_URL:-}")"
-    _dun_matched=""
-    _dun_old_ifs="$IFS"
-    IFS='
-'
-    for _dun_row in $_dun_slots_snapshot; do
-      [ -n "$_dun_row" ] || continue
-      _dun_slot="$(printf '%s' "$_dun_row" | awk -F '\t' '{print $1}')"
-      _dun_canon="$(printf '%s' "$_dun_row" | awk -F '\t' '{print $2}')"
-      if [ "$_dun_canon" = "$_dun_target_canon" ]; then
-        _dun_matched="${_dun_matched:+$_dun_matched }$_dun_slot"
-      fi
-    done
-    IFS="$_dun_old_ifs"
+    _dun_matched="$(find_slots_for_panel "$_dun_slots_snapshot" "$(canonical_panel_url "${PANEL_URL:-}")")"
     if [ -z "$_dun_matched" ]; then
       echo "[错误] 未找到匹配面板地址 (${PANEL_URL:-}) 的已安装 Agent 实例" >&2
-      if [ "$_dun_total" -gt 0 ]; then
-        print_installed_slots_stderr
-      fi
+      if [ "$_dun_total" -gt 0 ]; then print_installed_slots_stderr; fi
       exit 1
     fi
     for _dun_s in $_dun_matched; do
-      activate_slot "$_dun_s"
-      uninstall_active_slot
-      echo "[完成] Agent 实例 (${SERVICE_NAME}) 已卸载"
+      activate_slot "$_dun_s"; uninstall_active_slot; echo "[完成] Agent 实例 (${SERVICE_NAME}) 已卸载"
     done
     return 0
   fi
-
   if [ "$_dun_total" -gt 1 ]; then
     echo "[错误] 检测到当前主机安装了多个 JustForward Agent 实例，请通过 --panel <URL> 指定要卸载的面板，或使用 --all 卸载全部实例。" >&2
-    print_installed_slots_stderr
-    exit 1
+    print_installed_slots_stderr; exit 1
   fi
-
   if [ "$_dun_total" -eq 1 ]; then
-    _dun_only_slot="$(printf '%s\n' "$_dun_slots_snapshot" | awk -F '\t' 'NF > 0 {print $1; exit}')"
-    activate_slot "$_dun_only_slot"
-    uninstall_active_slot
-    echo "[完成] Agent (${SERVICE_NAME}) 已卸载"
-    return 0
+    activate_slot "$(printf '%s\n' "$_dun_slots_snapshot" | awk -F '\t' 'NF > 0 {print $1; exit}')"
+    uninstall_active_slot; echo "[完成] Agent (${SERVICE_NAME}) 已卸载"; return 0
   fi
-
-  activate_slot "primary"
-  uninstall_active_slot
-  echo "[完成] Agent 已卸载"
+  activate_slot "primary"; uninstall_active_slot; echo "[完成] Agent 已卸载"
 }
 
 am_trim() {
@@ -2864,7 +2476,7 @@ am_tty_prompt() {
 am_tty_read_line() {
   _am_prompt="${1:-}"
   AM_REPLY=""
-  [ -n "$_am_prompt" ] && am_tty_prompt "$_am_prompt"
+  if [ -n "$_am_prompt" ]; then am_tty_prompt "$_am_prompt"; fi
   if ! IFS= read -r AM_REPLY <&3; then
     if [ -n "$AM_REPLY" ]; then
       AM_REPLY="$(printf '%s' "$AM_REPLY" | tr -d '\r')"
@@ -2878,70 +2490,39 @@ am_tty_read_line() {
 }
 
 am_slot_field_by_index() {
-  _am_sf_snap="$1"
-  _am_sf_idx="$2"
-  _am_sf_col="$3"
-  printf '%s\n' "$_am_sf_snap" | awk -F '\t' -v idx="$_am_sf_idx" -v col="$_am_sf_col" '
-    NF > 0 {
-      n++
-      if (n == idx + 0) {
-        print $col
-        exit 0
-      }
-    }
-  '
+  printf '%s\n' "$1" | awk -F '\t' -v idx="$2" -v col="$3" 'NF > 0 { n++; if (n == idx + 0) { print $col; exit 0 } }'
 }
 
 am_active_slot_is_running() {
   _am_initd_prefix="${JUSTFORWARD_INITD_PREFIX:-/etc/init.d/}"
   if [ -f /etc/alpine-release ] && command -v rc-service >/dev/null 2>&1 && [ -d /run/openrc ]; then
-    if rc-service "$SERVICE_NAME" status >/dev/null 2>&1; then
-      return 0
-    fi
+    if rc-service "$SERVICE_NAME" status >/dev/null 2>&1; then return 0; fi
   elif command -v systemctl >/dev/null 2>&1 && [ -d "${JUSTFORWARD_SYSTEMD_RUN_DIR:-/run/systemd/system}" ]; then
-    if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
-      return 0
-    fi
+    if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then return 0; fi
   elif command -v rc-service >/dev/null 2>&1 && [ -d /run/openrc ]; then
-    if rc-service "$SERVICE_NAME" status >/dev/null 2>&1; then
-      return 0
-    fi
+    if rc-service "$SERVICE_NAME" status >/dev/null 2>&1; then return 0; fi
   elif [ -x "${_am_initd_prefix}${SERVICE_NAME}" ]; then
-    if "${_am_initd_prefix}${SERVICE_NAME}" status >/dev/null 2>&1; then
-      return 0
-    fi
+    if "${_am_initd_prefix}${SERVICE_NAME}" status >/dev/null 2>&1; then return 0; fi
   fi
   if [ -s "$PID_FILE" ]; then
     _am_pid="$(tr -d '[:space:]' < "$PID_FILE" 2>/dev/null || true)"
-    if [ -n "$_am_pid" ] && is_pid_running "$_am_pid"; then
-      return 0
-    fi
+    if [ -n "$_am_pid" ] && is_pid_running "$_am_pid"; then return 0; fi
   fi
-  if [ -n "$(find_agent_pids | head -n 1)" ]; then
-    return 0
-  fi
-  return 1
+  [ -n "$(find_agent_pids | head -n 1)" ]
 }
 
 am_active_slot_status_text() {
-  if am_active_slot_is_running; then
-    printf '运行中 (active)'
-  else
-    printf '已停止 (stopped)'
-  fi
+  am_active_slot_is_running && printf '运行中 (active)' || printf '已停止 (stopped)'
 }
 
 am_print_slots_numbered() {
-  _am_ps_snap="$1"
-  _am_ps_count="$2"
-  _am_ps_i=1
+  _am_ps_snap="$1"; _am_ps_count="$2"; _am_ps_i=1
   while [ "$_am_ps_i" -le "$_am_ps_count" ]; do
     _am_ps_slot="$(am_slot_field_by_index "$_am_ps_snap" "$_am_ps_i" 1)"
     _am_ps_canon="$(am_slot_field_by_index "$_am_ps_snap" "$_am_ps_i" 2)"
     _am_ps_raw="$(am_slot_field_by_index "$_am_ps_snap" "$_am_ps_i" 3)"
     activate_slot "$_am_ps_slot"
-    _am_ps_st="$(am_active_slot_status_text)"
-    am_tty_println "  ${_am_ps_i}) ${SERVICE_NAME} -> ${_am_ps_canon:-${_am_ps_raw:-unknown}} [${_am_ps_st}]"
+    am_tty_println "  ${_am_ps_i}) ${SERVICE_NAME} -> ${_am_ps_canon:-${_am_ps_raw:-unknown}} [$(am_active_slot_status_text)]"
     _am_ps_i=$((_am_ps_i + 1))
   done
   activate_slot "primary"
@@ -2950,431 +2531,211 @@ am_print_slots_numbered() {
 am_print_main_menu() {
   _am_mm_snap="$(list_installed_slots)"
   _am_mm_count="$(printf '%s\n' "$_am_mm_snap" | awk 'NF > 0 { c++ } END { print c + 0 }')"
-  am_tty_println "======================================"
-  am_tty_println "  JustForward Agent 交互式管理菜单"
-  am_tty_println "======================================"
+  cat >&4 <<'EOF'
+======================================
+  JustForward Agent 交互式管理菜单
+======================================
+EOF
   if [ "$_am_mm_count" -eq 0 ]; then
     am_tty_println "当前主机未安装任何 JustForward Agent 实例"
   else
     am_tty_println "当前主机已安装的 Agent 实例 (${_am_mm_count}):"
     am_print_slots_numbered "$_am_mm_snap" "$_am_mm_count"
   fi
-  am_tty_println "--------------------------------------"
-  am_tty_println "  1) 安装 / 接入面板节点"
-  am_tty_println "  2) 升级已安装的 Agent"
-  am_tty_println "  3) 安装 / 补装转发组件"
-  am_tty_println "  4) 启动 / 停止 / 重启 Agent 服务"
-  am_tty_println "  5) 查看 Agent 状态与最近日志"
-  am_tty_println "  6) 卸载 Agent"
-  am_tty_println "  0) 退出"
-  am_tty_println "--------------------------------------"
+  cat >&4 <<'EOF'
+--------------------------------------
+  1) 安装 / 接入面板节点
+  2) 升级已安装的 Agent
+  3) 安装 / 补装转发组件
+  4) 启动 / 停止 / 重启 Agent 服务
+  5) 查看 Agent 状态与最近日志
+  6) 卸载 Agent
+  0) 退出
+--------------------------------------
+EOF
+}
+
+am_set_picked_slot() {
+  AM_PICK_SLOT="$(am_slot_field_by_index "$AM_PICK_SNAP" "$1" 1)"
+  _am_ss_canon="$(am_slot_field_by_index "$AM_PICK_SNAP" "$1" 2)"
+  _am_ss_raw="$(am_slot_field_by_index "$AM_PICK_SNAP" "$1" 3)"
+  AM_PICK_PANEL="${_am_ss_canon:-$_am_ss_raw}"
+  activate_slot "$AM_PICK_SLOT"
+  AM_PICK_SERVICE="$SERVICE_NAME"
+  activate_slot "primary"
+  AM_PICK_RESULT="single"
+}
+
+am_print_no_slots_hint() {
+  am_tty_println "[提示] 当前主机未安装任何 JustForward Agent 实例，请先选择 1) 安装 / 接入面板节点。"
+}
+
+am_print_auto_single_notice() {
+  if [ "$AM_PICK_COUNT" -eq 1 ]; then am_tty_println "[信息] 已自动选择唯一已安装实例: ${AM_PICK_SERVICE} -> ${AM_PICK_PANEL:-unknown}"; fi
+}
+
+am_apply_init_proxy() {
+  PROXY_EXPLICIT="${_AM_INIT_PROXY_EXPLICIT:-false}"
+  JUSTFORWARD_AGENT_PROXY="${_AM_INIT_PROXY:-}"
+  if [ "$PROXY_EXPLICIT" = "true" ]; then
+    _am_ip_valid="$(validate_proxy_url "$JUSTFORWARD_AGENT_PROXY")" || exit 1
+    JUSTFORWARD_AGENT_PROXY="$_am_ip_valid"
+    export_proxy_env "$JUSTFORWARD_AGENT_PROXY"
+  else
+    export_proxy_env ""
+  fi
+}
+
+am_prompt_release_version() {
+  _am_pv_verb="$1"; _am_pv_latest_verb="$2"
+  AM_VER_REL="${_AM_DEFAULT_RELEASE_VERSION:-}"
+  AM_VER_FB="${_AM_DEFAULT_FALLBACK_VERSION:-}"
+  while :; do
+    if [ -n "${_AM_DEFAULT_RELEASE_VERSION:-}" ]; then
+      _am_pv_prompt="指定${_am_pv_verb}版本 [当前默认: v${_AM_DEFAULT_RELEASE_VERSION#[vV]}，直接回车保持，输入 latest ${_am_pv_latest_verb}最新正式版，输入版本号如 v1.0.0，或 q 返回]: "
+    else
+      _am_pv_prompt="指定${_am_pv_verb}版本 [直接回车${_am_pv_latest_verb}最新正式版，输入版本号如 v1.0.0，或 q 返回]: "
+    fi
+    am_tty_read_line "$_am_pv_prompt" || return 1
+    _am_pv_in="$(am_trim "$AM_REPLY")"
+    case "$_am_pv_in" in
+      q|Q) am_tty_println "[信息] 已返回主菜单。"; return 1 ;;
+      latest|LATEST) AM_VER_REL=""; AM_VER_FB=""; return 0 ;;
+      '') AM_VER_REL="${_AM_DEFAULT_RELEASE_VERSION:-}"; AM_VER_FB="${_AM_DEFAULT_FALLBACK_VERSION:-}"; return 0 ;;
+    esac
+    if is_valid_release_version "$_am_pv_in"; then
+      AM_VER_REL="${_am_pv_in#[vV]}"; AM_VER_FB=""; return 0
+    fi
+    am_tty_println "[错误] 无效的 Release 版本号: ${_am_pv_in}，请重新输入、输入 latest、直接回车或输入 q 返回。"
+  done
 }
 
 am_select_slot_interactive() {
-  _am_ss_title="$1"
-  _am_ss_mode="$2"
-  _am_ss_all_label="${3:-}"
-  AM_PICK_RESULT=""
-  AM_PICK_SLOT=""
-  AM_PICK_PANEL=""
-  AM_PICK_SERVICE=""
+  _am_ss_title="$1"; _am_ss_mode="$2"; _am_ss_all_label="${3:-}"
+  AM_PICK_RESULT=""; AM_PICK_SLOT=""; AM_PICK_PANEL=""; AM_PICK_SERVICE=""
   AM_PICK_SNAP="$(list_installed_slots)"
   AM_PICK_COUNT="$(printf '%s\n' "$AM_PICK_SNAP" | awk 'NF > 0 { c++ } END { print c + 0 }')"
-  if [ "$AM_PICK_COUNT" -eq 0 ]; then
-    AM_PICK_RESULT="empty"
-    return 0
-  fi
-  if [ "$AM_PICK_COUNT" -eq 1 ]; then
-    AM_PICK_SLOT="$(am_slot_field_by_index "$AM_PICK_SNAP" 1 1)"
-    _am_ss_canon="$(am_slot_field_by_index "$AM_PICK_SNAP" 1 2)"
-    _am_ss_raw="$(am_slot_field_by_index "$AM_PICK_SNAP" 1 3)"
-    AM_PICK_PANEL="${_am_ss_canon:-$_am_ss_raw}"
-    activate_slot "$AM_PICK_SLOT"
-    AM_PICK_SERVICE="$SERVICE_NAME"
-    activate_slot "primary"
-    AM_PICK_RESULT="single"
-    return 0
-  fi
+  if [ "$AM_PICK_COUNT" -eq 0 ]; then AM_PICK_RESULT="empty"; return 0; fi
+  if [ "$AM_PICK_COUNT" -eq 1 ]; then am_set_picked_slot 1; return 0; fi
   am_tty_println "$_am_ss_title"
   am_print_slots_numbered "$AM_PICK_SNAP" "$AM_PICK_COUNT"
-  if [ "$_am_ss_mode" = "all_default" ] || [ "$_am_ss_mode" = "all_explicit" ]; then
-    am_tty_println "  a) ${_am_ss_all_label}"
-  fi
+  case "$_am_ss_mode" in all_default|all_explicit) am_tty_println "  a) ${_am_ss_all_label}" ;; esac
   am_tty_println "  0) 返回主菜单"
+  case "$_am_ss_mode" in
+    all_default) _am_ss_prompt="请选择实例 [1-${AM_PICK_COUNT} / a 全部 (默认) / 0 返回]: " ;;
+    all_explicit) _am_ss_prompt="请选择实例 [1-${AM_PICK_COUNT} / a 全部 / 0 返回]: " ;;
+    *) _am_ss_prompt="请选择实例 [1-${AM_PICK_COUNT} / 0 返回]: " ;;
+  esac
   while :; do
-    if [ "$_am_ss_mode" = "all_default" ]; then
-      _am_ss_prompt="请选择实例 [1-${AM_PICK_COUNT} / a 全部 (默认) / 0 返回]: "
-    elif [ "$_am_ss_mode" = "all_explicit" ]; then
-      _am_ss_prompt="请选择实例 [1-${AM_PICK_COUNT} / a 全部 / 0 返回]: "
-    else
-      _am_ss_prompt="请选择实例 [1-${AM_PICK_COUNT} / 0 返回]: "
-    fi
-    if ! am_tty_read_line "$_am_ss_prompt"; then
-      AM_PICK_RESULT="eof"
-      return 0
-    fi
+    am_tty_read_line "$_am_ss_prompt" || { AM_PICK_RESULT="eof"; return 0; }
     _am_ss_ans="$(am_trim "$AM_REPLY")"
-    if [ "$_am_ss_mode" = "all_default" ] && [ -z "$_am_ss_ans" ]; then
-      AM_PICK_RESULT="all"
-      return 0
-    fi
+    if [ "$_am_ss_mode" = "all_default" ] && [ -z "$_am_ss_ans" ]; then AM_PICK_RESULT="all"; return 0; fi
     case "$_am_ss_ans" in
-      0|q|Q)
-        AM_PICK_RESULT="cancel"
-        return 0
-        ;;
+      0|q|Q) AM_PICK_RESULT="cancel"; return 0 ;;
       a|A|all|ALL)
-        if [ "$_am_ss_mode" = "all_default" ] || [ "$_am_ss_mode" = "all_explicit" ]; then
-          AM_PICK_RESULT="all"
-          return 0
-        fi
-        ;;
-    esac
-    _am_ss_ok="false"
-    case "$_am_ss_ans" in
+        case "$_am_ss_mode" in all_default|all_explicit) AM_PICK_RESULT="all"; return 0 ;; esac ;;
       ''|*[!0-9]*) ;;
       *)
         if [ "${#_am_ss_ans}" -le 6 ] && [ "$_am_ss_ans" -ge 1 ] && [ "$_am_ss_ans" -le "$AM_PICK_COUNT" ]; then
-          _am_ss_ok="true"
-        fi
-        ;;
+          am_set_picked_slot "$_am_ss_ans"; return 0
+        fi ;;
     esac
-    if [ "$_am_ss_ok" = "true" ]; then
-      AM_PICK_SLOT="$(am_slot_field_by_index "$AM_PICK_SNAP" "$_am_ss_ans" 1)"
-      _am_ss_canon="$(am_slot_field_by_index "$AM_PICK_SNAP" "$_am_ss_ans" 2)"
-      _am_ss_raw="$(am_slot_field_by_index "$AM_PICK_SNAP" "$_am_ss_ans" 3)"
-      AM_PICK_PANEL="${_am_ss_canon:-$_am_ss_raw}"
-      activate_slot "$AM_PICK_SLOT"
-      AM_PICK_SERVICE="$SERVICE_NAME"
-      activate_slot "primary"
-      AM_PICK_RESULT="single"
-      return 0
-    fi
     am_tty_println "[错误] 无效选择: ${_am_ss_ans:-空}，请重新输入。"
   done
 }
 
 am_exec_menu_install() {
-  PANEL_URL="$_am_mi_panel"
-  PANEL_URL_EXPLICIT="true"
-  AGENT_TOKEN="$_am_mi_token"
-  TOKEN_EXPLICIT="true"
+  PANEL_URL="$_am_mi_panel"; PANEL_URL_EXPLICIT="true"
+  AGENT_TOKEN="$_am_mi_token"; TOKEN_EXPLICIT="true"
   ALL_INSTANCES="false"
-  JUSTFORWARD_AGENT_PROXY="$_am_mi_proxy"
-  PROXY_EXPLICIT="true"
+  JUSTFORWARD_AGENT_PROXY="$_am_mi_proxy"; PROXY_EXPLICIT="true"
   export_proxy_env "$JUSTFORWARD_AGENT_PROXY"
-  GITHUB_ACCELERATOR_URL="$_am_mi_accel_url"
-  GITHUB_ACCELERATOR_ENABLED="$_am_mi_accel_enabled"
-  RELEASE_VERSION="$_am_mi_rel_ver"
-  FALLBACK_RELEASE_VERSION="$_am_mi_fb_ver"
-  ACTION="install"
-  do_install "$AGENT_TOKEN"
+  RELEASE_VERSION="$_am_mi_rel_ver"; FALLBACK_RELEASE_VERSION="$_am_mi_fb_ver"
+  ACTION="install"; do_install "$AGENT_TOKEN"
 }
 
 am_menu_install() {
   _am_mi_panel=""
+  _am_mi_prompt="请输入面板地址 (例如 https://panel.example.com，输入 q 返回): "
+  if [ -n "${_AM_DEFAULT_PANEL_URL:-}" ]; then _am_mi_prompt="请输入面板地址 [默认: ${_AM_DEFAULT_PANEL_URL}] (输入 q 返回): "; fi
   while :; do
-    if [ -n "${_AM_DEFAULT_PANEL_URL:-}" ]; then
-      _am_mi_prompt="请输入面板地址 [默认: ${_AM_DEFAULT_PANEL_URL}] (输入 q 返回): "
-    else
-      _am_mi_prompt="请输入面板地址 (例如 https://panel.example.com，输入 q 返回): "
-    fi
-    if ! am_tty_read_line "$_am_mi_prompt"; then
-      return 0
-    fi
+    am_tty_read_line "$_am_mi_prompt" || return 0
     _am_mi_in="$(am_trim "$AM_REPLY")"
-    case "$_am_mi_in" in
-      q|Q)
-        am_tty_println "[信息] 已返回主菜单。"
-        return 0
-        ;;
-    esac
-    if [ -z "$_am_mi_in" ] && [ -n "${_AM_DEFAULT_PANEL_URL:-}" ]; then
-      _am_mi_in="$_AM_DEFAULT_PANEL_URL"
-    fi
-    if am_is_valid_http_url "$_am_mi_in"; then
-      _am_mi_panel="$_am_mi_in"
-      break
-    fi
+    case "$_am_mi_in" in q|Q) am_tty_println "[信息] 已返回主菜单。"; return 0 ;; esac
+    if [ -z "$_am_mi_in" ] && [ -n "${_AM_DEFAULT_PANEL_URL:-}" ]; then _am_mi_in="$_AM_DEFAULT_PANEL_URL"; fi
+    if am_is_valid_http_url "$_am_mi_in"; then _am_mi_panel="$_am_mi_in"; break; fi
     am_tty_println "[错误] 面板地址必须以 http:// 或 https:// 开头且格式有效，请重新输入。"
   done
 
   _am_mi_token=""
   while :; do
-    if ! am_tty_read_line "请输入节点 Token (必填): "; then
-      return 0
-    fi
+    am_tty_read_line "请输入节点 Token (必填): " || return 0
     _am_mi_tok_in="$(am_trim "$AM_REPLY")"
-    if [ -n "$_am_mi_tok_in" ]; then
-      _am_mi_token="$_am_mi_tok_in"
-      break
-    fi
+    if [ -n "$_am_mi_tok_in" ]; then _am_mi_token="$_am_mi_tok_in"; break; fi
     am_tty_println "[错误] 节点 Token 不能为空，请重新输入。"
   done
 
   _am_mi_proxy=""
   while :; do
-    if ! am_tty_read_line "请输入代理地址 [直接回车直连，输入 http(s)/socks5(h)://host:port，或 q 返回]: "; then
-      return 0
-    fi
+    am_tty_read_line "请输入代理地址 [直接回车直连，输入 http(s)/socks5(h)://host:port，或 q 返回]: " || return 0
     _am_mi_proxy_in="$(am_trim "$AM_REPLY")"
     case "$_am_mi_proxy_in" in
-      q|Q)
-        am_tty_println "[信息] 已返回主菜单。"
-        return 0
-        ;;
+      q|Q) am_tty_println "[信息] 已返回主菜单。"; return 0 ;;
+      '') _am_mi_proxy=""; break ;;
     esac
-    if [ -z "$_am_mi_proxy_in" ]; then
-      _am_mi_proxy=""
-      break
-    fi
-    if _am_mi_proxy_valid="$(validate_proxy_url "$_am_mi_proxy_in" 2>/dev/null)"; then
-      _am_mi_proxy="$_am_mi_proxy_valid"
-      break
-    fi
+    if _am_mi_proxy_valid="$(validate_proxy_url "$_am_mi_proxy_in" 2>/dev/null)"; then _am_mi_proxy="$_am_mi_proxy_valid"; break; fi
     am_tty_println "[错误] 代理地址无效，请输入 http(s):// 或 socks5(h)://host:port，直接回车直连，或输入 q 返回。"
   done
 
-  _am_mi_accel_url="${_AM_DEFAULT_ACCEL_URL:-}"
-  _am_mi_accel_enabled="${_AM_DEFAULT_ACCEL_ENABLED:-false}"
-  while :; do
-    if is_enabled_value "$_am_mi_accel_enabled" && [ -n "$_am_mi_accel_url" ]; then
-      _am_mi_accel_prompt="GitHub 下载加速地址 [当前: ${_am_mi_accel_url}，直接回车保持，输入 off 直连，输入 http(s)://...，或 q 返回]: "
-    else
-      _am_mi_accel_prompt="GitHub 下载加速地址 [直接回车直连，输入 http(s)://...，或 q 返回]: "
-    fi
-    if ! am_tty_read_line "$_am_mi_accel_prompt"; then
-      return 0
-    fi
-    _am_mi_accel_in="$(am_trim "$AM_REPLY")"
-    case "$_am_mi_accel_in" in
-      q|Q)
-        am_tty_println "[信息] 已返回主菜单。"
-        return 0
-        ;;
-      off|OFF|none|NONE|direct|DIRECT|clear|CLEAR)
-        _am_mi_accel_url=""
-        _am_mi_accel_enabled="false"
-        break
-        ;;
-    esac
-    if [ -z "$_am_mi_accel_in" ]; then
-      _am_mi_accel_url="${_AM_DEFAULT_ACCEL_URL:-}"
-      _am_mi_accel_enabled="${_AM_DEFAULT_ACCEL_ENABLED:-false}"
-      break
-    fi
-    if am_is_valid_http_url "$_am_mi_accel_in"; then
-      _am_mi_accel_url="$(trim_trailing_slashes "$_am_mi_accel_in")"
-      _am_mi_accel_enabled="true"
-      break
-    fi
-    am_tty_println "[错误] GitHub 加速地址必须以 http:// 或 https:// 开头，请重新输入、直接回车、输入 off 或输入 q 返回。"
-  done
-
-  _am_mi_rel_ver="${_AM_DEFAULT_RELEASE_VERSION:-}"
-  _am_mi_fb_ver="${_AM_DEFAULT_FALLBACK_VERSION:-}"
-  while :; do
-    if [ -n "${_AM_DEFAULT_RELEASE_VERSION:-}" ]; then
-      _am_mi_ver_prompt="指定安装版本 [当前默认: v${_AM_DEFAULT_RELEASE_VERSION#[vV]}，直接回车保持，输入 latest 安装最新正式版，输入版本号如 v1.0.0，或 q 返回]: "
-    else
-      _am_mi_ver_prompt="指定安装版本 [直接回车安装最新正式版，输入版本号如 v1.0.0，或 q 返回]: "
-    fi
-    if ! am_tty_read_line "$_am_mi_ver_prompt"; then
-      return 0
-    fi
-    _am_mi_ver_in="$(am_trim "$AM_REPLY")"
-    case "$_am_mi_ver_in" in
-      q|Q)
-        am_tty_println "[信息] 已返回主菜单。"
-        return 0
-        ;;
-      latest|LATEST)
-        _am_mi_rel_ver=""
-        _am_mi_fb_ver=""
-        break
-        ;;
-    esac
-    if [ -z "$_am_mi_ver_in" ]; then
-      _am_mi_rel_ver="${_AM_DEFAULT_RELEASE_VERSION:-}"
-      _am_mi_fb_ver="${_AM_DEFAULT_FALLBACK_VERSION:-}"
-      break
-    fi
-    if is_valid_release_version "$_am_mi_ver_in"; then
-      _am_mi_rel_ver="${_am_mi_ver_in#[vV]}"
-      _am_mi_fb_ver=""
-      break
-    fi
-    am_tty_println "[错误] 无效的 Release 版本号: ${_am_mi_ver_in}，请重新输入、输入 latest、直接回车或输入 q 返回。"
-  done
-
+  am_prompt_release_version "安装" "安装" || return 0
+  _am_mi_rel_ver="$AM_VER_REL"; _am_mi_fb_ver="$AM_VER_FB"
   am_run_menu_action am_exec_menu_install
 }
 
 am_exec_menu_upgrade() {
-  ALL_INSTANCES="$_am_mu_all"
-  TARGET_SLOT_ID="$_am_mu_slot"
-  PANEL_URL="$_am_mu_panel"
-  PANEL_URL_EXPLICIT="$_am_mu_panel_explicit"
-  RELEASE_VERSION="$_am_mu_rel_ver"
-  FALLBACK_RELEASE_VERSION="$_am_mu_fb_ver"
-  GITHUB_ACCELERATOR_URL="$_am_mu_accel_url"
-  GITHUB_ACCELERATOR_ENABLED="$_am_mu_accel_enabled"
-  AGENT_TOKEN=""
-  TOKEN_EXPLICIT="false"
-  PROXY_EXPLICIT="${_AM_INIT_PROXY_EXPLICIT:-false}"
-  JUSTFORWARD_AGENT_PROXY="${_AM_INIT_PROXY:-}"
-  if [ "$PROXY_EXPLICIT" = "true" ]; then
-    _am_mu_proxy_valid="$(validate_proxy_url "$JUSTFORWARD_AGENT_PROXY")" || exit 1
-    JUSTFORWARD_AGENT_PROXY="$_am_mu_proxy_valid"
-    export_proxy_env "$JUSTFORWARD_AGENT_PROXY"
-  else
-    export_proxy_env ""
-  fi
-  ACTION="upgrade"
-  do_upgrade ""
+  ALL_INSTANCES="$_am_mu_all"; TARGET_SLOT_ID="$_am_mu_slot"
+  PANEL_URL="$_am_mu_panel"; PANEL_URL_EXPLICIT="$_am_mu_panel_explicit"
+  RELEASE_VERSION="$_am_mu_rel_ver"; FALLBACK_RELEASE_VERSION="$_am_mu_fb_ver"
+  AGENT_TOKEN=""; TOKEN_EXPLICIT="false"
+  am_apply_init_proxy
+  ACTION="upgrade"; do_upgrade ""
 }
 
 am_menu_upgrade() {
   am_select_slot_interactive "请选择要升级的 Agent 实例:" "all_default" "升级全部实例 [默认]"
-  _am_mu_all="false"
-  _am_mu_slot=""
-  _am_mu_panel=""
-  _am_mu_panel_explicit="false"
+  _am_mu_all="false"; _am_mu_slot=""; _am_mu_panel=""; _am_mu_panel_explicit="false"
   case "$AM_PICK_RESULT" in
-    empty)
-      am_tty_println "[提示] 当前主机未安装任何 JustForward Agent 实例，请先选择 1) 安装 / 接入面板节点。"
-      return 0
-      ;;
-    cancel|eof)
-      return 0
-      ;;
-    all)
-      _am_mu_all="true"
-      _am_mu_slot=""
-      _am_mu_panel=""
-      _am_mu_panel_explicit="false"
-      ;;
-    single)
-      if [ "$AM_PICK_COUNT" -eq 1 ]; then
-        am_tty_println "[信息] 已自动选择唯一已安装实例: ${AM_PICK_SERVICE} -> ${AM_PICK_PANEL:-unknown}"
-      fi
-      _am_mu_all="false"
-      _am_mu_slot="$AM_PICK_SLOT"
-      _am_mu_panel="$AM_PICK_PANEL"
-      _am_mu_panel_explicit="false"
-      ;;
+    empty) am_print_no_slots_hint; return 0 ;;
+    cancel|eof) return 0 ;;
+    all) _am_mu_all="true" ;;
+    single) am_print_auto_single_notice; _am_mu_slot="$AM_PICK_SLOT"; _am_mu_panel="$AM_PICK_PANEL" ;;
   esac
-
-  _am_mu_rel_ver="${_AM_DEFAULT_RELEASE_VERSION:-}"
-  _am_mu_fb_ver="${_AM_DEFAULT_FALLBACK_VERSION:-}"
-  while :; do
-    if [ -n "${_AM_DEFAULT_RELEASE_VERSION:-}" ]; then
-      _am_mu_ver_prompt="指定升级版本 [当前默认: v${_AM_DEFAULT_RELEASE_VERSION#[vV]}，直接回车保持，输入 latest 升级至最新正式版，输入版本号如 v1.0.0，或 q 返回]: "
-    else
-      _am_mu_ver_prompt="指定升级版本 [直接回车升级至最新正式版，输入版本号如 v1.0.0，或 q 返回]: "
-    fi
-    if ! am_tty_read_line "$_am_mu_ver_prompt"; then
-      return 0
-    fi
-    _am_mu_ver_in="$(am_trim "$AM_REPLY")"
-    case "$_am_mu_ver_in" in
-      q|Q)
-        am_tty_println "[信息] 已返回主菜单。"
-        return 0
-        ;;
-      latest|LATEST)
-        _am_mu_rel_ver=""
-        _am_mu_fb_ver=""
-        break
-        ;;
-    esac
-    if [ -z "$_am_mu_ver_in" ]; then
-      _am_mu_rel_ver="${_AM_DEFAULT_RELEASE_VERSION:-}"
-      _am_mu_fb_ver="${_AM_DEFAULT_FALLBACK_VERSION:-}"
-      break
-    fi
-    if is_valid_release_version "$_am_mu_ver_in"; then
-      _am_mu_rel_ver="${_am_mu_ver_in#[vV]}"
-      _am_mu_fb_ver=""
-      break
-    fi
-    am_tty_println "[错误] 无效的 Release 版本号: ${_am_mu_ver_in}，请重新输入、输入 latest、直接回车或输入 q 返回。"
-  done
-
-  _am_mu_accel_url="${_AM_DEFAULT_ACCEL_URL:-}"
-  _am_mu_accel_enabled="${_AM_DEFAULT_ACCEL_ENABLED:-false}"
-  while :; do
-    if is_enabled_value "$_am_mu_accel_enabled" && [ -n "$_am_mu_accel_url" ]; then
-      _am_mu_accel_prompt="GitHub 下载加速地址 [当前: ${_am_mu_accel_url}，直接回车保持，输入 off 直连，输入 http(s)://...，或 q 返回]: "
-    else
-      _am_mu_accel_prompt="GitHub 下载加速地址 [直接回车保持默认/直连，输入 off 直连，输入 http(s)://...，或 q 返回]: "
-    fi
-    if ! am_tty_read_line "$_am_mu_accel_prompt"; then
-      return 0
-    fi
-    _am_mu_accel_in="$(am_trim "$AM_REPLY")"
-    case "$_am_mu_accel_in" in
-      q|Q)
-        am_tty_println "[信息] 已返回主菜单。"
-        return 0
-        ;;
-      off|OFF|none|NONE|direct|DIRECT|clear|CLEAR)
-        _am_mu_accel_url=""
-        _am_mu_accel_enabled="false"
-        break
-        ;;
-    esac
-    if [ -z "$_am_mu_accel_in" ]; then
-      _am_mu_accel_url="${_AM_DEFAULT_ACCEL_URL:-}"
-      _am_mu_accel_enabled="${_AM_DEFAULT_ACCEL_ENABLED:-false}"
-      break
-    fi
-    if am_is_valid_http_url "$_am_mu_accel_in"; then
-      _am_mu_accel_url="$(trim_trailing_slashes "$_am_mu_accel_in")"
-      _am_mu_accel_enabled="true"
-      break
-    fi
-    am_tty_println "[错误] GitHub 加速地址必须以 http:// 或 https:// 开头，请重新输入、直接回车、输入 off 或输入 q 返回。"
-  done
-
+  am_prompt_release_version "升级" "升级至" || return 0
+  _am_mu_rel_ver="$AM_VER_REL"; _am_mu_fb_ver="$AM_VER_FB"
   am_run_menu_action am_exec_menu_upgrade
 }
 
 am_exec_menu_install_tool() {
-  TARGET_SLOT_ID="$_am_mit_slot"
-  PANEL_URL="$_am_mit_panel"
-  PANEL_URL_EXPLICIT="$_am_mit_panel_explicit"
+  TARGET_SLOT_ID="$_am_mit_slot"; PANEL_URL="$_am_mit_panel"; PANEL_URL_EXPLICIT="$_am_mit_panel_explicit"
   ALL_INSTANCES="false"
-  RELEASE_VERSION="${_AM_DEFAULT_RELEASE_VERSION:-}"
-  FALLBACK_RELEASE_VERSION="${_AM_DEFAULT_FALLBACK_VERSION:-}"
-  GITHUB_ACCELERATOR_URL="${_AM_DEFAULT_ACCEL_URL:-}"
-  GITHUB_ACCELERATOR_ENABLED="${_AM_DEFAULT_ACCEL_ENABLED:-false}"
-  PROXY_EXPLICIT="${_AM_INIT_PROXY_EXPLICIT:-false}"
-  JUSTFORWARD_AGENT_PROXY="${_AM_INIT_PROXY:-}"
-  if [ "$PROXY_EXPLICIT" = "true" ]; then
-    _am_mit_proxy_valid="$(validate_proxy_url "$JUSTFORWARD_AGENT_PROXY")" || exit 1
-    JUSTFORWARD_AGENT_PROXY="$_am_mit_proxy_valid"
-    export_proxy_env "$JUSTFORWARD_AGENT_PROXY"
-  else
-    export_proxy_env ""
-  fi
-  ACTION="install-tool"
-  do_install_tool "$_am_mit_tool"
+  RELEASE_VERSION="${_AM_DEFAULT_RELEASE_VERSION:-}"; FALLBACK_RELEASE_VERSION="${_AM_DEFAULT_FALLBACK_VERSION:-}"
+  am_apply_init_proxy
+  ACTION="install-tool"; do_install_tool "$_am_mit_tool"
 }
 
 am_menu_install_tool() {
-  am_tty_println "请选择要安装 / 补装的转发组件:"
-  am_tty_println "  1) gost (justforward-runtime)"
-  am_tty_println "  2) realm"
-  am_tty_println "  3) nftables"
-  am_tty_println "  4) iptables"
-  am_tty_println "  5) socat"
-  am_tty_println "  0) 返回主菜单"
+  cat >&4 <<'EOF'
+请选择要安装 / 补装的转发组件:
+  1) gost (justforward-runtime)
+  2) realm
+  3) nftables
+  4) iptables
+  5) socat
+  0) 返回主菜单
+EOF
   _am_mit_tool=""
   while :; do
-    if ! am_tty_read_line "请选择转发组件 [1-5 / 0 返回]: "; then
-      return 0
-    fi
+    am_tty_read_line "请选择转发组件 [1-5 / 0 返回]: " || return 0
     _am_mit_ans="$(am_trim "$AM_REPLY")"
     case "$_am_mit_ans" in
       1) _am_mit_tool="gost"; break ;;
@@ -3387,27 +2748,17 @@ am_menu_install_tool() {
     esac
   done
 
-  _am_mit_slot=""
-  _am_mit_panel=""
-  _am_mit_panel_explicit="false"
+  _am_mit_slot=""; _am_mit_panel=""; _am_mit_panel_explicit="false"
   if [ "$_am_mit_tool" = "gost" ]; then
     am_select_slot_interactive "请选择要安装 GOST runtime 的 Agent 实例:" "single_only" ""
     case "$AM_PICK_RESULT" in
       cancel|eof) return 0 ;;
       single)
-        if [ "$AM_PICK_COUNT" -eq 1 ]; then
-          am_tty_println "[信息] 已自动选择唯一已安装实例: ${AM_PICK_SERVICE} -> ${AM_PICK_PANEL:-unknown}"
-        fi
-        _am_mit_slot="$AM_PICK_SLOT"
-        if [ -n "$AM_PICK_PANEL" ]; then
-          _am_mit_panel="$AM_PICK_PANEL"
-          _am_mit_panel_explicit="true"
-        fi
-        ;;
+        am_print_auto_single_notice; _am_mit_slot="$AM_PICK_SLOT"
+        if [ -n "$AM_PICK_PANEL" ]; then _am_mit_panel="$AM_PICK_PANEL"; _am_mit_panel_explicit="true"; fi ;;
       empty) ;;
     esac
   fi
-
   am_run_menu_action am_exec_menu_install_tool
 }
 
@@ -3416,50 +2767,31 @@ am_control_active_slot_service() {
   _am_cs_mgr="$(current_service_manager)"
   _am_cs_initd_prefix="${JUSTFORWARD_INITD_PREFIX:-/etc/init.d/}"
   case "$_am_cs_mgr" in
-    systemd)
-      systemctl "$_am_cs_act" "$SERVICE_NAME"
-      ;;
+    systemd) systemctl "$_am_cs_act" "$SERVICE_NAME" ;;
     openrc)
-      case "$_am_cs_act" in
-        restart) rc-service "$SERVICE_NAME" restart || rc-service "$SERVICE_NAME" start ;;
-        start) rc-service "$SERVICE_NAME" start ;;
-        stop) rc-service "$SERVICE_NAME" stop ;;
-      esac
-      ;;
+      if [ "$_am_cs_act" = "restart" ]; then rc-service "$SERVICE_NAME" restart || rc-service "$SERVICE_NAME" start
+      else rc-service "$SERVICE_NAME" "$_am_cs_act"; fi ;;
     sysv)
-      if [ -x "${_am_cs_initd_prefix}${SERVICE_NAME}" ]; then
-        "${_am_cs_initd_prefix}${SERVICE_NAME}" "$_am_cs_act"
+      if [ -x "${_am_cs_initd_prefix}${SERVICE_NAME}" ]; then "${_am_cs_initd_prefix}${SERVICE_NAME}" "$_am_cs_act"
       else
-        case "$_am_cs_act" in
-          stop) stop_all_agent_processes ;;
-          start|restart) stop_all_agent_processes; start_background_nohup ;;
-        esac
-      fi
-      ;;
+        stop_all_agent_processes
+        if [ "$_am_cs_act" != "stop" ]; then start_background_nohup; fi
+      fi ;;
     none)
       case "$_am_cs_act" in
-        stop)
-          stop_all_agent_processes
-          ;;
-        start)
-          if am_active_slot_is_running; then
+        stop) stop_all_agent_processes ;;
+        start|restart)
+          if [ "$_am_cs_act" = "start" ] && am_active_slot_is_running; then
             echo "[信息] ${SERVICE_NAME} 已在运行中。"
-          elif [ "$NO_SERVICE" = "true" ]; then
-            echo "[信息] --no-service 模式，请在前台运行: ${GO_AGENT_BIN} -config ${CONFIG_DIR}/config.json"
           else
-            start_background_nohup
-          fi
-          ;;
-        restart)
-          stop_all_agent_processes
-          if [ "$NO_SERVICE" = "true" ]; then
-            echo "[信息] --no-service 模式，请在前台运行: ${GO_AGENT_BIN} -config ${CONFIG_DIR}/config.json"
-          else
-            start_background_nohup
-          fi
-          ;;
-      esac
-      ;;
+            if [ "$_am_cs_act" = "restart" ]; then stop_all_agent_processes; fi
+            if [ "$NO_SERVICE" = "true" ]; then
+              echo "[信息] --no-service 模式，请在前台运行: ${GO_AGENT_BIN} -config ${CONFIG_DIR}/config.json"
+            else
+              start_background_nohup
+            fi
+          fi ;;
+      esac ;;
   esac
   echo "[完成] JustForward Agent (${SERVICE_NAME}) 已执行 ${_am_cs_act}"
 }
@@ -3469,8 +2801,7 @@ am_exec_menu_service_control() {
   if [ "$AM_PICK_RESULT" = "all" ]; then
     _am_msc_i=1
     while [ "$_am_msc_i" -le "$AM_PICK_COUNT" ]; do
-      _am_msc_slot="$(am_slot_field_by_index "$AM_PICK_SNAP" "$_am_msc_i" 1)"
-      activate_slot "$_am_msc_slot"
+      activate_slot "$(am_slot_field_by_index "$AM_PICK_SNAP" "$_am_msc_i" 1)"
       am_control_active_slot_service "$_am_msc_act"
       _am_msc_i=$((_am_msc_i + 1))
     done
@@ -3483,30 +2814,20 @@ am_exec_menu_service_control() {
 am_menu_service_control() {
   am_select_slot_interactive "请选择要控制的 Agent 实例:" "all_explicit" "全部已安装实例"
   case "$AM_PICK_RESULT" in
-    empty)
-      am_tty_println "[提示] 当前主机未安装任何 JustForward Agent 实例，请先选择 1) 安装 / 接入面板节点。"
-      return 0
-      ;;
-    cancel|eof)
-      return 0
-      ;;
-    single)
-      if [ "$AM_PICK_COUNT" -eq 1 ]; then
-        am_tty_println "[信息] 已自动选择唯一已安装实例: ${AM_PICK_SERVICE} -> ${AM_PICK_PANEL:-unknown}"
-      fi
-      ;;
+    empty) am_print_no_slots_hint; return 0 ;;
+    cancel|eof) return 0 ;;
+    single) am_print_auto_single_notice ;;
   esac
-
-  am_tty_println "请选择服务操作:"
-  am_tty_println "  1) 重启 (restart) [默认]"
-  am_tty_println "  2) 启动 (start)"
-  am_tty_println "  3) 停止 (stop)"
-  am_tty_println "  0) 返回主菜单"
+  cat >&4 <<'EOF'
+请选择服务操作:
+  1) 重启 (restart) [默认]
+  2) 启动 (start)
+  3) 停止 (stop)
+  0) 返回主菜单
+EOF
   _am_msc_act=""
   while :; do
-    if ! am_tty_read_line "请选择操作 [1 重启 (默认) / 2 启动 / 3 停止 / 0 返回]: "; then
-      return 0
-    fi
+    am_tty_read_line "请选择操作 [1 重启 (默认) / 2 启动 / 3 停止 / 0 返回]: " || return 0
     _am_msc_ans="$(am_trim "$AM_REPLY")"
     case "$_am_msc_ans" in
       ''|1) _am_msc_act="restart"; break ;;
@@ -3516,22 +2837,15 @@ am_menu_service_control() {
       *) am_tty_println "[错误] 无效选择: ${_am_msc_ans}，请输入 1-3 或 0 返回。" ;;
     esac
   done
-
   am_run_menu_action am_exec_menu_service_control
 }
 
 am_menu_status_logs() {
   am_select_slot_interactive "请选择要查看状态与日志的 Agent 实例:" "single_only" ""
   case "$AM_PICK_RESULT" in
-    empty)
-      am_tty_println "[提示] 当前主机未安装任何 JustForward Agent 实例，请先选择 1) 安装 / 接入面板节点。"
-      return 0
-      ;;
-    cancel|eof)
-      return 0
-      ;;
+    empty) am_print_no_slots_hint; return 0 ;;
+    cancel|eof) return 0 ;;
   esac
-
   _am_msl_rc=0
   set +e
   (
@@ -3540,141 +2854,80 @@ am_menu_status_logs() {
     _am_msl_st="$(am_active_slot_status_text)"
     _am_msl_mgr="$(current_service_manager)"
     _am_msl_pids="$(find_agent_pids | tr '\n' ' ' | sed 's/[[:space:]]*$//')"
-    am_tty_println "========== Agent 状态 (${SERVICE_NAME}) =========="
-    am_tty_println "  面板地址: ${AM_PICK_PANEL:-unknown}"
-    am_tty_println "  配置文件: ${CONFIG_DIR}/config.json"
-    am_tty_println "  程序路径: ${GO_AGENT_BIN}"
-    am_tty_println "  服务管理: ${_am_msl_mgr}"
-    am_tty_println "  运行状态: ${_am_msl_st}"
-    if [ -n "$_am_msl_pids" ]; then
-      am_tty_println "  进程 PID: ${_am_msl_pids}"
-    fi
+    cat >&4 <<EOF
+========== Agent 状态 (${SERVICE_NAME}) ==========
+  面板地址: ${AM_PICK_PANEL:-unknown}
+  配置文件: ${CONFIG_DIR}/config.json
+  程序路径: ${GO_AGENT_BIN}
+  服务管理: ${_am_msl_mgr}
+  运行状态: ${_am_msl_st}
+EOF
+    if [ -n "$_am_msl_pids" ]; then am_tty_println "  进程 PID: ${_am_msl_pids}"; fi
     if [ "$_am_msl_mgr" = "systemd" ]; then
       systemctl status "$SERVICE_NAME" --no-pager 2>&1 | head -n 20 >&4 || true
     elif [ "$_am_msl_mgr" = "openrc" ]; then
       rc-service "$SERVICE_NAME" status >&4 2>&1 || true
     elif [ "$_am_msl_mgr" = "sysv" ] && [ -x "${JUSTFORWARD_INITD_PREFIX:-/etc/init.d/}${SERVICE_NAME}" ]; then
-      if "${JUSTFORWARD_INITD_PREFIX:-/etc/init.d/}${SERVICE_NAME}" status >/dev/null 2>&1; then
-        am_tty_println "  SysV 服务: 运行中"
-      else
-        am_tty_println "  SysV 服务: 未运行"
-      fi
+      "${JUSTFORWARD_INITD_PREFIX:-/etc/init.d/}${SERVICE_NAME}" status >/dev/null 2>&1 && am_tty_println "  SysV 服务: 运行中" || am_tty_println "  SysV 服务: 未运行"
     fi
     am_tty_println "---------- 最近 50 行日志 ----------"
     _am_msl_logged="false"
     if [ "$_am_msl_mgr" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
       _am_msl_jout="$(journalctl -u "$SERVICE_NAME" -n 50 --no-pager 2>/dev/null || true)"
-      if [ -n "$_am_msl_jout" ]; then
-        printf '%s\n' "$_am_msl_jout" >&4
-        _am_msl_logged="true"
-      fi
+      if [ -n "$_am_msl_jout" ]; then printf '%s\n' "$_am_msl_jout" >&4; _am_msl_logged="true"; fi
     fi
-    _am_msl_has_files="false"
     for _am_msl_f in "$LOG_DIR"/*.log; do
       if [ -f "$_am_msl_f" ]; then
-        _am_msl_has_files="true"
+        tail -n 50 "$LOG_DIR"/*.log 2>/dev/null >&4 || true
+        _am_msl_logged="true"
         break
       fi
     done
-    if [ "$_am_msl_has_files" = "true" ]; then
-      tail -n 50 "$LOG_DIR"/*.log 2>/dev/null >&4 || true
-      _am_msl_logged="true"
-    fi
-    if [ "$_am_msl_logged" != "true" ]; then
-      am_tty_println "[提示] 暂无可查看的日志（日志目录: ${LOG_DIR}）。"
-    fi
+    [ "$_am_msl_logged" = "true" ] || am_tty_println "[提示] 暂无可查看的日志（日志目录: ${LOG_DIR}）。"
   ) 3<&-
   _am_msl_rc=$?
   set -e
-  if [ "$_am_msl_rc" -ne 0 ]; then
-    am_tty_println "[警告] 操作未完成 (退出码: ${_am_msl_rc})。"
-  fi
+  [ "$_am_msl_rc" -eq 0 ] || am_tty_println "[警告] 操作未完成 (退出码: ${_am_msl_rc})。"
 }
 
 am_exec_menu_uninstall() {
-  ALL_INSTANCES="$_am_mun_all"
-  TARGET_SLOT_ID="$_am_mun_slot"
-  PANEL_URL="$_am_mun_panel"
-  PANEL_URL_EXPLICIT="$_am_mun_panel_explicit"
-  ACTION="uninstall"
-  do_uninstall
+  ALL_INSTANCES="$_am_mun_all"; TARGET_SLOT_ID="$_am_mun_slot"
+  PANEL_URL="$_am_mun_panel"; PANEL_URL_EXPLICIT="$_am_mun_panel_explicit"
+  ACTION="uninstall"; do_uninstall
 }
 
 am_menu_uninstall() {
   am_select_slot_interactive "请选择要卸载的 Agent 实例:" "all_explicit" "卸载全部实例"
-  _am_mun_all="false"
-  _am_mun_slot=""
-  _am_mun_panel=""
-  _am_mun_panel_explicit="false"
+  _am_mun_all="false"; _am_mun_slot=""; _am_mun_panel=""; _am_mun_panel_explicit="false"
   case "$AM_PICK_RESULT" in
-    cancel|eof)
-      return 0
-      ;;
-    empty)
-      _am_mun_desc="默认 Agent 槽位 (${PRIMARY_SERVICE_NAME}) 及残留文件"
-      _am_mun_all="false"
-      _am_mun_slot=""
-      _am_mun_panel=""
-      _am_mun_panel_explicit="false"
-      ;;
-    all)
-      _am_mun_desc="全部 ${AM_PICK_COUNT} 个 JustForward Agent 实例"
-      _am_mun_all="true"
-      _am_mun_slot=""
-      _am_mun_panel=""
-      _am_mun_panel_explicit="false"
-      ;;
+    cancel|eof) return 0 ;;
+    empty) _am_mun_desc="默认 Agent 槽位 (${PRIMARY_SERVICE_NAME}) 及残留文件" ;;
+    all) _am_mun_desc="全部 ${AM_PICK_COUNT} 个 JustForward Agent 实例"; _am_mun_all="true" ;;
     single)
       _am_mun_desc="Agent 实例 ${AM_PICK_SERVICE} (${AM_PICK_PANEL:-unknown})"
-      _am_mun_all="false"
-      _am_mun_slot="$AM_PICK_SLOT"
-      _am_mun_panel="$AM_PICK_PANEL"
-      if [ -n "$AM_PICK_PANEL" ]; then
-        _am_mun_panel_explicit="true"
-      else
-        _am_mun_panel_explicit="false"
-      fi
-      ;;
+      _am_mun_slot="$AM_PICK_SLOT"; _am_mun_panel="$AM_PICK_PANEL"
+      if [ -n "$AM_PICK_PANEL" ]; then _am_mun_panel_explicit="true"; fi ;;
   esac
-
-  if ! am_tty_read_line "确认卸载 ${_am_mun_desc}？此操作将停止服务并删除配置与转发规则 [y/N]: "; then
-    return 0
-  fi
-  _am_mun_confirm="$(am_trim "$AM_REPLY")"
-  case "$_am_mun_confirm" in
-    y|Y|yes|YES)
-      am_run_menu_action am_exec_menu_uninstall
-      ;;
-    *)
-      am_tty_println "[信息] 已取消卸载。"
-      ;;
+  am_tty_read_line "确认卸载 ${_am_mun_desc}？此操作将停止服务并删除配置与转发规则 [y/N]: " || return 0
+  case "$(am_trim "$AM_REPLY")" in
+    y|Y|yes|YES) am_run_menu_action am_exec_menu_uninstall ;;
+    *) am_tty_println "[信息] 已取消卸载。" ;;
   esac
 }
 
 run_agent_interactive_menu() {
-  if ! tty_available; then
-    echo "[错误] 当前终端不支持交互模式，请使用非交互 CLI 参数（--help 查看用法）。" >&2
-    exit 1
-  fi
-  if ! am_tty_open_fds; then
-    echo "[错误] 无法打开交互终端 (${TTY_IN:-/dev/tty})。" >&2
-    exit 1
-  fi
+  tty_available || { echo "[错误] 当前终端不支持交互模式，请使用非交互 CLI 参数（--help 查看用法）。" >&2; exit 1; }
+  am_tty_open_fds || { echo "[错误] 无法打开交互终端 (${TTY_IN:-/dev/tty})。" >&2; exit 1; }
   _AM_DEFAULT_PANEL_URL="${PANEL_URL:-${PANEL_URL_DEFAULT:-}}"
   _AM_DEFAULT_RELEASE_VERSION="${RELEASE_VERSION:-}"
   _AM_DEFAULT_FALLBACK_VERSION="${FALLBACK_RELEASE_VERSION:-}"
-  _AM_DEFAULT_ACCEL_URL="${GITHUB_ACCELERATOR_URL:-}"
-  _AM_DEFAULT_ACCEL_ENABLED="${GITHUB_ACCELERATOR_ENABLED:-false}"
   _AM_INIT_PROXY="${JUSTFORWARD_AGENT_PROXY:-}"
   _AM_INIT_PROXY_EXPLICIT="${PROXY_EXPLICIT:-false}"
   MENU_EOF="false"
 
   while :; do
     am_print_main_menu
-    if ! am_tty_read_line "请选择操作 [0-6]: "; then
-      am_tty_println ""
-      break
-    fi
+    am_tty_read_line "请选择操作 [0-6]: " || { am_tty_println ""; break; }
     _am_choice="$(am_trim "$AM_REPLY")"
     case "$_am_choice" in
       1) am_menu_install ;;
@@ -3683,21 +2936,11 @@ run_agent_interactive_menu() {
       4) am_menu_service_control ;;
       5) am_menu_status_logs ;;
       6) am_menu_uninstall ;;
-      0|q|Q)
-        am_tty_println "已退出 JustForward Agent 管理菜单。"
-        break
-        ;;
-      '')
-        am_tty_println "[提示] 请输入操作编号 0-6。"
-        ;;
-      *)
-        am_tty_println "[错误] 无效选项: ${_am_choice}，请输入 0-6。"
-        ;;
+      0|q|Q) am_tty_println "已退出 JustForward Agent 管理菜单。"; break ;;
+      '') am_tty_println "[提示] 请输入操作编号 0-6。" ;;
+      *) am_tty_println "[错误] 无效选项: ${_am_choice}，请输入 0-6。" ;;
     esac
-    if [ "${MENU_EOF:-false}" = "true" ]; then
-      am_tty_println ""
-      break
-    fi
+    if [ "${MENU_EOF:-false}" = "true" ]; then am_tty_println ""; break; fi
     am_tty_println ""
   done
   am_tty_close_fds

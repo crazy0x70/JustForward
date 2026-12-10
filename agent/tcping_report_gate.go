@@ -7,7 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -92,12 +93,7 @@ func (gate *tcpingReportGate) countReports(kind string, reports []map[string]any
 		if _, ok := report["probeSuccesses"]; ok {
 			successes = tcpingReportInt(report, "probeSuccesses")
 		}
-		if successes < 0 {
-			successes = 0
-		}
-		if successes > count {
-			successes = count
-		}
+		successes = min(max(successes, 0), count)
 		element := gate.counters[key]
 		if element != nil && element.Value.(*tcpingProbeCounter).count > tcpingCounterMax-count {
 			gate.counterOrder.Remove(element)
@@ -107,7 +103,6 @@ func (gate *tcpingReportGate) countReports(kind string, reports []map[string]any
 		if element == nil {
 			var random [16]byte
 			if _, err := rand.Read(random[:]); err != nil {
-				// Entropy failure must not prevent forwarding or health reports.
 				output = append(output, report)
 				continue
 			}
@@ -119,13 +114,11 @@ func (gate *tcpingReportGate) countReports(kind string, reports []map[string]any
 		counter.successes += successes
 		counter.seenAt = now
 		gate.counterOrder.MoveToBack(element)
-		clone := make(map[string]any, len(report)+3)
-		for field, value := range report {
-			clone[field] = value
+		clone := maps.Clone(report)
+		if clone == nil {
+			clone = make(map[string]any, 3)
 		}
-		clone["probeCounterEpoch"] = counter.epoch
-		clone["probeTotalCount"] = counter.count
-		clone["probeTotalSuccesses"] = counter.successes
+		clone["probeCounterEpoch"], clone["probeTotalCount"], clone["probeTotalSuccesses"] = counter.epoch, counter.count, counter.successes
 		output = append(output, clone)
 		for gate.counterOrder.Len() > tcpingCounterCapacity {
 			oldest := gate.counterOrder.Front()
@@ -202,7 +195,7 @@ func tcpingReportStatus(payload map[string]any) bool {
 func tcpingReportUnitSignatures(groups map[string][]string) map[string]string {
 	signatures := make(map[string]string, len(groups))
 	for key, values := range groups {
-		sort.Strings(values)
+		slices.Sort(values)
 		signatures[key] = strings.Join(values, "|")
 	}
 	return signatures
@@ -350,8 +343,6 @@ func (gate *tcpingReportGate) plan(
 
 func (gate *tcpingReportGate) commit(plan tcpingReportGatePlan) {
 	gate.mu.Lock()
-	for key, update := range plan.updates {
-		gate.states[key] = update
-	}
+	maps.Copy(gate.states, plan.updates)
 	gate.mu.Unlock()
 }

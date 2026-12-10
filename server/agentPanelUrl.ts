@@ -105,7 +105,3 @@ export function resolvePanelUrlFromRequest(req: Request, configuredPanelUrl = ""
 export async function resolvePanelUrl(req: Request, _host?: unknown): Promise<string> {
   return resolvePanelUrlFromRequest(req, await getConfiguredPanelUrl());
 }
-
-export async function resolveAgentAdvertisedPanelUrl(_host?: unknown): Promise<string> {
-  return getConfiguredPanelUrl();
-}

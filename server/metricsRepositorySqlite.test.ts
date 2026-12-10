@@ -142,12 +142,9 @@ test("SQLite host metric summaries seek only the latest two rows per host", asyn
         `INSERT INTO tunnel_latency_stats (tunnelId, latencyMs, isTimeout, recordedAt)
          VALUES (1, 1, 0, ?)`,
       ).run(expiredAt);
-      sqlite.prepare(
-        `INSERT OR REPLACE INTO system_settings (key, value, updatedAt)
-         VALUES ('traffic-billing-rule-usage-v1', 'ready', ?)`,
-      ).run(now);
     });
 
+    // cleanOldTrafficStats must prune traffic_stats on fresh DBs without any obsolete billing setting.
     await metrics.cleanOldTrafficStats(72);
     await metrics.cleanOldTrafficStatBuckets(72);
     await metrics.cleanOldTcpingStats(72);
@@ -163,6 +160,78 @@ test("SQLite host metric summaries seek only the latest two rows per host", asyn
       const rows = await runtime.queryRaw<{ count: number }>(`SELECT COUNT(*) AS count FROM "${table}"`);
       assert.equal(Number(rows[0]?.count || 0), 0, table);
     }
+
+    // getTrafficSeriesByRule must retain the first floored bucket when since is mid-bucket.
+    const bucketSec = 30 * 60;
+    const currentBucketStart = Math.floor(now / bucketSec) * bucketSec;
+    const midBucketSec = currentBucketStart + 600;
+    await runtime.withSqliteExclusive((sqlite) => {
+      sqlite.prepare(
+        `INSERT INTO forward_rules (id, userId, hostId, name, forwardType, protocol, sourcePort, targetIp, targetPort, createdAt)
+         VALUES (501, 1, 1, 'mid-bucket-rule', 'gost', 'tcp', 20501, '1.1.1.1', 443, ?)`,
+      ).run(midBucketSec);
+      sqlite.prepare(
+        `INSERT INTO traffic_stats (ruleId, hostId, bytesIn, bytesOut, connections, recordedAt)
+         VALUES (501, 1, 1234, 5678, 3, ?)`,
+      ).run(midBucketSec + 30);
+    });
+    const series = await metrics.getTrafficSeriesByRule(501, {
+      bucketMinutes: 30,
+      since: new Date(midBucketSec * 1000),
+    });
+    assert.equal(series.length, 1, "first mid-bucket traffic bucket must not be dropped");
+    assert.equal(series[0].bytesIn, 1234);
+    assert.equal(series[0].bytesOut, 5678);
+
+    // latestChainTestRows must ignore same-second pending/running rows instead of reporting a healthy chain as timed out.
+    await runtime.withSqliteExclusive((sqlite) => {
+      sqlite.prepare(
+        `INSERT INTO forward_groups (id, userId, name, groupMode, groupType, targetIp, isEnabled)
+         VALUES (600, 1, 'chain-test', 'chain', 'host', '1.1.1.1', 1)`,
+      ).run();
+      sqlite.prepare(
+        `INSERT INTO forward_rules (id, userId, hostId, name, forwardGroupId, forwardGroupRuleId, isForwardGroupTemplate, forwardType, protocol, sourcePort, targetIp, targetPort, isEnabled)
+         VALUES
+           (601, 1, 1, 'chain-tpl', 600, NULL, 1, 'gost', 'tcp', 20601, '1.1.1.1', 443, 1),
+           (602, 1, 1, 'chain-hop-1', 600, 601, 0, 'gost', 'tcp', 20601, '1.1.1.1', 443, 1)`,
+      ).run();
+      sqlite.prepare(
+        `INSERT INTO traffic_stats (ruleId, hostId, bytesIn, bytesOut, connections, recordedAt)
+         VALUES (602, 1, 100, 200, 1, ?)`,
+      ).run(now);
+      sqlite.prepare(
+        `INSERT INTO forward_tests (id, ruleId, hostId, userId, status, latencyMs, message, createdAt, updatedAt)
+         VALUES
+           (7001, 601, 1, 1, 'pending', NULL, '{"kind":"forward-chain-hop-summary"}', ?, ?),
+           (7002, 601, 1, 1, 'success', 28, '{"kind":"forward-chain-hop-summary"}', ?, ?),
+           (7003, 601, 1, 1, 'running', NULL, '{"kind":"forward-chain-hop-summary"}', ?, ?)`,
+      ).run(now, now, now, now, now, now);
+    });
+    const chainSummary = await metrics.getTrafficSummaryByRule({ userId: 1, ruleIds: [601], includeLatency: true });
+    assert.equal(chainSummary.length, 1);
+    assert.equal(chainSummary[0].latestLatencyMs, 28);
+    assert.equal(chainSummary[0].latestLatencyIsTimeout, false);
+
+    // rebuildUserTrafficCountersFromRuleCounters([]) must be a no-op and never wipe existing user counters.
+    await runtime.withSqliteExclusive((sqlite) => {
+      sqlite.prepare(
+        `INSERT INTO user_traffic_counters (userId, bytesIn, bytesOut, connections, createdAt, updatedAt)
+         VALUES (42, 999, 888, 7, ?, ?)`,
+      ).run(now, now);
+    });
+    assert.equal(await metrics.rebuildUserTrafficCountersFromRuleCounters([]), 0);
+    const preserved = await runtime.queryRaw<{ bytesIn: number; bytesOut: number }>(
+      `SELECT bytesIn, bytesOut FROM user_traffic_counters WHERE userId = 42`,
+    );
+    assert.equal(preserved.length, 1, "empty userIds array must not delete existing user_traffic_counters");
+    assert.equal(Number(preserved[0].bytesIn), 999);
+    // Chunked scoped rebuild (>400 userIds) must execute cleanly on SQLite without touching unrelated users.
+    const largeScope = Array.from({ length: 450 }, (_, idx) => 2000 + idx);
+    assert.equal(await metrics.rebuildUserTrafficCountersFromRuleCounters(largeScope), 0);
+    const stillPreserved = await runtime.queryRaw<{ bytesIn: number }>(
+      `SELECT bytesIn FROM user_traffic_counters WHERE userId = 42`,
+    );
+    assert.equal(stillPreserved.length, 1);
   } finally {
     await runtime.closeDatabase();
     fs.rmSync(directory, { recursive: true, force: true });

@@ -77,18 +77,17 @@ docker inspect --format '{{.Config.Image}} {{.Image}} {{index .Config.Labels "or
 docker exec justforward-panel node -p 'process.env.JUSTFORWARD_IMAGE_VERSION || require("/app/package.json").version'
 ```
 
-### GitHub 下载加速
+### 自动选择下载源（GitHub / CNB 测速）
 
-面板内可前往「系统设置 → 系统配置 → GitHub 下载加速」填写加速站地址：
+面板主机与各个 Agent 节点均会在本机自动测试访问 **GitHub** 与 **CNB（`cnb.cool/crazy0x70/JustForward`）** 的延迟，无需在后台手动配置下载加速地址：
 
-- 开启 **「启用 GitHub 加速地址」** 后，面板生成的 Agent 安装指令以及 Agent 在线自升级下载会优先使用该加速站。
-- 在此基础上同时开启 **「面板更新使用加速站」** 后，面板自身的版本检查与 Release 查询也会优先使用该加速站（仅开启「面板更新使用加速站」而未开启总开关不会生效；关闭后恢复直连，请求加速站失败时自动回退直连）。
-
-GitHub 加速地址支持通用反代前缀（如 `https://ghfast.top`）以及官方 CNB 国内镜像（`https://cnb.cool/crazy0x70/JustForward`）。填写 CNB 地址并开启「面板更新使用加速站」时，面板更新检查、节点二进制下载与 Docker 热升级镜像层（`docker.cnb.cool/crazy0x70/justforward`）均会自动优先走 CNB 国内源；如需修改 Compose 基础镜像源，直接将 `docker-compose.yml` 中的 `image` 改为 `docker.cnb.cool/crazy0x70/justforward:latest` 即可。
+- **面板版本检查与热升级**：面板服务器自动探测 GitHub 与 CNB 延迟，优先使用延迟更低的 Release 源及对应官方镜像仓库（`ghcr.io/crazy0x70/justforward` 或 `docker.cnb.cool/crazy0x70/justforward`），失败时自动回退至备用源。
+- **Agent 安装命令与在线自升级**：面板生成的安装命令以及各节点运行的 `install-agent.sh` / Agent 自升级程序会在目标主机本地测速，自动选择延迟更低的源拉取 `SHA256SUMS` 与二进制并在校验失败或不可达时自动回退另一源。
+- 如需修改 Compose 基础镜像源，直接将 `docker-compose.yml` 中的 `image` 改为 `docker.cnb.cool/crazy0x70/justforward:latest` 即可。
 
 ## Agent 升级
 
-可以在面板中选择主机批量升级 Agent，也可以单独选择某台主机升级。面板触发的在线自升级会由 Agent 直接从 GitHub Releases 下载并按 `SHA256SUMS` 校验替换二进制（若面板启用了 GitHub 下载加速会优先经加速站拉取并在失败时自动回退直连，同时沿用节点配置中的 `proxyUrl`）。
+可以在面板中选择主机批量升级 Agent，也可以单独选择某台主机升级。面板触发的在线自升级会由 Agent 在本机自动测速选择 GitHub 或 CNB Releases 下载并按 `SHA256SUMS` 校验替换二进制（失败时自动回退备用源，同时沿用节点配置中的 `proxyUrl`）。
 
 也可以在 Agent 主机零参数运行交互式管理菜单并选择 `2) 升级已安装的 Agent`（多实例主机可按编号选择单个或全部实例）：
 
@@ -119,7 +118,7 @@ Safari 等浏览器可能在服务器已经完成加密导出后，因站点下�
 
 ## 更换服务器与跨库迁移
 
-如需更换服务器，或在 SQLite / MySQL / PostgreSQL 之间切换，请在原面板「系统设置 → 备份恢复」中导出备份文件（支持留空无密码或密码加密），再在新面板的「系统设置 → 备份恢复」导入恢复。如需原地切换数据库后端，也可在「系统设置 → 数据库配置」中直接配置目标数据库并执行切换。
+如需更换服务器，或在 SQLite / MySQL / PostgreSQL 之间切换，请在原面板「系统设置 → 备份恢复」中导出备份文件（支持留空无密码或密码加密），再在新面板的「系统设置 → 备份恢复」导入恢复。如需原地切换数据库后端，也可在「系统设置 → 备份恢复 → 数据库在线切换」中直接配置目标数据库并执行切换。
 
 ## 卸载
 

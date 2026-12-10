@@ -176,6 +176,11 @@ test("runtime gate disables revoked root resources without promoting expanded to
         [10, "authorized-tunnel", 1, 2, "tls", 24010, 1, 1],
       );
       await insert(
+        "tunnels",
+        ["id", "name", "entryHostId", "exitHostId", "mode", "listenPort", "userId", "isEnabled", "connectionDirection"],
+        [11, "reverse-tunnel", 1, 2, "tls", 24011, 1, 1, "reverse"],
+      );
+      await insert(
         "forward_groups",
         ["id", "name", "groupType", "groupMode", "targetIp", "userId", "isEnabled"],
         [20, "authorized-group", "host", "port", "127.0.0.1", 1, 1],
@@ -188,6 +193,7 @@ test("runtime gate disables revoked root resources without promoting expanded to
       await insert("user_host_permissions", ["userId", "hostId"], [2, 1]);
       await insert("user_host_permissions", ["userId", "hostId"], [2, 2]);
       await insert("user_tunnel_permissions", ["userId", "tunnelId"], [2, 10]);
+      await insert("user_tunnel_permissions", ["userId", "tunnelId"], [2, 11]);
       await insert("user_forward_group_permissions", ["userId", "forwardGroupId"], [2, 20]);
 
       await runtime.executeRaw(
@@ -195,6 +201,11 @@ test("runtime gate disables revoked root resources without promoting expanded to
         [2, 1],
       );
       access.clearLinkAccessScopeCache();
+
+      const baselineScope = await access.getLinkAccessScope({ id: 2, role: "user" });
+      assert.equal(baselineScope?.tunnelIds.has(10), true);
+      assert.equal(baselineScope?.tunnelIds.has(11), false, "reverse tunnel must be stripped from ordinary user scope");
+      assert.equal(baselineScope?.useTunnelIds?.has(11), false, "reverse tunnel must not be usable by ordinary user");
 
       const revoked = { id: 100, userId: 2, hostId: 1, tunnelId: null, forwardGroupId: null, isEnabled: true };
       const allowedTunnel = { id: 101, userId: 2, hostId: 1, tunnelId: 10, forwardGroupId: null, isEnabled: true };
@@ -218,6 +229,60 @@ test("runtime gate disables revoked root resources without promoting expanded to
       assert.strictEqual(gated[3], allowedHost);
       assert.strictEqual(gated[4], adminRule);
       assert.equal(gated.slice(1).some((rule) => rule.resourceAccessDenied), false);
+
+      // Fail-closed DB error propagation (#20 / Round 2 #2): failures on core topology queries
+      // (tunnel_exit_nodes, tunnel_hops, forward_group_members, tunnels, forward_groups) must throw
+      // instead of caching partial scopes or failing open on reverse-tunnel restrictions.
+      access.clearLinkAccessScopeCache();
+      await runtime.executeRaw('DROP TABLE "tunnel_exit_nodes"');
+      await assert.rejects(
+        () => access.getLinkAccessScope({ id: 2, role: "user" }),
+        /tunnel_exit_nodes|no such table/i,
+      );
+      access.clearLinkAccessScopeCache();
+      await runtime.executeRaw('DROP TABLE "tunnel_hops"');
+      await assert.rejects(
+        () => access.getLinkAccessScope({ id: 2, role: "user" }),
+        /tunnel_hops|no such table/i,
+      );
+      access.clearLinkAccessScopeCache();
+      await runtime.executeRaw('ALTER TABLE "tunnels" DROP COLUMN "connectionDirection"');
+      await assert.rejects(
+        () => access.getLinkAccessScope({ id: 2, role: "user" }),
+        /connectionDirection|no such column/i,
+      );
+      access.clearLinkAccessScopeCache();
+      await runtime.executeRaw('DROP TABLE "forward_group_members"');
+      await assert.rejects(
+        () => access.getLinkAccessScope({ id: 2, role: "user" }),
+        /forward_group_members|no such table/i,
+      );
+      access.clearLinkAccessScopeCache();
+      await runtime.executeRaw('DROP INDEX IF EXISTS "idx_forward_groups_entryGroupId"');
+      await runtime.executeRaw('ALTER TABLE "forward_groups" DROP COLUMN "entryGroupId"');
+      await assert.rejects(
+        () => access.getLinkAccessScope({ id: 2, role: "user" }),
+        /entryGroupId|no such column/i,
+      );
+      access.clearLinkAccessScopeCache();
+      await runtime.executeRaw('DROP TABLE "user_host_permissions"');
+      await assert.rejects(
+        () => access.gateForwardRulesForRuntime([allowedHost]),
+        /user_host_permissions|no such table/i,
+      );
+      await runtime.closeDatabase();
+      const { ENV } = await import(moduleUrl("server/env.ts"));
+      ENV.databaseType = "mysql";
+      ENV.dataDir = path.join(path.dirname(process.env.JUSTFORWARD_TEST_DB), "empty-data");
+      access.clearLinkAccessScopeCache();
+      await assert.rejects(
+        () => access.getLinkAccessScope({ id: 2, role: "user" }),
+        /Database not available/i,
+      );
+      await assert.rejects(
+        () => access.gateForwardRulesForRuntime([allowedHost]),
+        /Database not available/i,
+      );
     } finally {
       await runtime.closeDatabase().catch(() => undefined);
     }

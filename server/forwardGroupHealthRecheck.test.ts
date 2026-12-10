@@ -565,3 +565,99 @@ test("new host activity cancels only that host's copy of a shared group deadline
   scheduler.observe(1, 2_600);
   assert.equal(scheduler.dueAt(41), 4_000, "the other silent host's original deadline must remain scheduled");
 });
+
+test("runForwardGroupFailoverByIds preserves an already-due chinaHealthExpiryAt deadline instead of dropping it", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "justforward-recheck-due-"));
+  const dbPath = path.join(directory, "test.db");
+  const script = String.raw`
+    import assert from "node:assert/strict";
+    const runtime = await import("./server/dbRuntime.ts");
+    await runtime.connectDatabase({ type: "sqlite", sqlite: { path: process.env.JUSTFORWARD_TEST_DB } });
+    await (await import("./server/dbSchema.ts")).ensureDatabaseSchema();
+    const { getForwardGroupFailoverRuntime } = await import("./server/repositories/forwardGroupRepository.ts");
+    const { runForwardGroupFailoverByIds } = await import("./server/repositories/forwardGroupFailoverDdns.ts");
+    const { FORWARD_GROUP_CHINA_HEALTH_FRESHNESS_TTL_MS } = await import("./server/forwardGroupHealthRecheck.ts");
+    const insert = async (table, data) => runtime.executeRaw(
+      'INSERT INTO "' + table + '" (' + Object.keys(data).map((k) => '"' + k + '"').join(",") + ') VALUES (' + Object.keys(data).map(() => "?").join(",") + ')',
+      Object.values(data),
+    );
+    try {
+      const baseMs = Math.floor(Date.now() / 1000) * 1000;
+      const baseSec = Math.floor(baseMs / 1000);
+      // chinaHealthCheckedAt expires 500ms after baseMs: fresh at start of runForwardGroupFailoverForGroup,
+      // then already elapsed (<= Date.now()) once we advance Date.now() by 2s during evaluation.
+      const checkedAtSec = baseSec - Math.floor(FORWARD_GROUP_CHINA_HEALTH_FRESHNESS_TTL_MS / 1000) + 1;
+      const expectedExpiryMs = checkedAtSec * 1000 + FORWARD_GROUP_CHINA_HEALTH_FRESHNESS_TTL_MS;
+
+      await insert("users", { id: 1, username: "admin", password: "unused", role: "admin", accountEnabled: 1 });
+      await insert("hosts", {
+        id: 1, name: "hk-1", ip: "198.51.100.1", ipv4: "198.51.100.1",
+        userId: 1, isOnline: 1, lastHeartbeat: baseSec, agentToken: "tok-1",
+      });
+      await insert("forward_groups", {
+        id: 50, name: "fg-due", groupMode: "failover", groupType: "host",
+        targetIp: "0.0.0.0", userId: 1, isEnabled: 1, chinaHealthCheckEnabled: 1,
+      });
+      await insert("forward_group_members", {
+        id: 51, groupId: 50, memberType: "host", hostId: 1, priority: 1, isEnabled: 1,
+        healthStatus: "healthy", lastCheckedAt: baseSec,
+        chinaHealthStatus: "healthy", chinaHealthCheckedAt: checkedAtSec,
+      });
+      await insert("forward_rules", {
+        id: 52, userId: 1, hostId: 1, name: "tpl", sourcePort: 20001,
+        targetIp: "203.0.113.10", targetPort: 443, forwardType: "iptables",
+        protocol: "tcp", isEnabled: 1, forwardGroupId: 50, isForwardGroupTemplate: 1,
+      });
+      await insert("forward_rules", {
+        id: 53, userId: 1, hostId: 1, name: "child", sourcePort: 20001,
+        targetIp: "203.0.113.10", targetPort: 443, forwardType: "iptables",
+        protocol: "tcp", isEnabled: 1, isRunning: 1, forwardGroupId: 50,
+        forwardGroupRuleId: 52, forwardGroupMemberId: 51,
+      });
+      await insert("tcping_stats", {
+        ruleId: 53, hostId: 1, latencyMs: 12, isTimeout: 0,
+        healthStatus: "healthy", recordedAt: baseSec,
+      });
+
+      const realNow = Date.now;
+      Date.now = () => {
+        const stack = new Error().stack || "";
+        // Once execution reaches runForwardGroupFailoverForGroup's recheck scheduling
+        // (after nextForwardGroupChinaHealthExpiryAt already ran), advance time past
+        // expectedExpiryMs so chinaHealthExpiryAt <= Date.now().
+        if (/at runForwardGroupFailoverForGroup\b/.test(stack.split("\n")[2] || "")) {
+          return baseMs + 5_000;
+        }
+        return baseMs;
+      };
+      try {
+        await runForwardGroupFailoverByIds([50], { skipRuleSync: true });
+      } finally {
+        Date.now = realNow;
+      }
+      const scheduledDue = getForwardGroupFailoverRuntime().forwardGroupHealthRechecks.dueAt(50);
+      assert.equal(
+        scheduledDue,
+        expectedExpiryMs,
+        "already-due chinaHealthExpiryAt (<= Date.now()) must be preserved for immediate recheck instead of dropped",
+      );
+    } finally {
+      await runtime.closeDatabase();
+    }
+  `;
+  try {
+    const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+      cwd: process.cwd(),
+      env: { ...process.env, DATABASE_TYPE: "sqlite", JUSTFORWARD_TEST_DB: dbPath },
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});

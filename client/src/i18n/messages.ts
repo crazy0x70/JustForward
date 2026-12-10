@@ -30,6 +30,16 @@ const messageAliases: Readonly<Record<string, string>> = {
 
 export function translateNotificationText(message: string): string {
   const source = Object.hasOwn(messageAliases, message) ? messageAliases[message] : message;
+  const loginRateLimited = /^LOGIN_RATE_LIMITED:(\d+)$/.exec(source);
+  if (loginRateLimited) {
+    return t("登录尝试过于频繁，请 {0} 分钟后重试", [Math.max(1, Number(loginRateLimited[1]))]);
+  }
+
+  const selfTestTimedOut = /^自测超时：Agent 未在(\d+)秒内上报结果，请检查 Agent 是否在线或已升级到最新版本$/.exec(source);
+  if (selfTestTimedOut) {
+    return t("自测超时：Agent 未在 {0} 秒内上报结果，请检查 Agent 是否在线或已升级到最新版本", [selfTestTimedOut[1]]);
+  }
+
   const amount = /^(最低|最高)支付金额为 (\d+(?:\.\d+)?)$/.exec(source);
   if (amount) return t(amount[1] === "最低" ? "最低支付金额为 {0}" : "最高支付金额为 {0}", [amount[2]]);
 

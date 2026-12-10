@@ -7,7 +7,7 @@ export const clientRoutes = [
   { path: "/rules", page: "Rules", dashboard: true },
   { path: "/operations", page: "Operations", dashboard: true, admin: true },
   { path: "/users", page: "Users", dashboard: true, admin: true },
-  { path: "/looking-glass", page: "LookingGlass", dashboard: true },
+  { path: "/looking-glass", page: "LookingGlass", dashboard: true, admin: true },
   { path: "/settings", page: "Settings", dashboard: true, admin: true },
 ] as const;
 

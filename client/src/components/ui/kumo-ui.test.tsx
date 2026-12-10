@@ -3,9 +3,9 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import { Window } from "happy-dom";
 import { HardDrivesIcon } from "@phosphor-icons/react";
 import { Alert, AlertDescription, AlertTitle } from "./alert";
-import { AsyncButton } from "./async-button";
 import { Avatar, AvatarFallback, AvatarImage } from "./avatar";
 import { Badge } from "./badge";
 import { Button } from "./button";
@@ -14,10 +14,9 @@ import { Checkbox } from "./checkbox";
 import { ConfirmDialogProvider } from "./confirm-dialog";
 import { HostStatusDot } from "../HostStatusLabel";
 import { ContentTransition } from "./content-transition";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "./dialog";
+import { bindDialogFocusRetention, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "./dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./dropdown-menu";
 import { HelpDetails } from "./help-details";
-import { HintSwitch } from "./hint-switch";
 import { Input } from "./input";
 import { Label } from "./label";
 import { Popover, PopoverClose, PopoverContent, PopoverTrigger } from "./popover";
@@ -84,7 +83,6 @@ test("all Kumo UI primitives render cleanly via renderToStaticMarkup", () => {
             <Skeleton className="h-4 w-24" />
             <Switch checked aria-label="Enable" />
             <OptimisticSwitch checked={false} onCheckedChangeAsync={async () => {}} aria-label="Optimistic" />
-            <HintSwitch checked={false} disabled hint="Disabled reason" aria-label="Hinted" />
             <HelpDetails title="Details">More info</HelpDetails>
             <Select value="a" onValueChange={() => {}}>
               <SelectTrigger><SelectValue placeholder="Choose" /></SelectTrigger>
@@ -120,7 +118,7 @@ test("all Kumo UI primitives render cleanly via renderToStaticMarkup", () => {
                   <DialogDescription>Dialog Description</DialogDescription>
                 </DialogHeader>
                 <DialogFooter>
-                  <AsyncButton pending={false}>Confirm</AsyncButton>
+                  <Button>Confirm</Button>
                 </DialogFooter>
               </DialogContent>
             </Dialog>
@@ -161,7 +159,7 @@ test("UI components use only fine-grained Kumo subpath imports and zero Radix/lu
     "card.tsx", "checkbox.tsx", "dialog.tsx", "dropdown-menu.tsx", "popover.tsx", "select.tsx",
     "switch.tsx", "tabs.tsx", "sliding-tabs.tsx", "tooltip.tsx", "avatar.tsx",
     "progress.tsx", "separator.tsx", "skeleton.tsx", "sidebar.tsx",
-    "confirm-dialog.tsx", "async-button.tsx", "help-details.tsx", "hint-switch.tsx",
+    "confirm-dialog.tsx", "help-details.tsx",
   ];
   for (const file of uiFiles) {
     const src = readFileSync(`client/src/components/ui/${file}`, "utf8");
@@ -400,6 +398,13 @@ test("Theme primary and destructive controls meet WCAG AA contrast (>= 4.5:1) in
       assert.ok(ratio >= 4.5, `${text}/${background}: ${ratio.toFixed(2)}`);
     }
   }
+  const darkDestructive = dark.match(/--destructive:\s*(#[0-9a-fA-F]{6});/)![1];
+  for (const surface of ["#171717", "#262626"]) {
+    const a = luminance(darkDestructive);
+    const b = luminance(surface);
+    const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    assert.ok(ratio >= 4.5, `dark text-destructive (${darkDestructive}) on ${surface}: ${ratio.toFixed(2)}`);
+  }
 });
 
 test("Mobile sidebar reserves native safe areas on the drawer, not its utility-padded children", () => {
@@ -469,4 +474,118 @@ test("Settings deep links use URL search tab state and initial password change r
   const forcePwdSrc = readFileSync("client/src/components/ForcePasswordChange.tsx", "utf8");
   assert.match(forcePwdSrc, /auth\.completeInitialPassword/);
   assert.match(forcePwdSrc, /修改初始默认密码/);
+});
+
+test("Round 2 WCAG AA accessibility: viewport zoom, Home contrast, Select/Switch/Progress names, and UserSelect aria-controls", () => {
+  const indexHtml = readFileSync("index.html", "utf8");
+  assert.doesNotMatch(indexHtml, /maximum-scale\s*=\s*1\b/, "index.html viewport meta must allow pinch-to-zoom");
+
+  const homeSrc = readFileSync("client/src/pages/Home.tsx", "utf8");
+  assert.doesNotMatch(homeSrc, /text-muted-foreground\/70/, "Home.tsx must not render low-contrast /70 muted pills");
+
+  const lgSrc = readFileSync("client/src/pages/LookingGlass.tsx", "utf8");
+  assert.match(lgSrc, /<Label htmlFor="looking-glass-host">\{translateText\("测试主机"\)\}<\/Label>[\s\S]*?<SelectTrigger id="looking-glass-host">/);
+  assert.match(lgSrc, /<Label htmlFor="looking-glass-method">\{translateText\("测试类型"\)\}<\/Label>[\s\S]*?<SelectTrigger id="looking-glass-method">/);
+
+  const hostsSrc = readFileSync("client/src/pages/Hosts.tsx", "utf8");
+  assert.match(hostsSrc, /<SelectTrigger[^>]*aria-label=\{translateText\("每页数量"\)\}/);
+  const resourceRow = hostsSrc.slice(hostsSrc.indexOf("function HostListResourceRow"), hostsSrc.indexOf("export function HostListFlowPair"));
+  assert.match(resourceRow, /<Progress[^>]*aria-label=\{label\}/);
+  assert.match(hostsSrc, /case "memory":[\s\S]*label=\{translateText\("内存"\)\}/);
+
+  const rulesSrc = readFileSync("client/src/pages/Rules.tsx", "utf8");
+  assert.match(rulesSrc, /<SelectTrigger[^>]*aria-label=\{translateText\("每页数量"\)\}/);
+
+  const usersSrc = readFileSync("client/src/pages/Users.tsx", "utf8");
+  const forwardSwitches = [...usersSrc.matchAll(/<OptimisticSwitch[^\n]*updateForwardAccessMutation[^\n]*/g)];
+  assert.equal(forwardSwitches.length, 2, "both mobile and desktop forward switches exist");
+  for (const match of forwardSwitches) {
+    assert.match(match[0], /aria-label=\{translateText\("转发总开关"\)\}/);
+  }
+  const userProgressBars = [...usersSrc.matchAll(/<Progress[^\n]*value=\{pct\}[^\n]*/g)];
+  assert.equal(userProgressBars.length, 2);
+  for (const match of userProgressBars) {
+    assert.match(match[0], /aria-label=/);
+  }
+
+  const userSelectSrc = readFileSync("client/src/components/UserSelect.tsx", "utf8");
+  assert.match(userSelectSrc, /aria-controls=\{open \? listId : undefined\}/);
+});
+
+test("Round 2 dialog focus retention: disabling or unmounting a focused button inside Dialog keeps focus trapped and batch status ops release close lock", async () => {
+  const rulesSrc = readFileSync("client/src/pages/Rules.tsx", "utf8");
+  const statusOp = rulesSrc.slice(rulesSrc.indexOf("const runBatchStatusOp ="), rulesSrc.indexOf("const runBatchDeleteOp ="));
+  assert.doesNotMatch(statusOp, /await\s+invalidateRuleQueries/, "runBatchStatusOp must not hold modal close lock across background query invalidation");
+
+  const dialogSrc = readFileSync("client/src/components/ui/dialog.tsx", "utf8");
+  assert.match(dialogSrc, /bindDialogFocusRetention\(panelRef\.current\)/);
+
+  const win = new Window({ url: "http://localhost" });
+  const globals: Record<string, unknown> = {
+    window: win,
+    document: win.document,
+    Node: win.Node,
+    MutationObserver: win.MutationObserver,
+  };
+  const previous = new Map(Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, value });
+
+  const outsideTrigger = document.createElement("button");
+  outsideTrigger.textContent = "批量管理";
+  const panel = document.createElement("div");
+  panel.tabIndex = -1;
+  const pauseBtn = document.createElement("button");
+  pauseBtn.textContent = "暂停";
+  const removeBtn = document.createElement("button");
+  removeBtn.textContent = "后台执行";
+  panel.append(pauseBtn, removeBtn);
+  document.body.append(outsideTrigger, panel);
+
+  const dispatchFocus = (target: Element, type: "focusin" | "focusout", relatedTarget?: Element) => {
+    target.dispatchEvent(new win.FocusEvent(type, { bubbles: true, relatedTarget: relatedTarget as any }) as unknown as Event);
+  };
+
+  const cleanup = bindDialogFocusRetention(panel);
+  try {
+    // 1. Disabling a focused button inside DialogPanel restores focus to the panel instead of dropping to body.
+    pauseBtn.focus();
+    dispatchFocus(pauseBtn, "focusin");
+    pauseBtn.blur();
+    pauseBtn.disabled = true;
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(document.activeElement === panel, true, `focus must return to dialog panel when focused child disables (got ${document.activeElement?.tagName})`);
+
+    // 2. Unmounting a focused button inside DialogPanel also restores focus to the panel.
+    removeBtn.focus();
+    dispatchFocus(removeBtn, "focusin");
+    removeBtn.remove();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(document.activeElement === panel, true, `focus must return to dialog panel when focused child unmounts (got ${document.activeElement?.tagName})`);
+
+    // 3. Moving focus intentionally to an external popup/element does not get hijacked back.
+    const nestedPopupBtn = document.createElement("button");
+    document.body.append(nestedPopupBtn);
+    dispatchFocus(panel, "focusout", nestedPopupBtn);
+    nestedPopupBtn.focus();
+    const extra = document.createElement("span");
+    panel.append(extra);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(document.activeElement === nestedPopupBtn, true, "focus moved outside to nested overlay must not be stolen");
+
+    // 4. While panel is closing (data-ending-style), focus restoration must not pull focus back from trigger.
+    panel.focus();
+    dispatchFocus(panel, "focusin");
+    panel.setAttribute("data-ending-style", "");
+    outsideTrigger.focus();
+    extra.remove();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(document.activeElement === outsideTrigger, true, "closing dialog must not steal return focus");
+  } finally {
+    cleanup();
+    await win.happyDOM.close();
+    for (const [key, desc] of previous) {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
 });

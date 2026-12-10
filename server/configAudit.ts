@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { and, desc, eq, ne } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { configAuditEvents } from "../drizzle/schema";
 import { afterDatabaseCommit, executeRaw, getDatabaseKind, getDb, insertAndGetId, isDatabaseTransactionActive } from "./dbRuntime";
 import { invalidateAgentStableHeartbeatPlan } from "./agentHeartbeatGate";
@@ -144,20 +144,6 @@ export async function recordConfigAuditEvent(input: {
     console.warn(`[ConfigAudit] write failed resource=${input.resourceType}:${resourceId}: ${error instanceof Error ? error.message : String(error)}`);
     return 0;
   }
-}
-
-export async function latestConfigRevision() {
-  const db = await getDb();
-  if (!db) return 0;
-  const rows = await db.select({ id: configAuditEvents.id }).from(configAuditEvents)
-    .where(ne(configAuditEvents.action, "dispatch" as any)).orderBy(desc(configAuditEvents.id)).limit(1);
-  return Number(rows[0]?.id || 0);
-}
-
-export async function listRecentConfigAuditEvents(limit = 500) {
-  const db = await getDb();
-  if (!db) return [];
-  return db.select().from(configAuditEvents).orderBy(desc(configAuditEvents.id)).limit(Math.min(2000, Math.max(1, limit)));
 }
 
 export async function getResourceConfigRevision(resourceType: string, resourceId: number) {

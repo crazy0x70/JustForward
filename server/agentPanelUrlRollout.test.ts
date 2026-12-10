@@ -459,6 +459,58 @@ test("offline hosts recovering directly via heartbeat, verify, or status keep co
   }
 });
 
+test("unseen host verifying during an active rollout receives a deadline and times out if status never arrives", async () => {
+  clearPanelUrlRollout();
+  try {
+    let now = 1_700_000_500_000;
+    const started = await startPanelUrlRollout({
+      targetPanelUrl: "https://unseen-host.example.com",
+      previousPanelUrl: "https://old-unseen.example.com",
+      hosts: [
+        { id: 41, name: "Known-41", ip: "198.51.100.41", isOnline: true },
+      ],
+      timeoutMs: 120,
+      now: () => now,
+      pushPanelUrl: () => true,
+      pushRefresh: () => true,
+      log: () => {},
+    });
+    recordPanelUrlStatus({
+      host: { id: 41, name: "Known-41", ip: "198.51.100.41" },
+      rolloutId: started.rolloutId!,
+      status: "applied",
+      targetPanelUrl: "https://unseen-host.example.com",
+      currentPanelUrl: "https://unseen-host.example.com",
+      now: now + 10,
+    });
+    assert.equal(getPanelUrlRolloutStatus().status, "success");
+
+    // Host 42 was absent at rollout start; once it verifies, rollout resumes with a deadline for host 42.
+    now += 20;
+    recordPanelUrlVerification({
+      host: { id: 42, name: "Unseen-42", ip: "198.51.100.42" },
+      rolloutId: started.rolloutId!,
+      targetPanelUrl: "https://unseen-host.example.com",
+      previousPanelUrl: "https://old-unseen.example.com",
+      now,
+    });
+    const whileTesting = getPanelUrlRolloutStatus();
+    assert.equal(whileTesting.status, "running");
+    assert.equal(whileTesting.finishedAt, null);
+    assert.equal(whileTesting.counts.testing, 1);
+
+    // Advancing past timeoutMs must transition host 42 to timeout instead of sticking in running forever.
+    now += 200;
+    const afterTimeout = getPanelUrlRolloutStatus();
+    assert.equal(afterTimeout.status, "error");
+    assert.equal(afterTimeout.counts.timeout, 1);
+    assert.equal(afterTimeout.counts.testing, 0);
+    assert.ok(afterTimeout.finishedAt !== null);
+  } finally {
+    clearPanelUrlRollout();
+  }
+});
+
 test("authenticated /api/agent/panel-url-verify and /api/agent/panel-url-status routes work via encrypted /api/sync tunnel", async () => {
   clearPanelUrlRollout();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "justforward-panel-url-routes-"));

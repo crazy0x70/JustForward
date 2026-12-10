@@ -62,7 +62,7 @@ services:
 | 内部会话签名密钥 | `./data/jwt.secret`（首次启动自动生成，权限 `0600`） |
 | 面板结构化日志 | `./data/logs/panel.jsonl`（容器内 `/data/logs/panel.jsonl`） |
 
-如需使用外部 MySQL（8.0.13+）或 PostgreSQL（12+），推荐直接以默认 SQLite 启动后，进入后台「系统设置 → 数据库配置」在线测试并一键迁移（配置自动持久化保存在 `./data/database.json`）。详见 [数据库配置](./database.md)。
+如需使用外部 MySQL（8.0.13+）或 PostgreSQL（12+），推荐直接以默认 SQLite 启动后，进入后台「系统设置 → 备份恢复 → 数据库在线切换」在线测试并一键迁移（配置自动持久化保存在 `./data/database.json`）。详见 [数据库配置](./database.md)。
 
 可通过以下命令确认容器实际挂载目录：
 

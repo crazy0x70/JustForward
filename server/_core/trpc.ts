@@ -1,6 +1,5 @@
 import {
   ACCOUNT_DISABLED_ERR_MSG,
-  COOKIE_NAME,
   NOT_ADMIN_ERR_MSG,
   PASSWORD_CHANGE_REQUIRED_ERR_MSG,
   SESSION_REPLACED_ERR_MSG,
@@ -9,7 +8,7 @@ import {
 import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
 import type { TrpcContext } from "./context";
-import { getSessionCookieOptions } from "./cookies";
+import { clearRequestSessionCookie } from "./cookies";
 import { runWithConfigAuditContext } from "../configAudit";
 import { databaseHealth, isDatabaseBusyError } from "../databaseHealthState";
 import { DATABASE_UNAVAILABLE_MESSAGE, SERVICE_BUSY_MESSAGE } from "../../shared/databaseHealth";
@@ -54,7 +53,7 @@ const requireAuthenticated = t.middleware(async opts => {
     });
   }
   if ((ctx.user as any).accountEnabled === false) {
-    ctx.res.clearCookie(COOKIE_NAME, { ...getSessionCookieOptions(ctx.req), maxAge: -1 });
+    clearRequestSessionCookie(ctx.res, ctx.req, ctx.authSession?.cookieName || undefined);
     throw new TRPCError({ code: "UNAUTHORIZED", message: ACCOUNT_DISABLED_ERR_MSG });
   }
 

@@ -3,45 +3,46 @@ import { z } from "zod";
 import * as db from "../db";
 import { FORWARD_TYPES } from "../../shared/forwardTypes";
 import { isValidAvatarValue } from "../../shared/avatar";
-import { ensureAdminOrSelf, refreshUserForwardEndpoints } from "./helpers";
+import { ensureAdminOrSelf, maskIdentifier, refreshUserForwardEndpoints } from "./helpers";
 import { onlyPortAccessLimitChanged } from "../portAccessLimits";
 import { clearLinkAccessScopeCache } from "../linkAccessView";
 import { displayQueries } from "../displayQueryCache";
 import { invalidateAgentDesiredStateCache } from "../agentHeartbeatRoute";
-import {
-  resetUserTrafficCommand,
-  setUserAccountEnabledCommand,
-  setUserForwardAccessCommand,
-} from "../services/userCommandService";
+import { resetUserTrafficCommand, setUserAccountEnabledCommand, setUserForwardAccessCommand } from "../services/userCommandService";
 import { withKeyedTaskLock } from "../keyedTaskLock";
 import { reconcileUserRuleResourceAuthorization } from "../ruleResourceAuthorization";
 
 const DISPLAY_NAME_MAX_LENGTH = 24;
+const actorLabel = (ctx: { user?: { id: number; username?: string } | null }) => (ctx.user ? `adminId=${ctx.user.id}` : "adminId=unknown");
+const userIdInput = z.object({ userId: z.number() });
 
-function actorLabel(ctx: { user?: { id: number; username?: string } | null }) {
-  return ctx.user ? `adminId=${ctx.user.id}` : "adminId=unknown";
+const RESOURCE_PERM_OPS = {
+  host: { find: db.getHostById, get: db.getUserAllowedHostIds, set: db.setUserHostPermissions },
+  tunnel: { find: db.getTunnelById, get: db.getUserAllowedTunnelIds, set: db.setUserTunnelPermissions },
+  group: { find: db.getForwardGroupById, get: db.getUserManualAllowedForwardGroupIds, set: db.setUserForwardGroupPermissions },
+} as const;
+
+async function setUserResourcePermissions(userId: number, setter: (id: number, ids: number[]) => Promise<unknown>, ids: number[]) {
+  await withKeyedTaskLock(`user-resource-permissions:${userId}`, async () => {
+    await setter(userId, ids);
+    clearLinkAccessScopeCache();
+    await reconcileUserRuleResourceAuthorization(userId);
+  });
 }
 
-function maskIdentifier(value?: string | null) {
-  const text = String(value || "").trim();
-  if (!text) return "unknown";
-  const [name, domain] = text.split("@");
-  if (domain) {
-    const visible = name.length <= 2 ? `${name[0] || "*"}*` : `${name.slice(0, 2)}***`;
-    return `${visible}@${domain}`;
-  }
-  if (text.length <= 3) return `${text[0] || "*"}***`;
-  return `${text.slice(0, 2)}***${text.slice(-1)}`;
-}
+const MANUAL_NUMERIC_ENTITLEMENTS: ReadonlyArray<readonly [string, string]> = [
+  ["trafficLimit", "manualTrafficLimit"],
+  ["gostRateLimitIn", "manualGostRateLimitIn"],
+  ["gostRateLimitOut", "manualGostRateLimitOut"],
+  ["maxRules", "manualMaxRules"],
+  ["maxPorts", "manualMaxPorts"],
+  ["maxConnections", "manualMaxConnections"],
+  ["maxIPs", "manualMaxIPs"],
+];
 
 export const usersRouter = router({
-  list: adminProcedure.query(async () => {
-    return db.getAllUsers();
-  }),
-
-  options: adminProcedure.query(async () => {
-    return db.getUserOptions();
-  }),
+  list: adminProcedure.query(() => db.getAllUsers()),
+  options: adminProcedure.query(() => db.getUserOptions()),
 
   optionsPage: adminProcedure
     .input(z.object({
@@ -62,15 +63,10 @@ export const usersRouter = router({
       pageSize: z.number().int().min(1).max(100).default(12),
       search: z.string().trim().max(128).default(""),
     }))
-    .query(async ({ input }) => {
-      return db.getUsersPage(input);
-    }),
+    .query(({ input }) => db.getUsersPage(input)),
 
   summary: adminProcedure.query(async () => {
-    const [counts, stats] = await Promise.all([
-      db.getUserManagementCounts(),
-      db.getDashboardStats(),
-    ]);
+    const [counts, stats] = await Promise.all([db.getUserManagementCounts(), db.getDashboardStats()]);
     return {
       ...counts,
       totalRules: stats.totalRules,
@@ -89,12 +85,10 @@ export const usersRouter = router({
       canAddRules: z.boolean().default(false),
     }))
     .mutation(async ({ input, ctx }) => {
-      const existing = await db.getUserByUsername(input.username);
-      if (existing) {
+      if (await db.getUserByUsername(input.username)) {
         console.warn(`[Users] Create user rejected duplicate username=${maskIdentifier(input.username)} ${actorLabel(ctx)}`);
         throw new Error("用户名已存在");
       }
-      // 安全限制：通过后台创建的用户一律为普通用户，不允许创建新管理员
       const id = await db.createUser({ ...input, role: "user" });
       console.info(`[Users] Created user userId=${id} username=${maskIdentifier(input.username)} ${actorLabel(ctx)}`);
       return { id };
@@ -107,8 +101,7 @@ export const usersRouter = router({
         console.warn(`[Users] Role update rejected userId=${input.userId} requestedRole=admin ${actorLabel(ctx)}`);
         throw new Error("出于安全考虑，不允许将用户提升为管理员");
       }
-      const target = await db.getUserById(input.userId);
-      if (target?.role === "admin") {
+      if ((await db.getUserById(input.userId))?.role === "admin") {
         console.warn(`[Users] Role update rejected target is admin userId=${input.userId} ${actorLabel(ctx)}`);
         throw new Error("不允许修改管理员账户的角色");
       }
@@ -139,27 +132,18 @@ export const usersRouter = router({
       if (password && password.length < 6) throw new Error("密码至少6个字符");
       if (input.avatar !== undefined && !isValidAvatarValue(input.avatar)) throw new Error("头像格式不支持或超过 50K");
       if (!username && input.name === undefined && input.avatar === undefined && !password) throw new Error("没有需要保存的修改");
-      await db.updateUserAccount(input.userId, {
-        username,
-        name: input.name,
-        avatar: input.avatar,
-        password: password || undefined,
-      });
+      await db.updateUserAccount(input.userId, { username, name: input.name, avatar: input.avatar, password: password || undefined });
       console.info(`[Users] Updated account userId=${input.userId} usernameChanged=${!!username && username !== target.username} passwordChanged=${!!password} ${actorLabel(ctx)}`);
       return { success: true };
     }),
 
   updateAvatar: protectedProcedure
-    .input(z.object({
-      userId: z.number().optional(),
-      avatar: z.string().max(90 * 1024),
-    }))
+    .input(z.object({ userId: z.number().optional(), avatar: z.string().max(90 * 1024) }))
     .mutation(async ({ input, ctx }) => {
       const userId = input.userId ?? ctx.user.id;
       ensureAdminOrSelf(ctx, userId);
       if (!isValidAvatarValue(input.avatar)) throw new Error("头像格式不支持或超过 50K");
-      const target = await db.getUserById(userId);
-      if (!target) throw new Error("用户不存在");
+      if (!await db.getUserById(userId)) throw new Error("用户不存在");
       const quota = await db.updateUserAvatarWithQuota(userId, input.avatar, { actorRole: ctx.user.role, countQuota: userId === ctx.user.id });
       console.info(`[Users] Updated avatar userId=${userId} ${actorLabel(ctx)}`);
       return { success: true, quota };
@@ -170,8 +154,7 @@ export const usersRouter = router({
     .mutation(async ({ input, ctx }) => {
       const userId = input?.userId ?? ctx.user.id;
       ensureAdminOrSelf(ctx, userId);
-      const target = await db.getUserById(userId);
-      if (!target) throw new Error("用户不存在");
+      if (!await db.getUserById(userId)) throw new Error("用户不存在");
       const result = await db.updateUserAvatarRandomWithQuota(userId, { actorRole: ctx.user.role, countQuota: userId === ctx.user.id });
       console.info(`[Users] Randomized avatar userId=${userId} ${actorLabel(ctx)}`);
       return { success: true, ...result };
@@ -179,14 +162,14 @@ export const usersRouter = router({
 
   avatarQuota: protectedProcedure
     .input(z.object({ userId: z.number().optional() }).optional())
-    .query(async ({ input, ctx }) => {
+    .query(({ input, ctx }) => {
       const userId = input?.userId ?? ctx.user.id;
       ensureAdminOrSelf(ctx, userId);
       return db.getUserAvatarQuota(userId);
     }),
 
   delete: adminProcedure
-    .input(z.object({ userId: z.number() }))
+    .input(userIdInput)
     .mutation(async ({ input, ctx }) => {
       if (input.userId === ctx.user.id) throw new Error("不能删除当前登录账户");
       await db.deleteUserPermissions(input.userId);
@@ -197,38 +180,20 @@ export const usersRouter = router({
       return { success: true };
     }),
 
-  getHostPermissions: adminProcedure
-    .input(z.object({ userId: z.number() }))
-    .query(async ({ input }) => {
-      return db.getUserAllowedHostIds(input.userId);
-    }),
-
+  getHostPermissions: adminProcedure.input(userIdInput).query(({ input }) => db.getUserAllowedHostIds(input.userId)),
   setHostPermissions: adminProcedure
     .input(z.object({ userId: z.number(), hostIds: z.array(z.number()) }))
     .mutation(async ({ input, ctx }) => {
-      await withKeyedTaskLock(`user-resource-permissions:${input.userId}`, async () => {
-        await db.setUserHostPermissions(input.userId, input.hostIds);
-        clearLinkAccessScopeCache();
-        await reconcileUserRuleResourceAuthorization(input.userId);
-      });
+      await setUserResourcePermissions(input.userId, db.setUserHostPermissions, input.hostIds);
       console.info(`[Users] Updated host permissions userId=${input.userId} count=${input.hostIds.length} ${actorLabel(ctx)}`);
       return { success: true };
     }),
 
-  getForwardGroupPermissions: adminProcedure
-    .input(z.object({ userId: z.number() }))
-    .query(async ({ input }) => {
-      return db.getUserManualAllowedForwardGroupIds(input.userId);
-    }),
-
+  getForwardGroupPermissions: adminProcedure.input(userIdInput).query(({ input }) => db.getUserManualAllowedForwardGroupIds(input.userId)),
   setForwardGroupPermissions: adminProcedure
     .input(z.object({ userId: z.number(), forwardGroupIds: z.array(z.number()) }))
     .mutation(async ({ input, ctx }) => {
-      await withKeyedTaskLock(`user-resource-permissions:${input.userId}`, async () => {
-        await db.setUserForwardGroupPermissions(input.userId, input.forwardGroupIds);
-        clearLinkAccessScopeCache();
-        await reconcileUserRuleResourceAuthorization(input.userId);
-      });
+      await setUserResourcePermissions(input.userId, db.setUserForwardGroupPermissions, input.forwardGroupIds);
       console.info(`[Users] Updated forward group permissions userId=${input.userId} count=${input.forwardGroupIds.length} ${actorLabel(ctx)}`);
       return { success: true };
     }),
@@ -242,67 +207,39 @@ export const usersRouter = router({
     }))
     .mutation(async ({ input, ctx }) => withKeyedTaskLock(`user-resource-permissions:${input.userId}`, async () => {
       if (!(await db.getUserById(input.userId))) throw new Error("用户不存在");
-      for (const id of input.operation === "add" ? input.resourceIds : []) {
-        const resource = input.resource === "host"
-          ? await db.getHostById(id)
-          : input.resource === "tunnel"
-            ? await db.getTunnelById(id)
-            : await db.getForwardGroupById(id);
-        if (!resource) throw new Error(`资源不存在：${input.resource} #${id}`);
+      const ops = RESOURCE_PERM_OPS[input.resource];
+      if (input.operation === "add") {
+        for (const id of input.resourceIds) {
+          if (!(await ops.find(id))) throw new Error(`资源不存在：${input.resource} #${id}`);
+        }
       }
-      const previous = input.resource === "host"
-        ? await db.getUserAllowedHostIds(input.userId)
-        : input.resource === "tunnel"
-          ? await db.getUserAllowedTunnelIds(input.userId)
-          : await db.getUserManualAllowedForwardGroupIds(input.userId);
+      const previous = await ops.get(input.userId);
       const next = input.operation === "add"
         ? Array.from(new Set([...previous, ...input.resourceIds]))
-        : previous.filter(id => !input.resourceIds.includes(id));
-      if (input.resource === "host") await db.setUserHostPermissions(input.userId, next);
-      else if (input.resource === "tunnel") await db.setUserTunnelPermissions(input.userId, next);
-      else await db.setUserForwardGroupPermissions(input.userId, next);
+        : previous.filter((id) => !input.resourceIds.includes(id));
+      await ops.set(input.userId, next);
       clearLinkAccessScopeCache();
       await reconcileUserRuleResourceAuthorization(input.userId);
       console.info(`[Users] Changed resource permissions userId=${input.userId} resource=${input.resource} operation=${input.operation} count=${input.resourceIds.length} ${actorLabel(ctx)}`);
       return { success: true, userId: input.userId, count: next.length };
     })),
 
-  allHostPermissions: adminProcedure.query(async () => {
-    return db.getAllUserHostPermissions();
-  }),
-
-  getTunnelPermissions: adminProcedure
-    .input(z.object({ userId: z.number() }))
-    .query(async ({ input }) => {
-      return db.getUserAllowedTunnelIds(input.userId);
-    }),
-
+  allHostPermissions: adminProcedure.query(() => db.getAllUserHostPermissions()),
+  getTunnelPermissions: adminProcedure.input(userIdInput).query(({ input }) => db.getUserAllowedTunnelIds(input.userId)),
   setTunnelPermissions: adminProcedure
     .input(z.object({ userId: z.number(), tunnelIds: z.array(z.number()) }))
     .mutation(async ({ input, ctx }) => {
-      await withKeyedTaskLock(`user-resource-permissions:${input.userId}`, async () => {
-        await db.setUserTunnelPermissions(input.userId, input.tunnelIds);
-        clearLinkAccessScopeCache();
-        await reconcileUserRuleResourceAuthorization(input.userId);
-      });
+      await setUserResourcePermissions(input.userId, db.setUserTunnelPermissions, input.tunnelIds);
       console.info(`[Users] Updated tunnel permissions userId=${input.userId} count=${input.tunnelIds.length} ${actorLabel(ctx)}`);
       return { success: true };
     }),
+  allTunnelPermissions: adminProcedure.query(() => db.getAllUserTunnelPermissions()),
 
-  allTunnelPermissions: adminProcedure.query(async () => {
-    return db.getAllUserTunnelPermissions();
+  getUserQuotaUsage: protectedProcedure.input(userIdInput).query(async ({ input, ctx }) => {
+    ensureAdminOrSelf(ctx, input.userId);
+    const [ruleCount, portCount] = await Promise.all([db.getUserRuleCount(input.userId), db.getUserPortCount(input.userId)]);
+    return { ruleCount, portCount };
   }),
-
-  getUserQuotaUsage: protectedProcedure
-    .input(z.object({ userId: z.number() }))
-    .query(async ({ input, ctx }) => {
-      ensureAdminOrSelf(ctx, input.userId);
-      const [ruleCount, portCount] = await Promise.all([
-        db.getUserRuleCount(input.userId),
-        db.getUserPortCount(input.userId),
-      ]);
-      return { ruleCount, portCount };
-    }),
 
   updateTrafficSettings: adminProcedure
     .input(z.object({
@@ -324,60 +261,29 @@ export const usersRouter = router({
     .mutation(async ({ input, ctx }) => {
       const { userId, expiresAt, allowedForwardTypes, ...rest } = input;
       const data: any = { ...rest };
-      if (data.trafficLimit !== undefined) {
-        data.manualTrafficLimit = Math.max(0, Math.floor(Number(data.trafficLimit) || 0));
-        delete data.trafficLimit;
+      for (const [src, dst] of MANUAL_NUMERIC_ENTITLEMENTS) {
+        if (data[src] !== undefined) { data[dst] = Math.max(0, Math.floor(Number(data[src]) || 0)); delete data[src]; }
       }
-      if (data.gostRateLimitIn !== undefined) {
-        data.manualGostRateLimitIn = Math.max(0, Math.floor(Number(data.gostRateLimitIn) || 0));
-        delete data.gostRateLimitIn;
-      }
-      if (data.gostRateLimitOut !== undefined) {
-        data.manualGostRateLimitOut = Math.max(0, Math.floor(Number(data.gostRateLimitOut) || 0));
-        delete data.gostRateLimitOut;
-      }
-      if (data.maxRules !== undefined) {
-        data.manualMaxRules = Math.max(0, Math.floor(Number(data.maxRules) || 0));
-        delete data.maxRules;
-      }
-      if (data.maxPorts !== undefined) {
-        data.manualMaxPorts = Math.max(0, Math.floor(Number(data.maxPorts) || 0));
-        delete data.maxPorts;
-      }
-      if (data.maxConnections !== undefined) {
-        data.manualMaxConnections = Math.max(0, Math.floor(Number(data.maxConnections) || 0));
-        delete data.maxConnections;
-      }
-      if (data.maxIPs !== undefined) {
-        data.manualMaxIPs = Math.max(0, Math.floor(Number(data.maxIPs) || 0));
-        delete data.maxIPs;
-      }
-      if (expiresAt !== undefined) {
-        data.manualExpiresAt = expiresAt ? new Date(expiresAt) : null;
-      }
+      if (expiresAt !== undefined) data.manualExpiresAt = expiresAt ? new Date(expiresAt) : null;
       if (allowedForwardTypes !== undefined) {
-        const set = new Set((allowedForwardTypes ?? "").split(",").map(s => s.trim()).filter(Boolean));
-        const valid = FORWARD_TYPES.filter(t => set.has(t));
+        const set = new Set((allowedForwardTypes ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+        const valid = FORWARD_TYPES.filter((t) => set.has(t));
         data.allowedForwardTypes = allowedForwardTypes === null || valid.length === FORWARD_TYPES.length ? null : valid.join(",");
       }
-      if (input.displayRemark !== undefined) {
-        data.displayRemark = input.displayRemark?.trim() || null;
-      }
+      if (input.displayRemark !== undefined) data.displayRemark = input.displayRemark?.trim() || null;
       if (input.canAddRules !== undefined) {
         data.manualCanAddRules = input.canAddRules;
         data.forwardAccessPauseReason = input.canAddRules ? null : "manual";
         delete data.canAddRules;
       }
-      const shouldRefreshRuntime = ["manualGostRateLimitIn", "manualGostRateLimitOut", "manualMaxConnections", "manualMaxIPs"].some((key) =>
-        Object.prototype.hasOwnProperty.call(data, key),
+      const shouldRefreshRuntime = ["manualGostRateLimitIn", "manualGostRateLimitOut", "manualMaxConnections", "manualMaxIPs"].some((k) =>
+        Object.prototype.hasOwnProperty.call(data, k),
       );
       const beforeUser = await db.getUserById(userId);
       const effectiveLimits = await db.updateUserManualEntitlements(userId, data);
-      const eligibilityDisabledHandled = !effectiveLimits.canAddRules
-        && (Boolean(beforeUser?.canAddRules) || Number(effectiveLimits.disabledRuleCount || 0) > 0);
+      const eligibilityDisabledHandled = !effectiveLimits.canAddRules && (Boolean(beforeUser?.canAddRules) || Number(effectiveLimits.disabledRuleCount || 0) > 0);
       if (shouldRefreshRuntime && !eligibilityDisabledHandled) {
-        const syncRules = await db.getForwardRulesForUserSync(userId);
-        for (const rule of syncRules as any[]) {
+        for (const rule of (await db.getForwardRulesForUserSync(userId)) as any[]) {
           const hid = Number(rule.hostId || 0);
           if (hid > 0) invalidateAgentDesiredStateCache(hid);
         }
@@ -408,7 +314,7 @@ export const usersRouter = router({
     }),
 
   resetTraffic: adminProcedure
-    .input(z.object({ userId: z.number() }))
+    .input(userIdInput)
     .mutation(async ({ input, ctx }) => {
       const result = await resetUserTrafficCommand({ actor: ctx.user, targetUserId: input.userId });
       console.info(`[Users] Reset traffic userId=${input.userId} ${actorLabel(ctx)}`);

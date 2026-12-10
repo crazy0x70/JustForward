@@ -178,9 +178,16 @@ func collectSourceAnalytics(states []localRuleState) ([]map[string]any, string) 
 	}
 	// Modern kernels often expose conntrack only over netlink. One bounded CLI
 	// snapshot per report is the fallback; absence is reported, never hidden.
+	conntrackBin, ok := resolveConntrackExecutable()
+	if !ok {
+		if shouldLogAgentReport("source-analytics-unavailable", 5*time.Minute) {
+			logf("source analytics unavailable: proc conntrack absent and conntrack CLI cannot start")
+		}
+		return nil, "unavailable"
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "conntrack", "-L", "-o", "extended")
+	cmd := exec.CommandContext(ctx, conntrackBin, "-L", "-o", "extended")
 	pipe, err := cmd.StdoutPipe()
 	if err != nil || cmd.Start() != nil {
 		if shouldLogAgentReport("source-analytics-unavailable", 5*time.Minute) {

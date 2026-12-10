@@ -3,9 +3,11 @@ import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { handoffManualTestResult, hasQuerySnapshotAfter } from "@/lib/manualTestCache";
-import { getLinkTestDetailEndpointIds, getLinkTestTotalLatency, LinkTestProbeView, parseLinkTestMessage, shortNodeLabel } from "./LinkTestLatencySummary";
+import * as LinkTestSummaryModule from "./LinkTestLatencySummary";
+import { getLinkTestDetailEndpointIds, getLinkTestTotalLatency, LinkTestLatencySummary, LinkTestProbeView, parseLinkTestMessage, shortNodeLabel } from "./LinkTestLatencySummary";
 import { ChainedRouteBanner } from "@/components/rules/ChainedRouteBanner";
 import { addTunnelHostNodeMeta, type LinkTestNodeMeta } from "@/lib/linkTestNodeMeta";
+import { getLanguagePreference, initializeLanguage, setLanguagePreference } from "@/i18n";
 
 const plannedSegments = [{ from: "入口节点", to: "出口节点" }];
 
@@ -903,4 +905,118 @@ test("chained cross-host and same-host tunnel-to-port-forward topologies render 
   );
   assert.match(sameHostHtml, /深圳入口.*11 ms.*香港中转.*1 ms.*香港本机.*138 ms.*洛杉矶落地.*150 ms/);
   assert.doesNotMatch(sameHostHtml, /分段探测/);
+});
+
+test("missing-report segment renders 未收到结果 instead of 等待探测 or 探测中 once probe finishes", () => {
+  const parsed = parseLinkTestMessage(JSON.stringify({
+    kind: "forward-via-tunnel",
+    details: [
+      { fromHostId: 1, toHostId: 2, hopIndex: 0, hopCount: 1, routeLabel: "Entry -> Exit", success: false, latencyMs: null, pending: false, message: "未收到探测结果" },
+    ],
+  }));
+  const html = renderToStaticMarkup(
+    <LinkTestProbeView
+      parsed={parsed}
+      isSuccess={false}
+      isTesting={false}
+      mobileStacked={false}
+      plannedSegments={[{ from: "Entry", to: "Exit", fromHostId: 1, toHostId: 2, hopIndex: 0, hopCount: 1 }]}
+    />,
+  );
+  assert.match(html, /未收到结果/);
+  assert.doesNotMatch(html, /探测中/);
+});
+
+test("stretchable dense desktop path uses flexible min-w-[32px] connector instead of fixed w-[42px]", () => {
+  // 6 segments with wrapDesktopRows={false} and compactFrom={6} makes BOTH
+  // densePath (segments.length >= 6) AND shouldStretchDesktopPath (<= compactFrom) true.
+  const planned = Array.from({ length: 6 }, (_, i) => ({
+    from: `N${i + 1}`,
+    to: i === 5 ? "Target" : `N${i + 2}`,
+    fromHostId: i + 1,
+    toHostId: i === 5 ? null : i + 2,
+    hopIndex: i,
+    hopCount: 6,
+  }));
+  const details = planned.map((seg, i) => ({
+    fromHostId: seg.fromHostId, toHostId: seg.toHostId, hopIndex: i, hopCount: 6,
+    routeLabel: `${seg.from} -> ${seg.to}`, success: true, latencyMs: 10 + i,
+  }));
+  const html = renderToStaticMarkup(
+    <LinkTestProbeView
+      parsed={parseLinkTestMessage(JSON.stringify({ kind: "forward-via-tunnel", details, totalLatencyMs: 75 }))}
+      plannedSegments={planned}
+      compactFrom={6}
+      wrapDesktopRows={false}
+      isSuccess
+      isTesting={false}
+      mobileStacked={false}
+    />,
+  );
+  assert.match(html, /min-w-\[32px\] flex-1/);
+  assert.doesNotMatch(html, /w-\[42px\] shrink-0 flex-none/);
+});
+
+test("LinkTestProbeView and failure extraction surface concrete offline-agent reasons in zh-CN and en", async () => {
+  const previous = getLanguagePreference();
+  const portOfflineParsed = parseLinkTestMessage(JSON.stringify({
+    kind: "port-entry-summary",
+    message: "入口探测完成：0/1 个入口可用",
+    details: [{
+      fromHostId: 1,
+      routeLabel: "HK-Entry-01 -> Rule-A",
+      hopIndex: 0,
+      hopCount: 1,
+      pending: false,
+      success: false,
+      latencyMs: null,
+      message: "入口主机离线，无法执行探测",
+    }],
+  }));
+  const directOfflineParsed = parseLinkTestMessage("入口主机离线，无法执行探测");
+  try {
+    setLanguagePreference("zh-CN");
+    await initializeLanguage();
+    const zhPortHtml = renderToStaticMarkup(
+      <LinkTestProbeView parsed={portOfflineParsed} isSuccess={false} isTesting={false} mobileStacked={false} />,
+    );
+    assert.match(zhPortHtml, /role="alert"/);
+    assert.match(zhPortHtml, /入口主机离线，无法执行探测/);
+
+    const zhDirectHtml = renderToStaticMarkup(
+      <LinkTestProbeView
+        parsed={directOfflineParsed}
+        isSuccess={false}
+        isTesting={false}
+        mobileStacked={false}
+        sourceLabel="HK-Entry-01"
+        targetLabel="1.1.1.1:443"
+      />,
+    );
+    assert.match(zhDirectHtml, /role="alert"/);
+    assert.match(zhDirectHtml, /入口主机离线，无法执行探测/);
+
+    const extractReason = (LinkTestSummaryModule as any).extractLinkTestFailureReason;
+    assert.equal(typeof extractReason, "function", "extractLinkTestFailureReason should be exported for RuleSelfTestDialog toast");
+    assert.equal(extractReason(portOfflineParsed), "入口主机离线，无法执行探测");
+    assert.equal(extractReason(directOfflineParsed), "入口主机离线，无法执行探测");
+
+    setLanguagePreference("en");
+    await initializeLanguage();
+    const enPortHtml = renderToStaticMarkup(
+      <LinkTestProbeView parsed={portOfflineParsed} isSuccess={false} isTesting={false} mobileStacked={false} />,
+    );
+    assert.match(enPortHtml, /role="alert"/);
+    assert.match(enPortHtml, /Entry host is offline and cannot run probes/);
+    assert.doesNotMatch(enPortHtml, /\p{Script=Han}/u);
+
+    const enSummaryHtml = renderToStaticMarkup(
+      <LinkTestLatencySummary parsed={portOfflineParsed} isSuccess={false} isTesting={false} />,
+    );
+    assert.match(enSummaryHtml, /Entry host is offline and cannot run probes/);
+    assert.doesNotMatch(enSummaryHtml, /\p{Script=Han}/u);
+  } finally {
+    setLanguagePreference(previous);
+    await initializeLanguage();
+  }
 });

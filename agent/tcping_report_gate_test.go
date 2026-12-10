@@ -371,3 +371,24 @@ func TestTCPingReportGateDownwardSpikeRecoveryThresholds(t *testing.T) {
 		})
 	}
 }
+
+func TestTCPingReportGateCountReportsHandlesNilElement(t *testing.T) {
+	gate := newTCPingReportGate()
+	now := time.Date(2026, 7, 28, 12, 0, 0, 0, time.UTC)
+
+	counted := gate.countReports("rule", []map[string]any{nil}, now)
+	if len(counted) != 1 || counted[0] == nil {
+		t.Fatalf("expected 1 non-nil counted report for nil input element, got %#v", counted)
+	}
+	if epoch, _ := counted[0]["probeCounterEpoch"].(string); epoch == "" {
+		t.Fatalf("expected non-empty probeCounterEpoch, got %#v", counted[0])
+	}
+	if tcpingReportInt(counted[0], "probeTotalCount") != 1 || tcpingReportInt(counted[0], "probeTotalSuccesses") != 1 {
+		t.Fatalf("unexpected counters for nil element: %#v", counted[0])
+	}
+
+	plan := gate.plan([]map[string]any{nil}, nil, nil, true, now.Add(time.Second))
+	if len(plan.results) != 1 || tcpingReportInt(plan.results[0], "probeTotalCount") != 2 {
+		t.Fatalf("expected plan with nil element to succeed and increment counter, got %#v", plan.results)
+	}
+}

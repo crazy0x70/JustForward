@@ -1,7 +1,11 @@
-import { and, eq, gt, isNull } from "drizzle-orm";
+import { and, eq, gt, isNull, ne } from "drizzle-orm";
 import { authSessions, users } from "../../drizzle/schema";
+import { quoteIdentifier } from "../dbCompat";
 import { getDb, nowDate } from "../dbRuntime";
 import { getSessionKindField, SESSION_TOUCH_INTERVAL_MS, type SessionKind } from "../session";
+import { deleteExpiredHistoryRows } from "./historyRetention";
+
+const AUTH_SESSION_REVOKED_RETENTION_HOURS = 24 * 7;
 
 type CreateAuthSessionInput = {
   userId: number;
@@ -81,6 +85,18 @@ export async function revokeAuthSession(userId: number, sid: string, kind: Sessi
     ));
 }
 
+export async function revokeOtherUserAuthSessions(userId: number, keepSid: string, reason = "replaced_by_login") {
+  const db = await getDb();
+  if (!db) return;
+  await db.update(authSessions)
+    .set({ revokedAt: nowDate(), revokeReason: reason } as any)
+    .where(and(
+      eq(authSessions.userId, userId),
+      ne(authSessions.sid, keepSid),
+      isNull(authSessions.revokedAt),
+    ));
+}
+
 export async function revokeUserAuthSessions(userId: number, options: { kind?: SessionKind; reason?: string } = {}) {
   const db = await getDb();
   if (!db) return;
@@ -98,4 +114,16 @@ export async function revokeUserAuthSessions(userId: number, options: { kind?: S
         telegramSessionToken: null,
       };
   await db.update(users).set(leasePatch as any).where(eq(users.id, userId));
+}
+
+export async function cleanOldAuthSessions(revokedRetainHours = AUTH_SESSION_REVOKED_RETENTION_HOURS) {
+  const db = await getDb();
+  if (!db) return 0;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const revokedCutoff = nowSec - Math.max(1, Math.floor(revokedRetainHours)) * 3600;
+  const expiredDeleted = await deleteExpiredHistoryRows("auth_sessions", "expiresAt", nowSec);
+  const revokedDeleted = await deleteExpiredHistoryRows("auth_sessions", "revokedAt", revokedCutoff, {
+    whereSql: `${quoteIdentifier("revokedAt")} IS NOT NULL`,
+  });
+  return expiredDeleted + revokedDeleted;
 }

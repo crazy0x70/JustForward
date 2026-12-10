@@ -2,16 +2,16 @@ import { z } from "zod";
 import type { TableColumn } from "./tableLayout";
 
 export const HOST_TABLE_COLUMNS = [
-  { id: "name", label: "设备名称", width: 180, min: 96, max: 1200, required: true },
-  { id: "status", label: "状态", width: 88, min: 72, max: 300 },
-  { id: "address", label: "主地址", width: 180, min: 96, max: 1200 },
-  { id: "version", label: "Agent 版本", width: 140, min: 88, max: 1200 },
-  { id: "uptime", label: "运行时间", width: 120, min: 84, max: 1200 },
-  { id: "cpu", label: "CPU", width: 110, min: 84, max: 400 },
-  { id: "memory", label: "内存", width: 110, min: 84, max: 400 },
-  { id: "total", label: "累计流量", width: 128, min: 96, max: 1200 },
-  { id: "network", label: "实时网络", width: 128, min: 96, max: 1200 },
-  { id: "actions", label: "操作", width: 120, min: 100, max: 600, required: true },
+  { id: "name", label: "设备名称", width: 216, min: 96, max: 1200, autoMax: 280, required: true },
+  { id: "status", label: "状态", width: 84, min: 72, max: 300, autoMax: 120 },
+  { id: "address", label: "主地址", width: 176, min: 96, max: 1200, autoMax: 260 },
+  { id: "version", label: "Agent 版本", width: 132, min: 88, max: 1200, autoMax: 200 },
+  { id: "uptime", label: "运行时间", width: 120, min: 84, max: 1200, autoMax: 180 },
+  { id: "cpu", label: "CPU", width: 116, min: 84, max: 400, autoMax: 160 },
+  { id: "memory", label: "内存", width: 116, min: 84, max: 400, autoMax: 160 },
+  { id: "total", label: "累计流量", width: 132, min: 96, max: 1200, autoMax: 200 },
+  { id: "network", label: "实时网络", width: 132, min: 96, max: 1200, autoMax: 200 },
+  { id: "actions", label: "操作", width: 124, min: 100, max: 600, autoMax: 200, required: true },
 ] as const;
 
 export type HostTableColumnId = typeof HOST_TABLE_COLUMNS[number]["id"];

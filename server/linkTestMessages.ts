@@ -1,5 +1,4 @@
 import { normalizeLinkProbeMethod, type LinkProbeMethod } from "../shared/latencyProbe";
-import { isReverseTunnel } from "../shared/tunnelDirection";
 
 export type TunnelHopLatencyMode = "sum" | "max" | "multi-source";
 
@@ -35,8 +34,8 @@ export function probeRowOutcomeMessage(row: {
   return typeof row.message === "string" ? row.message : null;
 }
 
-export function tunnelProbeMethod(tunnel: any): LinkProbeMethod {
-  return isReverseTunnel(tunnel) ? "tcp" : "ping";
+export function tunnelProbeMethod(_tunnel: any): LinkProbeMethod {
+  return "tcp";
 }
 
 export function cleanTunnelSeriesKey(value: unknown, fallback = "") {
@@ -69,7 +68,7 @@ export function aggregateManualTunnelProbes(details: any[]) {
   };
 }
 
-export function resolveSegmentProbeMethod(requestMethod: unknown, fallback: LinkProbeMethod = "ping"): LinkProbeMethod {
+export function resolveSegmentProbeMethod(requestMethod: unknown, fallback: LinkProbeMethod = "tcp"): LinkProbeMethod {
   return requestMethod ? normalizeLinkProbeMethod(requestMethod) : fallback;
 }
 

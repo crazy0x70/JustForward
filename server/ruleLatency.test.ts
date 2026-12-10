@@ -4,6 +4,7 @@ import {
   buildTunnelRuleLatencyProbe,
   canReuseRecentTunnelLatencySample,
   combineTunnelRuleLatencySample,
+  parseLatencyEpochMs,
   TUNNEL_RULE_LATENCY_FRESH_MS,
   tunnelRuleLatencySampleSucceeded,
   tunnelRuleLatencyTopologyKey,
@@ -28,9 +29,19 @@ test("tunnel rule latency probes are created only for the canonical exit host", 
     tunnelId: 8,
     targetIp: "game.example.com",
     targetPort: 443,
-    method: "ping",
+    method: "tcping",
     probeKey: tunnelRuleLatencyTopologyKey(rule, tunnel),
     topologyKey: tunnelRuleLatencyTopologyKey(rule, tunnel),
+  });
+  const udpRule = { ...rule, id: 72, protocol: "udp" };
+  assert.deepEqual(buildTunnelRuleLatencyProbe({ hostId: 22, rule: udpRule, tunnel }), {
+    ruleId: 72,
+    tunnelId: 8,
+    targetIp: "game.example.com",
+    targetPort: 443,
+    method: "connect",
+    probeKey: tunnelRuleLatencyTopologyKey(udpRule, tunnel),
+    topologyKey: tunnelRuleLatencyTopologyKey(udpRule, tunnel),
   });
 });
 
@@ -60,6 +71,32 @@ test("tunnel rule latency reports reject entry hosts and stale topology", () => 
     tunnel,
     report: { targetPort: 443, method: "tcping", topologyKey },
   }), true);
+  assert.equal(validateTunnelRuleLatencyReport({
+    hostId: 22,
+    rule,
+    tunnel,
+    report: { targetPort: 443, method: "connect", topologyKey },
+  }), true);
+  const udpRule = { ...rule, id: 72, protocol: "udp" };
+  const udpTopologyKey = tunnelRuleLatencyTopologyKey(udpRule, tunnel);
+  assert.equal(validateTunnelRuleLatencyReport({
+    hostId: 22,
+    rule: udpRule,
+    tunnel,
+    report: { targetPort: 443, method: "connect", topologyKey: udpTopologyKey },
+  }), true);
+  assert.equal(validateTunnelRuleLatencyReport({
+    hostId: 22,
+    rule: udpRule,
+    tunnel,
+    report: { targetPort: 443, method: "ping", topologyKey: udpTopologyKey },
+  }), true);
+  assert.equal(validateTunnelRuleLatencyReport({
+    hostId: 22,
+    rule: udpRule,
+    tunnel,
+    report: { targetPort: 443, method: "tcping", topologyKey: udpTopologyKey },
+  }), false);
 });
 
 test("tunnel rule latency is the fresh tunnel path plus exit-to-target latency", () => {
@@ -180,4 +217,27 @@ test("multi-exit tunnel rule probes accept elected secondary exit hosts and carr
     allowedExitHostIds: [22],
     report: { targetPort: 443, method: "tcping", topologyKey: probe.topologyKey },
   }), false);
+});
+
+test("parseLatencyEpochMs rejects zero and negative numeric timestamps instead of falling through to Date.parse", () => {
+  for (const invalid of [0, -1, -2026, "0", "-1", "-2026", "  ", "", null, undefined, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(parseLatencyEpochMs(invalid), 0, `expected 0 for ${JSON.stringify(invalid)}`);
+  }
+  assert.equal(parseLatencyEpochMs(1_700_000_000), 1_700_000_000_000);
+  assert.equal(parseLatencyEpochMs("1700000000"), 1_700_000_000_000);
+  assert.equal(parseLatencyEpochMs("2026-07-20T10:00:00Z"), Date.parse("2026-07-20T10:00:00Z"));
+  const nowMs = Date.parse("2026-07-20T10:00:00Z");
+  assert.equal(combineTunnelRuleLatencySample({
+    targetLatencyMs: 25,
+    targetIsTimeout: false,
+    tunnelLatencyMs: 10,
+    tunnelIsTimeout: false,
+    tunnelRecordedAt: "0",
+    nowMs,
+  }), null);
+  assert.equal(canReuseRecentTunnelLatencySample({
+    sample: { latencyMs: 12, isTimeout: false, recordedAt: new Date(nowMs - 2_000) },
+    tunnel: { lastTestStatus: "success", updatedAt: "-2026", lastTestAt: 0 },
+    nowMs,
+  }), true);
 });

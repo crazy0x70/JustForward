@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-test("network test hosts match the explicit manual host access boundary", () => {
+test("network test endpoints are strictly restricted to administrators", () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "justforward-looking-glass-access-"));
   const databasePath = path.join(directory, "looking-glass.db");
   const script = String.raw`
@@ -16,8 +16,8 @@ test("network test hosts match the explicit manual host access boundary", () => 
     const moduleUrl = (file) => pathToFileURL(path.join(process.cwd(), file)).href;
     const runtime = await import(moduleUrl("server/dbRuntime.ts"));
     const schema = await import(moduleUrl("server/dbSchema.ts"));
-    const settings = await import(moduleUrl("server/repositories/settingsRepository.ts"));
     const { lookingGlassRouter } = await import(moduleUrl("server/routers/lookingGlass.ts"));
+    const { diagnoseNetwork } = await import(moduleUrl("server/networkDiagnostics.ts"));
     const quote = (name) => '"' + name + '"';
     const insert = async (table, columns, values) => {
       await runtime.executeRaw(
@@ -50,6 +50,11 @@ test("network test hosts match the explicit manual host access boundary", () => 
           [id, name, "198.51.100." + id, "198.51.100." + id, ownerId, 1, now],
         );
       }
+      await insert(
+        "hosts",
+        ["id", "name", "ip", "ipv4", "userId", "isOnline", "lastHeartbeat", "agentToken"],
+        [4, "offline-host", "198.51.100.4", "198.51.100.4", 1, 0, now - 600, "offline-token"],
+      );
       await insert("user_host_permissions", ["userId", "hostId"], [2, 1]);
 
       const userCaller = lookingGlassRouter.createCaller(context({
@@ -65,18 +70,42 @@ test("network test hosts match the explicit manual host access boundary", () => 
         accountEnabled: true,
       }));
 
-      assert.deepEqual(
-        (await userCaller.hosts()).map((host) => Number(host.id)).sort((a, b) => a - b),
-        [1, 3],
-      );
+      // Admin retains full access to all Looking Glass endpoints.
       assert.deepEqual(
         (await adminCaller.hosts()).map((host) => Number(host.id)).sort((a, b) => a - b),
-        [1, 2, 3],
+        [1, 2, 3, 4],
       );
+      const clientInfo = await adminCaller.clientInfo();
+      assert.equal(typeof clientInfo.ip, "string");
+      const report = await adminCaller.diagnose({ hostId: 1 });
+      assert.equal(report.resourceName, "manual");
+      // Offline hosts are rejected immediately for active probes instead of hanging queued, while read-only diagnose still works.
+      await assert.rejects(
+        () => adminCaller.start({ method: "ping", target: "1.1.1.1", hostId: 4 }),
+        /离线/,
+      );
+      await assert.rejects(
+        () => adminCaller.iperf3Start({ hostId: 4 }),
+        /离线/,
+      );
+      const offlineDiag = await adminCaller.diagnose({ hostId: 4 });
+      assert.equal(offlineDiag.resourceName, "offline-host");
+      assert.equal(offlineDiag.checks.some((c) => c.name === "Agent 通讯" && c.status === "warning"), true);
 
-      await settings.setSetting("lookingGlassUserEnabled", "false");
-      await assert.rejects(() => userCaller.hosts(), /管理员已关闭普通用户使用网络测试/);
-      assert.equal((await adminCaller.hosts()).length, 3);
+      // Regular users are rejected with FORBIDDEN across every Looking Glass procedure and direct diagnostics.
+      for (const attempt of [
+        () => userCaller.hosts(),
+        () => userCaller.clientInfo(),
+        () => userCaller.diagnose({ hostId: 1 }),
+        () => userCaller.start({ method: "ping", target: "1.1.1.1", hostId: 1 }),
+        () => userCaller.status({ hostId: 1, taskId: "task-12345678" }),
+        () => userCaller.iperf3Start({ hostId: 1 }),
+        () => userCaller.iperf3Stop({ hostId: 1 }),
+        () => userCaller.iperf3Status({ hostId: 1 }),
+        () => diagnoseNetwork({ id: 2, role: "user" }, { hostId: 1 }),
+      ]) {
+        await assert.rejects(attempt, (error) => error?.code === "FORBIDDEN");
+      }
     } finally {
       await runtime.closeDatabase();
     }

@@ -1,32 +1,17 @@
 import { HOST_ONLINE_TTL_MS } from "./hostHeartbeatPolicy";
 
 const authenticatedAgentSeenAt = new Map<number, number>();
-type AuthenticatedAgentActivityListener = (hostId: number, seenAt: number) => void;
-const authenticatedAgentActivityListeners = new Set<AuthenticatedAgentActivityListener>();
 
 export function recordAuthenticatedAgentActivity(hostIdValue: unknown, seenAt = Date.now()) {
   const hostId = Number(hostIdValue);
   if (!Number.isInteger(hostId) || hostId <= 0 || !Number.isFinite(seenAt)) return;
-  const acceptedAt = Math.max(authenticatedAgentSeenAt.get(hostId) || 0, seenAt);
-  authenticatedAgentSeenAt.set(hostId, acceptedAt);
-  for (const listener of authenticatedAgentActivityListeners) {
-    try {
-      listener(hostId, acceptedAt);
-    } catch {
-      // Authentication must not depend on a liveness observer succeeding.
-    }
-  }
+  authenticatedAgentSeenAt.set(hostId, Math.max(authenticatedAgentSeenAt.get(hostId) || 0, seenAt));
 }
 
 export function getLastAuthenticatedAgentActivity(hostIdValue: unknown) {
   const hostId = Number(hostIdValue);
   if (!Number.isInteger(hostId) || hostId <= 0) return null;
   return authenticatedAgentSeenAt.get(hostId) ?? null;
-}
-
-export function subscribeAuthenticatedAgentActivity(listener: AuthenticatedAgentActivityListener) {
-  authenticatedAgentActivityListeners.add(listener);
-  return () => { authenticatedAgentActivityListeners.delete(listener); };
 }
 
 export function hasRecentAuthenticatedAgentActivity(

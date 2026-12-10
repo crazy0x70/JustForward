@@ -124,3 +124,39 @@ test("selective cleanup loads and updates a persisted cache before memory is pop
     env.restore();
   }
 });
+
+test("status snapshots are isolated per language and clearRuleStatusSnapshots clears all language namespaces", async () => {
+  const { getLanguagePreference, initializeLanguage, setLanguagePreference } = await import("@/i18n");
+  const previous = getLanguagePreference();
+  const env = installStorage();
+  const userId = `status-cache-${Date.now()}-i18n`;
+  try {
+    setLanguagePreference("zh-CN");
+    await initializeLanguage();
+    clearRuleStatusSnapshots(userId);
+    assert.equal(writeRuleStatusSnapshot(userId, 55, { state: "running", title: "运行中", updatedAt: 1000 }), true);
+    assert.equal(readRuleStatusSnapshot(userId, 55)?.title, "运行中");
+
+    setLanguagePreference("en");
+    await initializeLanguage();
+    assert.equal(readRuleStatusSnapshot(userId, 55), null, "Chinese status title must not leak into English namespace");
+    assert.equal(writeRuleStatusSnapshot(userId, 55, { state: "running", title: "Running", updatedAt: 2000 }), true);
+    assert.equal(readRuleStatusSnapshot(userId, 55)?.title, "Running");
+
+    setLanguagePreference("zh-CN");
+    await initializeLanguage();
+    assert.equal(readRuleStatusSnapshot(userId, 55)?.title, "运行中");
+
+    // Clearing removes snapshots from both zh-CN and en namespaces.
+    assert.equal(clearRuleStatusSnapshots(userId, [55]), 1);
+    assert.equal(readRuleStatusSnapshot(userId, 55), null);
+    setLanguagePreference("en");
+    await initializeLanguage();
+    assert.equal(readRuleStatusSnapshot(userId, 55), null);
+  } finally {
+    clearRuleStatusSnapshots(userId);
+    env.restore();
+    setLanguagePreference(previous);
+    await initializeLanguage();
+  }
+});

@@ -1,314 +1,177 @@
 import { eq, inArray } from "drizzle-orm";
 import {
-  forwardGroups,
-  forwardGroupMembers,
-  hosts,
-  tunnelExitNodes,
-  tunnelHops,
-  tunnels,
-  users,
-  userForwardGroupPermissions,
-  userHostPermissions,
-  userTunnelPermissions,
+  forwardGroups, forwardGroupMembers, hosts, tunnelExitNodes, tunnelHops, tunnels,
+  users, userForwardGroupPermissions, userHostPermissions, userTunnelPermissions,
 } from "../drizzle/schema";
 import { getDb, registerDatabaseCloseHook } from "./dbRuntime";
 import { applyRuleLimitsForRuntime } from "./ruleLimits";
 import { createQueryCache } from "./queryCache";
+import { inChunks, rowBool, uniquePositiveIds } from "./repositories/repositoryUtils";
 
 export type LinkAccessScope = {
   hostIds: Set<number>;
   tunnelIds: Set<number>;
   groupIds: Set<number>;
-  /** Resources that may be selected as the root resource of a rule. */
   useHostIds?: Set<number>;
   useTunnelIds?: Set<number>;
   useGroupIds?: Set<number>;
-  /** Resources exposed only while rendering an explicitly authorized group. */
   groupHostIds?: Map<number, Set<number>>;
   groupTunnelIds?: Map<number, Set<number>>;
 };
 
 type LinkAccessClosureInput = {
-  hostIds?: Iterable<unknown>;
-  tunnelIds?: Iterable<unknown>;
-  groupIds?: Iterable<unknown>;
-  groups?: Iterable<any>;
-  members?: Iterable<any>;
-  tunnels?: Iterable<any>;
-  tunnelHops?: Iterable<any>;
-  tunnelExitNodes?: Iterable<any>;
+  hostIds?: Iterable<unknown>; tunnelIds?: Iterable<unknown>; groupIds?: Iterable<unknown>;
+  groups?: Iterable<any>; members?: Iterable<any>; tunnels?: Iterable<any>;
+  tunnelHops?: Iterable<any>; tunnelExitNodes?: Iterable<any>;
 };
 
 const linkAccessQueryCache = createQueryCache(500);
-let lastLinkAccessWarningAt = 0;
+const positiveId = (v: unknown) => { const id = Number(v || 0); return Number.isInteger(id) && id > 0 ? id : 0; };
+const dbBool = (v: unknown, fallback = false) => (v === undefined || v === null || v === "" ? fallback : rowBool(v));
 
-function warnLinkAccessLookupFailure(error: unknown) {
-  const now = Date.now();
-  if (now - lastLinkAccessWarningAt < 60_000) return;
-  lastLinkAccessWarningAt = now;
-  console.warn("[LinkAccess] optional access lookup failed; direct user-owned resources remain available:", error instanceof Error ? error.message : String(error));
-}
-
-function positiveId(value: unknown) {
-  const id = Number(value || 0);
-  return Number.isInteger(id) && id > 0 ? id : 0;
-}
-
-function dbBool(value: unknown, fallback = false) {
-  if (value === undefined || value === null || value === "") return fallback;
-  return value === true || value === 1 || value === "1" || String(value).trim().toLowerCase() === "true";
-}
-
-/**
- * Expand resource ACLs to the topology needed to render and use shared links.
- * A forward group is a complete resource: its enabled members (and a chain's
- * entry group) must be visible even when the user was not separately granted
- * each underlying host or tunnel. The expanded member IDs stay in a
- * group-specific scope so granting a group does not grant standalone access
- * to every host or tunnel referenced by that group.
- */
 export function expandLinkAccessScope(input: LinkAccessClosureInput): LinkAccessScope {
-  const hostIds = new Set<number>();
-  const tunnelIds = new Set<number>();
-  const groupIds = new Set<number>();
+  const toSet = (values?: Iterable<unknown>) => new Set(uniquePositiveIds(Array.from(values || [])));
+  const hostIds = toSet(input.hostIds);
+  const tunnelIds = toSet(input.tunnelIds);
+  const groupIds = toSet(input.groupIds);
+  const directTunnelIds = new Set(tunnelIds);
+  const useHostIds = new Set(hostIds), useTunnelIds = new Set(tunnelIds), useGroupIds = new Set(groupIds);
   const groupHostIds = new Map<number, Set<number>>();
   const groupTunnelIds = new Map<number, Set<number>>();
-  for (const value of input.hostIds || []) {
-    const id = positiveId(value);
-    if (id > 0) hostIds.add(id);
-  }
-  for (const value of input.tunnelIds || []) {
-    const id = positiveId(value);
-    if (id > 0) tunnelIds.add(id);
-  }
-  const directTunnelIds = new Set(tunnelIds);
-  for (const value of input.groupIds || []) {
-    const id = positiveId(value);
-    if (id > 0) groupIds.add(id);
-  }
-  const useHostIds = new Set(hostIds);
-  const useTunnelIds = new Set(tunnelIds);
-  const useGroupIds = new Set(groupIds);
 
   const groupsById = new Map<number, any>();
-  for (const group of input.groups || []) {
-    const id = positiveId(group?.id);
-    if (id > 0) groupsById.set(id, group);
-  }
+  for (const g of input.groups || []) { const id = positiveId(g?.id); if (id) groupsById.set(id, g); }
   const membersByGroupId = new Map<number, any[]>();
-  for (const member of input.members || []) {
-    const groupId = positiveId(member?.groupId);
-    if (groupId <= 0) continue;
-    const members = membersByGroupId.get(groupId) || [];
-    members.push(member);
-    membersByGroupId.set(groupId, members);
+  for (const m of input.members || []) {
+    const gid = positiveId(m?.groupId);
+    if (!gid) continue;
+    let list = membersByGroupId.get(gid);
+    if (!list) { list = []; membersByGroupId.set(gid, list); }
+    list.push(m);
   }
   const tunnelsById = new Map<number, any>();
-  for (const tunnel of input.tunnels || []) {
-    const id = positiveId(tunnel?.id);
-    if (id > 0) tunnelsById.set(id, tunnel);
-  }
+  for (const t of input.tunnels || []) { const id = positiveId(t?.id); if (id) tunnelsById.set(id, t); }
+
   const tunnelHostIdsByTunnel = new Map<number, Set<number>>();
-  const addTunnelHost = (tunnelId: unknown, hostId: unknown) => {
-    const tunnel = positiveId(tunnelId);
-    const host = positiveId(hostId);
-    if (tunnel <= 0 || host <= 0) return;
-    const ids = tunnelHostIdsByTunnel.get(tunnel) || new Set<number>();
-    ids.add(host);
-    tunnelHostIdsByTunnel.set(tunnel, ids);
+  const addTunnelHost = (tidVal: unknown, hidVal: unknown) => {
+    const tid = positiveId(tidVal), hid = positiveId(hidVal);
+    if (!tid || !hid) return;
+    let set = tunnelHostIdsByTunnel.get(tid);
+    if (!set) { set = new Set<number>(); tunnelHostIdsByTunnel.set(tid, set); }
+    set.add(hid);
   };
-  for (const tunnel of tunnelsById.values()) {
-    addTunnelHost(tunnel.id, tunnel.entryHostId);
-    addTunnelHost(tunnel.id, tunnel.exitHostId);
-  }
+  for (const t of tunnelsById.values()) { addTunnelHost(t.id, t.entryHostId); addTunnelHost(t.id, t.exitHostId); }
   for (const hop of input.tunnelHops || []) addTunnelHost(hop?.tunnelId, hop?.hostId);
   for (const exit of input.tunnelExitNodes || []) {
-    if (exit?.isEnabled !== undefined && !dbBool(exit.isEnabled, true)) continue;
-    addTunnelHost(exit?.tunnelId, exit?.hostId);
+    if (exit?.isEnabled === undefined || dbBool(exit.isEnabled, true)) addTunnelHost(exit?.tunnelId, exit?.hostId);
   }
 
-  const pendingGroups = Array.from(groupIds);
-  const pendingTunnels = Array.from(tunnelIds);
-  const visitedGroups = new Set<number>();
-  const visitedTunnels = new Set<number>();
-  let groupIndex = 0;
-  let tunnelIndex = 0;
-  // Resolve the topology as a fixed point. Group chains can point at other
-  // groups, while a tunnel can point back to entry/exit groups.
-  while (groupIndex < pendingGroups.length || tunnelIndex < pendingTunnels.length) {
-    while (groupIndex < pendingGroups.length) {
-      const groupId = positiveId(pendingGroups[groupIndex]);
-      groupIndex += 1;
-      if (groupId <= 0 || visitedGroups.has(groupId)) continue;
+  const pendingGroups = Array.from(groupIds), pendingTunnels = Array.from(tunnelIds);
+  const visitedGroups = new Set<number>(), visitedTunnels = new Set<number>();
+  let gi = 0, ti = 0;
+  while (gi < pendingGroups.length || ti < pendingTunnels.length) {
+    while (gi < pendingGroups.length) {
+      const groupId = positiveId(pendingGroups[gi++]);
+      if (!groupId || visitedGroups.has(groupId)) continue;
       visitedGroups.add(groupId);
-      const groupHostScope = groupHostIds.get(groupId) || new Set<number>();
-      const groupTunnelScope = groupTunnelIds.get(groupId) || new Set<number>();
-      groupHostIds.set(groupId, groupHostScope);
-      groupTunnelIds.set(groupId, groupTunnelScope);
-      const group = groupsById.get(groupId);
-      const entryGroupId = positiveId(group?.entryGroupId);
-      if (entryGroupId > 0 && !groupIds.has(entryGroupId)) {
-        groupIds.add(entryGroupId);
-        pendingGroups.push(entryGroupId);
-      }
-      for (const member of membersByGroupId.get(groupId) || []) {
-        if (member?.isEnabled !== undefined && !dbBool(member.isEnabled, true)) continue;
-        if (member?.memberType === "tunnel") {
-          const tunnelId = positiveId(member?.tunnelId);
-          if (tunnelId <= 0 || !tunnelsById.has(tunnelId)) continue;
-          groupTunnelScope.add(tunnelId);
-          if (!visitedTunnels.has(tunnelId)) pendingTunnels.push(tunnelId);
-          for (const hostId of tunnelHostIdsByTunnel.get(tunnelId) || []) groupHostScope.add(hostId);
+      const gHosts = groupHostIds.get(groupId) || new Set<number>();
+      const gTunnels = groupTunnelIds.get(groupId) || new Set<number>();
+      groupHostIds.set(groupId, gHosts);
+      groupTunnelIds.set(groupId, gTunnels);
+      const entryGroupId = positiveId(groupsById.get(groupId)?.entryGroupId);
+      if (entryGroupId && !groupIds.has(entryGroupId)) { groupIds.add(entryGroupId); pendingGroups.push(entryGroupId); }
+      for (const m of membersByGroupId.get(groupId) || []) {
+        if (m?.isEnabled !== undefined && !dbBool(m.isEnabled, true)) continue;
+        if (m?.memberType === "tunnel") {
+          const tid = positiveId(m?.tunnelId);
+          if (!tid || !tunnelsById.has(tid)) continue;
+          gTunnels.add(tid);
+          if (!visitedTunnels.has(tid)) pendingTunnels.push(tid);
+          for (const hid of tunnelHostIdsByTunnel.get(tid) || []) gHosts.add(hid);
         } else {
-          const hostId = positiveId(member?.hostId);
-          if (hostId > 0) groupHostScope.add(hostId);
+          const hid = positiveId(m?.hostId);
+          if (hid) gHosts.add(hid);
         }
       }
     }
-    while (tunnelIndex < pendingTunnels.length) {
-      const tunnelId = positiveId(pendingTunnels[tunnelIndex]);
-      tunnelIndex += 1;
-      if (tunnelId <= 0 || visitedTunnels.has(tunnelId)) continue;
-      visitedTunnels.add(tunnelId);
-      if (directTunnelIds.has(tunnelId)) {
-        for (const hostId of tunnelHostIdsByTunnel.get(tunnelId) || []) hostIds.add(hostId);
-      }
-      const tunnel = tunnelsById.get(tunnelId);
-      for (const relatedGroupId of [tunnel?.entryGroupId, tunnel?.exitGroupId]) {
-        const groupId = positiveId(relatedGroupId);
-        if (groupId <= 0 || groupIds.has(groupId)) continue;
-        groupIds.add(groupId);
-        pendingGroups.push(groupId);
+    while (ti < pendingTunnels.length) {
+      const tid = positiveId(pendingTunnels[ti++]);
+      if (!tid || visitedTunnels.has(tid)) continue;
+      visitedTunnels.add(tid);
+      if (directTunnelIds.has(tid)) for (const hid of tunnelHostIdsByTunnel.get(tid) || []) hostIds.add(hid);
+      const tunnel = tunnelsById.get(tid);
+      for (const related of [tunnel?.entryGroupId, tunnel?.exitGroupId]) {
+        const gid = positiveId(related);
+        if (gid && !groupIds.has(gid)) { groupIds.add(gid); pendingGroups.push(gid); }
       }
     }
   }
-  return {
-    hostIds,
-    tunnelIds,
-    groupIds,
-    useHostIds,
-    useTunnelIds,
-    useGroupIds,
-    groupHostIds,
-    groupTunnelIds,
-  };
+  return { hostIds, tunnelIds, groupIds, useHostIds, useTunnelIds, useGroupIds, groupHostIds, groupTunnelIds };
 }
 
 async function loadLinkAccessScope(userId: number): Promise<LinkAccessScope> {
   const db = await getDb();
-  if (!db) return { hostIds: new Set(), tunnelIds: new Set(), groupIds: new Set(), groupHostIds: new Map(), groupTunnelIds: new Map() };
-  const safe = <T>(task: Promise<T>, fallback: T) => task.catch((error) => {
-    warnLinkAccessLookupFailure(error);
-    return fallback;
-  });
-  const tracked = async <T>(task: Promise<T>, fallback: T) => {
-    try {
-      return { ok: true as const, value: await task };
-    } catch (error) {
-      warnLinkAccessLookupFailure(error);
-      return { ok: false as const, value: fallback };
-    }
-  };
-  const [ownedHosts, ownedTunnels, ownedForwardGroups, hostPermissions, tunnelPermissions, groupPermissions] = await Promise.all([
-    safe(db.select({ id: hosts.id }).from(hosts).where(eq(hosts.userId, userId)), []),
-    safe(db.select({ id: tunnels.id }).from(tunnels).where(eq(tunnels.userId, userId)), []),
-    safe(db.select({ id: forwardGroups.id }).from(forwardGroups).where(eq(forwardGroups.userId, userId)), []),
-    safe(db.select({ id: userHostPermissions.hostId }).from(userHostPermissions).where(eq(userHostPermissions.userId, userId)), []),
-    safe(db.select({ id: userTunnelPermissions.tunnelId }).from(userTunnelPermissions).where(eq(userTunnelPermissions.userId, userId)), []),
-    safe(db.select({ id: userForwardGroupPermissions.forwardGroupId }).from(userForwardGroupPermissions).where(eq(userForwardGroupPermissions.userId, userId)), []),
+  if (!db) throw new Error("Database not available");
+  const [ownedHosts, ownedTunnels, ownedGroups, hostPerms, tunnelPerms, groupPerms] = await Promise.all([
+    db.select({ id: hosts.id }).from(hosts).where(eq(hosts.userId, userId)),
+    db.select({ id: tunnels.id }).from(tunnels).where(eq(tunnels.userId, userId)),
+    db.select({ id: forwardGroups.id }).from(forwardGroups).where(eq(forwardGroups.userId, userId)),
+    db.select({ id: userHostPermissions.hostId }).from(userHostPermissions).where(eq(userHostPermissions.userId, userId)),
+    db.select({ id: userTunnelPermissions.tunnelId }).from(userTunnelPermissions).where(eq(userTunnelPermissions.userId, userId)),
+    db.select({ id: userForwardGroupPermissions.forwardGroupId }).from(userForwardGroupPermissions).where(eq(userForwardGroupPermissions.userId, userId)),
   ]);
-  const pendingGroups = new Set<number>([
-    ...ownedForwardGroups.map((row: any) => row.id),
-    ...groupPermissions.map((row: any) => row.id),
-  ].map(positiveId).filter(Boolean));
-  const pendingTunnels = new Set<number>([
-    ...ownedTunnels.map((row: any) => row.id),
-    ...tunnelPermissions.map((row: any) => row.id),
-  ].map(positiveId).filter(Boolean));
-  const seenGroups = new Set<number>(), seenTunnels = new Set<number>();
-  const reverseTunnelIds = new Set<number>();
+  const pendingGroups = new Set(uniquePositiveIds([...ownedGroups, ...groupPerms].map((r: any) => r.id)));
+  const pendingTunnels = new Set(uniquePositiveIds([...ownedTunnels, ...tunnelPerms].map((r: any) => r.id)));
+  const seenGroups = new Set<number>(), seenTunnels = new Set<number>(), reverseTunnelIds = new Set<number>();
   const topologyGroups: any[] = [], topologyMembers: any[] = [], topologyTunnels: any[] = [];
-  const topologyGroupsResult = { ok: true }, topologyMembersResult = { ok: true };
   const inBatches = async (ids: number[], load: (batch: number[]) => PromiseLike<any[]>) => {
     const rows: any[] = [];
-    for (let i = 0; i < ids.length; i += 300) rows.push(...await load(ids.slice(i, i + 300)));
+    for (const chunk of inChunks(ids, 300)) rows.push(...await load(chunk));
     return rows;
   };
   while (pendingGroups.size || pendingTunnels.size) {
     const groupIds = [...pendingGroups].filter((id) => !seenGroups.has(id));
     const tunnelIds = [...pendingTunnels].filter((id) => !seenTunnels.has(id));
     pendingGroups.clear(); pendingTunnels.clear();
-    for (const id of groupIds) seenGroups.add(id);
-    for (const id of tunnelIds) seenTunnels.add(id);
-    const [groupsResult, membersResult, tunnelRows] = await Promise.all([
-      tracked(inBatches(groupIds, (batch) => db.select({ id: forwardGroups.id, entryGroupId: forwardGroups.entryGroupId }).from(forwardGroups).where(inArray(forwardGroups.id, batch))), []),
-      tracked(inBatches(groupIds, (batch) => db.select({ groupId: forwardGroupMembers.groupId, memberType: forwardGroupMembers.memberType, hostId: forwardGroupMembers.hostId, tunnelId: forwardGroupMembers.tunnelId, isEnabled: forwardGroupMembers.isEnabled }).from(forwardGroupMembers).where(inArray(forwardGroupMembers.groupId, batch))), []),
-      safe(inBatches(tunnelIds, (batch) => db.select({
-        id: tunnels.id, entryHostId: tunnels.entryHostId, exitHostId: tunnels.exitHostId,
-        entryGroupId: tunnels.entryGroupId, exitGroupId: tunnels.exitGroupId, connectionDirection: tunnels.connectionDirection,
-      }).from(tunnels).where(inArray(tunnels.id, batch))), []),
+    groupIds.forEach((id) => seenGroups.add(id));
+    tunnelIds.forEach((id) => seenTunnels.add(id));
+    const [groupRows, memberRows, tunnelRows] = await Promise.all([
+      inBatches(groupIds, (b) => db.select({ id: forwardGroups.id, entryGroupId: forwardGroups.entryGroupId }).from(forwardGroups).where(inArray(forwardGroups.id, b))),
+      inBatches(groupIds, (b) => db.select({ groupId: forwardGroupMembers.groupId, memberType: forwardGroupMembers.memberType, hostId: forwardGroupMembers.hostId, tunnelId: forwardGroupMembers.tunnelId, isEnabled: forwardGroupMembers.isEnabled }).from(forwardGroupMembers).where(inArray(forwardGroupMembers.groupId, b))),
+      inBatches(tunnelIds, (b) => db.select({ id: tunnels.id, entryHostId: tunnels.entryHostId, exitHostId: tunnels.exitHostId, entryGroupId: tunnels.entryGroupId, exitGroupId: tunnels.exitGroupId, connectionDirection: tunnels.connectionDirection }).from(tunnels).where(inArray(tunnels.id, b))),
     ]);
-    const forwardTunnels = tunnelRows.filter((row) => {
-      if (row.connectionDirection !== "reverse") return true;
-      reverseTunnelIds.add(Number(row.id));
-      return false;
-    });
-    topologyGroupsResult.ok &&= groupsResult.ok;
-    topologyMembersResult.ok &&= membersResult.ok;
-    topologyGroups.push(...groupsResult.value); topologyMembers.push(...membersResult.value); topologyTunnels.push(...forwardTunnels);
-    for (const row of groupsResult.value) {
-      const id = positiveId(row.entryGroupId);
-      if (id && !seenGroups.has(id)) pendingGroups.add(id);
-    }
-    for (const row of membersResult.value) {
-      const id = row.memberType === "tunnel" && dbBool(row.isEnabled, true) ? positiveId(row.tunnelId) : 0;
+    const forwardTunnels = tunnelRows.filter((r) => (r.connectionDirection === "reverse" ? (reverseTunnelIds.add(Number(r.id)), false) : true));
+    topologyGroups.push(...groupRows); topologyMembers.push(...memberRows); topologyTunnels.push(...forwardTunnels);
+    for (const r of groupRows) { const id = positiveId(r.entryGroupId); if (id && !seenGroups.has(id)) pendingGroups.add(id); }
+    for (const r of memberRows) {
+      const id = r.memberType === "tunnel" && dbBool(r.isEnabled, true) ? positiveId(r.tunnelId) : 0;
       if (id && !seenTunnels.has(id)) pendingTunnels.add(id);
     }
-    for (const row of forwardTunnels) for (const value of [row.entryGroupId, row.exitGroupId]) {
-      const id = positiveId(value);
+    for (const r of forwardTunnels) for (const v of [r.entryGroupId, r.exitGroupId]) {
+      const id = positiveId(v);
       if (id && !seenGroups.has(id)) pendingGroups.add(id);
     }
   }
   const [topologyHops, topologyExits] = await Promise.all([
-    safe(inBatches([...seenTunnels], (batch) => db.select({ tunnelId: tunnelHops.tunnelId, hostId: tunnelHops.hostId }).from(tunnelHops).where(inArray(tunnelHops.tunnelId, batch))), []),
-    safe(inBatches([...seenTunnels], (batch) => db.select({ tunnelId: tunnelExitNodes.tunnelId, hostId: tunnelExitNodes.hostId, isEnabled: tunnelExitNodes.isEnabled }).from(tunnelExitNodes).where(inArray(tunnelExitNodes.tunnelId, batch))), []),
+    inBatches([...seenTunnels], (b) => db.select({ tunnelId: tunnelHops.tunnelId, hostId: tunnelHops.hostId }).from(tunnelHops).where(inArray(tunnelHops.tunnelId, b))),
+    inBatches([...seenTunnels], (b) => db.select({ tunnelId: tunnelExitNodes.tunnelId, hostId: tunnelExitNodes.hostId, isEnabled: tunnelExitNodes.isEnabled }).from(tunnelExitNodes).where(inArray(tunnelExitNodes.tunnelId, b))),
   ]);
-  const scope = expandLinkAccessScope({
-    hostIds: [
-      ...(ownedHosts as any[]).map((host) => host.id),
-      ...hostPermissions.map((row: any) => row.id),
-    ],
-    tunnelIds: [
-      ...(ownedTunnels as any[]).map((tunnel) => tunnel.id),
-      ...tunnelPermissions.map((row: any) => row.id),
-    ].filter((id) => !reverseTunnelIds.has(Number(id))),
-    groupIds: [
-      ...(ownedForwardGroups as any[]).map((group) => group.id),
-      ...groupPermissions.map((row: any) => row.id),
-    ],
-    groups: topologyGroups as any[],
-    members: topologyMembers as any[],
-    tunnels: topologyTunnels as any[],
-    tunnelHops: topologyHops as any[],
-    tunnelExitNodes: topologyExits as any[],
+  return expandLinkAccessScope({
+    hostIds: [...ownedHosts, ...hostPerms].map((r: any) => r.id),
+    tunnelIds: [...ownedTunnels, ...tunnelPerms].map((r: any) => r.id).filter((id) => !reverseTunnelIds.has(Number(id))),
+    groupIds: [...ownedGroups, ...groupPerms].map((r: any) => r.id),
+    groups: topologyGroups, members: topologyMembers, tunnels: topologyTunnels,
+    tunnelHops: topologyHops, tunnelExitNodes: topologyExits,
   });
-  return scope;
 }
 
 export function getLinkAccessScope(user: { id: number; role: string }): Promise<LinkAccessScope | null> {
   if (user.role === "admin") return Promise.resolve(null);
-  return linkAccessQueryCache.get(
-    `user:${Number(user.id)}`,
-    { ttlMs: 1_000, staleMs: 0 },
-    () => loadLinkAccessScope(Number(user.id)),
-  );
+  return linkAccessQueryCache.get(`user:${Number(user.id)}`, { ttlMs: 1_000, staleMs: 0 }, () => loadLinkAccessScope(Number(user.id)));
 }
 
-export function clearLinkAccessScopeCache() {
-  linkAccessQueryCache.clear();
-}
-
-registerDatabaseCloseHook(() => clearLinkAccessScopeCache());
+export const clearLinkAccessScopeCache = () => { linkAccessQueryCache.clear(); };
+registerDatabaseCloseHook(clearLinkAccessScopeCache);
 
 export function canUseForwardRuleResource(rule: any, scope: LinkAccessScope | null) {
   if (!scope) return true;
@@ -320,72 +183,37 @@ export function canUseForwardRuleResource(rule: any, scope: LinkAccessScope | nu
   return hostId > 0 && (scope.useHostIds || scope.hostIds).has(hostId);
 }
 
-/**
- * Runtime rows keep their persisted enabled flag, but an Agent must treat a
- * rule whose root resource is no longer authorized as disabled. Returning
- * cloned denied rows lets the normal removal path clean up an existing
- * listener without hiding or mutating the user's saved rule.
- */
 export async function gateForwardRulesForRuntime<T extends Record<string, any>>(rules: T[]): Promise<T[]> {
   rules = await applyRuleLimitsForRuntime(rules);
-  const userIds = Array.from(new Set(rules
-    .map((rule) => positiveId(rule?.userId))
-    .filter((id) => id > 0)));
+  const userIds = uniquePositiveIds(rules.map((r) => r?.userId));
   if (userIds.length === 0) return rules;
-
   const db = await getDb();
-  if (!db) {
-    return rules.map((rule) => ({ ...rule, isEnabled: false, resourceAccessDenied: true }));
-  }
-  const userRows = await db
-    .select({ id: users.id, role: users.role })
-    .from(users)
-    .where(inArray(users.id, userIds));
-  const roleByUserId = new Map((userRows as any[])
-    .map((user) => [positiveId(user?.id), String(user?.role || "user")] as const));
-  const scopeEntries = await Promise.all(userIds.map(async (userId) => {
-    const role = roleByUserId.get(userId);
-    if (!role) return [userId, undefined] as const;
-    return [userId, await getLinkAccessScope({ id: userId, role })] as const;
-  }));
-  const scopeByUserId = new Map(scopeEntries);
-
+  if (!db) throw new Error("Database not available");
+  const userRows = await db.select({ id: users.id, role: users.role }).from(users).where(inArray(users.id, userIds));
+  const roleByUserId = new Map((userRows as any[]).map((u) => [positiveId(u?.id), String(u?.role || "user")] as const));
+  const scopeByUserId = new Map(await Promise.all(userIds.map(async (uid) => {
+    const role = roleByUserId.get(uid);
+    return [uid, role ? await getLinkAccessScope({ id: uid, role }) : undefined] as const;
+  })));
   return rules.map((rule) => {
-    const userId = positiveId(rule?.userId);
-    const scope = scopeByUserId.get(userId);
-    const allowed = scope !== undefined && canUseForwardRuleResource(rule, scope);
-    if (allowed) return rule;
-    return { ...rule, isEnabled: false, resourceAccessDenied: true };
+    const scope = scopeByUserId.get(positiveId(rule?.userId));
+    return scope !== undefined && canUseForwardRuleResource(rule, scope) ? rule : { ...rule, isEnabled: false, resourceAccessDenied: true };
   });
 }
 
-function allowedHost(scope: LinkAccessScope, hostId: unknown) {
-  const id = Number(hostId || 0);
-  return id > 0 && scope.hostIds.has(id);
-}
+const allowedHost = (scope: LinkAccessScope, hostId: unknown) => { const id = Number(hostId || 0); return id > 0 && scope.hostIds.has(id); };
 
 function filterTunnelEndpointHost(host: any) {
   if (!host) return null;
   return {
-    id: host.id,
-    name: host.name,
-    ip: host.ip,
-    ipv4: host.ipv4,
-    ipv6: host.ipv6,
-    entryIp: host.entryIp,
-    tunnelEntryIp: host.tunnelEntryIp,
-    ddnsEnabled: !!host.ddnsEnabled,
-    ddnsDomain: host.ddnsDomain ?? null,
-    ddnsIpVersion: host.ddnsIpVersion ?? "ipv4",
-    ddnsRecordType: host.ddnsRecordType ?? "A",
-    geoCountryCode: host.geoCountryCode ?? null,
-    geoCountryName: host.geoCountryName ?? null,
-    geoRegion: host.geoRegion ?? null,
-    geoEmoji: host.geoEmoji ?? null,
-    isOnline: !!host.isOnline,
-    lastHeartbeat: host.lastHeartbeat ?? null,
-    portRangeStart: host.portRangeStart ?? null,
-    portRangeEnd: host.portRangeEnd ?? null,
+    id: host.id, name: host.name, ip: host.ip, ipv4: host.ipv4, ipv6: host.ipv6,
+    entryIp: host.entryIp, tunnelEntryIp: host.tunnelEntryIp,
+    ddnsEnabled: !!host.ddnsEnabled, ddnsDomain: host.ddnsDomain ?? null,
+    ddnsIpVersion: host.ddnsIpVersion ?? "ipv4", ddnsRecordType: host.ddnsRecordType ?? "A",
+    geoCountryCode: host.geoCountryCode ?? null, geoCountryName: host.geoCountryName ?? null,
+    geoRegion: host.geoRegion ?? null, geoEmoji: host.geoEmoji ?? null,
+    isOnline: !!host.isOnline, lastHeartbeat: host.lastHeartbeat ?? null,
+    portRangeStart: host.portRangeStart ?? null, portRangeEnd: host.portRangeEnd ?? null,
   };
 }
 
@@ -395,30 +223,17 @@ function filterTunnelEndpointGroup(group: any, scope: LinkAccessScope) {
   const visibleMemberIds = new Set(visibleForwardGroupMemberIds(group, scope));
   const groupHostIds = scope.groupHostIds?.get(groupId);
   return {
-    id: group.id,
-    name: group.name,
-    groupMode: group.groupMode,
-    exitStrategy: group.exitStrategy,
-    domain: group.domain ?? null,
-    recordType: group.recordType ?? "A",
-    isEnabled: group.isEnabled !== false,
-    lastStatus: group.lastStatus ?? null,
-    chinaHealthCheckEnabled: !!group.chinaHealthCheckEnabled,
+    id: group.id, name: group.name, groupMode: group.groupMode, exitStrategy: group.exitStrategy,
+    domain: group.domain ?? null, recordType: group.recordType ?? "A", isEnabled: group.isEnabled !== false,
+    lastStatus: group.lastStatus ?? null, chinaHealthCheckEnabled: !!group.chinaHealthCheckEnabled,
     members: (Array.isArray(group.members) ? group.members : [])
-      .filter((member: any) => visibleMemberIds.has(Number(member?.id || 0)))
-      .map((member: any) => {
-        const hostId = Number(member?.host?.id || member?.hostId || 0);
-        const hostVisible = hostId > 0 && (allowedHost(scope, hostId) || !!groupHostIds?.has(hostId));
+      .filter((m: any) => visibleMemberIds.has(Number(m?.id || 0)))
+      .map((m: any) => {
+        const hid = Number(m?.host?.id || m?.hostId || 0);
         return {
-          id: member.id,
-          groupId: member.groupId,
-          memberType: member.memberType,
-          hostId: member.hostId ?? null,
-          tunnelId: member.tunnelId ?? null,
-          priority: Number(member.priority || 0),
-          isEnabled: member.isEnabled !== false,
-          chinaHealthStatus: member.chinaHealthStatus ?? null,
-          host: hostVisible ? filterTunnelEndpointHost(member.host) : null,
+          id: m.id, groupId: m.groupId, memberType: m.memberType, hostId: m.hostId ?? null, tunnelId: m.tunnelId ?? null,
+          priority: Number(m.priority || 0), isEnabled: m.isEnabled !== false, chinaHealthStatus: m.chinaHealthStatus ?? null,
+          host: hid > 0 && (allowedHost(scope, hid) || !!groupHostIds?.has(hid)) ? filterTunnelEndpointHost(m.host) : null,
         };
       }),
   };
@@ -426,56 +241,20 @@ function filterTunnelEndpointGroup(group: any, scope: LinkAccessScope) {
 
 export function filterTunnelFieldsForUser(tunnel: any, scope: LinkAccessScope) {
   const {
-    certPem,
-    certKeyPem,
-    secret,
-    reverseCertPem,
-    reverseKeyPem,
-    entryGroup,
-    exitGroup,
-    // Probe diagnostics can contain route labels, hostnames, addresses, and ports.
-    // They must not cross the shared-tunnel ACL boundary.
-    lastTestMessage,
-    latestLatencySeries,
-    effectiveDialAddresses,
-    ...rest
+    certPem, certKeyPem, secret, reverseCertPem, reverseKeyPem, entryGroup, exitGroup,
+    lastTestMessage, latestLatencySeries, effectiveDialAddresses, ...rest
   } = tunnel || {};
   const rawHopIds = Array.isArray(rest.hopHostIds) ? rest.hopHostIds : [];
   const rawHopConnectHosts = Array.isArray(rest.hopConnectHosts) ? rest.hopConnectHosts : [];
-  const visibleHopIndexes = rawHopIds
-    .map((hostId: unknown, index: number) => allowedHost(scope, hostId) ? index : -1)
-    .filter((index: number) => index >= 0);
-  const visibleExits = (Array.isArray(rest.loadBalanceExits) ? rest.loadBalanceExits : [])
-    .filter((exit: any) => allowedHost(scope, exit?.hostId));
-  const visibleEffectiveDialAddresses = Array.isArray(effectiveDialAddresses)
-    ? effectiveDialAddresses.filter((entry: any) => allowedHost(scope, entry?.hostId))
-    : undefined;
+  const visibleHopIndexes = rawHopIds.map((hid: unknown, i: number) => (allowedHost(scope, hid) ? i : -1)).filter((i: number) => i >= 0);
   const entryHostVisible = allowedHost(scope, rest.entryHostId);
   const exitHostVisible = allowedHost(scope, rest.exitHostId);
   const visibleEntryGroup = filterTunnelEndpointGroup(entryGroup, scope);
   const entryGroupHostIds = scope.groupHostIds?.get(Number(rest.entryGroupId || 0));
-  const entryHostAllowed = (hostId: unknown) => {
-    const id = positiveId(hostId);
-    return id > 0 && (allowedHost(scope, id) || !!entryGroupHostIds?.has(id));
-  };
-  const visibleEntryHostIds = Array.isArray(rest.entryHostIds)
-    ? rest.entryHostIds.map((id: unknown) => Number(id)).filter((id: number) => entryHostAllowed(id))
-    : undefined;
-  const visibleEntryHosts = Array.isArray(rest.entryHosts)
-    ? rest.entryHosts
-      .filter((host: any) => entryHostAllowed(host?.id))
-      .map((host: any) => filterTunnelEndpointHost(host))
-      .filter(Boolean)
-    : undefined;
-  const visibleExitHostIds = Array.isArray(rest.exitHostIds)
-    ? rest.exitHostIds.map((id: unknown) => Number(id)).filter((id: number) => allowedHost(scope, id))
-    : undefined;
-  const visibleExitHosts = Array.isArray(rest.exitHosts)
-    ? rest.exitHosts
-      .filter((host: any) => allowedHost(scope, host?.id))
-      .map((host: any) => filterTunnelEndpointHost(host))
-      .filter(Boolean)
-    : undefined;
+  const entryHostAllowed = (hid: unknown) => { const id = positiveId(hid); return id > 0 && (allowedHost(scope, id) || !!entryGroupHostIds?.has(id)); };
+  const filterHosts = (arr: any, pred: (hid: unknown) => boolean) =>
+    arr.filter((h: any) => pred(h?.id)).map(filterTunnelEndpointHost).filter(Boolean);
+
   return {
     ...rest,
     entryHostId: entryHostVisible ? rest.entryHostId : null,
@@ -485,41 +264,30 @@ export function filterTunnelFieldsForUser(tunnel: any, scope: LinkAccessScope) {
     connectHost: exitHostVisible ? rest.connectHost ?? null : null,
     entryHost: entryHostVisible ? filterTunnelEndpointHost(rest.entryHost) : null,
     exitHost: exitHostVisible ? filterTunnelEndpointHost(rest.exitHost) : null,
-    ...(visibleEntryHostIds !== undefined ? { entryHostIds: visibleEntryHostIds } : {}),
-    ...(visibleEntryHosts !== undefined ? { entryHosts: visibleEntryHosts } : {}),
-    ...(visibleExitHostIds !== undefined ? { exitHostIds: visibleExitHostIds } : {}),
-    ...(visibleExitHosts !== undefined ? { exitHosts: visibleExitHosts } : {}),
-    ...(visibleEffectiveDialAddresses !== undefined ? { effectiveDialAddresses: visibleEffectiveDialAddresses } : {}),
+    ...(Array.isArray(rest.entryHostIds) ? { entryHostIds: rest.entryHostIds.map(Number).filter(entryHostAllowed) } : {}),
+    ...(Array.isArray(rest.entryHosts) ? { entryHosts: filterHosts(rest.entryHosts, entryHostAllowed) } : {}),
+    ...(Array.isArray(rest.exitHostIds) ? { exitHostIds: rest.exitHostIds.map(Number).filter((id: number) => allowedHost(scope, id)) } : {}),
+    ...(Array.isArray(rest.exitHosts) ? { exitHosts: filterHosts(rest.exitHosts, (id) => allowedHost(scope, id)) } : {}),
+    ...(Array.isArray(effectiveDialAddresses) ? { effectiveDialAddresses: effectiveDialAddresses.filter((e: any) => allowedHost(scope, e?.hostId)) } : {}),
     ...(visibleEntryGroup ? { entryGroup: visibleEntryGroup } : {}),
-    hopHostIds: visibleHopIndexes.map((index: number) => Number(rawHopIds[index])),
-    hopConnectHosts: visibleHopIndexes.map((index: number) => rawHopConnectHosts[index] ?? null),
-    hopHosts: (Array.isArray(rest.hopHosts) ? rest.hopHosts : [])
-      .filter((host: any) => allowedHost(scope, host?.id))
-      .map((host: any) => filterTunnelEndpointHost(host))
-      .filter(Boolean),
-    loadBalanceExits: visibleExits.map((exit: any) => ({
-      ...exit,
-      host: allowedHost(scope, exit?.hostId) ? filterTunnelEndpointHost(exit?.host) : null,
-    })),
+    hopHostIds: visibleHopIndexes.map((i: number) => Number(rawHopIds[i])),
+    hopConnectHosts: visibleHopIndexes.map((i: number) => rawHopConnectHosts[i] ?? null),
+    hopHosts: filterHosts(Array.isArray(rest.hopHosts) ? rest.hopHosts : [], (id) => allowedHost(scope, id)),
+    loadBalanceExits: (Array.isArray(rest.loadBalanceExits) ? rest.loadBalanceExits : [])
+      .filter((e: any) => allowedHost(scope, e?.hostId))
+      .map((e: any) => ({ ...e, host: allowedHost(scope, e?.hostId) ? filterTunnelEndpointHost(e?.host) : null })),
   };
 }
 
 export function visibleForwardGroupMemberIds(group: any, scope: LinkAccessScope | null) {
   const members = Array.isArray(group?.members) ? group.members : [];
-  if (!scope) return members.map((member: any) => Number(member.id));
+  if (!scope) return members.map((m: any) => Number(m.id));
   const groupId = positiveId(group?.id);
   const groupHostIds = scope.groupHostIds?.get(groupId);
   const groupTunnelIds = scope.groupTunnelIds?.get(groupId);
-  if (groupHostIds || groupTunnelIds) {
-    return members
-      .filter((member: any) => member?.memberType === "tunnel"
-        ? !!groupTunnelIds?.has(Number(member.tunnelId || 0))
-        : !!groupHostIds?.has(Number(member.hostId || 0)))
-      .map((member: any) => Number(member.id));
-  }
+  const allowedHosts = groupHostIds || groupTunnelIds ? groupHostIds : scope.hostIds;
+  const allowedTunnels = groupHostIds || groupTunnelIds ? groupTunnelIds : scope.tunnelIds;
   return members
-    .filter((member: any) => member?.memberType === "tunnel"
-      ? scope.tunnelIds.has(Number(member.tunnelId || 0))
-      : scope.hostIds.has(Number(member.hostId || 0)))
-    .map((member: any) => Number(member.id));
+    .filter((m: any) => m?.memberType === "tunnel" ? !!allowedTunnels?.has(Number(m.tunnelId || 0)) : !!allowedHosts?.has(Number(m.hostId || 0)))
+    .map((m: any) => Number(m.id));
 }

@@ -13,12 +13,24 @@ export function ensureAdminOrSelf(ctx: { user: { id: number; role: string } }, u
   }
 }
 
-export async function requireHostAccess(ctx: { user: { id: number; role: string } }, hostId: number) {
+export function maskIdentifier(value?: string | null) {
+  const text = String(value || "").trim();
+  if (!text) return "unknown";
+  const [name, domain] = text.split("@");
+  if (domain) return `${name.length <= 2 ? `${name[0] || "*"}*` : `${name.slice(0, 2)}***`}@${domain}`;
+  return text.length <= 3 ? `${text[0] || "*"}***` : `${text.slice(0, 2)}***${text.slice(-1)}`;
+}
+
+export async function requireHostAccess(
+  ctx: { user: { id: number; role: string } },
+  hostId: number,
+  forbiddenMessage = "无权访问该主机",
+) {
   const host = await db.getHostById(hostId);
   if (!host) throw new TRPCError({ code: "NOT_FOUND", message: "主机不存在" });
   if (ctx.user.role !== "admin" && host.userId !== ctx.user.id) {
     const hasPermission = await db.checkUserHostPermission(ctx.user.id, host.id);
-    if (!hasPermission) throw new TRPCError({ code: "FORBIDDEN", message: "无权访问该主机" });
+    if (!hasPermission) throw new TRPCError({ code: "FORBIDDEN", message: forbiddenMessage });
   }
   return host;
 }
@@ -51,32 +63,8 @@ export async function requireRuleAccess(ctx: { user: { id: number; role: string 
   return rule;
 }
 
-export async function requireTunnelAccess(ctx: { user: { id: number; role: string } }, tunnelId: number) {
-  const tunnel = await db.getTunnelById(tunnelId);
-  if (!tunnel) throw new TRPCError({ code: "NOT_FOUND", message: "隧道不存在" });
-  if (ctx.user.role !== "admin" && tunnel.userId !== ctx.user.id) {
-    throw new TRPCError({ code: "FORBIDDEN", message: "无权访问该隧道" });
-  }
-  return tunnel;
-}
-
-export async function requireTunnelUseAccess(ctx: { user: { id: number; role: string } }, tunnelId: number) {
-  const tunnel = await db.getTunnelById(tunnelId);
-  if (!tunnel) throw new TRPCError({ code: "NOT_FOUND", message: "隧道不存在" });
-  if (ctx.user.role !== "admin" && tunnel.userId !== ctx.user.id) {
-    const hasPermission = await db.checkUserTunnelPermission(ctx.user.id, tunnel.id);
-    if (!hasPermission) throw new TRPCError({ code: "FORBIDDEN", message: "无权使用该隧道" });
-  }
-  return tunnel;
-}
-
 export async function requireHostUseAccess(ctx: { user: { id: number; role: string } }, hostId: number) {
-  const host = await db.getHostById(hostId);
-  if (!host) throw new TRPCError({ code: "NOT_FOUND", message: "主机不存在" });
-  if (ctx.user.role !== "admin" && host.userId !== ctx.user.id) {
-    const hasPermission = await db.checkUserHostPermission(ctx.user.id, host.id);
-    if (!hasPermission) throw new TRPCError({ code: "FORBIDDEN", message: "您没有使用该主机的权限，请联系管理员授权" });
-  }
+  const host = await requireHostAccess(ctx, hostId, "您没有使用该主机的权限，请联系管理员授权");
   return { host, isTrafficBillingResource: false };
 }
 
@@ -185,10 +173,4 @@ export async function refreshUserForwardEndpoints(
     await db.updateTunnel(tunnelId, { isRunning: false } as any);
     await pushTunnelEndpointRefresh(tunnel, reason, { urgent: options.urgent === true });
   }
-}
-
-export function maskToken(token: string) {
-  if (!token) return "";
-  if (token.length <= 12) return `${token.slice(0, 4)}...`;
-  return `${token.slice(0, 8)}...${token.slice(-4)}`;
 }

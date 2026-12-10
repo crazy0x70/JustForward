@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,10 +21,12 @@ const (
 	primaryManagedRealmConfigDir   = "/etc/justforward/realm"
 	primaryAgentRunDir             = "/run/justforward-agent"
 	primaryGostAPIDir              = "/run/justforward-agent/gost-api"
+	primaryRealmAPIDir             = "/run/justforward-agent/realm-api"
 	primaryAgentStateDir           = "/var/lib/justforward-agent"
 	primaryAgentLogDir             = "/var/log/justforward-agent"
 	primaryAgentBinaryPath         = "/usr/local/bin/justforward-agent"
 	primaryRuntimeBinaryPath       = "/usr/local/bin/justforward-runtime"
+	primaryRealmBinaryPath         = "/usr/local/bin/realm"
 	primaryAgentServiceName        = "justforward-agent"
 	primaryAgentPidFilePath        = "/run/justforward-agent.pid"
 	primaryEtcJustForwardRoot      = "/etc/justforward"
@@ -72,9 +75,11 @@ type agentInstanceLayout struct {
 	LogDir                  string
 	RunDir                  string
 	GostAPIDir              string
+	RealmAPIDir             string
 	PidFilePath             string
 	AgentBinaryPath         string
 	RuntimeBinaryPath       string
+	RealmBinaryPath         string
 	ServiceName             string
 }
 
@@ -229,6 +234,7 @@ func deriveAgentInstanceLayout(configPath, panelURL string) agentInstanceLayout 
 		layout.PidFilePath = prefixed("/run/justforward-agent-" + slotKey + ".pid")
 		layout.AgentBinaryPath = filepath.Join(libRoot, slotKey, "justforward-agent")
 		layout.RuntimeBinaryPath = filepath.Join(libRoot, slotKey, "justforward-runtime")
+		layout.RealmBinaryPath = prefixed(primaryRealmBinaryPath)
 		layout.ServiceName = "justforward-agent-" + slotKey
 	} else {
 		layout.ManagedRuntimeConfigDir = filepath.Join(etcRoot, "runtime")
@@ -239,34 +245,34 @@ func deriveAgentInstanceLayout(configPath, panelURL string) agentInstanceLayout 
 		layout.PidFilePath = prefixed(primaryAgentPidFilePath)
 		layout.AgentBinaryPath = prefixed(primaryAgentBinaryPath)
 		layout.RuntimeBinaryPath = prefixed(primaryRuntimeBinaryPath)
+		layout.RealmBinaryPath = prefixed(primaryRealmBinaryPath)
 		layout.ServiceName = primaryAgentServiceName
 	}
 
-	if v := strings.TrimSpace(os.Getenv("JUSTFORWARD_RUNTIME_CONFIG_DIR")); v != "" {
-		layout.ManagedRuntimeConfigDir = filepath.Clean(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("JUSTFORWARD_REALM_CONFIG_DIR")); v != "" {
-		layout.ManagedRealmConfigDir = filepath.Clean(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("JUSTFORWARD_STATE_DIR")); v != "" {
-		layout.StateDir = filepath.Clean(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("JUSTFORWARD_LOG_DIR")); v != "" {
-		layout.LogDir = filepath.Clean(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("JUSTFORWARD_RUN_DIR")); v != "" {
-		layout.RunDir = filepath.Clean(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("JUSTFORWARD_AGENT_BIN")); v != "" {
-		layout.AgentBinaryPath = filepath.Clean(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("JUSTFORWARD_RUNTIME_BIN")); v != "" {
-		layout.RuntimeBinaryPath = filepath.Clean(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("JUSTFORWARD_SERVICE_NAME")); v != "" {
-		layout.ServiceName = v
+	for _, ov := range []struct {
+		env   string
+		dst   *string
+		clean bool
+	}{
+		{"JUSTFORWARD_RUNTIME_CONFIG_DIR", &layout.ManagedRuntimeConfigDir, true},
+		{"JUSTFORWARD_REALM_CONFIG_DIR", &layout.ManagedRealmConfigDir, true},
+		{"JUSTFORWARD_STATE_DIR", &layout.StateDir, true},
+		{"JUSTFORWARD_LOG_DIR", &layout.LogDir, true},
+		{"JUSTFORWARD_RUN_DIR", &layout.RunDir, true},
+		{"JUSTFORWARD_AGENT_BIN", &layout.AgentBinaryPath, true},
+		{"JUSTFORWARD_RUNTIME_BIN", &layout.RuntimeBinaryPath, true},
+		{"JUSTFORWARD_REALM_BIN", &layout.RealmBinaryPath, true},
+		{"JUSTFORWARD_SERVICE_NAME", &layout.ServiceName, false},
+	} {
+		if v := strings.TrimSpace(os.Getenv(ov.env)); v != "" {
+			if ov.clean {
+				v = filepath.Clean(v)
+			}
+			*ov.dst = v
+		}
 	}
 	layout.GostAPIDir = filepath.Join(layout.RunDir, "gost-api")
+	layout.RealmAPIDir = filepath.Join(layout.RunDir, "realm-api")
 	return layout
 }
 
@@ -297,9 +303,11 @@ func applyAgentInstanceLayout(layout agentInstanceLayout) {
 	realmTunnelExitConfigPath = filepath.Join(managedRealmConfigDir, "tunnel-exit.toml")
 
 	gostAPIDir = layout.GostAPIDir
+	realmAPIDir = layout.RealmAPIDir
 	orphanGostRuntimeConfigPath = runtimeConfigPath
 	orphanGostTunnelConfigPath = tunnelRuntimeConfigPath
 	orphanGostAPIDir = gostAPIDir
+	orphanRealmAPIDir = realmAPIDir
 	orphanManagedRealmConfigDir = managedRealmConfigDir
 	orphanRealmTunnelExitConfigPath = realmTunnelExitConfigPath
 
@@ -315,8 +323,14 @@ func applyAgentInstanceLayout(layout agentInstanceLayout) {
 
 	agentBinaryPath = layout.AgentBinaryPath
 	runtimeBinaryPath = layout.RuntimeBinaryPath
+	realmBinaryPath = layout.RealmBinaryPath
 	upgradeBinaryDestPath = layout.AgentBinaryPath
 	upgradeRuntimeDestPath = layout.RuntimeBinaryPath
+	if !layout.IsNamedSlot || strings.TrimSpace(os.Getenv("JUSTFORWARD_REALM_BIN")) != "" {
+		upgradeRealmDestPath = layout.RealmBinaryPath
+	} else {
+		upgradeRealmDestPath = ""
+	}
 	agentServiceName = layout.ServiceName
 
 	teardownManagedDirs = []string{
@@ -361,44 +375,28 @@ func applyAgentInstanceLayout(layout agentInstanceLayout) {
 	}
 
 	if layout.IsNamedSlot && len(layout.SlotKey) >= 6 {
-		key8 := strings.ToLower(layout.SlotKey)
-		if len(key8) > 8 {
-			key8 = key8[:8]
-		}
-		key6 := strings.ToLower(layout.SlotKey[:6])
+		key8 := strings.ToLower(layout.SlotKey[:min(len(layout.SlotKey), 8)])
+		key6 := key8[:6]
 		ukey6 := strings.ToUpper(key6)
 		nftForwardTableName = "justforward_" + key8
 		nftProcessTrafficTableName = "justforward_traffic_" + key8
-		nftProcessTrafficTable = nftProcessTrafficTableName
 		connectionLimitTable = "jf_connlimit_" + key8
-		jfRuleCommentPrefix = "jf-" + key6 + "-rule-"
-		jfStatCommentPrefix = "jf-" + key6 + "-stat-"
-		jfHostFwCommentPrefix = "jf-" + key6 + "-hostfw-"
+		jfRuleCommentPrefix, jfStatCommentPrefix, jfHostFwCommentPrefix = "jf-"+key6+"-rule-", "jf-"+key6+"-stat-", "jf-"+key6+"-hostfw-"
 		jfHostFwInputChain = "JF_" + ukey6 + "_IN"
-		portLimitDispatchPrefix = "JF" + ukey6 + "PD_"
-		portLimitCounterPrefix = "JF" + ukey6 + "PC_"
-		ipLimitDispatchPrefix = "JF" + ukey6 + "ID_"
-		ipLimitCounterPrefix = "JF" + ukey6 + "IU_"
-		ipLimitSetV4Prefix = "JF" + ukey6 + "IA_"
-		ipLimitSetV6Prefix = "JF" + ukey6 + "IB_"
+		portLimitDispatchPrefix, portLimitCounterPrefix = "JF"+ukey6+"PD_", "JF"+ukey6+"PC_"
+		ipLimitDispatchPrefix, ipLimitCounterPrefix = "JF"+ukey6+"ID_", "JF"+ukey6+"IU_"
+		ipLimitSetV4Prefix, ipLimitSetV6Prefix = "JF"+ukey6+"IA_", "JF"+ukey6+"IB_"
 		limitChainHashHexLen = 16
 	} else {
-		nftForwardTableName = "justforward"
-		nftProcessTrafficTableName = "justforward_traffic"
-		nftProcessTrafficTable = nftProcessTrafficTableName
-		connectionLimitTable = "justforward_connection_limits"
-		jfRuleCommentPrefix = "jf-rule-"
-		jfStatCommentPrefix = "jf-stat-"
-		jfHostFwCommentPrefix = "jf-hostfw-"
+		nftForwardTableName, nftProcessTrafficTableName, connectionLimitTable = "justforward", "justforward_traffic", "justforward_connection_limits"
+		jfRuleCommentPrefix, jfStatCommentPrefix, jfHostFwCommentPrefix = "jf-rule-", "jf-stat-", "jf-hostfw-"
 		jfHostFwInputChain = "JF_INPUT"
-		portLimitDispatchPrefix = "JF_PD_"
-		portLimitCounterPrefix = "JF_PC_"
-		ipLimitDispatchPrefix = "JF_ID_"
-		ipLimitCounterPrefix = "JF_IU_"
-		ipLimitSetV4Prefix = "JF_IA_"
-		ipLimitSetV6Prefix = "JF_IB_"
+		portLimitDispatchPrefix, portLimitCounterPrefix = "JF_PD_", "JF_PC_"
+		ipLimitDispatchPrefix, ipLimitCounterPrefix = "JF_ID_", "JF_IU_"
+		ipLimitSetV4Prefix, ipLimitSetV6Prefix = "JF_IA_", "JF_IB_"
 		limitChainHashHexLen = 20
 	}
+	nftProcessTrafficTable = nftProcessTrafficTableName
 }
 
 func currentInstancePanelKey() string {
@@ -443,27 +441,13 @@ func currentAgentRunDir() string {
 // untouched so validateManagedConfigPath still rejects them fail-closed.
 func remapManagedConfigPath(rawPath string) string {
 	trimmed := strings.TrimSpace(rawPath)
-	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) || slices.Contains(strings.Split(filepath.ToSlash(trimmed), "/"), "..") {
 		return rawPath
 	}
-	for _, seg := range strings.Split(filepath.ToSlash(trimmed), "/") {
-		if seg == ".." {
-			return rawPath
-		}
-	}
 	slashed := filepath.ToSlash(filepath.Clean(trimmed))
-	const stdRuntimePrefix = primaryManagedRuntimeConfigDir + "/"
-	if strings.HasPrefix(slashed, stdRuntimePrefix) {
-		rel := strings.TrimPrefix(slashed, stdRuntimePrefix)
-		if rel != "" && !strings.Contains(rel, "/") && filepath.Clean(managedRuntimeConfigDir) != filepath.Clean(primaryManagedRuntimeConfigDir) {
-			return filepath.Join(managedRuntimeConfigDir, rel)
-		}
-	}
-	const stdRealmPrefix = primaryManagedRealmConfigDir + "/"
-	if strings.HasPrefix(slashed, stdRealmPrefix) {
-		rel := strings.TrimPrefix(slashed, stdRealmPrefix)
-		if rel != "" && !strings.Contains(rel, "/") && filepath.Clean(managedRealmConfigDir) != filepath.Clean(primaryManagedRealmConfigDir) {
-			return filepath.Join(managedRealmConfigDir, rel)
+	for _, mapping := range [][2]string{{primaryManagedRuntimeConfigDir, managedRuntimeConfigDir}, {primaryManagedRealmConfigDir, managedRealmConfigDir}} {
+		if rel, ok := strings.CutPrefix(slashed, mapping[0]+"/"); ok && rel != "" && !strings.Contains(rel, "/") && filepath.Clean(mapping[1]) != filepath.Clean(mapping[0]) {
+			return filepath.Join(mapping[1], rel)
 		}
 	}
 	return rawPath
@@ -623,7 +607,7 @@ func hostHasOtherAgentInstances() bool {
 }
 
 func markSocatPortOwned(port int) {
-	if port < 1 || port > 65535 {
+	if !validActionPort(port) {
 		return
 	}
 	ownedSocatPortsMu.Lock()
@@ -636,7 +620,7 @@ func markSocatPortOwned(port int) {
 }
 
 func unmarkSocatPortOwned(port int) {
-	if port < 1 || port > 65535 {
+	if !validActionPort(port) {
 		return
 	}
 	ownedSocatPortsMu.Lock()
@@ -648,7 +632,7 @@ func unmarkSocatPortOwned(port int) {
 }
 
 func isPortTrackedByThisInstance(port int) bool {
-	if port < 1 || port > 65535 {
+	if !validActionPort(port) {
 		return false
 	}
 	ownedSocatPortsMu.RLock()
@@ -659,25 +643,15 @@ func isPortTrackedByThisInstance(port int) bool {
 	}
 	portText := strconv.Itoa(port)
 	for _, dir := range []string{agentStateDir, trafficStateDir} {
-		dir = strings.TrimSpace(dir)
-		if dir == "" {
+		if dir = strings.TrimSpace(dir); dir == "" {
 			continue
 		}
-		for _, name := range []string{
-			"port_" + portText + ".rule",
-			"socat_" + portText + ".owned",
-			"tunnel_" + portText + ".id",
-		} {
+		for _, name := range []string{"port_" + portText + ".rule", "socat_" + portText + ".owned", "tunnel_" + portText + ".id"} {
 			if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
 				return true
 			}
 		}
 	}
-	if _, ok := desiredRunningRuleForStatePort(0, port); ok {
-		return true
-	}
-	if hasDesiredRunningRuleOnPort(port) {
-		return true
-	}
-	return false
+	_, ok := desiredRunningRuleForStatePort(0, port)
+	return ok || hasDesiredRunningRuleOnPort(port)
 }

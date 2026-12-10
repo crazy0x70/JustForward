@@ -11,13 +11,47 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { EyeIcon, EyeSlashIcon, ShieldCheckIcon, SignOutIcon, SpinnerGapIcon } from "@phosphor-icons/react";
+import { IconSwitch } from "@/components/ui/icon-switch";
 import { toast } from "@/lib/localizedToast";
+
+function PasswordField({ id, label, placeholder, value, onChange, show, onToggle, disabled, autoFocus }: {
+  id: string; label: string; placeholder: string; value: string; onChange: (v: string) => void;
+  show: boolean; onToggle: () => void; disabled: boolean; autoFocus?: boolean;
+}) {
+  return (
+    <div className="space-y-2">
+      <Label htmlFor={id}>{label}</Label>
+      <div className="relative">
+        <Input
+          id={id}
+          type={show ? "text" : "password"}
+          placeholder={placeholder}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          autoComplete="new-password"
+          autoFocus={autoFocus}
+          disabled={disabled}
+          className="pr-10"
+        />
+        <button
+          type="button"
+          onClick={onToggle}
+          className="auth-password-toggle"
+          aria-label={translateText(show ? "隐藏密码" : "显示密码")}
+          aria-pressed={show}
+          disabled={disabled}
+        >
+          <IconSwitch active={show} activeIcon={<EyeSlashIcon className="h-4 w-4" />} inactiveIcon={<EyeIcon className="h-4 w-4" />} />
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export default function ForcePasswordChange() {
   const { user, logout } = useAuth();
   const [, setLocation] = useLocation();
   const utils = trpc.useUtils();
-
   const [username, setUsername] = useState(() => String(user?.username || "JustForward"));
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -25,19 +59,11 @@ export default function ForcePasswordChange() {
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
   useEffect(() => {
-    if (user?.username) {
-      setUsername((current) => current || String(user.username));
-    }
+    if (user?.username) setUsername((current) => current || String(user.username));
   }, [user?.username]);
 
-  const { data: publicInfo } = trpc.system.publicInfo.useQuery(undefined, {
-    retry: false,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
-
-  const rawSiteTitle = (publicInfo as any)?.siteName || (publicInfo as any)?.siteTitle || "";
-  const siteTitle = String(rawSiteTitle).trim() || "JustForward";
+  const { data: publicInfo } = trpc.system.publicInfo.useQuery(undefined, { retry: false, staleTime: 60_000, refetchOnWindowFocus: false });
+  const siteTitle = String((publicInfo as any)?.siteName || (publicInfo as any)?.siteTitle || "").trim() || "JustForward";
 
   const completeMutation = trpc.auth.completeInitialPassword.useMutation({
     onSuccess: async () => {
@@ -45,9 +71,7 @@ export default function ForcePasswordChange() {
       await utils.auth.me.invalidate();
       setLocation("/");
     },
-    onError: (error) => {
-      toast.error(error.message || translateText("密码修改失败"));
-    },
+    onError: (error) => toast.error(error.message || translateText("密码修改失败")),
   });
 
   const isPending = completeMutation.isPending;
@@ -55,26 +79,11 @@ export default function ForcePasswordChange() {
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmedUsername = username.trim();
-    if (trimmedUsername && /\s/.test(trimmedUsername)) {
-      toast.error(translateText("账号名不能包含空白字符"));
-      return;
-    }
-    if (newPassword.length < 8) {
-      toast.error(translateText("新密码至少 8 个字符"));
-      return;
-    }
-    if (newPassword === "JustForward") {
-      toast.error(translateText("新密码不能与初始默认密码相同"));
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      toast.error(translateText("两次输入的密码不一致"));
-      return;
-    }
-    completeMutation.mutate({
-      username: trimmedUsername || undefined,
-      newPassword,
-    });
+    if (trimmedUsername && /\s/.test(trimmedUsername)) { toast.error(translateText("账号名不能包含空白字符")); return; }
+    if (newPassword.length < 8) { toast.error(translateText("新密码至少 8 个字符")); return; }
+    if (newPassword === "JustForward") { toast.error(translateText("新密码不能与初始默认密码相同")); return; }
+    if (newPassword !== confirmPassword) { toast.error(translateText("两次输入的密码不一致")); return; }
+    completeMutation.mutate({ username: trimmedUsername || undefined, newPassword });
   };
 
   return (
@@ -111,81 +120,12 @@ export default function ForcePasswordChange() {
             spellCheck={false}
             disabled={isPending}
           />
-          <p className="text-xs text-muted-foreground">
-            {translateText("可保持默认不修改，或输入新的账号名")}
-          </p>
+          <p className="text-xs text-muted-foreground">{translateText("可保持默认不修改，或输入新的账号名")}</p>
         </div>
-
-        <div className="space-y-2">
-          <Label htmlFor="initial-new-password">{translateText("新密码")}</Label>
-          <div className="relative">
-            <Input
-              id="initial-new-password"
-              type={showNewPassword ? "text" : "password"}
-              placeholder={translateText("请输入新密码（至少 8 位）")}
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              autoComplete="new-password"
-              autoFocus
-              disabled={isPending}
-              className="pr-10"
-            />
-            <button
-              type="button"
-              onClick={() => setShowNewPassword(!showNewPassword)}
-              className="auth-password-toggle"
-              aria-label={translateText(showNewPassword ? "隐藏密码" : "显示密码")}
-              aria-pressed={showNewPassword}
-              disabled={isPending}
-            >
-              {showNewPassword ? <EyeSlashIcon className="h-4 w-4" /> : <EyeIcon className="h-4 w-4" />}
-            </button>
-          </div>
-        </div>
-
-        <div className="space-y-2">
-          <Label htmlFor="initial-confirm-password">{translateText("确认新密码")}</Label>
-          <div className="relative">
-            <Input
-              id="initial-confirm-password"
-              type={showConfirmPassword ? "text" : "password"}
-              placeholder={translateText("请再次输入新密码")}
-              value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
-              autoComplete="new-password"
-              disabled={isPending}
-              className="pr-10"
-            />
-            <button
-              type="button"
-              onClick={() => setShowConfirmPassword(!showConfirmPassword)}
-              className="auth-password-toggle"
-              aria-label={translateText(showConfirmPassword ? "隐藏密码" : "显示密码")}
-              aria-pressed={showConfirmPassword}
-              disabled={isPending}
-            >
-              {showConfirmPassword ? <EyeSlashIcon className="h-4 w-4" /> : <EyeIcon className="h-4 w-4" />}
-            </button>
-          </div>
-        </div>
-
-        <Button
-          type="submit"
-          className="auth-login-submit w-full"
-          size="lg"
-          disabled={isPending}
-        >
-          {isPending ? (
-            <>
-              <SpinnerGapIcon className="h-4 w-4 animate-spin" />
-              {translateText("保存中...")}
-            </>
-          ) : (
-            <>
-              <ShieldCheckIcon className="h-4 w-4" />
-              {translateText("保存并进入面板")}
-            </>
-          )}
+        <PasswordField id="initial-new-password" label={translateText("新密码")} placeholder={translateText("请输入新密码（至少 8 位）")} value={newPassword} onChange={setNewPassword} show={showNewPassword} onToggle={() => setShowNewPassword((v) => !v)} disabled={isPending} autoFocus />
+        <PasswordField id="initial-confirm-password" label={translateText("确认新密码")} placeholder={translateText("请再次输入新密码")} value={confirmPassword} onChange={setConfirmPassword} show={showConfirmPassword} onToggle={() => setShowConfirmPassword((v) => !v)} disabled={isPending} />
+        <Button type="submit" className="auth-login-submit w-full" size="lg" disabled={isPending}>
+          {isPending ? <><SpinnerGapIcon className="h-4 w-4 animate-spin" />{translateText("保存中...")}</> : <><ShieldCheckIcon className="h-4 w-4" />{translateText("保存并进入面板")}</>}
         </Button>
       </form>
     </LoginLayout>

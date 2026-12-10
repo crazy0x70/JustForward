@@ -46,4 +46,7 @@ test("all shared motion implementations consume useMotionEnabled and keep drag t
   assert.doesNotMatch(reduced, /transform:\s*none\s*!important/);
   const sortable = readFileSync("client/src/components/SortableDragHandle.tsx", "utf8");
   assert.match(sortable, /transform: moving \? CSS\.Translate\.toString\(transform\)/);
+
+  const dashboard = readFileSync("client/src/components/DashboardLayout.tsx", "utf8");
+  assert.match(dashboard, /displayUpgradeJob\?\.status === "running" && "justforward-icon-spin"/);
 });

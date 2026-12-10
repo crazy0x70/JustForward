@@ -24,7 +24,7 @@
 
 - Linux 系统（`amd64` / `arm64`，支持 systemd、Alpine OpenRC 与 SysV）。
 - 具备 root 权限，且可访问面板地址（域名或 IP + 端口）。
-- 下载程序和依赖时需能访问 GitHub Releases 下载源（受限网络可使用面板 GitHub 下载加速或 [Agent 代理配置](./agent-proxy-manager.md)）。
+- 下载程序和依赖时会自动测试 GitHub 与 CNB Releases 延迟并择优下载（受限网络也可使用 [Agent 代理配置](./agent-proxy-manager.md)）。
 - 如需 IPv6 转发，主机需具备可用的 IPv6 地址。
 - 需同时在云厂商安全组和系统防火墙中放行业务入口端口及隧道承载端口。
 

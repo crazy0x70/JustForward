@@ -9,7 +9,7 @@ import { PulseIcon } from "@phosphor-icons/react";
 import { getLanguagePreference, initializeLanguage, setLanguagePreference } from "../../i18n";
 import { trpc } from "../../lib/trpc";
 import { TooltipProvider } from "../ui/tooltip";
-import { HostTrafficSummaryCard, HostListFlowPair } from "../../pages/Hosts";
+import { HostTrafficSummaryCard, HostListFlowPair, HostTableNameCell } from "../../pages/Hosts";
 import { HostAgentTrafficCards } from "./HostAgentInfoDialog";
 import HostCard from "./HostCard";
 import { HostDeleteUninstallControl, resolveHostDeletePayload } from "./HostDeleteDialog";
@@ -210,6 +210,35 @@ test("HostCard renders 入向 / 出向 labels and aligned directional icons in z
     assert.match(zhHtml, /12 GB/);
     assert.match(zhHtml, /5 GB/);
 
+    const selectableHtml = renderToStaticMarkup(
+      React.createElement(trpc.Provider, {
+        client,
+        queryClient,
+        children: React.createElement(QueryClientProvider, {
+          client: queryClient,
+          children: React.createElement(TooltipProvider, {
+            children: React.createElement(HostCard, {
+              host: sampleHost,
+              metrics: sampleMetrics,
+              isAdmin: true,
+              canUpgrade: false,
+              refreshInterval: false,
+              onSelect: () => {},
+              onInstallCommand: () => {},
+              onEdit: () => {},
+              onDelete: () => {},
+              onUpgrade: () => {},
+              dragHandle: React.createElement("button", { type: "button", "aria-label": "拖动排序" }, "drag"),
+            }),
+          }),
+        }),
+      }),
+    );
+    assert.doesNotMatch(selectableHtml, /data-theme-host-card="true"[^>]*role="button"|role="button"[^>]*data-theme-host-card="true"/, "HostCard shell must not nest interactive buttons inside role=button");
+    assert.match(selectableHtml, /<button[^>]*type="button"[^>]*title="edge-node-01"[^>]*>edge-node-01<\/button>/, "HostCard exposes a non-nested keyboard button for card inspection");
+    assert.match(selectableHtml, /role="progressbar"[^>]*aria-label="CPU"/);
+    assert.match(selectableHtml, /role="progressbar"[^>]*aria-label="内存"/);
+
     setLanguagePreference("en");
     await initializeLanguage();
     const enHtml = renderCard();
@@ -310,4 +339,29 @@ test("HostTrafficSummaryCard, HostListFlowPair, and HostAgentTrafficCards keep i
     setLanguagePreference(previous);
     await initializeLanguage();
   }
+});
+
+test("HostTableNameCell left-aligns host names with a balanced icon badge and online/offline styling", () => {
+  const onlineHtml = renderToStaticMarkup(
+    React.createElement(HostTableNameCell, {
+      host: { id: 1, name: "HK-BGP-01", isOnline: true },
+    }),
+  );
+  assert.match(onlineHtml, /justify-start/);
+  assert.match(onlineHtml, /text-left/);
+  assert.match(onlineHtml, /flex-1 truncate/);
+  assert.match(onlineHtml, /pearl-icon-badge/);
+  assert.match(onlineHtml, /text-primary/);
+  assert.match(onlineHtml, /title="HK-BGP-01"/);
+  assert.match(onlineHtml, />HK-BGP-01<\/span>/);
+  assert.doesNotMatch(onlineHtml, /justify-center/);
+
+  const offlineHtml = renderToStaticMarkup(
+    React.createElement(HostTableNameCell, {
+      host: { id: 2, name: "US-LAX-Backup", isOnline: false },
+    }),
+  );
+  assert.match(offlineHtml, /text-kumo-subtle opacity-60/);
+  assert.match(offlineHtml, /title="US-LAX-Backup"/);
+  assert.doesNotMatch(offlineHtml, /justify-center/);
 });

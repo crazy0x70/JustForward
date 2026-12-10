@@ -9,8 +9,20 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const (
+	// Lock a sentinel byte past the small PID payload so mandatory Windows byte-range
+	// locks do not block another process from reading the owner PID via os.ReadFile.
+	agentStateLockSentinelOffset = uint32(0x7fffffff)
+	// Compile-time guard verifying single_instance_other.go's syscall.Errno(33) matches
+	// windows.ERROR_LOCK_VIOLATION.
+	_ = uint(windows.ERROR_LOCK_VIOLATION) - 33
+	_ = 33 - uint(windows.ERROR_LOCK_VIOLATION)
+)
+
 func lockAgentStateFile(file *os.File) error {
-	overlapped := new(windows.Overlapped)
+	overlapped := &windows.Overlapped{
+		Offset: agentStateLockSentinelOffset,
+	}
 	return windows.LockFileEx(
 		windows.Handle(file.Fd()),
 		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
@@ -22,7 +34,10 @@ func lockAgentStateFile(file *os.File) error {
 }
 
 func unlockAgentStateFile(file *os.File) error {
-	return windows.UnlockFileEx(windows.Handle(file.Fd()), 0, 1, 0, new(windows.Overlapped))
+	overlapped := &windows.Overlapped{
+		Offset: agentStateLockSentinelOffset,
+	}
+	return windows.UnlockFileEx(windows.Handle(file.Fd()), 0, 1, 0, overlapped)
 }
 
 func lockBBRStateFile(file *os.File, write bool) error {

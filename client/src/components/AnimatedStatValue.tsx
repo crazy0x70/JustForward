@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ElementType } from "react";
 import { cn } from "@/lib/utils";
-import { getLanguage } from "@/i18n";
+import { useLanguage, type Language } from "@/i18n";
 import { useMotionEnabled } from "./MotionPolicy";
 
 const CACHE_PREFIX = "justforward.stat.";
@@ -28,12 +28,13 @@ function textValue(value: string | number | null | undefined) {
 function readCachedValue(
   cacheKey: string | undefined,
   fallbackCacheKeys: string[] = [],
+  language: Language,
 ) {
   if (typeof window === "undefined") return null;
   try {
     const keys = [cacheKey, ...fallbackCacheKeys].filter((key): key is string => !!key);
     for (const key of keys) {
-      const cached = window.localStorage.getItem(`${CACHE_PREFIX}${getLanguage()}.${key}`);
+      const cached = window.localStorage.getItem(`${CACHE_PREFIX}${language}.${key}`);
       if (cached !== null && cached !== "") return cached;
     }
     return null;
@@ -42,11 +43,11 @@ function readCachedValue(
   }
 }
 
-function writeCachedValue(cacheKey: string | undefined, value: string, mirrorCacheKeys: string[] = []) {
+function writeCachedValue(cacheKey: string | undefined, value: string, mirrorCacheKeys: string[] = [], language: Language) {
   if (typeof window === "undefined") return;
   try {
     const keys = [cacheKey, ...mirrorCacheKeys].filter((key): key is string => !!key);
-    keys.forEach((key) => window.localStorage.setItem(`${CACHE_PREFIX}${getLanguage()}.${key}`, value));
+    keys.forEach((key) => window.localStorage.setItem(`${CACHE_PREFIX}${language}.${key}`, value));
   } catch {
     // The value is purely presentational, so private-mode storage failures can be ignored.
   }
@@ -64,15 +65,16 @@ export default function AnimatedStatValue({
   title,
 }: AnimatedStatValueProps) {
   const persist = useContext(StatValuePersistenceContext);
+  const language = useLanguage();
   const motionEnabled = useMotionEnabled();
   if (!persist) { cacheKey = undefined; fallbackCacheKeys = []; mirrorCacheKeys = []; }
   const nextValue = textValue(value);
   const fallback = useMemo(() => textValue(fallbackValue ?? value), [fallbackValue, value]);
   const fallbackCacheKeySignature = fallbackCacheKeys.join("\u0000");
   const mirrorCacheKeySignature = mirrorCacheKeys.join("\u0000");
-  const currentCacheKey = cacheKey || "";
+  const currentCacheKey = cacheKey ? `${language}.${cacheKey}` : "";
   const [cachedState, setCachedState] = useState(() => {
-    const cached = readCachedValue(cacheKey, fallbackCacheKeys);
+    const cached = readCachedValue(cacheKey, fallbackCacheKeys, language);
     return { key: currentCacheKey, value: cached ?? fallback, hasCachedValue: cached !== null };
   });
   const lastResolvedValueRef = useRef({
@@ -81,20 +83,20 @@ export default function AnimatedStatValue({
   });
 
   useEffect(() => {
-    const cached = readCachedValue(cacheKey, fallbackCacheKeys);
+    const cached = readCachedValue(cacheKey, fallbackCacheKeys, language);
     setCachedState({ key: currentCacheKey, value: cached ?? fallback, hasCachedValue: cached !== null });
-  }, [cacheKey, currentCacheKey, fallback, fallbackCacheKeySignature]);
+  }, [cacheKey, currentCacheKey, fallback, fallbackCacheKeySignature, language]);
 
   useEffect(() => {
     if (loading) return;
     lastResolvedValueRef.current = { key: currentCacheKey, value: nextValue };
     setCachedState({ key: currentCacheKey, value: nextValue, hasCachedValue: true });
-    writeCachedValue(cacheKey, nextValue, mirrorCacheKeys);
-  }, [cacheKey, currentCacheKey, loading, mirrorCacheKeySignature, nextValue]);
+    writeCachedValue(cacheKey, nextValue, mirrorCacheKeys, language);
+  }, [cacheKey, currentCacheKey, language, loading, mirrorCacheKeySignature, nextValue]);
 
   const cachedValue = cachedState.key === currentCacheKey
     ? cachedState.value
-    : readCachedValue(cacheKey, fallbackCacheKeys) ?? "";
+    : readCachedValue(cacheKey, fallbackCacheKeys, language) ?? "";
   const hasCachedValue = cachedState.key === currentCacheKey
     ? cachedState.hasCachedValue
     : cachedValue !== "";

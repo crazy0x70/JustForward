@@ -134,6 +134,7 @@ test("host headers and rows share their configured columns and keep the name cel
   assert.doesNotMatch(table, /min-w-\[1340px\]|w-\[320px\]|HostListResourceBundle/);
   const name = source.slice(source.indexOf('case "name":'), source.indexOf('case "status":'));
   assert.doesNotMatch(name, /<HostRegionBadge|<HostLoad|<HostListStatusBadge/);
+  assert.match(table, /col\.id === "name" \? "px-4 text-left" : "text-center"/);
   for (const id of ["address", "version", "uptime", "cpu", "memory", "total", "network", "actions"]) assert.ok(source.includes(`case "${id}":`), id);
   assert.doesNotMatch(table, /host-table-frozen-left|host-table-frozen-right|sticky right-0|left-\[44px\]/);
 });
@@ -408,4 +409,43 @@ test("useAutoFitTableColumns clamps widths, preserves defaults, ignores jitter, 
   assert.match(usersSource, /useAutoFitTableColumns\(\{[\s\S]*?deps:\s*\[isLoading,\s*pagedUsers/);
   const hostsSource = readFileSync("client/src/pages/Hosts.tsx", "utf8");
   assert.match(hostsSource, /useAutoFitTableColumns\(\{[\s\S]*?isError[\s\S]*?isInitialLoadingWithoutCache/);
+});
+
+test("auto-fit column bounds prevent long unbreakable values from blowing out host, rule, tunnel, port-forward, and user tables while preserving manual resize max", () => {
+  const hostNameCol = HOST_TABLE_COLUMNS.find((col) => col.id === "name")!;
+  const ruleNameCol = RULE_TABLE_COLUMNS.find((col) => col.id === "name")!;
+  const ruleRouteCol = RULE_TABLE_COLUMNS.find((col) => col.id === "route")!;
+
+  assert.ok(clampAutoFitWidth(1030, hostNameCol) <= 320, `host name auto-fit width must be bounded, got ${clampAutoFitWidth(1030, hostNameCol)}`);
+  assert.ok(clampAutoFitWidth(1030, ruleNameCol) <= 320, `rule name auto-fit width must be bounded, got ${clampAutoFitWidth(1030, ruleNameCol)}`);
+  assert.ok(clampAutoFitWidth(1030, ruleRouteCol) <= 360, `rule route auto-fit width must be bounded, got ${clampAutoFitWidth(1030, ruleRouteCol)}`);
+
+  // Manual user overrides still respect column.max (1200) even when auto-fit is capped by autoMax.
+  const hostCols = hostTableColumns(defaultHostTableLayout());
+  const resolvedWithAuto = resolveEffectiveColumns(hostCols, {}, { name: 1046 });
+  assert.ok(resolvedWithAuto.find((col) => col.id === "name")!.width <= 320);
+  const resolvedWithUser = resolveEffectiveColumns(hostCols, { name: 900 }, { name: 1046 });
+  assert.equal(resolvedWithUser.find((col) => col.id === "name")!.width, 900);
+
+  // Every Host and Rule table column keeps its effective auto-fit ceiling within [width, min(max, 420)].
+  for (const col of [...HOST_TABLE_COLUMNS, ...RULE_TABLE_COLUMNS]) {
+    const autoMax = (col as { autoMax?: number }).autoMax;
+    const effectiveMax = autoMax !== undefined ? Math.min(col.max, autoMax) : col.max;
+    assert.ok(effectiveMax >= col.width && effectiveMax <= col.max, `${col.id} effective auto-fit max ${effectiveMax} within [${col.width}, ${col.max}]`);
+    assert.ok(effectiveMax <= 420, `${col.id} effective auto-fit max ${effectiveMax} prevents runaway expansion`);
+    assert.equal(clampAutoFitWidth(1500, col), effectiveMax, `${col.id} clamps extreme content to ${effectiveMax}`);
+  }
+});
+
+test("Users desktop table default columns fit within the 1440x900 desktop scroll viewport with bounded auto-fit", () => {
+  const usersSource = readFileSync("client/src/pages/Users.tsx", "utf8");
+  const userColsBlock = usersSource.slice(usersSource.indexOf("const USER_TABLE_COLUMNS"), usersSource.indexOf("];", usersSource.indexOf("const USER_TABLE_COLUMNS")));
+  const userCols = [...userColsBlock.matchAll(/\{\s*id:\s*"([^"]+)"[^}]*width:\s*(\d+)[^}]*min:\s*(\d+)[^}]*max:\s*(\d+)(?:[^}]*autoMax:\s*(\d+))?/g)]
+    .map((m) => ({ id: m[1], width: Number(m[2]), min: Number(m[3]), max: Number(m[4]), autoMax: m[5] ? Number(m[5]) : undefined }));
+  assert.equal(userCols.length, 8, "all 8 Users columns parsed");
+  const defaultTotalWidth = userCols.reduce((sum, col) => sum + col.width, 0);
+  assert.ok(defaultTotalWidth <= 1100, `Users default total width (${defaultTotalWidth}px) must fit comfortably inside 1123px desktop viewport`);
+  for (const col of userCols) {
+    assert.ok(col.autoMax !== undefined && col.autoMax >= col.width && col.autoMax <= col.max && col.autoMax <= 300, `Users column ${col.id} autoMax bounded`);
+  }
 });

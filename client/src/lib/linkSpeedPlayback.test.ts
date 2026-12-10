@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import type { LinkSpeedSample, LinkSpeedStatus } from "../../../shared/linkSpeed";
-import { LinkSpeedPlayback } from "./linkSpeedPlayback";
+import { LinkSpeedPlayback, resolveLinkSpeedInitialJob } from "./linkSpeedPlayback";
 
 const points = (n: number, direction: "upload" | "download" = "upload"): LinkSpeedSample[] =>
   Array.from({ length: n }, (_, i) => ({ direction, elapsedMs: (i + 1) * 100, bytes: (i + 1) * 1000, mbps: i + 1 }));
@@ -48,4 +49,32 @@ test("bounds backlog on reopen/stall and flushes for cancellation/reduced motion
   assert.equal(p.count, 0);
   p.receive(job(points(5), "completed", "three"), 2000);
   assert.equal(p.count, 5); assert.equal(p.pending, false);
+});
+
+test("reopening LinkSpeedTest avoids locking onto stale cached job while refetching and adopts newer job", () => {
+  const jobA = job(points(3), "completed", "job-a");
+  const jobB = job(points(2), "upload", "job-b");
+
+  // Closed dialog always clears initial job.
+  assert.equal(resolveLinkSpeedInitialJob(jobA, jobA, { open: false, isFetching: false, active: false }), null);
+
+  // Reopening while refetching stale cache (job A) must not lock initial to job A.
+  assert.equal(resolveLinkSpeedInitialJob(null, jobA, { open: true, isFetching: true, active: false }), null);
+
+  // Once refetch resolves with newer job B, initial adopts job B.
+  assert.equal(resolveLinkSpeedInitialJob(null, jobB, { open: true, isFetching: false, active: false }), jobB);
+
+  // While viewing idle job A, a completed refetch with newer job B updates initial.
+  assert.equal(resolveLinkSpeedInitialJob(jobA, jobB, { open: true, isFetching: false, active: false }), jobB);
+
+  // While actively running job B, do not clobber with stale job A.
+  assert.equal(resolveLinkSpeedInitialJob(jobB, jobA, { open: true, isFetching: false, active: true }), jobB);
+
+  const src = readFileSync("client/src/components/LinkSpeedTest.tsx", "utf8");
+  assert.equal(
+    (src.match(/utils\.linkSpeed\.latest\.setData\(\{\s*resourceType,\s*resourceId\s*\},\s*result\)/g) || []).length,
+    2,
+    "both start.onSuccess and cancel.onSuccess must update utils.linkSpeed.latest cache",
+  );
+  assert.match(src, /resolveLinkSpeedInitialJob\(/);
 });

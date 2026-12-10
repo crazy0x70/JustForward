@@ -72,3 +72,19 @@ for (const [fail, code] of [
   state.indexes.get("users")!.clear();
   await assert.rejects(ensureDatabaseSchema(state.pool as any), error => error === state.error);
 });
+
+test("PostgreSQL declares PRIMARY KEY on system_settings and avoids duplicate inline UNIQUE clauses", async () => {
+  const state = postgresSchema();
+  state.columns.delete("system_settings");
+  state.columns.delete("users");
+  state.indexes.set("users", new Set());
+  await ensureDatabaseSchema(state.pool as any);
+  const createSystemSettings = state.queries.find(sql => sql.startsWith('CREATE TABLE IF NOT EXISTS "system_settings"'));
+  assert.ok(createSystemSettings);
+  assert.match(createSystemSettings, /"key" VARCHAR\(191\) NOT NULL PRIMARY KEY/);
+  assert.doesNotMatch(createSystemSettings, /\bUNIQUE\b/);
+  const createUsers = state.queries.find(sql => sql.startsWith('CREATE TABLE IF NOT EXISTS "users"'));
+  assert.ok(createUsers);
+  assert.doesNotMatch(createUsers, /\bUNIQUE\s*\(/, "must not duplicate named uniq_* indexes with inline UNIQUE constraints");
+  assert.ok(state.queries.some(sql => sql.startsWith('CREATE UNIQUE INDEX IF NOT EXISTS "uniq_users_username"')));
+});

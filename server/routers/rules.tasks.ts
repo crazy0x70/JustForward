@@ -7,8 +7,7 @@ import { RuleTaskQueue, RuleTaskAuthorizationError, RuleTaskStopError, RULE_TASK
 import { crudRulesRouter } from "./rules.crud";
 import { getAuthSessionIdentity } from "../repositories/sessionRepository";
 import { getUserById } from "../repositories/userRepository";
-import { getSetting } from "../repositories/settingsRepository";
-import { getSessionKindField, isSessionLeaseOwnedByAnother, parseSessionLease } from "../session";
+import { hasOtherUserSessionLease } from "../session";
 import { DEV_ADMIN_USERNAME, isDevPanelMode } from "../devPanel";
 import { databaseHealth, isDatabaseBusyError } from "../databaseHealthState";
 
@@ -21,7 +20,7 @@ async function executionContext(actor: RuleTaskActor): Promise<TrpcContext> {
       const identity = actor.sid ? await getAuthSessionIdentity(actor.userId, actor.sid, actor.kind) : null;
       const user = identity?.session ? identity.user : actor.dev && isDevPanelMode() ? await getUserById(actor.userId) : null;
       if (!user || (user as any).accountEnabled === false || (user as any).mustChangePassword || actor.dev && user.username !== DEV_ADMIN_USERNAME) throw new RuleTaskAuthorizationError("登录或账号已失效，任务未继续执行");
-      if (actor.sid && await getSetting("allowMultiDeviceLogin") !== "true" && isSessionLeaseOwnedByAnother(parseSessionLease(String((user as any)[getSessionKindField(actor.kind)] || "")), actor.sid)) {
+      if (actor.sid && hasOtherUserSessionLease(user as any, actor.sid)) {
         throw new RuleTaskAuthorizationError("登录已被替换，任务未继续执行");
       }
       return { user, authSession: null, authFailureReason: null,
@@ -62,11 +61,11 @@ export const queuedRuleTasks = new RuleTaskQueue(async (actor, action) => {
 export const ruleTasksRouter = router({
   enqueueTask: protectedProcedure.input(enqueueRuleTaskSchema).mutation(({ ctx, input }) => {
     const sid = ctx.authSession?.sid || null;
-    const dev = !sid && isDevPanelMode() && ctx.user.username === DEV_ADMIN_USERNAME;
-    if (!sid && !dev) throw new TRPCError({ code: "UNAUTHORIZED", message: "请重新登录后提交任务" });
+    const isDevSession = isDevPanelMode() && ctx.user.username === DEV_ADMIN_USERNAME && (!sid || sid === "dev-panel");
+    if (!sid && !isDevSession) throw new TRPCError({ code: "UNAUTHORIZED", message: "请重新登录后提交任务" });
     try {
-      return { instanceId: RULE_TASK_INSTANCE_ID, task: queuedRuleTasks.enqueue({ userId: ctx.user.id, sid,
-        kind: ctx.authSession?.kind || "browser", dev, requestId: input.requestId }, input) };
+      return { instanceId: RULE_TASK_INSTANCE_ID, task: queuedRuleTasks.enqueue({ userId: ctx.user.id, sid: isDevSession ? null : sid,
+        kind: ctx.authSession?.kind || "browser", dev: isDevSession, requestId: input.requestId }, input) };
     } catch (cause) { throw new TRPCError({ code: "TOO_MANY_REQUESTS", message: (cause as Error).message, cause }); }
   }),
   taskStatus: protectedProcedure.input(z.object({ ids: z.array(z.string().uuid()).max(20) })).query(({ ctx, input }) => ({

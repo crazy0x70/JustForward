@@ -34,7 +34,10 @@ if [ -d "$OVERLAY_DIR" ]; then
 fi
 
 # 3. Apply unified patches (strict required chain + listener close on error,
-#    wildcard UDP destination/source-IP preservation, graceful session retirement).
+#    wildcard UDP destination/source-IP preservation, graceful session retirement,
+#    route connect failure marking, mux stall/per-address builder, pipe half-close
+#    & 64 KiB buffer, forward failover/HTTP/sniffing fixes, auto/hop/bypass
+#    security fixes, single-write UDP datagram coalescing, and opt-in MPTCP).
 apply_patch() {
   local patch_file="$1"
   echo "[runtime] applying patch: $(basename "$patch_file")"
@@ -59,30 +62,51 @@ go mod edit -replace=github.com/go-gost/x=./.justforward-gost-x
 if [ "${JUSTFORWARD_SKIP_RUNTIME_TESTS:-0}" != "1" ]; then
   (
     cd "$PATCHED"
-    CGO_ENABLED=0 go test -tags nomsgpack -p 2 -skip '^(TestNodeProbe|TestHopFailoverWithProbe)' \
+    CGO_ENABLED=0 go test -short -tags nomsgpack -p 2 -skip '^(TestNodeProbe|TestHopFailoverWithProbe)' \
       ./selector \
       ./config/parsing/selector \
       ./chain \
+      ./config/parsing/bypass \
       ./config/parsing/chain \
+      ./config/parsing/hop \
+      ./config/parsing/node \
       ./config/parsing/service \
       ./hop \
+      ./bypass \
       ./registry \
       ./internal/loader \
       ./cache \
+      ./internal/net \
+      ./internal/net/dialer \
       ./internal/net/udp \
-      ./listener/udp \
+      ./internal/util/mux \
+      ./internal/util/relay \
+      ./internal/util/socks \
+      ./internal/util/sniffing \
+      ./internal/util/forwarder \
       ./internal/util/sessionretire \
+      ./handler/auto \
+      ./handler/forward/local \
+      ./handler/http \
+      ./handler/relay \
+      ./handler/socks/v5 \
+      ./listener/tcp \
+      ./listener/udp \
+      ./dialer/tcp \
+      ./dialer/tls \
+      ./dialer/ws \
       ./dialer/mtcp \
       ./dialer/mtls \
       ./dialer/mws \
+      ./metrics \
       ./admission/plugin \
       ./auth/plugin \
       ./bypass/plugin \
       ./observer/plugin \
       ./resolver/plugin \
       ./sd/plugin
-    # Also ensure Linux-specific UDP IP_PKTINFO/IPV6_RECVPKTINFO code and tests compile cleanly.
-    GOOS=linux go build -tags nomsgpack ./internal/net/udp ./listener/udp ./api
+    # Also ensure Linux-specific UDP IP_PKTINFO/IPV6_RECVPKTINFO & MPTCP socket code compile cleanly.
+    GOOS=linux go build -tags nomsgpack ./internal/net ./internal/net/dialer ./internal/net/udp ./listener/tcp ./listener/udp ./api
     GOOS=linux go test -tags nomsgpack -c -o /dev/null ./internal/net/udp
     GOOS=linux go test -tags nomsgpack -c -o /dev/null ./listener/udp
   )

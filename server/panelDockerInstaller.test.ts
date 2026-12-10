@@ -42,15 +42,15 @@ test("panel one-click installer scripts and single-file SEA runtime artifacts st
   assert.equal(fs.existsSync(path.join(process.cwd(), "scripts/install-agent.sh")), true);
 });
 
-test("systemRouter, Settings, and githubAccelerator use Docker Compose commands and never reference removed panel scripts", () => {
+test("systemRouter, Settings, and releaseSources use Docker Compose commands and never reference removed panel scripts or GitHub accelerator", () => {
   const routerSource = fs.readFileSync(path.join(process.cwd(), "server/_core/systemRouter.ts"), "utf8");
   const settingsSource = fs.readFileSync(path.join(process.cwd(), "client/src/pages/Settings.tsx"), "utf8");
-  const acceleratorSource = fs.readFileSync(path.join(process.cwd(), "shared/githubAccelerator.ts"), "utf8");
+  const releaseSources = fs.readFileSync(path.join(process.cwd(), "shared/releaseSources.ts"), "utf8");
 
   for (const [label, source] of [
     ["systemRouter.ts", routerSource],
     ["Settings.tsx", settingsSource],
-    ["githubAccelerator.ts", acceleratorSource],
+    ["releaseSources.ts", releaseSources],
   ] as const) {
     assert.doesNotMatch(source, /install-panel-docker\.sh/, `${label}: must not reference removed install-panel-docker.sh`);
     assert.doesNotMatch(source, /install-panel-local\.sh/, `${label}: must not reference install-panel-local.sh`);
@@ -58,9 +58,10 @@ test("systemRouter, Settings, and githubAccelerator use Docker Compose commands 
     assert.doesNotMatch(source, /justforward-panel-v.*\.tar\.gz/, `${label}: must not reference portable panel tarballs`);
     assert.doesNotMatch(source, /panelBundleAsset/, `${label}: must not reference panelBundleAsset helpers`);
   }
-  assert.match(acceleratorSource, /docker compose pull && docker compose up -d/);
+  assert.match(releaseSources, /docker compose pull && docker compose up -d/);
   assert.match(routerSource, /installDockerPanelOverlayFromRegistry/);
-  assert.doesNotMatch(settingsSource, /查看升级命令|版本回退|Docker 部署请使用一键升级脚本|Docker 部署端口由映射管理/);
+  assert.match(routerSource, /probePreferredReleaseSource/);
+  assert.doesNotMatch(settingsSource, /查看升级命令|版本回退|Docker 部署请使用一键升级脚本|Docker 部署端口由映射管理|githubAccelerator|GitHub 下载加速/);
 });
 
 test("Dockerfile Stage 3 hardcodes container defaults, exposes 54321 and 54322, runs via non-root entrypoint, and probes /api/database-health?probe=container", () => {
@@ -153,10 +154,15 @@ test("docker-entrypoint.sh repairs root-owned data volume ownership when uid=0 a
   }
 });
 
-test("Settings invalidates system.upgradeStatus whenever GitHub accelerator URL or toggles change", () => {
+test("Settings synchronizes manual update check with sidebar notice via shared pending gate and cache writes", () => {
   const settingsSrc = fs.readFileSync(path.join(process.cwd(), "client/src/pages/Settings.tsx"), "utf8");
-  const matches = settingsSrc.match(/utils\.system\.upgradeStatus\.invalidate\(\)/g) ?? [];
-  assert.ok(matches.length >= 3, `expected >= 3 upgradeStatus invalidations in Settings.tsx, found ${matches.length}`);
+  const layoutSrc = fs.readFileSync(path.join(process.cwd(), "client/src/components/DashboardLayout.tsx"), "utf8");
+  assert.match(settingsSrc, /setManualUpdateCheckPending\(true\)/);
+  assert.match(settingsSrc, /utils\.system\.checkUpdate\.cancel\(undefined\)/);
+  assert.match(settingsSrc, /utils\.system\.checkUpdate\.setData\(undefined,\s*fresh\)/);
+  assert.match(settingsSrc, /utils\.system\.upgradeStatus\.setData\(undefined/);
+  assert.match(layoutSrc, /useManualUpdateCheckPending\(\)/);
+  assert.match(layoutSrc, /!manualUpdateCheckPending/);
 });
 
 test("build-agent-release.sh preserves writable go env GOCACHE before falling back to .cache/go-build", () => {

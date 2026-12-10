@@ -1,6 +1,6 @@
 # 数据库配置
 
-JustForward 支持 SQLite、MySQL 和 PostgreSQL。Docker 容器首次启动默认使用本地 SQLite（`./data/justforward.db`），登录后可在「系统设置 → 数据库配置」在线测试并切换至外部 MySQL 或 PostgreSQL。
+JustForward 支持 SQLite、MySQL 和 PostgreSQL。Docker 容器首次启动默认使用本地 SQLite（`./data/justforward.db`），登录后可在「系统设置 → 备份恢复 → 数据库在线切换」在线测试并切换至外部 MySQL 或 PostgreSQL。
 
 ## 如何选择
 
@@ -14,7 +14,7 @@ JustForward 支持 SQLite、MySQL 和 PostgreSQL。Docker 容器首次启动默�
 
 ## 配置入口和优先级
 
-默认使用本地 SQLite（`./data/justforward.db`）；如需切换到外部 MySQL / PostgreSQL，请在后台「系统设置 → 数据库配置」选择类型并填写地址、端口、数据库名、账号、密码及 SSL 后测试连接并应用。
+默认使用本地 SQLite（`./data/justforward.db`）；如需切换到外部 MySQL / PostgreSQL，请在后台「系统设置 → 备份恢复 → 数据库在线切换」选择类型并填写地址、端口、数据库名、账号、密码及 SSL 后测试连接并应用。
 
 数据库连接配置写入 `database.json`（默认 `/data/database.json`，由 `DATABASE_CONFIG_PATH` 决定）；SQLite 文件位置默认 `/data/justforward.db`（由 `SQLITE_PATH` 决定），详见 [目录与日志](./paths-logs.md)。
 

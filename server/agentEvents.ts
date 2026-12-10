@@ -2,7 +2,6 @@ import crypto from "crypto";
 import type { Response } from "express";
 import { AGENT_VERSION } from "./_core/systemRouter";
 import { isReleaseSemver } from "../shared/versions";
-import { normalizeGithubAcceleratorUrl } from "../shared/githubAccelerator";
 import { agentTokenFingerprint, encryptPayload } from "./agentCrypto";
 import { invalidateAgentStableHeartbeatPlan } from "./agentHeartbeatGate";
 import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
@@ -11,19 +10,11 @@ import { registerDatabaseCloseHook } from "./dbRuntime";
 const VERBOSE_AGENT_EVENTS = /^(1|true|yes|on)$/i.test(String(process.env.JUSTFORWARD_VERBOSE_AGENT_EVENTS || ""));
 
 type AgentEventClient = {
-  hostId: number;
-  token: string;
-  res: Response;
-  closed: boolean;
-  backpressured: boolean;
-  pendingFrames: string[];
-  pendingBytes: number;
-  drainTimer: ReturnType<typeof setTimeout> | null;
-  heartbeatTimer: ReturnType<typeof setInterval> | null;
+  hostId: number; token: string; res: Response; closed: boolean; backpressured: boolean;
+  pendingFrames: string[]; pendingBytes: number;
+  drainTimer: ReturnType<typeof setTimeout> | null; heartbeatTimer: ReturnType<typeof setInterval> | null;
   closeListeners: Set<() => void>;
-  onDrain: () => void;
-  onResponseClose: () => void;
-  onResponseError: () => void;
+  onDrain: () => void; onResponseClose: () => void; onResponseError: () => void;
 };
 
 export type AgentEventStreamHandle = {
@@ -33,12 +24,11 @@ export type AgentEventStreamHandle = {
   onClose: (listener: () => void) => () => void;
 };
 
-type AgentEventStreamOptions = {
-  heartbeatIntervalMs?: number;
-};
+export type AgentUninstallTombstoneInfo = { hostId: number; token: string; reason: string };
+export type AgentPanelUrlPushPayload = { targetPanelUrl: string; rolloutId: string; issuedAt: number };
 
-type AgentRefreshOptions = {
-  urgent?: boolean;
+type AgentUninstallTombstoneRecord = AgentUninstallTombstoneInfo & {
+  tokenHashHex: string; tokenSha256: Buffer; fingerprint: string; expiresAt: number;
 };
 
 const agentEventClients = new Map<number, AgentEventClient>();
@@ -46,15 +36,14 @@ const hostMetricsWatchUntil = new Map<number, number>();
 const hostTcpingRequestUntil = new Map<number, number>();
 const hostRefreshPushedAt = new Map<number, number>();
 const agentEventLogAt = new Map<string, number>();
+const agentUninstallTombstones = new Map<string, AgentUninstallTombstoneRecord>();
+const agentUninstallTombstonesByFingerprint = new Map<string, AgentUninstallTombstoneRecord>();
+
 const AGENT_REFRESH_COALESCE_MS = 1500;
 const AGENT_EVENT_LOG_INTERVAL_MS = 5 * 60 * 1000;
 const AGENT_EVENT_LOG_CACHE_MAX = 4096;
 const AGENT_EVENT_HOST_CACHE_MAX = 20_000;
 const AGENT_EVENT_CACHE_RETENTION_MS = 60 * 60 * 1000;
-
-// ServerResponse starts applying backpressure at a small socket high-water mark.
-// Keep a modest, explicit queue while waiting for `drain`; reconnecting the Agent
-// is safer than allowing a dead connection to retain an unbounded desired state.
 const AGENT_EVENT_MAX_PENDING_FRAMES = 16;
 const AGENT_EVENT_MAX_PENDING_BYTES = 1024 * 1024;
 const AGENT_EVENT_GLOBAL_MAX_PENDING_BYTES = 32 * 1024 * 1024;
@@ -63,42 +52,23 @@ const AGENT_UNINSTALL_TOMBSTONE_TTL_MS = 15 * 60 * 1000;
 const AGENT_UNINSTALL_TOMBSTONE_MAX = 1024;
 let agentEventPendingBytes = 0;
 
-export type AgentUninstallTombstoneInfo = {
-  hostId: number;
-  token: string;
-  reason: string;
+const hashAgentTokenSha256 = (token: string) => crypto.createHash("sha256").update(token, "utf8").digest();
+const toTombstoneInfo = (e: AgentUninstallTombstoneRecord): AgentUninstallTombstoneInfo => ({ hostId: e.hostId, token: e.token, reason: e.reason });
+const removeTombstoneEntry = (hashHex: string, entry: AgentUninstallTombstoneRecord | undefined) => {
+  agentUninstallTombstones.delete(hashHex);
+  if (entry && agentUninstallTombstonesByFingerprint.get(entry.fingerprint) === entry) {
+    agentUninstallTombstonesByFingerprint.delete(entry.fingerprint);
+  }
 };
-
-type AgentUninstallTombstoneRecord = AgentUninstallTombstoneInfo & {
-  tokenHashHex: string;
-  tokenSha256: Buffer;
-  fingerprint: string;
-  expiresAt: number;
-};
-
-const agentUninstallTombstones = new Map<string, AgentUninstallTombstoneRecord>();
-const agentUninstallTombstonesByFingerprint = new Map<string, AgentUninstallTombstoneRecord>();
-
-function hashAgentTokenSha256(token: string) {
-  return crypto.createHash("sha256").update(token, "utf8").digest();
-}
 
 export function pruneAgentUninstallTombstones(now = Date.now()) {
   for (const [hashHex, entry] of agentUninstallTombstones) {
-    if (entry.expiresAt <= now) {
-      agentUninstallTombstones.delete(hashHex);
-      if (agentUninstallTombstonesByFingerprint.get(entry.fingerprint) === entry) {
-        agentUninstallTombstonesByFingerprint.delete(entry.fingerprint);
-      }
-    }
+    if (entry.expiresAt <= now) removeTombstoneEntry(hashHex, entry);
   }
 }
 
 export function registerAgentUninstallTombstone(
-  hostId: number,
-  rawToken: string,
-  reason = "host-deleted",
-  options: { ttlMs?: number; now?: number } = {},
+  hostId: number, rawToken: string, reason = "host-deleted", options: { ttlMs?: number; now?: number } = {},
 ) {
   const token = String(rawToken || "").trim();
   if (!token || token.length > 256) return false;
@@ -109,32 +79,16 @@ export function registerAgentUninstallTombstone(
   const tokenSha256 = hashAgentTokenSha256(token);
   const tokenHashHex = tokenSha256.toString("hex");
   const fingerprint = agentTokenFingerprint(token).toLowerCase();
-
-  const existing = agentUninstallTombstones.get(tokenHashHex);
-  if (existing) {
-    agentUninstallTombstones.delete(tokenHashHex);
-    if (agentUninstallTombstonesByFingerprint.get(existing.fingerprint) === existing) {
-      agentUninstallTombstonesByFingerprint.delete(existing.fingerprint);
-    }
-  }
+  removeTombstoneEntry(tokenHashHex, agentUninstallTombstones.get(tokenHashHex));
   while (agentUninstallTombstones.size >= AGENT_UNINSTALL_TOMBSTONE_MAX) {
     const oldestKey = agentUninstallTombstones.keys().next().value;
     if (oldestKey === undefined) break;
-    const evicted = agentUninstallTombstones.get(oldestKey);
-    agentUninstallTombstones.delete(oldestKey);
-    if (evicted && agentUninstallTombstonesByFingerprint.get(evicted.fingerprint) === evicted) {
-      agentUninstallTombstonesByFingerprint.delete(evicted.fingerprint);
-    }
+    removeTombstoneEntry(oldestKey, agentUninstallTombstones.get(oldestKey));
   }
 
   const record: AgentUninstallTombstoneRecord = {
-    hostId: Math.max(0, Math.floor(Number(hostId) || 0)),
-    token,
-    reason: String(reason || "host-deleted"),
-    tokenHashHex,
-    tokenSha256,
-    fingerprint,
-    expiresAt: now + ttlMs,
+    hostId: Math.max(0, Math.floor(Number(hostId) || 0)), token, reason: String(reason || "host-deleted"),
+    tokenHashHex, tokenSha256, fingerprint, expiresAt: now + ttlMs,
   };
   agentUninstallTombstones.set(tokenHashHex, record);
   agentUninstallTombstonesByFingerprint.set(fingerprint, record);
@@ -147,10 +101,7 @@ export function clearAgentUninstallTombstone(rawToken: string) {
   const tokenHashHex = hashAgentTokenSha256(token).toString("hex");
   const existing = agentUninstallTombstones.get(tokenHashHex);
   if (!existing) return false;
-  agentUninstallTombstones.delete(tokenHashHex);
-  if (agentUninstallTombstonesByFingerprint.get(existing.fingerprint) === existing) {
-    agentUninstallTombstonesByFingerprint.delete(existing.fingerprint);
-  }
+  removeTombstoneEntry(tokenHashHex, existing);
   return true;
 }
 
@@ -158,10 +109,7 @@ export function clearAllAgentUninstallTombstones() {
   agentUninstallTombstones.clear();
   agentUninstallTombstonesByFingerprint.clear();
 }
-
-registerDatabaseCloseHook(() => {
-  clearAllAgentUninstallTombstones();
-});
+registerDatabaseCloseHook(clearAllAgentUninstallTombstones);
 
 export function hasAgentUninstallTombstones(now = Date.now()) {
   if (agentUninstallTombstones.size === 0) return false;
@@ -169,42 +117,22 @@ export function hasAgentUninstallTombstones(now = Date.now()) {
   return agentUninstallTombstones.size > 0;
 }
 
-export function resolveAgentUninstallTombstoneByToken(
-  rawToken: unknown,
-  now = Date.now(),
-): AgentUninstallTombstoneInfo | null {
-  if (agentUninstallTombstones.size === 0) return null;
+export function resolveAgentUninstallTombstoneByToken(rawToken: unknown, now = Date.now()): AgentUninstallTombstoneInfo | null {
   const token = String(rawToken || "").trim();
-  if (!token || token.length > 256) return null;
+  if (agentUninstallTombstones.size === 0 || !token || token.length > 256) return null;
   pruneAgentUninstallTombstones(now);
   const candidateSha256 = hashAgentTokenSha256(token);
   const entry = agentUninstallTombstones.get(candidateSha256.toString("hex"));
-  if (!entry) return null;
-  if (entry.tokenSha256.length !== candidateSha256.length || !crypto.timingSafeEqual(entry.tokenSha256, candidateSha256)) {
-    return null;
-  }
-  return {
-    hostId: entry.hostId,
-    token: entry.token,
-    reason: entry.reason,
-  };
+  if (!entry || entry.tokenSha256.length !== candidateSha256.length || !crypto.timingSafeEqual(entry.tokenSha256, candidateSha256)) return null;
+  return toTombstoneInfo(entry);
 }
 
-export function resolveAgentUninstallTombstoneByFingerprint(
-  rawFingerprint: unknown,
-  now = Date.now(),
-): AgentUninstallTombstoneInfo | null {
-  if (agentUninstallTombstones.size === 0) return null;
+export function resolveAgentUninstallTombstoneByFingerprint(rawFingerprint: unknown, now = Date.now()): AgentUninstallTombstoneInfo | null {
   const fingerprint = String(rawFingerprint || "").trim().toLowerCase();
-  if (!/^[a-f0-9]{32}$/.test(fingerprint)) return null;
+  if (agentUninstallTombstones.size === 0 || !/^[a-f0-9]{32}$/.test(fingerprint)) return null;
   pruneAgentUninstallTombstones(now);
   const entry = agentUninstallTombstonesByFingerprint.get(fingerprint);
-  if (!entry) return null;
-  return {
-    hostId: entry.hostId,
-    token: entry.token,
-    reason: entry.reason,
-  };
+  return entry ? toTombstoneInfo(entry) : null;
 }
 
 export function getAgentUninstallTombstoneTokens(now = Date.now()): string[] {
@@ -213,56 +141,33 @@ export function getAgentUninstallTombstoneTokens(now = Date.now()): string[] {
   return Array.from(agentUninstallTombstones.values(), (entry) => entry.token);
 }
 
-export function getAgentEventQueueStats() {
-  return {
-    clients: agentEventClients.size,
-    pendingBytes: agentEventPendingBytes,
-    maxPendingBytes: AGENT_EVENT_GLOBAL_MAX_PENDING_BYTES,
-  };
-}
-
-function shouldLogAgentEventIssue(key: string, intervalMs = AGENT_EVENT_LOG_INTERVAL_MS) {
-  const now = Date.now();
-  const lastAt = agentEventLogAt.get(key) || 0;
-  if (now - lastAt < intervalMs) return false;
-  setBoundedMapValue(agentEventLogAt, key, now, AGENT_EVENT_LOG_CACHE_MAX);
-  return true;
-}
+export const getAgentEventQueueStats = () => ({
+  clients: agentEventClients.size, pendingBytes: agentEventPendingBytes, maxPendingBytes: AGENT_EVENT_GLOBAL_MAX_PENDING_BYTES,
+});
 
 function logAgentEventIssue(hostId: number, event: string, reason: string) {
-  if (!shouldLogAgentEventIssue(`${hostId}:${event}:${reason}`)) return;
+  const key = `${hostId}:${event}:${reason}`;
+  const now = Date.now();
+  if (now - (agentEventLogAt.get(key) || 0) < AGENT_EVENT_LOG_INTERVAL_MS) return;
+  setBoundedMapValue(agentEventLogAt, key, now, AGENT_EVENT_LOG_CACHE_MAX);
   console.warn(`[AgentEvent] host=${hostId} event=${event} delivery issue reason=${reason}`);
 }
 
-function pruneAgentEventCaches(now = Date.now()) {
+setInterval(() => {
+  const now = Date.now();
   pruneMapEntries(hostRefreshPushedAt, (lastAt) => now - lastAt >= AGENT_EVENT_CACHE_RETENTION_MS);
   pruneMapEntries(hostMetricsWatchUntil, (until) => until <= now);
   pruneMapEntries(hostTcpingRequestUntil, (until) => until <= now);
   pruneMapEntries(agentEventLogAt, (lastAt) => now - lastAt >= AGENT_EVENT_CACHE_RETENTION_MS);
   pruneAgentUninstallTombstones(now);
-}
+}, 10 * 60 * 1000).unref?.();
 
-const agentEventCacheCleanupTimer = setInterval(() => pruneAgentEventCaches(), 10 * 60 * 1000);
-agentEventCacheCleanupTimer.unref?.();
-
-function responseUnavailable(res: Response) {
-  const state = res as Response & {
-    destroyed?: boolean;
-    writableEnded?: boolean;
-    writableFinished?: boolean;
-  };
+const responseUnavailable = (res: Response) => {
+  const state = res as Response & { destroyed?: boolean; writableEnded?: boolean; writableFinished?: boolean };
   return state.destroyed === true || state.writableEnded === true || state.writableFinished === true;
-}
+};
 
-function removeResponseListener(res: Response, event: string, listener: (...args: any[]) => void) {
-  const target = res as Response & { off?: (event: string, listener: (...args: any[]) => void) => void };
-  target.off?.(event, listener);
-}
-
-function closeAgentEventClient(
-  client: AgentEventClient,
-  terminateResponse: "none" | "end" | "destroy" = "none",
-) {
+function closeAgentEventClient(client: AgentEventClient, terminateResponse: "none" | "end" | "destroy" = "none") {
   if (client.closed) return;
   client.closed = true;
   client.backpressured = false;
@@ -273,60 +178,38 @@ function closeAgentEventClient(
   if (client.heartbeatTimer) clearInterval(client.heartbeatTimer);
   client.drainTimer = null;
   client.heartbeatTimer = null;
-  removeResponseListener(client.res, "drain", client.onDrain);
-  removeResponseListener(client.res, "close", client.onResponseClose);
-  removeResponseListener(client.res, "finish", client.onResponseClose);
-  removeResponseListener(client.res, "error", client.onResponseError);
-  if (agentEventClients.get(client.hostId) === client) {
-    agentEventClients.delete(client.hostId);
-  }
-  for (const listener of client.closeListeners) {
-    try {
-      listener();
-    } catch {
-      // A lifecycle observer must not prevent the connection from being released.
-    }
-  }
+  const target = client.res as Response & { off?: (e: string, l: (...args: any[]) => void) => void };
+  target.off?.("drain", client.onDrain);
+  target.off?.("close", client.onResponseClose);
+  target.off?.("finish", client.onResponseClose);
+  target.off?.("error", client.onResponseError);
+  if (agentEventClients.get(client.hostId) === client) agentEventClients.delete(client.hostId);
+  for (const listener of client.closeListeners) { try { listener(); } catch {} }
   client.closeListeners.clear();
-
   if (terminateResponse === "none" || responseUnavailable(client.res)) return;
   try {
-    if (terminateResponse === "destroy" && typeof (client.res as any).destroy === "function") {
-      (client.res as any).destroy();
-    } else {
-      client.res.end();
-    }
-  } catch {
-    // The socket may already have disappeared between the state check and close.
-  }
-}
-
-function armDrainTimeout(client: AgentEventClient) {
-  if (client.drainTimer || client.closed) return;
-  client.drainTimer = setTimeout(() => {
-    client.drainTimer = null;
-    if (client.closed || !client.backpressured) return;
-    logAgentEventIssue(client.hostId, "stream", "drain-timeout");
-    closeAgentEventClient(client, "destroy");
-  }, AGENT_EVENT_DRAIN_TIMEOUT_MS);
-  client.drainTimer.unref?.();
+    if (terminateResponse === "destroy" && typeof (client.res as any).destroy === "function") (client.res as any).destroy();
+    else client.res.end();
+  } catch {}
 }
 
 function writeFrameNow(client: AgentEventClient, frame: string) {
-  if (client.closed || responseUnavailable(client.res)) {
-    closeAgentEventClient(client);
-    return false;
-  }
+  if (client.closed || responseUnavailable(client.res)) { closeAgentEventClient(client); return false; }
   try {
     if (client.res.write(frame) === false) {
       client.backpressured = true;
       const response = client.res as Response & { once?: (event: string, listener: () => void) => void };
-      if (typeof response.once !== "function") {
-        closeAgentEventClient(client, "destroy");
-        return false;
-      }
+      if (typeof response.once !== "function") { closeAgentEventClient(client, "destroy"); return false; }
       response.once("drain", client.onDrain);
-      armDrainTimeout(client);
+      if (!client.drainTimer && !client.closed) {
+        client.drainTimer = setTimeout(() => {
+          client.drainTimer = null;
+          if (client.closed || !client.backpressured) return;
+          logAgentEventIssue(client.hostId, "stream", "drain-timeout");
+          closeAgentEventClient(client, "destroy");
+        }, AGENT_EVENT_DRAIN_TIMEOUT_MS);
+        client.drainTimer.unref?.();
+      }
     }
     return !client.closed;
   } catch {
@@ -335,34 +218,14 @@ function writeFrameNow(client: AgentEventClient, frame: string) {
   }
 }
 
-function flushPendingFrames(client: AgentEventClient) {
-  while (!client.closed && !client.backpressured && client.pendingFrames.length > 0) {
-    const frame = client.pendingFrames.shift()!;
-    const frameBytes = Buffer.byteLength(frame);
-    client.pendingBytes -= frameBytes;
-    agentEventPendingBytes -= frameBytes;
-    if (!writeFrameNow(client, frame)) return;
-  }
-}
-
 function writeAgentEventFrame(client: AgentEventClient, frame: string, queueWhenBackpressured = true) {
-  if (client.closed || responseUnavailable(client.res)) {
-    closeAgentEventClient(client);
-    return false;
-  }
+  if (client.closed || responseUnavailable(client.res)) { closeAgentEventClient(client); return false; }
   if (!client.backpressured) return writeFrameNow(client, frame);
-
-  // Heartbeat comments carry no state and should never consume backlog space.
   if (!queueWhenBackpressured) return true;
-
   const frameBytes = Buffer.byteLength(frame);
-  if (
-    client.pendingFrames.length >= AGENT_EVENT_MAX_PENDING_FRAMES
-    || client.pendingBytes + frameBytes > AGENT_EVENT_MAX_PENDING_BYTES
-    || agentEventPendingBytes + frameBytes > AGENT_EVENT_GLOBAL_MAX_PENDING_BYTES
-  ) {
-    logAgentEventIssue(client.hostId, "stream", agentEventPendingBytes + frameBytes > AGENT_EVENT_GLOBAL_MAX_PENDING_BYTES
-      ? "global-backlog-exceeded" : "backlog-exceeded");
+  const globalExceeded = agentEventPendingBytes + frameBytes > AGENT_EVENT_GLOBAL_MAX_PENDING_BYTES;
+  if (client.pendingFrames.length >= AGENT_EVENT_MAX_PENDING_FRAMES || client.pendingBytes + frameBytes > AGENT_EVENT_MAX_PENDING_BYTES || globalExceeded) {
+    logAgentEventIssue(client.hostId, "stream", globalExceeded ? "global-backlog-exceeded" : "backlog-exceeded");
     closeAgentEventClient(client, "destroy");
     return false;
   }
@@ -372,15 +235,11 @@ function writeAgentEventFrame(client: AgentEventClient, frame: string, queueWhen
   return true;
 }
 
-function encryptedEventFrame(event: string, data: any, token: string) {
-  return `event: message\ndata: ${JSON.stringify(encryptPayload({ type: event, data }, token))}\n\n`;
-}
+const encryptedEventFrame = (event: string, data: any, token: string) =>
+  `event: message\ndata: ${JSON.stringify(encryptPayload({ type: event, data }, token))}\n\n`;
 
 export function registerAgentEventClient(
-  hostId: number,
-  token: string,
-  res: Response,
-  options: AgentEventStreamOptions = {},
+  hostId: number, token: string, res: Response, options: { heartbeatIntervalMs?: number } = {},
 ): AgentEventStreamHandle {
   const previous = agentEventClients.get(hostId);
   if (previous) closeAgentEventClient(previous, previous.backpressured ? "destroy" : "end");
@@ -391,154 +250,84 @@ export function registerAgentEventClient(
     client.backpressured = false;
     if (client.drainTimer) clearTimeout(client.drainTimer);
     client.drainTimer = null;
-    flushPendingFrames(client);
+    while (!client.closed && !client.backpressured && client.pendingFrames.length > 0) {
+      const frame = client.pendingFrames.shift()!;
+      const frameBytes = Buffer.byteLength(frame);
+      client.pendingBytes -= frameBytes;
+      agentEventPendingBytes -= frameBytes;
+      if (!writeFrameNow(client, frame)) return;
+    }
   };
   const onResponseClose = () => closeAgentEventClient(client);
   const onResponseError = () => closeAgentEventClient(client, "destroy");
   client = {
-    hostId,
-    token,
-    res,
-    closed: false,
-    backpressured: false,
-    pendingFrames: [],
-    pendingBytes: 0,
-    drainTimer: null,
-    heartbeatTimer: null,
-    closeListeners: new Set(),
-    onDrain,
-    onResponseClose,
-    onResponseError,
+    hostId, token, res, closed: false, backpressured: false, pendingFrames: [], pendingBytes: 0,
+    drainTimer: null, heartbeatTimer: null, closeListeners: new Set(), onDrain, onResponseClose, onResponseError,
   };
   agentEventClients.set(hostId, client);
 
-  const response = res as Response & {
-    once?: (event: string, listener: (...args: any[]) => void) => void;
-  };
+  const response = res as Response & { once?: (e: string, l: (...args: any[]) => void) => void };
   response.once?.("close", onResponseClose);
   response.once?.("finish", onResponseClose);
   response.once?.("error", onResponseError);
 
   const heartbeatIntervalMs = Number(options.heartbeatIntervalMs || 0);
   if (Number.isFinite(heartbeatIntervalMs) && heartbeatIntervalMs > 0) {
-    client.heartbeatTimer = setInterval(() => {
-      writeAgentEventFrame(client, ": ping\n\n", false);
-    }, heartbeatIntervalMs);
+    client.heartbeatTimer = setInterval(() => { writeAgentEventFrame(client, ": ping\n\n", false); }, heartbeatIntervalMs);
     client.heartbeatTimer.unref?.();
   }
 
   return {
-    writeEvent(event, data) {
-      return writeAgentEventFrame(client, encryptedEventFrame(event, data, token));
-    },
-    writeComment(comment = "ping") {
-      const normalized = String(comment).replace(/[\r\n]+/g, " ");
-      return writeAgentEventFrame(client, `: ${normalized}\n\n`, false);
-    },
-    close() {
-      closeAgentEventClient(client);
-    },
+    writeEvent: (event, data) => writeAgentEventFrame(client, encryptedEventFrame(event, data, token)),
+    writeComment: (comment = "ping") => writeAgentEventFrame(client, `: ${String(comment).replace(/[\r\n]+/g, " ")}\n\n`, false),
+    close: () => closeAgentEventClient(client),
     onClose(listener) {
-      if (client.closed) {
-        listener();
-        return () => undefined;
-      }
+      if (client.closed) { listener(); return () => undefined; }
       client.closeListeners.add(listener);
       return () => client.closeListeners.delete(listener);
     },
   };
 }
 
-export function closeAgentControlStreams() {
-  // Only management SSE is closed. No listener/runtime/forwarding process is
-  // stopped; Agents reconnect to the same URL, now served by the relay.
-  for (const client of [...agentEventClients.values()]) closeAgentEventClient(client);
-}
-
 export function supersedeAgentEventClient(hostId: number) {
   const client = agentEventClients.get(hostId);
   if (!client) return;
   writeAgentEventFrame(client, encryptedEventFrame("agent-superseded", { preserveForwarding: true }, client.token));
-  // End even when backpressured; the ownership guard will repeat the directive
-  // if the old Agent reconnects before receiving the final event.
   closeAgentEventClient(client, "end");
 }
 
 function sendAgentEvent(hostId: number, event: string, data: any) {
   const client = agentEventClients.get(hostId);
   if (!client) {
-    // Desired state is also included in the current heartbeat response.
-    const requiresStream = event === "agent-upgrade" || event === "agent-uninstall";
-    if (requiresStream) {
-      logAgentEventIssue(hostId, event, "no-active-stream");
-    } else if (event !== "agent-refresh" && VERBOSE_AGENT_EVENTS) {
-      console.info(`[AgentEvent] host=${hostId} event=${event} no active event stream`);
-    }
+    if (event === "agent-upgrade" || event === "agent-uninstall") logAgentEventIssue(hostId, event, "no-active-stream");
+    else if (event !== "agent-refresh" && VERBOSE_AGENT_EVENTS) console.info(`[AgentEvent] host=${hostId} event=${event} no active event stream`);
     return false;
   }
-  if (!writeAgentEventFrame(client, encryptedEventFrame(event, data, client.token))) {
-    return false;
-  }
-  const logPush = event === "agent-upgrade"
-    || event === "agent-uninstall"
-    || event === "agent-panel-url"
-    || (event === "agent-desired-state" && VERBOSE_AGENT_EVENTS);
-  if (logPush) {
+  if (!writeAgentEventFrame(client, encryptedEventFrame(event, data, client.token))) return false;
+  if (event === "agent-upgrade" || event === "agent-uninstall" || event === "agent-panel-url" || (event === "agent-desired-state" && VERBOSE_AGENT_EVENTS)) {
     console.info(`[AgentEvent] host=${hostId} event=${event} pushed`);
   }
   return true;
 }
 
-export function pushAgentRefresh(hostId: number, reason: string, options: AgentRefreshOptions = {}) {
+export function pushAgentRefresh(hostId: number, reason: string, options: { urgent?: boolean } = {}) {
   const id = Number(hostId);
   invalidateAgentStableHeartbeatPlan(id);
   const now = Date.now();
   const urgent = options.urgent === true;
-  const last = hostRefreshPushedAt.get(id) || 0;
-  if (!urgent && now - last < AGENT_REFRESH_COALESCE_MS) {
-    if (VERBOSE_AGENT_EVENTS) {
-      console.info(`[AgentEvent] host=${id} event=agent-refresh coalesced reason=${reason}`);
-    }
+  if (!urgent && now - (hostRefreshPushedAt.get(id) || 0) < AGENT_REFRESH_COALESCE_MS) {
+    if (VERBOSE_AGENT_EVENTS) console.info(`[AgentEvent] host=${id} event=agent-refresh coalesced reason=${reason}`);
     return true;
   }
   setBoundedMapValue(hostRefreshPushedAt, id, now, AGENT_EVENT_HOST_CACHE_MAX);
-  return sendAgentEvent(hostId, "agent-refresh", {
-    reason,
-    ts: Date.now(),
-    urgent,
-  });
+  return sendAgentEvent(hostId, "agent-refresh", { reason, ts: Date.now(), urgent });
 }
 
-export function pushAgentUpgrade(
-  hostId: number,
-  targetVersion: string | null,
-  releaseVersion?: string | null,
-  githubAccelerator?: string | null,
-) {
+export function pushAgentUpgrade(hostId: number, targetVersion: string | null, releaseVersion?: string | null) {
   const resolvedTarget = targetVersion || (isReleaseSemver(AGENT_VERSION) ? AGENT_VERSION : "");
   if (!resolvedTarget) return false;
   invalidateAgentStableHeartbeatPlan(hostId);
-  const normalizedAccelerator = normalizeGithubAcceleratorUrl(githubAccelerator);
-  return sendAgentEvent(hostId, "agent-upgrade", {
-    targetVersion: resolvedTarget,
-    releaseVersion: releaseVersion || null,
-    ...(normalizedAccelerator ? { githubAccelerator: normalizedAccelerator } : {}),
-  });
-}
-
-function flushAndCloseAgentEventClient(client: AgentEventClient) {
-  if (client.closed) return;
-  if (!responseUnavailable(client.res)) {
-    for (const frame of client.pendingFrames) {
-      try {
-        client.res.write(frame);
-      } catch {
-        closeAgentEventClient(client, "destroy");
-        return;
-      }
-    }
-  }
-  closeAgentEventClient(client, "end");
+  return sendAgentEvent(hostId, "agent-upgrade", { targetVersion: resolvedTarget, releaseVersion: releaseVersion || null });
 }
 
 export function evictAgentEventClient(hostId: number) {
@@ -550,37 +339,36 @@ export function evictAgentEventClient(hostId: number) {
 
 export function pushAgentUninstall(hostId: number, reason = "host-deleted") {
   invalidateAgentStableHeartbeatPlan(hostId);
-  const sent = sendAgentEvent(hostId, "agent-uninstall", {
-    requested: true,
-    reason,
-  });
+  const sent = sendAgentEvent(hostId, "agent-uninstall", { requested: true, reason });
   const client = agentEventClients.get(Number(hostId));
-  if (client) {
-    flushAndCloseAgentEventClient(client);
+  if (client && !client.closed) {
+    if (!responseUnavailable(client.res)) {
+      for (const frame of client.pendingFrames) {
+        try { client.res.write(frame); } catch { closeAgentEventClient(client, "destroy"); return sent; }
+      }
+    }
+    closeAgentEventClient(client, "end");
   }
   return sent;
 }
 
+function isDeadlineActive(map: Map<number, number>, id: number, now = Date.now()) {
+  if ((map.get(id) || 0) <= now) { map.delete(id); return false; }
+  return true;
+}
+
 export function markHostMetricsWatching(hostIds: number[], ttlMs = 15_000, now = Date.now()) {
   const newlyWatched: number[] = [];
-  const until = now + ttlMs;
   for (const id of hostIds) {
     if (Number.isFinite(id) && id > 0) {
       if ((hostMetricsWatchUntil.get(id) || 0) <= now) newlyWatched.push(id);
-      setBoundedMapValue(hostMetricsWatchUntil, id, until, AGENT_EVENT_HOST_CACHE_MAX);
+      setBoundedMapValue(hostMetricsWatchUntil, id, now + ttlMs, AGENT_EVENT_HOST_CACHE_MAX);
     }
   }
   return newlyWatched;
 }
 
-export function isHostMetricsWatching(hostId: number, now = Date.now()) {
-  const until = hostMetricsWatchUntil.get(hostId) || 0;
-  if (until <= now) {
-    hostMetricsWatchUntil.delete(hostId);
-    return false;
-  }
-  return true;
-}
+export const isHostMetricsWatching = (hostId: number, now = Date.now()) => isDeadlineActive(hostMetricsWatchUntil, hostId, now);
 
 export function requestHostTcping(hostId: number, ttlMs = 60_000) {
   const id = Number(hostId);
@@ -589,56 +377,22 @@ export function requestHostTcping(hostId: number, ttlMs = 60_000) {
   return true;
 }
 
-export function hasHostTcpingRequest(hostId: number) {
-  const id = Number(hostId);
-  const until = hostTcpingRequestUntil.get(id) || 0;
-  if (until <= Date.now()) {
-    hostTcpingRequestUntil.delete(id);
-    return false;
-  }
-  return true;
-}
-
-export function clearHostTcpingRequest(hostId: number) {
-  hostTcpingRequestUntil.delete(Number(hostId));
-}
-
-export type AgentPanelUrlPushPayload = {
-  targetPanelUrl: string;
-  rolloutId: string;
-  issuedAt: number;
-};
+export const hasHostTcpingRequest = (hostId: number) => isDeadlineActive(hostTcpingRequestUntil, Number(hostId));
+export const clearHostTcpingRequest = (hostId: number) => { hostTcpingRequestUntil.delete(Number(hostId)); };
 
 export function pushAgentPanelUrl(hostId: number, payload: AgentPanelUrlPushPayload) {
   const id = Number(hostId);
-  if (!Number.isFinite(id) || id <= 0) return false;
   const targetPanelUrl = String(payload?.targetPanelUrl || "").trim();
   const rolloutId = String(payload?.rolloutId || "").trim();
-  const issuedAt = Number(payload?.issuedAt || Date.now());
-  if (!targetPanelUrl || !rolloutId) return false;
+  if (!Number.isFinite(id) || id <= 0 || !targetPanelUrl || !rolloutId) return false;
   invalidateAgentStableHeartbeatPlan(id);
-  return sendAgentEvent(id, "agent-panel-url", {
-    targetPanelUrl,
-    rolloutId,
-    issuedAt,
-  });
+  return sendAgentEvent(id, "agent-panel-url", { targetPanelUrl, rolloutId, issuedAt: Number(payload?.issuedAt || Date.now()) });
 }
 
-// pushAgentDesiredState 将 desiredState + runningRules 直接经 SSE 推送给 Agent，
-// 使其无需等待下一个心跳周期即可立即执行转发规则变更。
-// 与心跳 response 里的 desiredState 共享同一幂等性机制（签名 + desired_state_records.json），
-// 两路同时触发也不会重复执行。
 export function pushAgentDesiredState(
   hostId: number,
-  payload: {
-    desiredState?: unknown;
-    runningRules?: unknown[];
-    ruleLatencyProbes?: unknown[];
-    guardRules?: unknown[];
-    stateSignatures?: Record<string, string>;
-  }
+  payload: { desiredState?: unknown; runningRules?: unknown[]; ruleLatencyProbes?: unknown[]; guardRules?: unknown[]; stateSignatures?: Record<string, string> },
 ) {
   const id = Number(hostId);
-  if (!Number.isFinite(id) || id <= 0) return false;
-  return sendAgentEvent(id, "agent-desired-state", payload);
+  return Number.isFinite(id) && id > 0 ? sendAgentEvent(id, "agent-desired-state", payload) : false;
 }

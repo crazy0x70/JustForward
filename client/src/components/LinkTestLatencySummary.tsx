@@ -1,4 +1,5 @@
-import { t as translateText } from "@/i18n";
+import { t as translateText, useLanguage } from "@/i18n";
+import { translateErrorNotificationText } from "@/i18n/messages";
 import { LatencyRating } from "@/components/LatencyRating";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { countryCodeToEmoji, type LinkTestNodeMeta } from "@/lib/linkTestNodeMeta";
@@ -6,83 +7,37 @@ import { cn } from "@/lib/utils";
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import { SpinnerGapIcon } from "@phosphor-icons/react";
 
-export type LinkTestDetail = {
-  success: boolean;
-  latencyMs: number | null;
-  message?: string | null;
-  hopLabel?: string | null;
-  routeLabel?: string | null;
-  method?: string | null;
-  pending?: boolean | null;
-  groupKey?: string | null;
-  groupLabel?: string | null;
-  fromHostId?: number | null;
-  toHostId?: number | null;
-  hopIndex?: number | null;
-  hopCount?: number | null;
+type ProbeHopMeta = {
+  message?: string | null; method?: string | null; groupKey?: string | null; groupLabel?: string | null;
+  fromHostId?: number | null; toHostId?: number | null; hopIndex?: number | null; hopCount?: number | null;
 };
-
+export type LinkTestDetail = ProbeHopMeta & {
+  success: boolean; latencyMs: number | null; hopLabel?: string | null; routeLabel?: string | null; pending?: boolean | null;
+};
 export type ParsedLinkTestMessage = {
-  kind?: string;
-  message: string;
-  details: LinkTestDetail[];
-  totalLatencyMs: number | null;
-  tunnelProbeTimedOut?: boolean;
+  kind?: string; message: string; details: LinkTestDetail[]; totalLatencyMs: number | null; tunnelProbeTimedOut?: boolean;
 };
-
-type ProbeSegment = {
-  from: string;
-  to: string;
-  fromHostId?: number | null;
-  toHostId?: number | null;
-  hopIndex?: number | null;
-  hopCount?: number | null;
-  fromMeta?: LinkTestNodeMeta;
-  toMeta?: LinkTestNodeMeta;
-  success: boolean;
-  latencyMs: number | null;
-  message?: string | null;
-  method?: string | null;
-  pending?: boolean;
-  idle?: boolean;
-  groupKey?: string | null;
-  groupLabel?: string | null;
-  latencyLabel?: string | null;
+type ProbeSegment = ProbeHopMeta & {
+  from: string; to: string; fromMeta?: LinkTestNodeMeta; toMeta?: LinkTestNodeMeta;
+  success: boolean; latencyMs: number | null; pending?: boolean; idle?: boolean; latencyLabel?: string | null;
 };
-
-export type LinkTestPlannedSegment = {
-  from: string;
-  to: string;
-  fromMeta?: LinkTestNodeMeta;
-  toMeta?: LinkTestNodeMeta;
-  success?: boolean;
-  latencyMs?: number | null;
-  message?: string | null;
-  method?: string | null;
-  pending?: boolean | null;
-  groupKey?: string | null;
-  groupLabel?: string | null;
-  fromHostId?: number | null;
-  toHostId?: number | null;
-  hopIndex?: number | null;
-  hopCount?: number | null;
+export type LinkTestPlannedSegment = ProbeHopMeta & {
+  from: string; to: string; fromMeta?: LinkTestNodeMeta; toMeta?: LinkTestNodeMeta;
+  success?: boolean; latencyMs?: number | null; pending?: boolean | null;
 };
+export type LinkTestEndpointIds = { fromHostId: number | null; toHostId: number | null; hopIndex: number | null; hopCount: number | null };
 
-function positiveInteger(value: unknown) {
+const parseIntBound = (value: unknown, min: number) => {
   if (value === null || value === undefined || value === "") return null;
-  const number = Number(value);
-  return Number.isInteger(number) && number > 0 ? number : null;
-}
-
-function nonNegativeInteger(value: unknown) {
-  if (value === null || value === undefined || value === "") return null;
-  const number = Number(value);
-  return Number.isInteger(number) && number >= 0 ? number : null;
-}
-
-function positiveHostId(value: unknown) {
-  return positiveInteger(value);
-}
+  const n = Number(value);
+  return Number.isInteger(n) && n >= min ? n : null;
+};
+const positiveInteger = (v: unknown) => parseIntBound(v, 1);
+const nonNegativeInteger = (v: unknown) => parseIntBound(v, 0);
+const strOrNull = (v: unknown) => (typeof v === "string" ? v : null);
+const hasUsableLatencyValue = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+const hasLatencyValue = (detail: LinkTestDetail) => hasUsableLatencyValue(detail.latencyMs);
+const isTimeoutMessage = (msg: unknown) => /(?:超时|timeout)/i.test(String(msg || ""));
 
 export function parseLinkTestMessage(raw: unknown): ParsedLinkTestMessage {
   const text = typeof raw === "string" ? raw.trim() : "";
@@ -91,87 +46,55 @@ export function parseLinkTestMessage(raw: unknown): ParsedLinkTestMessage {
     const parsed = JSON.parse(text);
     if (parsed && typeof parsed === "object") {
       const source = parsed as any;
-      const details = Array.isArray(source.details)
-        ? source.details.map((item: any): LinkTestDetail => ({
-          success: !!item?.success,
-          latencyMs: typeof item?.latencyMs === "number" ? item.latencyMs : null,
-          message: typeof item?.message === "string" ? item.message : null,
-          hopLabel: typeof item?.hopLabel === "string" ? item.hopLabel : null,
-          routeLabel: typeof item?.routeLabel === "string" ? item.routeLabel : null,
-          method: typeof item?.method === "string" ? item.method : null,
-          pending: item?.pending === true,
-          groupKey: typeof item?.groupKey === "string" ? item.groupKey : null,
-          groupLabel: typeof item?.groupLabel === "string" ? item.groupLabel : null,
-          fromHostId: positiveHostId(item?.fromHostId),
-          toHostId: positiveHostId(item?.toHostId),
-          hopIndex: nonNegativeInteger(item?.hopIndex),
-          hopCount: positiveInteger(item?.hopCount),
-        }))
-        : [];
+      const details: LinkTestDetail[] = Array.isArray(source.details) ? source.details.map((item: any) => ({
+        success: !!item?.success, latencyMs: typeof item?.latencyMs === "number" ? item.latencyMs : null,
+        message: strOrNull(item?.message), hopLabel: strOrNull(item?.hopLabel), routeLabel: strOrNull(item?.routeLabel),
+        method: strOrNull(item?.method), pending: item?.pending === true,
+        groupKey: strOrNull(item?.groupKey), groupLabel: strOrNull(item?.groupLabel),
+        fromHostId: positiveInteger(item?.fromHostId), toHostId: positiveInteger(item?.toHostId),
+        hopIndex: nonNegativeInteger(item?.hopIndex), hopCount: positiveInteger(item?.hopCount),
+      })) : [];
       return {
         kind: typeof source.kind === "string" ? source.kind : undefined,
-        // Structured probe envelopes are also used as the pending test's
-        // request metadata. Never expose that internal JSON as an error when
-        // the Agent has not supplied an actual result message.
-        message: typeof source.message === "string"
-          ? source.message
-          : typeof source.error === "string"
-            ? source.error
-            : typeof source.reason === "string"
-              ? source.reason
-              : "",
+        message: strOrNull(source.message) ?? strOrNull(source.error) ?? strOrNull(source.reason) ?? "",
         details,
         totalLatencyMs: typeof source.totalLatencyMs === "number" ? source.totalLatencyMs : null,
         tunnelProbeTimedOut: source.tunnelProbeTimedOut === true,
       };
     }
-  } catch {
-    // Older results were stored as plain text.
-  }
+  } catch { /* Plain text legacy results */ }
   return { message: text, details: [], totalLatencyMs: null };
 }
 
-export function hasLinkTestDetails(parsed: ParsedLinkTestMessage | null | undefined) {
-  return !!parsed?.details?.length;
+export const hasPendingLinkTestDetails = (parsed: ParsedLinkTestMessage | null | undefined) => (parsed?.details || []).some((d) => d.pending === true);
+export const formatLinkTestRoute = (detail: LinkTestDetail) => String(detail.routeLabel || detail.hopLabel || "链路").trim().replace(/^第\s*\d+\s*跳\s*/, "");
+
+function TestingSpinnerLabel({ text }: { text: string }) {
+  return (
+    <span className="inline-flex items-center gap-1">
+      <SpinnerGapIcon aria-hidden="true" className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none" />
+      {translateText(text)}
+    </span>
+  );
 }
 
-export function hasPendingLinkTestDetails(parsed: ParsedLinkTestMessage | null | undefined) {
-  return (parsed?.details || []).some((detail) => detail.pending === true);
-}
+const PROBE_TONE_CLASSES = {
+  testing: { line: "bg-primary/70", text: "text-primary", badge: "border-primary/20 text-primary" },
+  idle: { line: "bg-border", text: "text-muted-foreground", badge: "border-border/70 text-muted-foreground" },
+  ok: { line: "bg-emerald-500/70", text: "text-emerald-600 dark:text-emerald-400", badge: "border-emerald-500/20 text-emerald-600 dark:text-emerald-400" },
+  failed: { line: "bg-destructive/70", text: "text-destructive", badge: "border-destructive/20 text-destructive" },
+} as const;
 
-export function formatLinkTestRoute(detail: LinkTestDetail) {
-  const route = String(detail.routeLabel || detail.hopLabel || "链路").trim();
-  return route.replace(/^第\s*\d+\s*跳\s*/, "");
-}
-
-function hasLatencyValue(detail: LinkTestDetail) {
-  return typeof detail.latencyMs === "number" && Number.isFinite(detail.latencyMs);
-}
-
-function hasUsableLatencyValue(value: unknown) {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
-function currentTotalBacksPlannedResult(
-  parsed: ParsedLinkTestMessage,
-  plannedSegments: LinkTestPlannedSegment[],
-) {
-  if (parsed.kind !== "forward-via-tunnel" || !hasUsableLatencyValue(parsed.totalLatencyMs)) return -1;
+function currentTotalBacksPlannedResult(parsed: ParsedLinkTestMessage, plannedSegments: LinkTestPlannedSegment[]) {
   const details = parsed.details || [];
-  if (
-    details.length === 0
-    || details.some((detail) => detail.pending || !detail.success || !hasUsableLatencyValue(detail.latencyMs))
-  ) return -1;
-
+  if (parsed.kind !== "forward-via-tunnel" || !hasUsableLatencyValue(parsed.totalLatencyMs) || !details.length
+    || details.some((d) => d.pending || !d.success || !hasUsableLatencyValue(d.latencyMs))) return -1;
   const candidates = plannedSegments
     .map((segment, index) => ({ segment, index }))
     .filter(({ segment }) => segment.success === true && hasUsableLatencyValue(segment.latencyMs) && segment.pending !== true);
   if (candidates.length !== 1) return -1;
-
-  const detailTotal = details.reduce((sum, detail) => sum + Number(detail.latencyMs), 0);
-  const candidate = candidates[0];
-  const reconciledTotal = detailTotal + Number(candidate.segment.latencyMs);
-  return Math.abs(reconciledTotal - Number(parsed.totalLatencyMs)) <= 0.11 ? candidate.index : -1;
+  const detailTotal = details.reduce((sum, d) => sum + Number(d.latencyMs), 0);
+  return Math.abs(detailTotal + Number(candidates[0].segment.latencyMs) - Number(parsed.totalLatencyMs)) <= 0.11 ? candidates[0].index : -1;
 }
 
 function formatLatencyMs(value: number | null | undefined) {
@@ -185,1178 +108,559 @@ export function shortNodeLabel(value: string, maxLength = 14) {
   const chars = Array.from(text);
   if (chars.length <= maxLength) return text;
   if (maxLength <= 4) return `${chars.slice(0, Math.max(1, maxLength - 1)).join("")}…`;
-
   const budget = maxLength - 1;
   const maxTail = Math.min(7, Math.max(2, budget - 3));
   const suffixMatch = text.match(/(?:[A-Za-z0-9]{1,6}[-_#]\d{1,4}|[-_#:]\s*[A-Za-z0-9]{1,6})$/);
   let tailLength = Math.min(maxTail, Math.min(6, Math.max(5, Math.floor(budget * 0.45))));
   if (suffixMatch) {
     const matchedLen = Array.from(suffixMatch[0].trim()).length;
-    if (matchedLen >= 2 && matchedLen <= maxTail) {
-      tailLength = matchedLen >= 3 ? matchedLen : Math.max(matchedLen, Math.min(5, maxTail));
-    }
+    if (matchedLen >= 2 && matchedLen <= maxTail) tailLength = matchedLen >= 3 ? matchedLen : Math.max(matchedLen, Math.min(5, maxTail));
   }
   const headLength = Math.max(2, budget - tailLength);
   tailLength = Math.max(1, budget - headLength);
-
   const head = chars.slice(0, headLength).join("").trimEnd();
-  const tail = chars.slice(chars.length - tailLength).join("").trimStart();
-  return `${head || chars.slice(0, 1).join("")}…${tail}`;
+  return `${head || chars.slice(0, 1).join("")}…${chars.slice(chars.length - tailLength).join("").trimStart()}`;
 }
 
-function cleanNodeLabel(value: string) {
-  return String(value || "")
-    .replace(/^第\s*\d+\s*跳\s*/i, "")
-    .replace(/^\d+\s*\/\s*\d+\s*/, "")
-    .trim();
-}
-
-function normalizeEndpointLabel(value: string) {
-  return cleanNodeLabel(value).replace(/\s+/g, " ").trim().toLowerCase();
-}
+const cleanNodeLabel = (v: string) => String(v || "").replace(/^第\s*\d+\s*跳\s*/i, "").replace(/^\d+\s*\/\s*\d+\s*/, "").trim();
+const normalizeEndpointLabel = (v: string) => cleanNodeLabel(v).replace(/\s+/g, " ").trim().toLowerCase();
+const isSelfLoopEndpoint = (from: string, to: string) => { const f = normalizeEndpointLabel(from); return !!f && f === normalizeEndpointLabel(to); };
+const withNodeLabel = (meta: LinkTestNodeMeta | undefined, fallback: string) => String(meta?.label || "").trim() || fallback;
+const uniqueLabels = (values: string[]) => Array.from(new Set(values.map((v) => String(v || "").trim()).filter(Boolean)));
 
 function endpointMatchKeys(label: string, meta?: LinkTestNodeMeta) {
-  const values = [
-    label,
-    cleanNodeLabel(label),
-    meta?.label,
-    ...(String(meta?.address || "").split(/\s*\/\s*/)),
-  ];
   const keys = new Set<string>();
-  values.forEach((value) => {
-    const text = String(value || "").trim();
-    if (!text) return;
-    [
-      text,
-      text.replace(/^目标\s+/i, "").trim(),
-      text.replace(/^\[/, "").replace(/\]$/, "").trim(),
-    ].forEach((candidate) => {
-      const key = normalizeEndpointLabel(candidate);
+  for (const raw of [label, cleanNodeLabel(label), meta?.label, ...String(meta?.address || "").split(/\s*\/\s*/)]) {
+    const text = String(raw || "").trim();
+    if (!text) continue;
+    for (const c of [text, text.replace(/^目标\s+/i, "").trim(), text.replace(/^\[/, "").replace(/\]$/, "").trim()]) {
+      const key = normalizeEndpointLabel(c);
       if (key) keys.add(key);
-    });
-  });
+    }
+  }
   return keys;
 }
 
-function endpointLabelsMatch(leftLabel: string, leftMeta: LinkTestNodeMeta | undefined, rightLabel: string, rightMeta: LinkTestNodeMeta | undefined) {
-  const leftKeys = endpointMatchKeys(leftLabel, leftMeta);
-  const rightKeys = endpointMatchKeys(rightLabel, rightMeta);
-  if (leftKeys.size === 0 || rightKeys.size === 0) return false;
-  const leftLabelKey = normalizeEndpointLabel(leftMeta?.label || leftLabel);
-  const rightLabelKey = normalizeEndpointLabel(rightMeta?.label || rightLabel);
-  if (leftLabelKey && rightLabelKey && leftLabelKey === rightLabelKey) return true;
-  return Array.from(leftKeys).some((key) => rightKeys.has(key));
-}
-
-function isSelfLoopEndpoint(from: string, to: string) {
-  const fromKey = normalizeEndpointLabel(from);
-  const toKey = normalizeEndpointLabel(to);
-  return !!fromKey && fromKey === toKey;
+function endpointLabelsMatch(lLabel: string, lMeta: LinkTestNodeMeta | undefined, rLabel: string, rMeta: LinkTestNodeMeta | undefined) {
+  const lKeys = endpointMatchKeys(lLabel, lMeta), rKeys = endpointMatchKeys(rLabel, rMeta);
+  if (!lKeys.size || !rKeys.size) return false;
+  const lKey = normalizeEndpointLabel(lMeta?.label || lLabel), rKey = normalizeEndpointLabel(rMeta?.label || rLabel);
+  return (!!lKey && lKey === rKey) || Array.from(lKeys).some((k) => rKeys.has(k));
 }
 
 function parseRouteEndpoints(detail: LinkTestDetail, index: number) {
   const route = formatLinkTestRoute(detail).replace(/\s+/g, " ").trim();
-  const arrowParts = route.split(/\s*(?:->|→|=>|至|到)\s*/).map((item) => item.trim()).filter(Boolean);
-  if (arrowParts.length >= 2) {
-    return {
-      from: cleanNodeLabel(arrowParts[0]),
-      to: arrowParts.slice(1).map(cleanNodeLabel).join(" -> "),
-    };
-  }
-
-  const hopLabel = String(detail.hopLabel || "").replace(/\s+/g, " ").trim();
-  const hopMatch = hopLabel.match(/(?:(?:入口|出口)\s*)?(?:\d+\s*\/\s*\d+\s*)?(.+?)\s*->\s*(.+)$/);
-  if (hopMatch) {
-    return {
-      from: cleanNodeLabel(hopMatch[1]),
-      to: cleanNodeLabel(hopMatch[2]),
-    };
-  }
-
+  const arrowParts = route.split(/\s*(?:->|→|=>|至|到)\s*/).map((s) => s.trim()).filter(Boolean);
+  if (arrowParts.length >= 2) return { from: cleanNodeLabel(arrowParts[0]), to: arrowParts.slice(1).map(cleanNodeLabel).join(" -> ") };
+  const hopMatch = String(detail.hopLabel || "").replace(/\s+/g, " ").trim().match(/(?:(?:入口|出口)\s*)?(?:\d+\s*\/\s*\d+\s*)?(.+?)\s*->\s*(.+)$/);
+  if (hopMatch) return { from: cleanNodeLabel(hopMatch[1]), to: cleanNodeLabel(hopMatch[2]) };
   return {
     from: index === 0 ? translateText("入口") : translateText("节点 {0}", [index + 1]),
     to: route && route !== "链路" ? route : translateText("节点 {0}", [index + 2]),
   };
 }
 
-export type LinkTestEndpointIds = {
-  fromHostId: number | null;
-  toHostId: number | null;
-  hopIndex: number | null;
-  hopCount: number | null;
-};
-
 export function getLinkTestDetailEndpointIds(detail: LinkTestDetail): LinkTestEndpointIds {
-  let fromHostId = positiveHostId(detail.fromHostId);
-  let toHostId = positiveHostId(detail.toHostId);
-  let hopIndex = nonNegativeInteger(detail.hopIndex);
-  let hopCount = positiveInteger(detail.hopCount);
-  const labels = [detail.hopLabel, detail.routeLabel]
-    .map((value) => String(value || "").replace(/\s+/g, " ").trim())
-    .filter(Boolean);
-
-  for (const label of labels) {
+  let fromHostId = positiveInteger(detail.fromHostId), toHostId = positiveInteger(detail.toHostId);
+  let hopIndex = nonNegativeInteger(detail.hopIndex), hopCount = positiveInteger(detail.hopCount);
+  for (const label of [detail.hopLabel, detail.routeLabel].map((v) => String(v || "").replace(/\s+/g, " ").trim()).filter(Boolean)) {
     if (hopIndex === null || hopCount === null) {
-      const hopMatch = label.match(/^(\d+)\s*\/\s*(\d+)(?:\s|$)/);
-      if (hopMatch) {
-        hopIndex = Number(hopMatch[1]) - 1;
-        hopCount = Number(hopMatch[2]);
-      }
+      const m = label.match(/^(\d+)\s*\/\s*(\d+)(?:\s|$)/);
+      if (m) { hopIndex = Number(m[1]) - 1; hopCount = Number(m[2]); }
     }
     if (fromHostId !== null && toHostId !== null) continue;
-    const edgeMatch = label.match(/(?:^|\s)(\d+)\s*->\s*(\d+)(?:\s|$)/);
-    if (!edgeMatch) continue;
-    if (fromHostId === null) fromHostId = positiveHostId(edgeMatch[1]);
-    if (toHostId === null) toHostId = positiveHostId(edgeMatch[2]);
+    const e = label.match(/(?:^|\s)(\d+)\s*->\s*(\d+)(?:\s|$)/);
+    if (e) {
+      if (fromHostId === null) fromHostId = positiveInteger(e[1]);
+      if (toHostId === null) toHostId = positiveInteger(e[2]);
+    }
   }
-
   return { fromHostId, toHostId, hopIndex, hopCount };
 }
 
 function lookupNodeMeta(meta: Record<string, LinkTestNodeMeta | undefined> | undefined, label: string) {
   if (!meta) return undefined;
-  const clean = cleanNodeLabel(label);
-  const cleanLower = clean.toLowerCase();
-  const targetAlias = clean.replace(/^目标\s+/i, "").trim();
-  const targetAliasLower = targetAlias.toLowerCase();
-  return meta[label] || meta[clean] || meta[cleanLower] || meta[targetAlias] || meta[targetAliasLower];
+  const clean = cleanNodeLabel(label), alias = clean.replace(/^目标\s+/i, "").trim();
+  return meta[label] || meta[clean] || meta[clean.toLowerCase()] || meta[alias] || meta[alias.toLowerCase()];
 }
 
 function lookupNodeTooltipContent(tooltips: Record<string, ReactNode> | undefined, label: string, meta?: LinkTestNodeMeta) {
   if (!tooltips) return null;
-  const candidates = [
-    label,
-    cleanNodeLabel(label),
-    normalizeEndpointLabel(label),
-    meta?.label,
-    cleanNodeLabel(String(meta?.label || "")),
-    normalizeEndpointLabel(String(meta?.label || "")),
-  ];
-  for (const candidate of candidates) {
-    const key = String(candidate || "").trim();
+  const mLabel = String(meta?.label || "");
+  for (const c of [label, cleanNodeLabel(label), normalizeEndpointLabel(label), mLabel, cleanNodeLabel(mLabel), normalizeEndpointLabel(mLabel)]) {
+    const key = String(c || "").trim();
     if (key && tooltips[key]) return tooltips[key];
   }
   return null;
 }
 
-function withNodeLabel(meta: LinkTestNodeMeta | undefined, fallback: string) {
-  const label = String(meta?.label || "").trim();
-  return label || fallback;
-}
-function uniqueLabels(values: string[]) {
-  return Array.from(new Set(values.map((value) => String(value || "").trim()).filter(Boolean)));
-}
-
 function getMultiSourceAdjustedDetailsTotalLatency(details: LinkTestDetail[]) {
-  const visibleDetails = (details || []).filter((detail) => detail.pending || detail.success || detail.message || hasLatencyValue(detail));
-  if (visibleDetails.length < 2) return null;
-  const firstTarget = parseRouteEndpoints(visibleDetails[0], 0).to;
+  const visible = (details || []).filter((d) => d.pending || d.success || d.message || hasLatencyValue(d));
+  const firstTarget = visible.length >= 2 ? parseRouteEndpoints(visible[0], 0).to : "";
   if (!firstTarget) return null;
-  const initialDetails: LinkTestDetail[] = [];
-  for (let index = 0; index < visibleDetails.length; index += 1) {
-    const detail = visibleDetails[index];
-    const endpoints = parseRouteEndpoints(detail, index);
-    if (endpoints.to !== firstTarget || detail.groupKey || isSelfLoopEndpoint(endpoints.from, endpoints.to)) break;
-    initialDetails.push(detail);
+  const initial: LinkTestDetail[] = [];
+  for (let i = 0; i < visible.length; i += 1) {
+    const ep = parseRouteEndpoints(visible[i], i);
+    if (ep.to !== firstTarget || visible[i].groupKey || isSelfLoopEndpoint(ep.from, ep.to)) break;
+    initial.push(visible[i]);
   }
-  const uniqueSources = uniqueLabels(initialDetails.map((detail, index) => parseRouteEndpoints(detail, index).from));
-  if (initialDetails.length < 2 || uniqueSources.length < 2) return null;
-  const latencies = visibleDetails.map((detail) => detail.success && hasLatencyValue(detail) ? Number(detail.latencyMs) : null);
-  if (latencies.some((value) => value === null)) return null;
-  const numericLatencies = latencies.map((value) => Number(value));
-  const initialLatency = Math.max(...numericLatencies.slice(0, initialDetails.length));
-  const restLatency = numericLatencies.slice(initialDetails.length).reduce((sum, value) => sum + value, 0);
-  return initialLatency + restLatency;
+  if (initial.length < 2 || uniqueLabels(initial.map((d, i) => parseRouteEndpoints(d, i).from)).length < 2) return null;
+  const latencies = visible.map((d) => (d.success && hasLatencyValue(d) ? Number(d.latencyMs) : null));
+  if (latencies.some((v) => v === null)) return null;
+  const nums = latencies as number[];
+  return Math.max(...nums.slice(0, initial.length)) + nums.slice(initial.length).reduce((sum, v) => sum + v, 0);
 }
 
-function segmentResultKey(segment: Pick<ProbeSegment, "from" | "to" | "fromHostId" | "toHostId" | "hopIndex" | "hopCount" | "groupKey">) {
-  return [
-    normalizeEndpointLabel(segment.groupKey || ""),
-    segment.fromHostId ? `host:${segment.fromHostId}` : normalizeEndpointLabel(segment.from),
-    segment.toHostId ? `host:${segment.toHostId}` : normalizeEndpointLabel(segment.to),
-    segment.hopIndex ?? "",
-    segment.hopCount ?? "",
-  ].join(">");
-}
+const segmentResultKey = (s: Pick<ProbeSegment, "from" | "to" | "fromHostId" | "toHostId" | "hopIndex" | "hopCount" | "groupKey">) =>
+  [normalizeEndpointLabel(s.groupKey || ""), s.fromHostId ? `host:${s.fromHostId}` : normalizeEndpointLabel(s.from), s.toHostId ? `host:${s.toHostId}` : normalizeEndpointLabel(s.to), s.hopIndex ?? "", s.hopCount ?? ""].join(">");
 
-function segmentHasConcreteResult(segment: ProbeSegment) {
-  if (segment.idle) return false;
-  return segment.pending === true
-    || hasUsableLatencyValue(segment.latencyMs)
-    || !!segment.message
-    || segment.success === false
-    || !!segment.latencyLabel;
-}
+const segmentHasConcreteResult = (s: ProbeSegment) =>
+  !s.idle && (s.pending === true || hasUsableLatencyValue(s.latencyMs) || !!s.message || s.success === false || !!s.latencyLabel);
 
-function segmentNeedsCachedResult(segment: ProbeSegment) {
-  return !segment.idle
-    && !segment.pending
-    && segment.success
-    && !hasUsableLatencyValue(segment.latencyMs)
-    && !segment.message
-    && !segment.latencyLabel;
-}
+const segmentNeedsCachedResult = (s: ProbeSegment) =>
+  !s.idle && !s.pending && s.success && !hasUsableLatencyValue(s.latencyMs) && !s.message && !s.latencyLabel;
 
 function mergeProbeSegmentsWithCache(segments: ProbeSegment[], cachedSegments: ProbeSegment[]) {
-  if (segments.length === 0 || cachedSegments.length === 0) return segments;
-  const usedCachedIndexes = new Set<number>();
-  return segments.map((segment, index) => {
-    if (!segmentNeedsCachedResult(segment)) return segment;
-    const cachedIndex = cachedSegments.findIndex((cached, cachedIndexCandidate) => {
-      if (usedCachedIndexes.has(cachedIndexCandidate)) return false;
-      if (!segmentHasConcreteResult(cached) || cached.pending) return false;
-      if (segmentResultKey(cached) === segmentResultKey(segment)) return true;
-      return cachedIndexCandidate === index
-        && (!segment.groupKey || !cached.groupKey || segment.groupKey === cached.groupKey)
-        && (
-          (!segment.fromHostId && !segment.toHostId)
-          || (!!segment.fromHostId && segment.fromHostId === cached.fromHostId)
-          || (!!segment.toHostId && segment.toHostId === cached.toHostId)
-        )
-        && (!segment.fromHostId || !cached.fromHostId || segment.fromHostId === cached.fromHostId)
-        && (!segment.toHostId || !cached.toHostId || segment.toHostId === cached.toHostId)
-        && (segment.hopIndex ?? null) === (cached.hopIndex ?? null)
-        && (segment.hopCount ?? null) === (cached.hopCount ?? null)
-        && endpointLabelsMatch(segment.from, segment.fromMeta, cached.from, cached.fromMeta)
-        && endpointLabelsMatch(segment.to, segment.toMeta, cached.to, cached.toMeta);
+  if (!segments.length || !cachedSegments.length) return segments;
+  const used = new Set<number>();
+  return segments.map((seg, index) => {
+    if (!segmentNeedsCachedResult(seg)) return seg;
+    const cachedIdx = cachedSegments.findIndex((c, ci) => {
+      if (used.has(ci) || !segmentHasConcreteResult(c) || c.pending) return false;
+      if (segmentResultKey(c) === segmentResultKey(seg)) return true;
+      return ci === index
+        && (!seg.groupKey || !c.groupKey || seg.groupKey === c.groupKey)
+        && ((!seg.fromHostId && !seg.toHostId) || (!!seg.fromHostId && seg.fromHostId === c.fromHostId) || (!!seg.toHostId && seg.toHostId === c.toHostId))
+        && (!seg.fromHostId || !c.fromHostId || seg.fromHostId === c.fromHostId)
+        && (!seg.toHostId || !c.toHostId || seg.toHostId === c.toHostId)
+        && (seg.hopIndex ?? null) === (c.hopIndex ?? null) && (seg.hopCount ?? null) === (c.hopCount ?? null)
+        && endpointLabelsMatch(seg.from, seg.fromMeta, c.from, c.fromMeta) && endpointLabelsMatch(seg.to, seg.toMeta, c.to, c.toMeta);
     });
-    if (cachedIndex < 0) return segment;
-    usedCachedIndexes.add(cachedIndex);
-    const cached = cachedSegments[cachedIndex];
-    return {
-      ...segment,
-      success: cached.success,
-      latencyMs: cached.latencyMs,
-      message: cached.message,
-      method: segment.method || cached.method,
-      pending: false,
-      idle: false,
-      latencyLabel: cached.latencyLabel,
-    };
+    if (cachedIdx < 0) return seg;
+    used.add(cachedIdx);
+    const c = cachedSegments[cachedIdx];
+    return { ...seg, success: c.success, latencyMs: c.latencyMs, message: c.message, method: seg.method || c.method, pending: false, idle: false, latencyLabel: c.latencyLabel };
   });
 }
 
 function buildProbeSegments(input: {
-  parsed: ParsedLinkTestMessage;
-  fallbackLatencyMs?: number | null;
-  isSuccess: boolean;
-  isTesting: boolean;
-  sourceLabel?: string;
-  targetLabel?: string;
-  nodeMeta?: Record<string, LinkTestNodeMeta | undefined>;
-  plannedSegments?: LinkTestPlannedSegment[];
+  parsed: ParsedLinkTestMessage; fallbackLatencyMs?: number | null; isSuccess: boolean; isTesting: boolean;
+  sourceLabel?: string; targetLabel?: string; nodeMeta?: Record<string, LinkTestNodeMeta | undefined>; plannedSegments?: LinkTestPlannedSegment[];
 }) {
-  // A negative result matters even if the Agent omitted its error message.
   const visibleDetails = input.parsed.details || [];
-
-  const detailSegments = (allowLabelAliases = true) => visibleDetails.map((detail, index): ProbeSegment => {
-    const endpoints = parseRouteEndpoints(detail, index);
-    const endpointIds = getLinkTestDetailEndpointIds(detail);
-    const fromMeta = (endpointIds.fromHostId ? lookupNodeMeta(input.nodeMeta, String(endpointIds.fromHostId)) : undefined)
-      || (allowLabelAliases ? lookupNodeMeta(input.nodeMeta, endpoints.from) : undefined);
-    const toMeta = (endpointIds.toHostId ? lookupNodeMeta(input.nodeMeta, String(endpointIds.toHostId)) : undefined)
-      || (allowLabelAliases ? lookupNodeMeta(input.nodeMeta, endpoints.to) : undefined);
+  const resolveMeta = (hostId: number | null, label: string, preferHostId: boolean, allowAlias = true) => {
+    const byId = hostId ? lookupNodeMeta(input.nodeMeta, String(hostId)) : undefined;
+    const byLabel = allowAlias ? lookupNodeMeta(input.nodeMeta, label) : undefined;
+    return preferHostId ? (byId || byLabel) : (byLabel || byId);
+  };
+  const detailSegments = (allowLabelAliases = true) => visibleDetails.map((d, i): ProbeSegment => {
+    const ep = parseRouteEndpoints(d, i), ids = getLinkTestDetailEndpointIds(d);
+    const fromMeta = resolveMeta(ids.fromHostId, ep.from, true, allowLabelAliases);
+    const toMeta = resolveMeta(ids.toHostId, ep.to, true, allowLabelAliases);
     return {
-      from: withNodeLabel(fromMeta, endpoints.from),
-      to: withNodeLabel(toMeta, endpoints.to),
-      fromHostId: endpointIds.fromHostId,
-      toHostId: endpointIds.toHostId,
-      hopIndex: endpointIds.hopIndex,
-      hopCount: endpointIds.hopCount,
-      fromMeta,
-      toMeta,
-      success: !!detail.success,
-      latencyMs: detail.success && hasLatencyValue(detail) ? detail.latencyMs : null,
-      message: detail.message || null,
-      method: detail.method || null,
-      pending: detail.pending === true,
-      idle: false,
-      groupKey: detail.groupKey || null,
-      groupLabel: detail.groupLabel || null,
+      from: withNodeLabel(fromMeta, ep.from), to: withNodeLabel(toMeta, ep.to), ...ids, fromMeta, toMeta,
+      success: !!d.success, latencyMs: d.success && hasLatencyValue(d) ? d.latencyMs : null,
+      message: d.message || null, method: d.method || null, pending: d.pending === true, idle: false,
+      groupKey: d.groupKey || null, groupLabel: d.groupLabel || null,
     };
   });
 
-  const plannedSegments = (input.plannedSegments || [])
-    .map((segment) => ({
-      from: cleanNodeLabel(segment.from),
-      to: cleanNodeLabel(segment.to),
-      fromMeta: segment.fromMeta,
-      toMeta: segment.toMeta,
-      success: segment.success,
-      latencyMs: segment.latencyMs,
-      message: segment.message,
-      method: segment.method,
-      pending: segment.pending,
-      groupKey: segment.groupKey || null,
-      groupLabel: segment.groupLabel || null,
-      fromHostId: positiveHostId(segment.fromHostId),
-      toHostId: positiveHostId(segment.toHostId),
-      hopIndex: nonNegativeInteger(segment.hopIndex),
-      hopCount: positiveInteger(segment.hopCount),
-    }))
-    .filter((segment) => segment.from && segment.to && !isSelfLoopEndpoint(segment.from, segment.to));
+  const planned = (input.plannedSegments || []).map((s) => ({
+    ...s, from: cleanNodeLabel(s.from), to: cleanNodeLabel(s.to), groupKey: s.groupKey || null, groupLabel: s.groupLabel || null,
+    fromHostId: positiveInteger(s.fromHostId), toHostId: positiveInteger(s.toHostId), hopIndex: nonNegativeInteger(s.hopIndex), hopCount: positiveInteger(s.hopCount),
+  })).filter((s) => s.from && s.to && !isSelfLoopEndpoint(s.from, s.to));
 
-  const hasGroupedPlannedSegments = plannedSegments.some((segment) => !!segment.groupKey);
-  const usePlannedSegments = plannedSegments.length > 0
-    && (
-      hasGroupedPlannedSegments
-      || visibleDetails.length === 0
-      || visibleDetails.length <= plannedSegments.length
-    );
+  const hasGroupedPlanned = planned.some((s) => !!s.groupKey);
+  if (visibleDetails.length > 0 && !(planned.length > 0 && (hasGroupedPlanned || visibleDetails.length <= planned.length))) return detailSegments();
 
-  if (visibleDetails.length > 0 && !usePlannedSegments) {
-    return detailSegments();
-  }
-
-  if (plannedSegments.length > 0) {
+  if (planned.length > 0) {
     const detailRecords = visibleDetails.map((detail, index) => {
-      const endpoints = parseRouteEndpoints(detail, index);
-      const endpointIds = getLinkTestDetailEndpointIds(detail);
-      return {
-        detail,
-        index,
-        endpoints,
-        endpointIds,
-        fromMeta: lookupNodeMeta(input.nodeMeta, endpoints.from)
-          || (endpointIds.fromHostId ? lookupNodeMeta(input.nodeMeta, String(endpointIds.fromHostId)) : undefined),
-        toMeta: lookupNodeMeta(input.nodeMeta, endpoints.to)
-          || (endpointIds.toHostId ? lookupNodeMeta(input.nodeMeta, String(endpointIds.toHostId)) : undefined),
-      };
+      const endpoints = parseRouteEndpoints(detail, index), endpointIds = getLinkTestDetailEndpointIds(detail);
+      return { detail, index, endpoints, endpointIds, fromMeta: resolveMeta(endpointIds.fromHostId, endpoints.from, false), toMeta: resolveMeta(endpointIds.toHostId, endpoints.to, false) };
     });
     const usedDetailIndexes = new Set<number>();
-    const isGroupCompatible = (segment: (typeof plannedSegments)[number], record: (typeof detailRecords)[number]) => (
-      !segment.groupKey || !record.detail.groupKey || record.detail.groupKey === segment.groupKey
-    );
-    const endpointMatches = (
-      plannedLabel: string,
-      plannedMeta: LinkTestNodeMeta | undefined,
-      plannedHostId: number | null,
-      detailLabel: string,
-      detailMeta: LinkTestNodeMeta | undefined,
-      detailHostId: number | null,
-    ) => {
-      if (plannedHostId !== null && detailHostId !== null) return plannedHostId === detailHostId;
-      return endpointLabelsMatch(plannedLabel, plannedMeta, detailLabel, detailMeta);
-    };
-    const findDetailRecordForSegment = (
-      segment: (typeof plannedSegments)[number],
-      fromMeta: LinkTestNodeMeta | undefined,
-      toMeta: LinkTestNodeMeta | undefined,
-    ) => {
-      const exactRecord = detailRecords.find((record) => (
-        !usedDetailIndexes.has(record.index)
-        && isGroupCompatible(segment, record)
-        && (
-          (segment.fromHostId === null && segment.toHostId === null)
-          || (segment.fromHostId !== null && record.endpointIds.fromHostId === segment.fromHostId)
-          || (segment.toHostId !== null && record.endpointIds.toHostId === segment.toHostId)
-        )
-        && (
-          !!segment.groupKey
-          || segment.hopIndex === null
-          || segment.hopIndex === record.endpointIds.hopIndex
-        )
-        && (
-          !!segment.groupKey
-          || segment.hopCount === null
-          || segment.hopCount === record.endpointIds.hopCount
-        )
-        && endpointMatches(segment.from, fromMeta, segment.fromHostId, record.endpoints.from, record.fromMeta, record.endpointIds.fromHostId)
-        && endpointMatches(segment.to, toMeta, segment.toHostId, record.endpoints.to, record.toMeta, record.endpointIds.toHostId)
-      ));
-      if (exactRecord) return exactRecord;
+    const epMatch = (pL: string, pM: LinkTestNodeMeta | undefined, pId: number | null, dL: string, dM: LinkTestNodeMeta | undefined, dId: number | null) =>
+      (pId !== null && dId !== null ? pId === dId : endpointLabelsMatch(pL, pM, dL, dM));
+    const multiHop0Count = planned.filter((p) => p.hopIndex === 0).length;
 
-      return null;
-    };
-
-    const renderedSegments = plannedSegments.map((segment, index): ProbeSegment => {
-      const fromMeta = segment.fromMeta || lookupNodeMeta(input.nodeMeta, segment.from);
-      const toMeta = segment.toMeta || lookupNodeMeta(input.nodeMeta, segment.to);
-      const detailRecord = findDetailRecordForSegment(segment, fromMeta, toMeta);
-      if (detailRecord) {
-        usedDetailIndexes.add(detailRecord.index);
-      }
-      const detail = detailRecord?.detail || null;
+    const rendered = planned.map((seg, idx): ProbeSegment => {
+      const fromMeta = seg.fromMeta || lookupNodeMeta(input.nodeMeta, seg.from);
+      const toMeta = seg.toMeta || lookupNodeMeta(input.nodeMeta, seg.to);
+      const rec = detailRecords.find((r) => (
+        !usedDetailIndexes.has(r.index)
+        && (!seg.groupKey || !r.detail.groupKey || r.detail.groupKey === seg.groupKey)
+        && ((seg.fromHostId === null && seg.toHostId === null) || (seg.fromHostId !== null && r.endpointIds.fromHostId === seg.fromHostId) || (seg.toHostId !== null && r.endpointIds.toHostId === seg.toHostId))
+        && (!!seg.groupKey || seg.hopIndex === null || seg.hopIndex === r.endpointIds.hopIndex)
+        && (!!seg.groupKey || seg.hopCount === null || seg.hopCount === r.endpointIds.hopCount)
+        && epMatch(seg.from, fromMeta, seg.fromHostId, r.endpoints.from, r.fromMeta, r.endpointIds.fromHostId)
+        && epMatch(seg.to, toMeta, seg.toHostId, r.endpoints.to, r.toMeta, r.endpointIds.toHostId)
+      )) ?? null;
+      if (rec) usedDetailIndexes.add(rec.index);
+      const detail = rec?.detail || null;
       const detailSuccess = detail && typeof detail.success === "boolean" ? !!detail.success : undefined;
       const detailLatency = detail?.success && hasLatencyValue(detail) ? detail.latencyMs : null;
       const detailMessage = detail?.message || null;
-      const hasExplicitSuccess = typeof segment.success === "boolean" || typeof detailSuccess === "boolean";
-      const hasExplicitLatency = hasUsableLatencyValue(segment.latencyMs) || hasUsableLatencyValue(detailLatency);
-      const hasExplicitState = hasExplicitSuccess || hasExplicitLatency || !!segment.message || !!detailMessage || segment.pending === true || detail?.pending === true;
-      const isLastSegment = index === plannedSegments.length - 1;
-      const idle = !hasExplicitState
-        && !input.isTesting
-        && (
-          (visibleDetails.length > 0 && !detailRecord)
-          || (
-            !input.isSuccess
-            && !input.parsed.message
-            && !hasUsableLatencyValue(input.fallbackLatencyMs)
-          )
-        );
-      const pending = segment.pending === true || detail?.pending === true
-        || (input.isTesting && !hasExplicitState);
-      const success = pending
-        ? true
-        : idle
-          ? false
-        : typeof detailSuccess === "boolean"
-          ? detailSuccess
-        : hasExplicitSuccess
-          ? !!segment.success
-        : hasExplicitLatency
-          ? true
-          : !input.isSuccess && input.parsed.message && !isLastSegment
-            ? true
-            : input.isSuccess;
+      const hasExplicitSuccess = typeof seg.success === "boolean" || typeof detailSuccess === "boolean";
+      const hasExplicitLatency = hasUsableLatencyValue(seg.latencyMs) || hasUsableLatencyValue(detailLatency);
+      const hasExplicitState = hasExplicitSuccess || hasExplicitLatency || !!seg.message || !!detailMessage || seg.pending === true || detail?.pending === true;
+      const isLast = idx === planned.length - 1;
+      const idle = !hasExplicitState && !input.isTesting && ((visibleDetails.length > 0 && !rec) || (!input.isSuccess && !input.parsed.message && !hasUsableLatencyValue(input.fallbackLatencyMs)));
+      const pending = seg.pending === true || detail?.pending === true || (input.isTesting && !hasExplicitState);
+      const success = pending ? true : idle ? false : typeof detailSuccess === "boolean" ? detailSuccess : hasExplicitSuccess ? !!seg.success : hasExplicitLatency ? true : (!input.isSuccess && input.parsed.message && !isLast) ? true : input.isSuccess;
       return {
-        from: withNodeLabel(fromMeta, segment.from),
-        to: withNodeLabel(toMeta, segment.to),
-        fromHostId: segment.fromHostId,
-        toHostId: segment.toHostId,
-        hopIndex: segment.hopIndex,
-        hopCount: segment.hopCount,
-        fromMeta,
-        toMeta,
-        success,
-        latencyMs: success && hasUsableLatencyValue(detailLatency)
-          ? Number(detailLatency)
-          : success && hasUsableLatencyValue(segment.latencyMs)
-            ? Number(segment.latencyMs)
-            : !input.isTesting && input.isSuccess && plannedSegments.length === 1 && hasUsableLatencyValue(input.fallbackLatencyMs)
-              ? Number(input.fallbackLatencyMs)
-              : null,
-        message: idle && visibleDetails.length > 0 && segment.hopIndex === 0
-          && plannedSegments.filter(planned => planned.hopIndex === 0).length > 1
-          ? "未收到探测结果"
-          : !pending && !success ? detailMessage || segment.message || (isLastSegment ? input.parsed.message || null : null) : null,
-        method: detail?.method || segment.method || null,
-        pending,
-        idle,
-        groupKey: segment.groupKey || null,
-        groupLabel: segment.groupLabel || null,
+        from: withNodeLabel(fromMeta, seg.from), to: withNodeLabel(toMeta, seg.to),
+        fromHostId: seg.fromHostId, toHostId: seg.toHostId, hopIndex: seg.hopIndex, hopCount: seg.hopCount, fromMeta, toMeta, success,
+        latencyMs: success && hasUsableLatencyValue(detailLatency) ? Number(detailLatency)
+          : success && hasUsableLatencyValue(seg.latencyMs) ? Number(seg.latencyMs)
+          : !input.isTesting && input.isSuccess && planned.length === 1 && hasUsableLatencyValue(input.fallbackLatencyMs) ? Number(input.fallbackLatencyMs) : null,
+        message: idle && visibleDetails.length > 0 && seg.hopIndex === 0 && multiHop0Count > 1 ? "未收到探测结果"
+          : !pending && !success ? detailMessage || seg.message || (isLast ? input.parsed.message || null : null) : null,
+        method: detail?.method || seg.method || null, pending, idle, groupKey: seg.groupKey || null, groupLabel: seg.groupLabel || null,
       };
     });
-
-    if (visibleDetails.length > 0 && usedDetailIndexes.size !== visibleDetails.length && !hasGroupedPlannedSegments) {
-      return detailSegments(false);
-    }
-    return renderedSegments;
+    return visibleDetails.length > 0 && usedDetailIndexes.size !== visibleDetails.length && !hasGroupedPlanned ? detailSegments(false) : rendered;
   }
 
-  const sourceFallback = input.sourceLabel || translateText("源节点");
-  const targetFallback = input.targetLabel || translateText("目的节点");
-  const sourceMeta = lookupNodeMeta(input.nodeMeta, sourceFallback);
-  const targetMeta = lookupNodeMeta(input.nodeMeta, targetFallback);
-  const idle = !input.isTesting
-    && !input.isSuccess
-    && !input.parsed.message
-    && !hasUsableLatencyValue(input.fallbackLatencyMs);
+  const src = input.sourceLabel || translateText("源节点"), dst = input.targetLabel || translateText("目的节点");
+  const fromMeta = lookupNodeMeta(input.nodeMeta, src), toMeta = lookupNodeMeta(input.nodeMeta, dst);
+  const idle = !input.isTesting && !input.isSuccess && !input.parsed.message && !hasUsableLatencyValue(input.fallbackLatencyMs);
   return [{
-    from: withNodeLabel(sourceMeta, sourceFallback),
-    to: withNodeLabel(targetMeta, targetFallback),
-    fromMeta: sourceMeta,
-    toMeta: targetMeta,
+    from: withNodeLabel(fromMeta, src), to: withNodeLabel(toMeta, dst), fromMeta, toMeta,
     success: input.isTesting ? true : input.isSuccess,
     latencyMs: !input.isTesting && input.isSuccess && hasUsableLatencyValue(input.fallbackLatencyMs) ? Number(input.fallbackLatencyMs) : null,
     message: !input.isTesting && !input.isSuccess ? input.parsed.message || null : null,
-    method: null,
-    pending: input.isTesting,
-    idle,
-    groupKey: null,
-    groupLabel: null,
+    method: null, pending: input.isTesting, idle, groupKey: null, groupLabel: null,
   }];
 }
 
-type ReconstructedChain = {
-  key: string;
-  entrySegments: ProbeSegment[];
-  convergenceLabel: string;
-  convergenceMeta?: LinkTestNodeMeta;
-  restSegments: ProbeSegment[];
-};
-
-type IndexedProbeEdge = {
-  index: number;
-  segment: ProbeSegment;
-  fromKey: string;
-  toKey: string;
-};
+type ReconstructedChain = { key: string; entrySegments: ProbeSegment[]; convergenceLabel: string; convergenceMeta?: LinkTestNodeMeta; restSegments: ProbeSegment[] };
+type IndexedProbeEdge = { index: number; segment: ProbeSegment; fromKey: string; toKey: string };
 
 function buildCanonicalNodeKeyResolver(segments: ProbeSegment[]) {
-  const hostIdsByLabel = new Map<string, Set<number>>();
+  const byLabel = new Map<string, Set<number>>();
   const record = (hostId: number | null | undefined, label: string) => {
-    const id = positiveHostId(hostId);
-    const norm = normalizeEndpointLabel(label);
+    const id = positiveInteger(hostId), norm = normalizeEndpointLabel(label);
     if (!id || !norm) return;
-    let ids = hostIdsByLabel.get(norm);
-    if (!ids) {
-      ids = new Set<number>();
-      hostIdsByLabel.set(norm, ids);
-    }
+    let ids = byLabel.get(norm);
+    if (!ids) byLabel.set(norm, (ids = new Set()));
     ids.add(id);
   };
-  for (const segment of segments) {
-    record(segment.fromHostId, segment.from);
-    record(segment.toHostId, segment.to);
-  }
-  const uniqueHostIdByLabel = new Map<string, number>();
-  for (const [label, ids] of hostIdsByLabel) {
-    if (ids.size === 1) {
-      uniqueHostIdByLabel.set(label, Array.from(ids)[0]);
-    }
-  }
+  for (const s of segments) { record(s.fromHostId, s.from); record(s.toHostId, s.to); }
+  const uniqueByLabel = new Map<string, number>();
+  for (const [label, ids] of byLabel) if (ids.size === 1) uniqueByLabel.set(label, Array.from(ids)[0]);
   return (hostId: number | null | undefined, label: string) => {
-    const id = positiveHostId(hostId);
+    const id = positiveInteger(hostId);
     if (id) return `host:${id}`;
-    const norm = normalizeEndpointLabel(label);
-    const inferredId = norm ? uniqueHostIdByLabel.get(norm) : undefined;
-    if (inferredId) return `host:${inferredId}`;
-    return norm;
+    const norm = normalizeEndpointLabel(label), inferred = norm ? uniqueByLabel.get(norm) : undefined;
+    return inferred ? `host:${inferred}` : norm;
   };
 }
 
 function reconstructMultiHopChains(segments: ProbeSegment[]): ReconstructedChain[] | null {
   if (segments.length < 2) return null;
   const resolveKey = buildCanonicalNodeKeyResolver(segments);
-  const edges: IndexedProbeEdge[] = [];
-  const outgoing = new Map<string, IndexedProbeEdge[]>();
-  const inDegree = new Map<string, number>();
-  const nodeOrder: string[] = [];
-  const seenNodes = new Set<string>();
-  const recordNode = (key: string) => {
-    if (!seenNodes.has(key)) {
-      seenNodes.add(key);
-      nodeOrder.push(key);
-      inDegree.set(key, 0);
-    }
-  };
+  const edges: IndexedProbeEdge[] = [], outgoing = new Map<string, IndexedProbeEdge[]>(), inDegree = new Map<string, number>(), nodeOrder: string[] = [], seenNodes = new Set<string>();
+  const recordNode = (key: string) => { if (!seenNodes.has(key)) { seenNodes.add(key); nodeOrder.push(key); inDegree.set(key, 0); } };
 
   segments.forEach((segment, index) => {
     const fromKey = resolveKey(segment.fromHostId, segment.from) || normalizeEndpointLabel(segment.from);
     let toKey = resolveKey(segment.toHostId, segment.to) || normalizeEndpointLabel(segment.to);
-    if (fromKey && toKey && fromKey === toKey && positiveHostId(segment.fromHostId) && !positiveHostId(segment.toHostId)) {
-      toKey = `label:${normalizeEndpointLabel(segment.to)}`;
-    }
+    if (fromKey && toKey && fromKey === toKey && positiveInteger(segment.fromHostId) && !positiveInteger(segment.toHostId)) toKey = `label:${normalizeEndpointLabel(segment.to)}`;
     if (!fromKey || !toKey || fromKey === toKey) return;
-    recordNode(fromKey);
-    recordNode(toKey);
+    recordNode(fromKey); recordNode(toKey);
     const edge: IndexedProbeEdge = { index, segment, fromKey, toKey };
     edges.push(edge);
     const list = outgoing.get(fromKey);
-    if (list) list.push(edge);
-    else outgoing.set(fromKey, [edge]);
+    if (list) list.push(edge); else outgoing.set(fromKey, [edge]);
     inDegree.set(toKey, (inDegree.get(toKey) || 0) + 1);
   });
-
   if (edges.length < 2) return null;
 
-  const MAX_PATHS = 64;
-  const MAX_DEPTH = 12;
-  const rawPaths: IndexedProbeEdge[][] = [];
-  const coveredEdgeIndexes = new Set<number>();
+  const rawPaths: IndexedProbeEdge[][] = [], covered = new Set<number>();
   let overflowed = false;
-
-  const dfs = (nodeKey: string, path: IndexedProbeEdge[], visitedNodes: Set<string>) => {
+  const dfs = (nodeKey: string, path: IndexedProbeEdge[], visited: Set<string>) => {
     if (overflowed) return;
-    const nextEdges = (outgoing.get(nodeKey) || []).filter((edge) => !visitedNodes.has(edge.toKey));
-    if (nextEdges.length === 0 || path.length >= MAX_DEPTH) {
-      if (path.length > 0) {
-        if (rawPaths.length >= MAX_PATHS) {
-          overflowed = true;
-          return;
-        }
+    const nextEdges = (outgoing.get(nodeKey) || []).filter((e) => !visited.has(e.toKey));
+    if (!nextEdges.length || path.length >= 12) {
+      if (path.length) {
+        if (rawPaths.length >= 64) { overflowed = true; return; }
         rawPaths.push([...path]);
-        path.forEach((edge) => coveredEdgeIndexes.add(edge.index));
+        path.forEach((e) => covered.add(e.index));
       }
       return;
     }
     for (const edge of nextEdges) {
-      visitedNodes.add(edge.toKey);
-      path.push(edge);
-      dfs(edge.toKey, path, visitedNodes);
-      path.pop();
-      visitedNodes.delete(edge.toKey);
+      visited.add(edge.toKey); path.push(edge);
+      dfs(edge.toKey, path, visited);
+      path.pop(); visited.delete(edge.toKey);
       if (overflowed) return;
     }
   };
 
-  const zeroInDegreeSources = nodeOrder.filter((key) => (inDegree.get(key) || 0) === 0);
-  for (const source of zeroInDegreeSources) {
-    dfs(source, [], new Set([source]));
+  for (const src of nodeOrder.filter((k) => (inDegree.get(k) || 0) === 0)) {
+    dfs(src, [], new Set([src]));
     if (overflowed) return null;
   }
-
-  while (coveredEdgeIndexes.size < edges.length && !overflowed) {
-    const uncovered = edges
-      .filter((edge) => !coveredEdgeIndexes.has(edge.index))
-      .sort((a, b) => {
-        const aHop = a.segment.hopIndex ?? Number.MAX_SAFE_INTEGER;
-        const bHop = b.segment.hopIndex ?? Number.MAX_SAFE_INTEGER;
-        if (aHop !== bHop) return aHop - bHop;
-        return a.index - b.index;
-      });
-    if (uncovered.length === 0) break;
-    const startNode = uncovered[0].fromKey;
-    const beforeCount = coveredEdgeIndexes.size;
-    dfs(startNode, [], new Set([startNode]));
-    if (coveredEdgeIndexes.size === beforeCount) break;
+  while (covered.size < edges.length && !overflowed) {
+    const uncovered = edges.filter((e) => !covered.has(e.index)).sort((a, b) => ((a.segment.hopIndex ?? Number.MAX_SAFE_INTEGER) - (b.segment.hopIndex ?? Number.MAX_SAFE_INTEGER)) || (a.index - b.index));
+    if (!uncovered.length) break;
+    const before = covered.size;
+    dfs(uncovered[0].fromKey, [], new Set([uncovered[0].fromKey]));
+    if (covered.size === before) break;
   }
+  if (overflowed || !rawPaths.some((p) => p.length >= 2)) return null;
 
-  if (overflowed || rawPaths.length === 0) return null;
-  if (!rawPaths.some((path) => path.length >= 2)) return null;
-
-  const groups = new Map<string, {
-    key: string;
-    entryEdges: IndexedProbeEdge[];
-    entryEdgeIndexSet: Set<number>;
-    restEdges: IndexedProbeEdge[];
-  }>();
-
+  const groups = new Map<string, { key: string; entryEdges: IndexedProbeEdge[]; entrySet: Set<number>; restEdges: IndexedProbeEdge[] }>();
   for (const path of rawPaths) {
-    const firstEdge = path[0];
-    const restEdges = path.slice(1);
-    const groupKey = restEdges.length > 0
-      ? `downstream:${restEdges.map((edge) => edge.index).join(">")}`
-      : `single:${firstEdge.toKey}`;
-    let group = groups.get(groupKey);
-    if (!group) {
-      group = {
-        key: groupKey,
-        entryEdges: [],
-        entryEdgeIndexSet: new Set<number>(),
-        restEdges,
-      };
-      groups.set(groupKey, group);
-    }
-    if (!group.entryEdgeIndexSet.has(firstEdge.index)) {
-      group.entryEdgeIndexSet.add(firstEdge.index);
-      group.entryEdges.push(firstEdge);
-    }
+    const [firstEdge, ...restEdges] = path;
+    const key = restEdges.length > 0 ? `downstream:${restEdges.map((e) => e.index).join(">")}` : `single:${firstEdge.toKey}`;
+    let g = groups.get(key);
+    if (!g) groups.set(key, (g = { key, entryEdges: [], entrySet: new Set(), restEdges }));
+    if (!g.entrySet.has(firstEdge.index)) { g.entrySet.add(firstEdge.index); g.entryEdges.push(firstEdge); }
   }
-
-  return Array.from(groups.values()).map((group) => {
-    const entrySegments = group.entryEdges.map((edge) => edge.segment);
-    const restSegments = group.restEdges.map((edge) => edge.segment);
-    const convergenceLabel = entrySegments[0]?.to || restSegments[0]?.from || "";
-    const convergenceMeta = entrySegments.find((segment) => segment.toMeta)?.toMeta || restSegments[0]?.fromMeta;
-    return {
-      key: group.key,
-      entrySegments,
-      convergenceLabel,
-      convergenceMeta,
-      restSegments,
-    };
+  return Array.from(groups.values()).map((g) => {
+    const entrySegments = g.entryEdges.map((e) => e.segment), restSegments = g.restEdges.map((e) => e.segment);
+    return { key: g.key, entrySegments, restSegments, convergenceLabel: entrySegments[0]?.to || restSegments[0]?.from || "", convergenceMeta: entrySegments.find((s) => s.toMeta)?.toMeta || restSegments[0]?.fromMeta };
   });
 }
 
 function getInitialConvergedEntryView(segments: ProbeSegment[]) {
-  if (segments.length < 2) return null;
-  const firstTarget = segments[0]?.to;
+  const firstTarget = segments.length >= 2 ? segments[0]?.to : "";
   if (!firstTarget) return null;
   const entrySegments: ProbeSegment[] = [];
-  for (const segment of segments) {
-    if (segment.groupKey || segment.to !== firstTarget || isSelfLoopEndpoint(segment.from, segment.to)) break;
-    entrySegments.push(segment);
+  for (const seg of segments) {
+    if (seg.groupKey || seg.to !== firstTarget || isSelfLoopEndpoint(seg.from, seg.to)) break;
+    entrySegments.push(seg);
   }
-  const uniqueSources = uniqueLabels(entrySegments.map((segment) => segment.from));
-  if (entrySegments.length < 2 || uniqueSources.length < 2) return null;
+  if (entrySegments.length < 2 || uniqueLabels(entrySegments.map((s) => s.from)).length < 2) return null;
   const restSegments = segments.slice(entrySegments.length);
-  if (restSegments.some((segment, index) => segment.from !== (index === 0 ? firstTarget : restSegments[index - 1].to))) return null;
-  return {
-    entrySegments,
-    restSegments: segments.slice(entrySegments.length),
-    convergenceLabel: firstTarget,
-    convergenceMeta: entrySegments[0]?.toMeta,
-  };
+  if (restSegments.some((s, i) => s.from !== (i === 0 ? firstTarget : restSegments[i - 1].to))) return null;
+  return { entrySegments, restSegments, convergenceLabel: firstTarget, convergenceMeta: entrySegments[0]?.toMeta };
 }
 
-export function getLinkTestTotalLatency(input: {
-  parsed: ParsedLinkTestMessage;
-  fallbackLatencyMs?: number | null;
-  isSuccess: boolean;
-}) {
-  // Explicit totals already account for alternative paths. Summing every
-  // detail (including standby relays/exits) would count paths more than once.
-  if (hasUsableLatencyValue(input.parsed.totalLatencyMs)) return Number(input.parsed.totalLatencyMs);
-  const adjustedMultiSourceTotal = getMultiSourceAdjustedDetailsTotalLatency(input.parsed.details || []);
-  if (hasUsableLatencyValue(adjustedMultiSourceTotal)) return Number(adjustedMultiSourceTotal);
-  const visibleDetails = input.parsed.details || [];
-  if (visibleDetails.length > 0) {
-    const successfulLatencyDetails = visibleDetails.filter((detail) => detail.success && hasLatencyValue(detail));
-    if (input.isSuccess && successfulLatencyDetails.length === visibleDetails.length) {
-      return successfulLatencyDetails.reduce((sum, detail) => sum + Number(detail.latencyMs || 0), 0);
-    }
-    return null;
+export function extractLinkTestFailureReason(parsed: ParsedLinkTestMessage): string {
+  const seen = new Set<string>();
+  const reasons: string[] = [];
+  for (const detail of parsed.details || []) {
+    const raw = typeof detail.message === "string" ? detail.message.trim() : "";
+    if (detail.pending || detail.success || !raw || raw === "未收到探测结果") continue;
+    const translated = translateErrorNotificationText(raw);
+    if (!seen.has(translated)) { seen.add(translated); reasons.push(translated); }
   }
-  if (input.isSuccess && hasUsableLatencyValue(input.fallbackLatencyMs)) return Number(input.fallbackLatencyMs);
-  return null;
+  if (reasons.length > 0) return reasons.join("; ");
+  const top = parsed.message.trim();
+  return top ? translateErrorNotificationText(top) : "";
+}
+
+export function getLinkTestTotalLatency(input: { parsed: ParsedLinkTestMessage; fallbackLatencyMs?: number | null; isSuccess: boolean }) {
+  if (hasUsableLatencyValue(input.parsed.totalLatencyMs)) return Number(input.parsed.totalLatencyMs);
+  const adjusted = getMultiSourceAdjustedDetailsTotalLatency(input.parsed.details || []);
+  if (hasUsableLatencyValue(adjusted)) return Number(adjusted);
+  const details = input.parsed.details || [];
+  if (details.length > 0) {
+    const ok = details.filter((d) => d.success && hasLatencyValue(d));
+    return input.isSuccess && ok.length === details.length ? ok.reduce((sum, d) => sum + Number(d.latencyMs || 0), 0) : null;
+  }
+  return input.isSuccess && hasUsableLatencyValue(input.fallbackLatencyMs) ? Number(input.fallbackLatencyMs) : null;
 }
 
 export function LinkTestProbeView({
-  parsed,
-  fallbackLatencyMs,
-  isSuccess,
-  isTesting,
-  sourceLabel = translateText("入口"),
-  targetLabel = translateText("目标"),
-  nodeMeta,
-  nodeTooltips,
-  plannedSegments,
-  ignorePlannedResultsWhenDetailsPresent = false,
-  compactFrom = 4,
-  roomyNodes = false,
-  mobileStacked = true,
-  wrapDesktopRows = true,
-  className,
+  parsed, fallbackLatencyMs, isSuccess, isTesting,
+  sourceLabel = translateText("入口"), targetLabel = translateText("目标"),
+  nodeMeta, nodeTooltips, plannedSegments, ignorePlannedResultsWhenDetailsPresent = false,
+  compactFrom = 4, roomyNodes = false, mobileStacked = true, wrapDesktopRows = true, className,
 }: {
-  parsed: ParsedLinkTestMessage;
-  fallbackLatencyMs?: number | null;
-  isSuccess: boolean;
-  isTesting: boolean;
-  sourceLabel?: string;
-  targetLabel?: string;
-  nodeMeta?: Record<string, LinkTestNodeMeta | undefined>;
-  nodeTooltips?: Record<string, ReactNode>;
-  plannedSegments?: LinkTestPlannedSegment[];
-  ignorePlannedResultsWhenDetailsPresent?: boolean;
-  compactFrom?: number;
-  roomyNodes?: boolean;
-  mobileStacked?: boolean;
-  wrapDesktopRows?: boolean;
-  className?: string;
+  parsed: ParsedLinkTestMessage; fallbackLatencyMs?: number | null; isSuccess: boolean; isTesting: boolean;
+  sourceLabel?: string; targetLabel?: string; nodeMeta?: Record<string, LinkTestNodeMeta | undefined>;
+  nodeTooltips?: Record<string, ReactNode>; plannedSegments?: LinkTestPlannedSegment[];
+  ignorePlannedResultsWhenDetailsPresent?: boolean; compactFrom?: number; roomyNodes?: boolean;
+  mobileStacked?: boolean; wrapDesktopRows?: boolean; className?: string;
 }) {
+  const language = useLanguage();
   const effectivePlannedSegments = useMemo(() => {
-    if (!ignorePlannedResultsWhenDetailsPresent || (!isTesting && (parsed.details || []).length === 0)) return plannedSegments;
-    const backedResultIndex = isTesting ? -1 : currentTotalBacksPlannedResult(parsed, plannedSegments || []);
-    return plannedSegments?.map((segment, index) => index === backedResultIndex
-      ? segment
-      : {
-        ...segment,
-        success: parsed.tunnelProbeTimedOut ? false : undefined,
-        latencyMs: null,
-        message: parsed.tunnelProbeTimedOut ? translateText("探测超时") : null,
-        pending: false,
-      });
-  }, [ignorePlannedResultsWhenDetailsPresent, isTesting, parsed, plannedSegments]);
+    if (!ignorePlannedResultsWhenDetailsPresent || (!isTesting && !(parsed.details || []).length)) return plannedSegments;
+    const backedIdx = isTesting ? -1 : currentTotalBacksPlannedResult(parsed, plannedSegments || []);
+    return plannedSegments?.map((s, idx) => idx === backedIdx ? s : {
+      ...s, success: parsed.tunnelProbeTimedOut ? false : undefined, latencyMs: null,
+      message: parsed.tunnelProbeTimedOut ? translateText("探测超时") : null, pending: false,
+    });
+  }, [ignorePlannedResultsWhenDetailsPresent, isTesting, language, parsed, plannedSegments]);
+
   const rawSegments = useMemo(
     () => buildProbeSegments({ parsed, fallbackLatencyMs, isSuccess, isTesting, sourceLabel, targetLabel, nodeMeta, plannedSegments: effectivePlannedSegments }),
-    [effectivePlannedSegments, fallbackLatencyMs, isSuccess, isTesting, nodeMeta, parsed, sourceLabel, targetLabel],
+    [effectivePlannedSegments, fallbackLatencyMs, isSuccess, isTesting, language, nodeMeta, parsed, sourceLabel, targetLabel],
   );
   const segmentCacheRef = useRef<{ topologyKey: string; segments: ProbeSegment[] } | null>(null);
-  const topologyKey = useMemo(
-    () => rawSegments.map((segment) => segmentResultKey(segment)).join("|"),
-    [rawSegments],
+  const topologyKey = useMemo(() => `${language}|${rawSegments.map(segmentResultKey).join("|")}`, [language, rawSegments]);
+  useEffect(() => { if (isTesting) segmentCacheRef.current = null; }, [isTesting]);
+  const segments = useMemo(
+    () => mergeProbeSegmentsWithCache(rawSegments, !isTesting && segmentCacheRef.current?.topologyKey === topologyKey ? segmentCacheRef.current.segments : []),
+    [isTesting, rawSegments, topologyKey],
   );
   useEffect(() => {
-    if (isTesting) segmentCacheRef.current = null;
-  }, [isTesting]);
-  const segments = useMemo(() => {
-    const cached = !isTesting && segmentCacheRef.current?.topologyKey === topologyKey
-      ? segmentCacheRef.current.segments
-      : [];
-    return mergeProbeSegmentsWithCache(rawSegments, cached);
-  }, [isTesting, rawSegments, topologyKey]);
-  useEffect(() => {
-    if (isTesting || !topologyKey || segments.length === 0) return;
-    if (!segments.some((segment) => segmentHasConcreteResult(segment) && !segment.pending)) return;
-    segmentCacheRef.current = {
-      topologyKey,
-      segments: segments.map((segment) => ({ ...segment })),
-    };
+    if (isTesting || !topologyKey || !segments.length || !segments.some((s) => segmentHasConcreteResult(s) && !s.pending)) return;
+    segmentCacheRef.current = { topologyKey, segments: segments.map((s) => ({ ...s })) };
   }, [isTesting, segments, topologyKey]);
-  const effectiveTesting = isTesting || segments.some((segment) => segment.pending);
+
+  const effectiveTesting = isTesting || segments.some((s) => s.pending);
   const branchKey = segments.length > 1 ? segments[0]?.groupKey || null : null;
-  const branchSegments = branchKey && segments.every((segment) => segment.groupKey === branchKey) ? segments : [];
+  const branchSegments = branchKey && segments.every((s) => s.groupKey === branchKey) ? segments : [];
   const branchLabel = branchSegments[0]?.groupLabel || translateText("同级出口");
   const isBranchView = branchSegments.length > 1;
   const convergedEntryView = !isBranchView ? getInitialConvergedEntryView(segments) : null;
-  const isConvergedEntryView = !!convergedEntryView;
-  const isNonLinearSegments = segments.some((segment, index) => index > 0 && segment.from !== segments[index - 1].to);
-  const reconstructedChains = !isBranchView && !isConvergedEntryView && isNonLinearSegments
-    ? reconstructMultiHopChains(segments)
-    : null;
+  const isNonLinear = segments.some((s, i) => i > 0 && s.from !== segments[i - 1].to);
   const chains: ReconstructedChain[] | null = convergedEntryView
-    ? [{
-      key: "converged-entry",
-      entrySegments: convergedEntryView.entrySegments,
-      convergenceLabel: convergedEntryView.convergenceLabel,
-      convergenceMeta: convergedEntryView.convergenceMeta,
-      restSegments: convergedEntryView.restSegments,
-    }]
-    : reconstructedChains;
-  const isChainView = !!chains && chains.length > 0;
-  const isMultiPathChainView = isChainView
-    && (chains.length > 1 || chains.some((chain) => chain.entrySegments.length > 1));
-  // Separate alternatives must not look like one long chain. In particular,
-  // never imply that exit A forwards to entry B between two independent probes.
-  const isIndependentEdgeView = !isBranchView && !isChainView && isNonLinearSegments;
-  const branchLatencyValues = branchSegments
-    .filter((segment) => segment.success && hasUsableLatencyValue(segment.latencyMs))
-    .map((segment) => Number(segment.latencyMs));
-  const branchTotalLatency = isBranchView && !effectiveTesting && branchLatencyValues.length === branchSegments.length
-    ? Math.max(...branchLatencyValues)
-    : null;
-  const partialPaths = (isBranchView || isMultiPathChainView)
-    && segments.some(segment => segment.idle || !segment.success || segment.message === "未收到探测结果");
+    ? [{ key: "converged-entry", ...convergedEntryView }]
+    : (!isBranchView && isNonLinear ? reconstructMultiHopChains(segments) : null);
+  const isChainView = !!chains?.length;
+  const isMultiPathChainView = isChainView && (chains.length > 1 || chains.some((c) => c.entrySegments.length > 1));
+  const isIndependentEdgeView = !isBranchView && !isChainView && isNonLinear;
+
+  const branchLatencies = branchSegments.filter((s) => s.success && hasUsableLatencyValue(s.latencyMs)).map((s) => Number(s.latencyMs));
+  const branchTotalLatency = isBranchView && !effectiveTesting && branchLatencies.length === branchSegments.length ? Math.max(...branchLatencies) : null;
+  const partialPaths = (isBranchView || isMultiPathChainView) && segments.some((s) => s.idle || !s.success || s.message === "未收到探测结果");
   const hasSegments = segments.length > 0;
-  const hasResult = effectiveTesting || segments.some((segment) => segmentHasConcreteResult(segment));
-  const compactPath = segments.length >= compactFrom;
-  const densePath = segments.length >= 6;
+  const hasResult = effectiveTesting || segments.some(segmentHasConcreteResult);
+  const compactPath = segments.length >= compactFrom, densePath = segments.length >= 6;
   const shouldWrapDesktopRows = wrapDesktopRows && segments.length >= 5 && !isBranchView;
   const shouldStretchDesktopPath = !shouldWrapDesktopRows && segments.length <= Math.max(3, compactFrom);
-  const segmentsPerDesktopRow = shouldWrapDesktopRows ? 2 : segments.length;
   const desktopRows = shouldWrapDesktopRows
-    ? Array.from({ length: Math.ceil(segments.length / segmentsPerDesktopRow) }, (_, index) => segments.slice(index * segmentsPerDesktopRow, (index + 1) * segmentsPerDesktopRow))
+    ? Array.from({ length: Math.ceil(segments.length / 2) }, (_, i) => segments.slice(i * 2, i * 2 + 2))
     : [segments];
+
   const getSegmentState = (segment: ProbeSegment) => {
     const testing = effectiveTesting && !!segment.pending;
     const missingReport = segment.message === "未收到探测结果";
     const idle = !testing && (!!segment.idle || missingReport);
     const ok = testing || segment.success;
-    const timedOut = !testing && !idle && !ok && /(?:超时|timeout)/i.test(String(segment.message || ""));
-    const label = testing
-      ? "探测中"
-      : missingReport
-        ? "未收到结果"
-      : idle
-        ? "等待探测"
-      : segment.pending
-        ? "探测中"
-        : segment.latencyLabel
-          ? segment.latencyLabel
-          : ok && hasUsableLatencyValue(segment.latencyMs)
-            ? formatLatencyMs(segment.latencyMs)
-            : ok
-              ? "--"
-              : timedOut
-                ? "超时"
-                : "失败";
-    return {
-      testing,
-      idle,
-      ok,
-      label: testing ? (
-        <span className="inline-flex items-center gap-1">
-          <SpinnerGapIcon aria-hidden="true" className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none" />
-          {translateText(label)}
-        </span>
-      ) : translateText(label),
-      labelText: translateText(label),
-      lineClass: testing ? "bg-primary/70" : idle ? "bg-border" : ok ? "bg-emerald-500/70" : "bg-destructive/70",
-      textClass: testing ? "text-primary" : idle ? "text-muted-foreground" : ok ? "text-emerald-600 dark:text-emerald-400" : "text-destructive",
-      badgeClass: testing
-        ? "border-primary/20 text-primary"
-        : idle
-          ? "border-border/70 text-muted-foreground"
-          : ok
-            ? "border-emerald-500/20 text-emerald-600 dark:text-emerald-400"
-            : "border-destructive/20 text-destructive",
-    };
+    const timedOut = !testing && !idle && !ok && isTimeoutMessage(segment.message);
+    const label = testing || segment.pending ? "探测中"
+      : missingReport ? "未收到结果" : idle ? "等待探测"
+      : segment.latencyLabel ? segment.latencyLabel
+      : ok && hasUsableLatencyValue(segment.latencyMs) ? formatLatencyMs(segment.latencyMs)
+      : ok ? "--" : timedOut ? "超时" : "失败";
+    const tone = PROBE_TONE_CLASSES[testing ? "testing" : idle ? "idle" : ok ? "ok" : "failed"];
+    return { testing, idle, ok, label: testing ? <TestingSpinnerLabel text={label} /> : translateText(label), labelText: translateText(label), lineClass: tone.line, textClass: tone.text, badgeClass: tone.badge };
   };
-  const getChainSummary = (chain: ReconstructedChain) => {
-    const allChainSegments = [...chain.entrySegments, ...chain.restSegments];
-    const entryStates = chain.entrySegments.map((segment) => getSegmentState(segment));
-    const restStates = chain.restSegments.map((segment) => getSegmentState(segment));
-    const allStates = [...entryStates, ...restStates];
-    const testing = allStates.some((state) => state.testing);
-    const allIdle = allStates.every((state) => state.idle);
-    const restAllOkWithLatency = chain.restSegments.every((segment, index) => (
-      !restStates[index].testing
-      && !restStates[index].idle
-      && restStates[index].ok
-      && hasUsableLatencyValue(segment.latencyMs)
-    ));
-    const okEntryLatencies = chain.entrySegments
-      .filter((segment, index) => (
-        !entryStates[index].testing
-        && !entryStates[index].idle
-        && entryStates[index].ok
-        && hasUsableLatencyValue(segment.latencyMs)
-      ))
-      .map((segment) => Number(segment.latencyMs));
-    const restLatency = restAllOkWithLatency
-      ? chain.restSegments.reduce((sum, segment) => sum + Number(segment.latencyMs), 0)
-      : null;
-    const latencyMs = !testing && restLatency !== null && okEntryLatencies.length > 0
-      ? Math.max(...okEntryLatencies) + restLatency
-      : null;
-    const anyTimedOut = allChainSegments.some((segment, index) => (
-      !allStates[index].testing
-      && !allStates[index].idle
-      && !allStates[index].ok
-      && /(?:超时|timeout)/i.test(String(segment.message || ""))
-    ));
-    const failed = !testing && !allIdle && latencyMs === null && allStates.some((state) => !state.ok && !state.idle);
-    return {
-      testing,
-      allIdle,
-      latencyMs,
-      anyTimedOut,
-      failed,
-    };
-  };
-  const chainSummaries = chains ? chains.map((chain) => getChainSummary(chain)) : [];
-  const usableChainLatencies = chainSummaries
-    .filter((summary) => summary.latencyMs !== null)
-    .map((summary) => Number(summary.latencyMs));
-  const multiChainFallbackTotalLatency = !effectiveTesting
-    && isMultiPathChainView
-    && !hasUsableLatencyValue(parsed.totalLatencyMs)
-    && isSuccess
-    && segments.every((segment) => !segment.idle && !segment.pending)
-    && usableChainLatencies.length > 0
-    ? Math.max(...usableChainLatencies)
-    : null;
-  const totalLatency = effectiveTesting
-    ? null
-    : branchTotalLatency ?? multiChainFallbackTotalLatency ?? getLinkTestTotalLatency({ parsed, fallbackLatencyMs, isSuccess });
+
+  const chainSummaries = (chains || []).map((chain) => {
+    const entryStates = chain.entrySegments.map(getSegmentState), restStates = chain.restSegments.map(getSegmentState);
+    const allSegs = [...chain.entrySegments, ...chain.restSegments], allStates = [...entryStates, ...restStates];
+    const isOkLat = (s: ProbeSegment, st: ReturnType<typeof getSegmentState>) => !st.testing && !st.idle && st.ok && hasUsableLatencyValue(s.latencyMs);
+    const testing = allStates.some((s) => s.testing), allIdle = allStates.every((s) => s.idle);
+    const okEntry = chain.entrySegments.filter((s, i) => isOkLat(s, entryStates[i])).map((s) => Number(s.latencyMs));
+    const restLat = chain.restSegments.every((s, i) => isOkLat(s, restStates[i])) ? chain.restSegments.reduce((sum, s) => sum + Number(s.latencyMs), 0) : null;
+    const latencyMs = !testing && restLat !== null && okEntry.length > 0 ? Math.max(...okEntry) + restLat : null;
+    const anyTimedOut = allSegs.some((s, i) => !allStates[i].testing && !allStates[i].idle && !allStates[i].ok && isTimeoutMessage(s.message));
+    return { testing, allIdle, latencyMs, anyTimedOut, failed: !testing && !allIdle && latencyMs === null && allStates.some((s) => !s.ok && !s.idle) };
+  });
+  const usableChainLatencies = chainSummaries.filter((s) => s.latencyMs !== null).map((s) => Number(s.latencyMs));
+  const multiChainFallbackTotal = !effectiveTesting && isMultiPathChainView && !hasUsableLatencyValue(parsed.totalLatencyMs) && isSuccess
+    && segments.every((s) => !s.idle && !s.pending) && usableChainLatencies.length > 0 ? Math.max(...usableChainLatencies) : null;
+  const totalLatency = effectiveTesting ? null : branchTotalLatency ?? multiChainFallbackTotal ?? getLinkTestTotalLatency({ parsed, fallbackLatencyMs, isSuccess });
+
   const renderFlag = (meta?: LinkTestNodeMeta) => {
-    const countryCode = String(meta?.countryCode || "").trim().toUpperCase();
-    const flagUrl = /^[A-Z]{2}$/.test(countryCode) ? `https://flagcdn.com/24x18/${countryCode.toLowerCase()}.png` : "";
+    const cc = String(meta?.countryCode || "").trim().toUpperCase();
+    const flagUrl = /^[A-Z]{2}$/.test(cc) ? `https://flagcdn.com/24x18/${cc.toLowerCase()}.png` : "";
     const metaEmoji = String(meta?.emoji || "").trim();
-    const fallbackFlag = countryCodeToEmoji(countryCode)
-      || (/^\p{Regional_Indicator}{2}$/u.test(metaEmoji) ? metaEmoji : "");
-    if (!flagUrl) {
-      return fallbackFlag
-        ? <span className="text-sm leading-none" aria-hidden="true">{fallbackFlag}</span>
-        : <span className="inline-block h-3.5 w-5" aria-hidden="true" />;
-    }
+    const fallbackFlag = countryCodeToEmoji(cc) || (/^\p{Regional_Indicator}{2}$/u.test(metaEmoji) ? metaEmoji : "");
+    if (!flagUrl) return fallbackFlag ? <span className="text-sm leading-none" aria-hidden="true">{fallbackFlag}</span> : <span className="inline-block h-3.5 w-5" aria-hidden="true" />;
     return (
       <>
-        <img
-          src={flagUrl}
-          alt={countryCode}
-          loading="lazy"
-          referrerPolicy="no-referrer"
-          className="h-3.5 w-5 rounded-[2px] object-cover"
-          onError={(event) => {
-            event.currentTarget.style.display = "none";
-            const fallback = event.currentTarget.nextElementSibling as HTMLElement | null;
-            if (fallback) fallback.style.display = "inline";
-          }}
-        />
+        <img src={flagUrl} alt={cc} loading="lazy" referrerPolicy="no-referrer" className="h-3.5 w-5 rounded-[2px] object-cover" onError={(e) => { e.currentTarget.style.display = "none"; const fb = e.currentTarget.nextElementSibling as HTMLElement | null; if (fb) fb.style.display = "inline"; }} />
         <span className="hidden text-sm leading-none" aria-hidden="true">{fallbackFlag}</span>
       </>
     );
   };
-  const renderNode = (label: string, segmentMeta?: LinkTestNodeMeta, options?: { wide?: boolean; centered?: boolean }) => {
-    const meta = segmentMeta || lookupNodeMeta(nodeMeta, label);
-    const region = String(meta?.region || "").trim();
-    const address = String(meta?.address || "").trim();
-    const tooltipContent = lookupNodeTooltipContent(nodeTooltips, label, meta);
-    const preferWideNode = options?.wide === true;
-    const centeredNode = options?.centered === true;
-    const nodeWidthClass = preferWideNode
-      ? roomyNodes ? "max-w-[228px]" : "max-w-[208px]"
-      : centeredNode
-        ? roomyNodes ? "max-w-[168px]" : "max-w-[144px]"
-        : shouldStretchDesktopPath
-          ? segments.length >= 3
-            ? "max-w-[104px]"
-            : segments.length >= 2
-              ? "max-w-[144px]"
-              : roomyNodes
-                ? "max-w-[176px]"
-                : "max-w-[128px]"
-          : roomyNodes
-            ? shouldWrapDesktopRows ? "max-w-[128px]" : densePath ? "max-w-[128px]" : compactPath ? "max-w-[160px]" : "max-w-[176px]"
-            : densePath ? "max-w-[88px]" : compactPath ? "max-w-[104px]" : "max-w-[128px]";
-    const labelMaxLength = preferWideNode
-      ? roomyNodes ? 28 : 24
-      : centeredNode
-        ? roomyNodes ? 18 : 14
-        : shouldStretchDesktopPath
-          ? segments.length >= 3 ? 11 : segments.length >= 2 ? 14 : roomyNodes ? 18 : 14
-          : shouldWrapDesktopRows ? 15 : roomyNodes ? 18 : 14;
+  const wrapNodeTooltip = (nodeCard: ReactNode, tooltipContent: ReactNode) =>
+    tooltipContent ? <Tooltip><TooltipTrigger asChild>{nodeCard}</TooltipTrigger><TooltipContent collisionPadding={12} className="max-w-[320px] p-3 text-xs">{tooltipContent}</TooltipContent></Tooltip> : nodeCard;
+  const resolveNodeView = (label: string, segMeta?: LinkTestNodeMeta) => {
+    const meta = segMeta || lookupNodeMeta(nodeMeta, label);
+    const region = String(meta?.region || "").trim(), address = String(meta?.address || "").trim();
+    return { meta, region, title: [label, address, region].filter(Boolean).join(" / ") || label, tooltipContent: lookupNodeTooltipContent(nodeTooltips, label, meta) };
+  };
+  const renderNode = (label: string, segMeta?: LinkTestNodeMeta, options?: { wide?: boolean; centered?: boolean }) => {
+    const { meta, region, title, tooltipContent } = resolveNodeView(label, segMeta);
+    const wide = options?.wide === true, centered = options?.centered === true;
+    const widthClass = wide ? (roomyNodes ? "max-w-[228px]" : "max-w-[208px]")
+      : centered ? (roomyNodes ? "max-w-[168px]" : "max-w-[144px]")
+      : shouldStretchDesktopPath ? (segments.length >= 3 ? "max-w-[104px]" : segments.length >= 2 ? "max-w-[144px]" : roomyNodes ? "max-w-[176px]" : "max-w-[128px]")
+      : roomyNodes ? (shouldWrapDesktopRows || densePath ? "max-w-[128px]" : compactPath ? "max-w-[160px]" : "max-w-[176px]")
+      : (densePath ? "max-w-[88px]" : compactPath ? "max-w-[104px]" : "max-w-[128px]");
+    const maxLen = wide ? (roomyNodes ? 28 : 24) : centered ? (roomyNodes ? 18 : 14) : shouldStretchDesktopPath ? (segments.length >= 3 ? 11 : segments.length >= 2 ? 14 : roomyNodes ? 18 : 14) : (shouldWrapDesktopRows ? 15 : roomyNodes ? 18 : 14);
     const nodeCard = (
-      <div
-        className={cn(
-          "relative z-10 rounded-md border border-border/70 bg-background px-3 py-2 text-center text-sm font-medium shadow-sm",
-          nodeWidthClass,
-          tooltipContent ? "cursor-help focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50" : "",
-        )}
-        tabIndex={tooltipContent ? 0 : undefined}
-      >
-        <span className="block truncate" title={[label, address, region].filter(Boolean).join(" / ") || label}>
-          {shortNodeLabel(label, labelMaxLength)}
-        </span>
+      <div className={cn("relative z-10 rounded-md border border-border/70 bg-background px-3 py-2 text-center text-sm font-medium shadow-sm", widthClass, tooltipContent && "cursor-help focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50")} tabIndex={tooltipContent ? 0 : undefined}>
+        <span className="block truncate" title={title}>{shortNodeLabel(label, maxLen)}</span>
       </div>
     );
     return (
-      <div className={cn("flex shrink-0 flex-col items-center gap-1", centeredNode ? "pb-6" : "")}>
-        <div className="flex h-5 items-center justify-center text-[11px] font-semibold leading-5 text-muted-foreground" title={region || undefined}>
-          {renderFlag(meta)}
-        </div>
-        {tooltipContent ? (
-          <Tooltip>
-            <TooltipTrigger asChild>{nodeCard}</TooltipTrigger>
-            <TooltipContent collisionPadding={12} className="max-w-[320px] p-3 text-xs">
-              {tooltipContent}
-            </TooltipContent>
-          </Tooltip>
-        ) : nodeCard}
+      <div className={cn("flex shrink-0 flex-col items-center gap-1", centered && "pb-6")}>
+        <div className="flex h-5 items-center justify-center text-[11px] font-semibold leading-5 text-muted-foreground" title={region || undefined}>{renderFlag(meta)}</div>
+        {wrapNodeTooltip(nodeCard, tooltipContent)}
       </div>
     );
   };
-  const renderMobileNode = (label: string, segmentMeta?: LinkTestNodeMeta) => {
-    const meta = segmentMeta || lookupNodeMeta(nodeMeta, label);
-    const region = String(meta?.region || "").trim();
-    const address = String(meta?.address || "").trim();
-    const tooltipContent = lookupNodeTooltipContent(nodeTooltips, label, meta);
-    const nodeCard = (
-      <div
-        className={cn(
-          "mx-auto flex w-full max-w-[18rem] items-center justify-center gap-2 rounded-md border border-border/70 bg-background px-3 py-2 text-sm font-medium shadow-sm",
-          tooltipContent ? "cursor-help focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50" : "",
-        )}
-        title={[label, address, region].filter(Boolean).join(" / ") || label}
-        tabIndex={tooltipContent ? 0 : undefined}
-      >
+  const renderMobileNode = (label: string, segMeta?: LinkTestNodeMeta) => {
+    const { meta, title, tooltipContent } = resolveNodeView(label, segMeta);
+    return wrapNodeTooltip(
+      <div className={cn("mx-auto flex w-full max-w-[18rem] items-center justify-center gap-2 rounded-md border border-border/70 bg-background px-3 py-2 text-sm font-medium shadow-sm", tooltipContent && "cursor-help focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50")} title={title} tabIndex={tooltipContent ? 0 : undefined}>
         <span className="flex h-4 w-6 shrink-0 items-center justify-center">{renderFlag(meta)}</span>
         <span className="min-w-0 truncate">{shortNodeLabel(label, 22)}</span>
-      </div>
-    );
-    if (!tooltipContent) return nodeCard;
-    return (
-      <Tooltip>
-        <TooltipTrigger asChild>{nodeCard}</TooltipTrigger>
-        <TooltipContent collisionPadding={12} className="max-w-[320px] p-3 text-xs">
-          {tooltipContent}
-        </TooltipContent>
-      </Tooltip>
-    );
-  };
-  const renderBranchLine = (segment: ProbeSegment, index: number, mobile = false) => {
-    const { testing, ok, label, lineClass, textClass, badgeClass } = getSegmentState(segment);
-    return (
-      <div key={`${mobile ? "mobile" : "desktop"}-branch-${segment.from}-${segment.to}-${index}`} className={cn(mobile ? "space-y-2" : "flex min-w-[22rem] items-start justify-center px-2 py-3")}>
-        {mobile ? renderMobileNode(segment.from, segment.fromMeta) : renderNode(segment.from, segment.fromMeta)}
-        <div className={cn(
-          mobile ? "relative mx-auto flex h-10 max-w-[18rem] items-center justify-center" : "relative mt-[45px] h-px min-w-[80px] flex-1 bg-border",
-        )}>
-          <div
-            className={cn(
-              mobile ? "absolute bottom-1 top-1 w-px" : "absolute inset-x-0 top-0 h-px",
-              lineClass,
-              testing ? "animate-pulse" : "",
-            )}
-          />
-          <span
-            className={cn(
-              mobile
-                ? "relative max-w-[16rem] whitespace-normal rounded-full border bg-background px-2 py-0.5 text-center text-xs font-semibold leading-tight tabular-nums shadow-sm"
-                : "absolute left-1/2 top-[-2.05rem] max-w-[18rem] -translate-x-1/2 whitespace-normal text-center text-xs font-semibold leading-tight tabular-nums",
-              mobile ? badgeClass : textClass,
-            )}
-          >
-            {label || (ok ? "--" : translateText("失败"))}
-          </span>
-        </div>
-        {mobile ? renderMobileNode(segment.to, segment.toMeta) : renderNode(segment.to, segment.toMeta)}
-      </div>
+      </div>,
+      tooltipContent,
     );
   };
 
-  const renderDesktopConnector = (
-    segment: ProbeSegment,
-    key: string,
-    widthClass = "min-w-[88px] flex-1",
-    showLabel = true,
-    centered = false,
-  ) => {
-    const { testing, label, labelText, lineClass, badgeClass } = getSegmentState(segment);
+  const renderDesktopConnector = (seg: ProbeSegment, key: string, widthClass = "min-w-[88px] flex-1", showLabel = true, centered = false, pill = true) => {
+    const { testing, ok, label, labelText, lineClass, textClass, badgeClass } = getSegmentState(seg);
     return (
       <div key={key} className={cn("relative h-px bg-border", centered ? "self-center" : "mt-[45px]", widthClass)}>
-        <div
-          className={cn(
-            "absolute inset-x-0 top-0 h-px",
-            lineClass,
-            testing ? "animate-pulse" : "",
-          )}
-        />
-        {showLabel ? (
-          <span
-            className={cn(
-              "absolute left-1/2 top-[-2rem] max-w-[8rem] -translate-x-1/2 truncate rounded-full border bg-background px-2 py-0.5 text-center text-xs font-semibold leading-tight tabular-nums shadow-sm",
-              badgeClass,
-            )}
-            title={labelText || undefined}
-          >
-            {label || "\u00a0"}
+        <div className={cn("absolute inset-x-0 top-0 h-px", lineClass, testing && "animate-pulse")} />
+        {showLabel && (
+          <span className={cn(pill ? "absolute left-1/2 top-[-2rem] max-w-[8rem] -translate-x-1/2 truncate rounded-full border bg-background px-2 py-0.5 text-center text-xs font-semibold leading-tight tabular-nums shadow-sm" : "absolute left-1/2 top-[-2.05rem] max-w-[18rem] -translate-x-1/2 whitespace-normal text-center text-xs font-semibold leading-tight tabular-nums", pill ? badgeClass : textClass)} title={pill ? (labelText || undefined) : undefined}>
+            {label || (pill ? "\u00a0" : ok ? "--" : translateText("失败"))}
           </span>
-        ) : null}
+        )}
       </div>
     );
   };
-
-  const renderMobileConnector = (segment: ProbeSegment, key: string, showLabel = true) => {
-    const { testing, ok, label, lineClass, badgeClass } = getSegmentState(segment);
+  const renderMobileConnector = (seg: ProbeSegment, key: string, showLabel = true, heightClass = "h-12") => {
+    const { testing, ok, label, lineClass, badgeClass } = getSegmentState(seg);
     return (
-      <div key={key} className="relative mx-auto flex h-12 max-w-[18rem] items-center justify-center">
-        <div
-          className={cn(
-            "absolute bottom-1 top-1 w-px",
-            lineClass,
-            testing ? "animate-pulse" : "",
-          )}
-        />
-        {showLabel ? (
-          <span
-            className={cn(
-              "relative max-w-[16rem] whitespace-normal rounded-full border bg-background px-2 py-0.5 text-center text-xs font-semibold leading-tight tabular-nums shadow-sm",
-              badgeClass,
-            )}
-          >
-            {label || (ok ? "--" : translateText("失败"))}
-          </span>
-        ) : null}
+      <div key={key} className={cn("relative mx-auto flex max-w-[18rem] items-center justify-center", heightClass)}>
+        <div className={cn("absolute bottom-1 top-1 w-px", lineClass, testing && "animate-pulse")} />
+        {showLabel && <span className={cn("relative max-w-[16rem] whitespace-normal rounded-full border bg-background px-2 py-0.5 text-center text-xs font-semibold leading-tight tabular-nums shadow-sm", badgeClass)}>{label || (ok ? "--" : translateText("失败"))}</span>}
       </div>
     );
   };
-
-  const renderMobileLinearSegments = (linearSegments: ProbeSegment[], keyPrefix: string, showFirstNode = true) => (
-    <div className="space-y-0">
-      {linearSegments.map((segment, index) => {
-        const firstNode = showFirstNode && index === 0;
-        const toMeta = segment.toMeta || linearSegments[index + 1]?.fromMeta;
-        return (
-          <div key={`${keyPrefix}-${segment.from}-${segment.to}-${index}`}>
-            {firstNode ? renderMobileNode(segment.from, segment.fromMeta) : null}
-            {renderMobileConnector(segment, `${keyPrefix}-line-${index}`)}
-            {renderMobileNode(segment.to, toMeta)}
-          </div>
-        );
-      })}
+  const renderBranchLine = (seg: ProbeSegment, i: number, mobile = false) => (
+    <div key={`${mobile ? "mobile" : "desktop"}-branch-${seg.from}-${seg.to}-${i}`} className={cn(mobile ? "space-y-2" : "flex min-w-[22rem] items-start justify-center px-2 py-3")}>
+      {mobile ? renderMobileNode(seg.from, seg.fromMeta) : renderNode(seg.from, seg.fromMeta)}
+      {mobile ? renderMobileConnector(seg, `mobile-branch-line-${i}`, true, "h-10") : renderDesktopConnector(seg, `desktop-branch-line-${i}`, "min-w-[80px] flex-1", true, false, false)}
+      {mobile ? renderMobileNode(seg.to, seg.toMeta) : renderNode(seg.to, seg.toMeta)}
     </div>
   );
-
+  const renderMobileLinearSegments = (linear: ProbeSegment[], keyPrefix: string, showFirstNode = true) => (
+    <div className="space-y-0">
+      {linear.map((seg, i) => (
+        <div key={`${keyPrefix}-${seg.from}-${seg.to}-${i}`}>
+          {showFirstNode && i === 0 ? renderMobileNode(seg.from, seg.fromMeta) : null}
+          {renderMobileConnector(seg, `${keyPrefix}-line-${i}`)}
+          {renderMobileNode(seg.to, seg.toMeta || linear[i + 1]?.fromMeta)}
+        </div>
+      ))}
+    </div>
+  );
   const renderEntryGroupNode = (entrySegments: ProbeSegment[], mobile = false) => (
-    <div
-      className={cn(
-        "relative z-10 rounded-md border border-border/70 bg-background text-sm font-medium shadow-sm",
-        mobile
-          ? "mx-auto w-full max-w-[18rem] px-3 py-2"
-          : "flex min-h-[72px] min-w-[208px] max-w-[264px] flex-col justify-center self-center px-3 py-2",
-      )}
-      title={entrySegments.map((segment) => segment.from).join(" / ")}
-    >
+    <div className={cn("relative z-10 rounded-md border border-border/70 bg-background text-sm font-medium shadow-sm", mobile ? "mx-auto w-full max-w-[18rem] px-3 py-2" : "flex min-h-[72px] min-w-[208px] max-w-[264px] flex-col justify-center self-center px-3 py-2")} title={entrySegments.map((s) => s.from).join(" / ")}>
       <div className="max-h-[12rem] space-y-1 overflow-y-auto pr-1">
-        {entrySegments.map((segment, index) => {
-          const { ok, label, textClass } = getSegmentState(segment);
-          const entryLabel = shortNodeLabel(segment.from, 18);
+        {entrySegments.map((seg, i) => {
+          const { ok, label, textClass } = getSegmentState(seg);
           return (
-            <div
-              key={`entry-group-${segment.from}-${segment.to}-${index}`}
-              className={cn(
-                "flex min-w-0 items-center justify-between gap-2 rounded-sm px-1 py-0.5 leading-tight",
-                textClass,
-              )}
-              title={segment.message ? `${segment.from} · ${translateText(segment.message)}` : segment.from}
-            >
+            <div key={`entry-group-${seg.from}-${seg.to}-${i}`} className={cn("flex min-w-0 items-center justify-between gap-2 rounded-sm px-1 py-0.5 leading-tight", textClass)} title={seg.message ? `${seg.from} · ${translateText(seg.message)}` : seg.from}>
               <span className="flex min-w-0 items-center gap-1.5">
-                <span className="flex h-3.5 w-5 shrink-0 items-center justify-center">{renderFlag(segment.fromMeta)}</span>
-                <span className="min-w-0 truncate">{entryLabel}</span>
+                <span className="flex h-3.5 w-5 shrink-0 items-center justify-center">{renderFlag(seg.fromMeta)}</span>
+                <span className="min-w-0 truncate">{shortNodeLabel(seg.from, 18)}</span>
               </span>
               <span className="shrink-0 text-xs font-semibold tabular-nums">{label || (ok ? "--" : translateText("失败"))}</span>
             </div>
@@ -1366,109 +670,79 @@ export function LinkTestProbeView({
     </div>
   );
 
-  const renderChainHeader = (chainIndex: number) => {
-    const summary = chainSummaries[chainIndex];
-    if (!summary) return null;
-    const badgeClass = summary.testing
-      ? "border-primary/20 text-primary"
-      : summary.allIdle
-        ? "border-border/70 text-muted-foreground"
-        : summary.latencyMs !== null
-          ? "border-emerald-500/20 text-emerald-600 dark:text-emerald-400"
-          : summary.failed
-            ? "border-destructive/20 text-destructive"
-            : "border-border/70 text-muted-foreground";
-    const badgeContent = summary.testing ? (
-      <span className="inline-flex items-center gap-1">
-        <SpinnerGapIcon aria-hidden="true" className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none" />
-        {translateText("探测中")}
-      </span>
-    ) : summary.latencyMs !== null ? (
-      formatLatencyMs(summary.latencyMs)
-    ) : summary.allIdle ? (
-      translateText("等待探测")
-    ) : summary.anyTimedOut ? (
-      translateText("超时")
-    ) : summary.failed ? (
-      translateText("失败")
-    ) : (
-      "--"
-    );
-    return (
-      <div className="flex items-center justify-between gap-2 pb-1 text-xs">
-        <span className="font-medium text-muted-foreground">{translateText("路径 {0}", [chainIndex + 1])}</span>
-        <span className={cn("rounded-full border bg-background px-2 py-0.5 text-[11px] font-semibold leading-tight tabular-nums", badgeClass)}>
-          {badgeContent}
-        </span>
-      </div>
-    );
-  };
-
-  const renderChainRow = (chain: ReconstructedChain, chainIndex: number, mobile = false) => {
+  const renderChainRow = (chain: ReconstructedChain, chainIdx: number, mobile = false) => {
     const { entrySegments, restSegments, convergenceLabel, convergenceMeta } = chain;
     if (entrySegments.length >= 2) {
-      const entryStates = entrySegments.map((segment) => getSegmentState(segment));
-      const anyEntryTesting = entryStates.some((state) => state.testing);
-      const anyEntryOk = entryStates.some((state) => state.ok);
-      const allEntriesIdle = entryStates.every((state) => state.idle);
-      const entryConnectorSegment: ProbeSegment = {
-        ...entrySegments[0],
-        from: translateText("入口组"),
-        to: convergenceLabel,
-        toMeta: convergenceMeta,
-        success: anyEntryOk,
-        latencyMs: null,
-        message: null,
-        method: null,
-        pending: anyEntryTesting,
-        idle: allEntriesIdle,
-        groupKey: null,
-        groupLabel: null,
-        latencyLabel: null,
+      const states = entrySegments.map(getSegmentState);
+      const entryConn: ProbeSegment = {
+        ...entrySegments[0], from: translateText("入口组"), to: convergenceLabel, toMeta: convergenceMeta,
+        success: states.some((s) => s.ok), latencyMs: null, message: null, method: null,
+        pending: states.some((s) => s.testing), idle: states.every((s) => s.idle), groupKey: null, groupLabel: null, latencyLabel: null,
       };
       if (mobile) {
         return (
           <div className="space-y-0">
             {renderEntryGroupNode(entrySegments, true)}
-            {renderMobileConnector(entryConnectorSegment, `mobile-chain-${chainIndex}-entry-group-line`, false)}
+            {renderMobileConnector(entryConn, `mobile-chain-${chainIdx}-entry-group-line`, false)}
             {renderMobileNode(convergenceLabel, convergenceMeta)}
-            {restSegments.length > 0 ? renderMobileLinearSegments(restSegments, `mobile-chain-${chainIndex}-rest`, false) : null}
+            {restSegments.length > 0 && renderMobileLinearSegments(restSegments, `mobile-chain-${chainIdx}-rest`, false)}
           </div>
         );
       }
-      const wideNodes = restSegments.length <= 1;
+      const wide = restSegments.length <= 1;
       return (
         <div className="mx-auto flex min-w-full w-max items-center justify-center px-2 py-4">
           {renderEntryGroupNode(entrySegments)}
-          {renderDesktopConnector(entryConnectorSegment, `chain-${chainIndex}-entry-group-line`, "w-[88px] shrink-0 flex-none", false, true)}
-          {renderNode(convergenceLabel, convergenceMeta, { wide: wideNodes, centered: true })}
-          {restSegments.map((segment, index) => {
-            const toMeta = segment.toMeta || restSegments[index + 1]?.fromMeta;
-            return (
-              <div key={`chain-${chainIndex}-rest-${segment.from}-${segment.to}-${index}`} className="contents">
-                {renderDesktopConnector(segment, `chain-${chainIndex}-rest-line-${index}`, index === 0 ? "w-[88px] shrink-0 flex-none" : "min-w-[80px] flex-1", true, true)}
-                {renderNode(segment.to, toMeta, { wide: wideNodes, centered: true })}
-              </div>
-            );
-          })}
+          {renderDesktopConnector(entryConn, `chain-${chainIdx}-entry-group-line`, "w-[88px] shrink-0 flex-none", false, true)}
+          {renderNode(convergenceLabel, convergenceMeta, { wide, centered: true })}
+          {restSegments.map((seg, i) => (
+            <div key={`chain-${chainIdx}-rest-${seg.from}-${seg.to}-${i}`} className="contents">
+              {renderDesktopConnector(seg, `chain-${chainIdx}-rest-line-${i}`, i === 0 ? "w-[88px] shrink-0 flex-none" : "min-w-[80px] flex-1", true, true)}
+              {renderNode(seg.to, seg.toMeta || restSegments[i + 1]?.fromMeta, { wide, centered: true })}
+            </div>
+          ))}
         </div>
       );
     }
-
-    const linearSegments = [entrySegments[0], ...restSegments];
-    if (mobile) {
-      return renderMobileLinearSegments(linearSegments, `mobile-chain-${chainIndex}-linear`, true);
-    }
-    const wideNodes = linearSegments.length <= 2;
+    const linear = [entrySegments[0], ...restSegments];
+    if (mobile) return renderMobileLinearSegments(linear, `mobile-chain-${chainIdx}-linear`, true);
+    const wide = linear.length <= 2;
     return (
       <div className="mx-auto flex min-w-full w-max items-center justify-center px-2 py-4">
-        {linearSegments.map((segment, index) => {
-          const toMeta = segment.toMeta || linearSegments[index + 1]?.fromMeta;
+        {linear.map((seg, i) => (
+          <div key={`chain-${chainIdx}-linear-${seg.from}-${seg.to}-${i}`} className="contents">
+            {i === 0 ? renderNode(seg.from, seg.fromMeta, { wide, centered: true }) : null}
+            {renderDesktopConnector(seg, `chain-${chainIdx}-linear-line-${i}`, linear.length <= 2 ? "min-w-[88px] flex-1" : "w-[72px] shrink-0 flex-none", true, true)}
+            {renderNode(seg.to, seg.toMeta || linear[i + 1]?.fromMeta, { wide, centered: true })}
+          </div>
+        ))}
+      </div>
+    );
+  };
+
+  const renderChainView = (mobile = false) => {
+    if (!chains?.length) return null;
+    const hideDesktopClass = mobileStacked ? "hidden sm:block" : "";
+    if (chains.length === 1) {
+      return mobile
+        ? <div className="py-2 sm:hidden">{renderChainRow(chains[0], 0, true)}</div>
+        : <div className={cn("min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1", hideDesktopClass)}><div data-topology-chain="0">{renderChainRow(chains[0], 0, false)}</div></div>;
+    }
+    return (
+      <div className={cn("space-y-3", mobile ? "py-2 sm:hidden" : hideDesktopClass)}>
+        {chains.map((chain, i) => {
+          const summary = chainSummaries[i];
+          const toneKey = summary?.testing ? "testing" : summary?.allIdle ? "idle" : summary?.latencyMs !== null ? "ok" : summary?.failed ? "failed" : "idle";
+          const badge = summary?.testing ? <TestingSpinnerLabel text="探测中" /> : summary?.latencyMs !== null ? formatLatencyMs(summary.latencyMs) : summary?.allIdle ? translateText("等待探测") : summary?.anyTimedOut ? translateText("超时") : summary?.failed ? translateText("失败") : "--";
           return (
-            <div key={`chain-${chainIndex}-linear-${segment.from}-${segment.to}-${index}`} className="contents">
-              {index === 0 ? renderNode(segment.from, segment.fromMeta, { wide: wideNodes, centered: true }) : null}
-              {renderDesktopConnector(segment, `chain-${chainIndex}-linear-line-${index}`, linearSegments.length <= 2 ? "min-w-[88px] flex-1" : "w-[72px] shrink-0 flex-none", true, true)}
-              {renderNode(segment.to, toMeta, { wide: wideNodes, centered: true })}
+            <div key={`${mobile ? "mobile" : "desktop"}-chain-${chain.key}-${i}`} data-topology-chain={mobile ? undefined : i} className="rounded-lg border border-border/60 bg-muted/20 px-3 py-2.5">
+              {summary && (
+                <div className="flex items-center justify-between gap-2 pb-1 text-xs">
+                  <span className="font-medium text-muted-foreground">{translateText("路径 {0}", [i + 1])}</span>
+                  <span className={cn("rounded-full border bg-background px-2 py-0.5 text-[11px] font-semibold leading-tight tabular-nums", PROBE_TONE_CLASSES[toneKey].badge)}>{badge}</span>
+                </div>
+              )}
+              <div className={mobile ? "pt-1" : "min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1"}>{renderChainRow(chain, i, mobile)}</div>
             </div>
           );
         })}
@@ -1476,279 +750,121 @@ export function LinkTestProbeView({
     );
   };
 
-  const renderChainView = (mobile = false) => {
-    if (!chains || chains.length === 0) return null;
-    if (mobile) {
-      if (chains.length === 1) {
-        return <div className="py-2 sm:hidden">{renderChainRow(chains[0], 0, true)}</div>;
-      }
-      return (
-        <div className="space-y-3 py-2 sm:hidden">
-          {chains.map((chain, chainIndex) => (
-            <div key={`mobile-chain-${chain.key}-${chainIndex}`} className="rounded-lg border border-border/60 bg-muted/20 px-3 py-2.5">
-              {renderChainHeader(chainIndex)}
-              <div className="pt-1">{renderChainRow(chain, chainIndex, true)}</div>
-            </div>
-          ))}
-        </div>
-      );
+  const desktopConnectorWidth = shouldWrapDesktopRows ? "w-[42px] shrink-0 flex-none"
+    : shouldStretchDesktopPath ? (compactPath ? "min-w-[32px] flex-1" : "min-w-[40px] flex-1")
+    : densePath ? "w-[42px] shrink-0 flex-none"
+    : compactPath ? "w-[56px] shrink-0 flex-none" : "min-w-[96px] flex-1";
+  const branchItems = isIndependentEdgeView ? segments : branchSegments;
+  const branchHeading = isIndependentEdgeView ? translateText("分段探测") : branchLabel;
+  const failureReasons = useMemo(() => {
+    if (effectiveTesting || !hasResult) return [];
+    const seen = new Set<string>();
+    const reasons: string[] = [];
+    for (const seg of segments) {
+      const raw = typeof seg.message === "string" ? seg.message.trim() : "";
+      if (seg.pending || seg.idle || seg.success || !raw || raw === "未收到探测结果") continue;
+      const translated = translateErrorNotificationText(raw);
+      const text = segments.length > 1 ? `${seg.from} -> ${seg.to}: ${translated}` : translated;
+      if (!seen.has(text)) { seen.add(text); reasons.push(text); }
     }
-    if (chains.length === 1) {
-      return (
-        <div className={cn("min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1", mobileStacked ? "hidden sm:block" : "")}>
-          <div data-topology-chain="0">{renderChainRow(chains[0], 0, false)}</div>
-        </div>
-      );
+    if (reasons.length === 0 && !isSuccess) {
+      const fallback = extractLinkTestFailureReason(parsed);
+      if (fallback) reasons.push(fallback);
     }
-    return (
-      <div className={cn("space-y-3", mobileStacked ? "hidden sm:block" : "")}>
-        {chains.map((chain, chainIndex) => (
-          <div
-            key={`desktop-chain-${chain.key}-${chainIndex}`}
-            data-topology-chain={chainIndex}
-            className="rounded-lg border border-border/60 bg-muted/20 px-3 py-2.5"
-          >
-            {renderChainHeader(chainIndex)}
-            <div className="min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1">
-              {renderChainRow(chain, chainIndex, false)}
-            </div>
-          </div>
-        ))}
-      </div>
-    );
-  };
+    return reasons;
+  }, [effectiveTesting, hasResult, isSuccess, language, parsed, segments]);
+
   return (
     <div className={cn("min-w-0 space-y-3", className)}>
-      {mobileStacked ? (
-        isChainView ? (
-          renderChainView(true)
-        ) : isBranchView || isIndependentEdgeView ? (
-          <div className="space-y-3 py-2 sm:hidden">
-            <div className="text-center text-xs font-medium text-muted-foreground">{isIndependentEdgeView ? translateText("分段探测") : branchLabel}</div>
-            {(isIndependentEdgeView ? segments : branchSegments).map((segment, index) => renderBranchLine(segment, index, true))}
-          </div>
-        ) : (
-          <div className="space-y-0 py-2 sm:hidden">
-            {segments.map((segment, index) => {
-              const firstNode = index === 0;
-              const { testing, ok, label, lineClass, badgeClass } = getSegmentState(segment);
-              return (
-                <div key={`mobile-${segment.from}-${segment.to}-${index}`}>
-                  {firstNode ? renderMobileNode(segment.from, segment.fromMeta) : null}
-                  <div className="relative mx-auto flex h-12 max-w-[18rem] items-center justify-center">
-                    <div
-                      className={cn(
-                        "absolute bottom-1 top-1 w-px",
-                        lineClass,
-                        testing ? "animate-pulse" : "",
-                      )}
-                    />
-                    <span
-                      className={cn(
-                        "relative max-w-[16rem] whitespace-normal rounded-full border bg-background px-2 py-0.5 text-center text-xs font-semibold leading-tight tabular-nums shadow-sm",
-                        badgeClass,
-                      )}
-                    >
-                      {label || (ok ? "--" : translateText("失败"))}
-                    </span>
-                  </div>
-                  {renderMobileNode(segment.to, segment.toMeta)}
-                </div>
-              );
-            })}
-          </div>
-        )
-      ) : null}
+      {mobileStacked && (isChainView ? renderChainView(true) : isBranchView || isIndependentEdgeView ? (
+        <div className="space-y-3 py-2 sm:hidden">
+          <div className="text-center text-xs font-medium text-muted-foreground">{branchHeading}</div>
+          {branchItems.map((s, i) => renderBranchLine(s, i, true))}
+        </div>
+      ) : <div className="py-2 sm:hidden">{renderMobileLinearSegments(segments, "mobile", true)}</div>)}
 
-      {isChainView ? (
-        renderChainView(false)
-      ) : isBranchView || isIndependentEdgeView ? (
-        <div className={cn("min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1", mobileStacked ? "hidden sm:block" : "")}>
+      {isChainView ? renderChainView(false) : isBranchView || isIndependentEdgeView ? (
+        <div className={cn("min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1", mobileStacked && "hidden sm:block")}>
           <div className="mx-auto w-full max-w-[36rem] py-3">
-            <div className="mb-1 text-center text-xs font-medium text-muted-foreground">{isIndependentEdgeView ? translateText("分段探测") : branchLabel}</div>
-            <div className="space-y-0">
-              {(isIndependentEdgeView ? segments : branchSegments).map((segment, index) => renderBranchLine(segment, index))}
-            </div>
+            <div className="mb-1 text-center text-xs font-medium text-muted-foreground">{branchHeading}</div>
+            <div className="space-y-0">{branchItems.map((s, i) => renderBranchLine(s, i))}</div>
           </div>
         </div>
       ) : (
-        <div className={cn("min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1", mobileStacked ? "hidden sm:block" : "")}>
-          <div className={cn(shouldWrapDesktopRows ? "space-y-0" : "")}>
-            {desktopRows.map((rowSegments, rowIndex) => {
-              const nextRow = desktopRows[rowIndex + 1];
-              return (
-                <div key={`desktop-row-wrap-${rowIndex}`}>
-                  <div
-                    className={cn(
-                      "flex items-start px-2",
-                      shouldWrapDesktopRows
-                        ? "mx-auto w-max justify-center py-5"
-                        : shouldStretchDesktopPath
-                          ? "min-w-full justify-center py-8"
-                        : compactPath
-                          ? "w-max justify-start py-8"
-                          : "min-w-full justify-center py-8",
-                    )}
-                  >
-                    {rowSegments.map((segment, index) => {
-                      const firstNode = index === 0;
-                      const { testing: segmentTesting, label, lineClass, textClass } = getSegmentState(segment);
-                      return (
-                        <div key={`${segment.from}-${segment.to}-${rowIndex}-${index}`} className="contents">
-                          {firstNode ? (
-                            renderNode(segment.from, segment.fromMeta)
-                          ) : null}
-                          <div className={cn(
-                            "relative mt-[45px] h-px bg-border",
-                            shouldWrapDesktopRows
-                              ? "w-[42px] shrink-0 flex-none"
-                              : shouldStretchDesktopPath
-                                ? compactPath
-                                  ? "min-w-[32px] flex-1"
-                                  : "min-w-[40px] flex-1"
-                                : densePath
-                                  ? "w-[42px] shrink-0 flex-none"
-                                  : compactPath
-                                    ? "w-[56px] shrink-0 flex-none"
-                                    : "min-w-[96px] flex-1",
-                          )}>
-                            <div
-                              className={cn(
-                                "absolute inset-x-0 top-0 h-px",
-                                lineClass,
-                                segmentTesting ? "animate-pulse" : "",
-                              )}
-                            />
-                            <span
-                              className={cn(
-                                "absolute left-1/2 top-[-2.05rem] max-w-[18rem] -translate-x-1/2 whitespace-normal text-center text-xs font-semibold leading-tight tabular-nums",
-                                textClass,
-                              )}
-                            >
-                              {label || "\u00a0"}
-                            </span>
-                          </div>
-                          {renderNode(segment.to, segment.toMeta)}
-                        </div>
-                      );
-                    })}
-                  </div>
-                  {shouldWrapDesktopRows && nextRow ? (
-                    <div className="mx-auto -my-2 flex w-full max-w-[32rem] flex-col items-center px-6" aria-hidden="true">
-                      <div className="h-4 w-px bg-border" />
-                      <div className="flex w-full items-center">
-                        <div className="h-px flex-1 bg-border" />
-                        <span className="h-2.5 w-2.5 rounded-full border border-border bg-background shadow-sm" />
-                        <div className="h-px flex-1 bg-border" />
-                      </div>
-                      <div className="h-4 w-px bg-border" />
+        <div className={cn("min-w-0 max-w-full overflow-x-auto overscroll-x-contain pb-1", mobileStacked && "hidden sm:block")}>
+          <div className={cn(shouldWrapDesktopRows && "space-y-0")}>
+            {desktopRows.map((row, ri) => (
+              <div key={`desktop-row-wrap-${ri}`}>
+                <div className={cn("flex items-start px-2", shouldWrapDesktopRows ? "mx-auto w-max justify-center py-5" : shouldStretchDesktopPath || !compactPath ? "min-w-full justify-center py-8" : "w-max justify-start py-8")}>
+                  {row.map((seg, i) => (
+                    <div key={`${seg.from}-${seg.to}-${ri}-${i}`} className="contents">
+                      {i === 0 ? renderNode(seg.from, seg.fromMeta) : null}
+                      {renderDesktopConnector(seg, `desktop-row-${ri}-line-${i}`, desktopConnectorWidth, true, false, false)}
+                      {renderNode(seg.to, seg.toMeta)}
                     </div>
-                  ) : null}
+                  ))}
                 </div>
-              );
-            })}
+                {shouldWrapDesktopRows && desktopRows[ri + 1] && (
+                  <div className="mx-auto -my-2 flex w-full max-w-[32rem] flex-col items-center px-6" aria-hidden="true">
+                    <div className="h-4 w-px bg-border" />
+                    <div className="flex w-full items-center"><div className="h-px flex-1 bg-border" /><span className="h-2.5 w-2.5 rounded-full border border-border bg-background shadow-sm" /><div className="h-px flex-1 bg-border" /></div>
+                    <div className="h-4 w-px bg-border" />
+                  </div>
+                )}
+              </div>
+            ))}
           </div>
         </div>
       )}
 
-      {!hasSegments && !hasResult ? (
-        <div className="rounded-md border border-dashed border-border/70 px-3 py-4 text-center text-sm text-muted-foreground">{translateText("尚未运行探测")}</div>
-      ) : null}
+      {!hasSegments && !hasResult && <div className="rounded-md border border-dashed border-border/70 px-3 py-4 text-center text-sm text-muted-foreground">{translateText("尚未运行探测")}</div>}
+
+      {failureReasons.length > 0 && (
+        <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-5 text-destructive">
+          {failureReasons.map((reason, idx) => <p key={idx} className="break-words">{reason}</p>)}
+        </div>
+      )}
 
       <div className="flex items-center justify-between border-t border-border/70 pt-3 text-sm">
-        <span className="text-muted-foreground">{partialPaths && totalLatency !== null
-          ? translateText("可用路径最大延迟")
-          : isBranchView || isMultiPathChainView ? translateText("最大延迟") : translateText("合计")}</span>
-        <span className={cn(
-          "font-semibold tabular-nums",
-          totalLatency !== null ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground",
-        )}>
-          {effectiveTesting
-            ? translateText("探测中")
-            : !hasResult
-              ? translateText("等待探测")
-              : parsed.tunnelProbeTimedOut && totalLatency === null
-                ? translateText("超时")
-                : formatLatencyMs(totalLatency)}
+        <span className="text-muted-foreground">{partialPaths && totalLatency !== null ? translateText("可用路径最大延迟") : isBranchView || isMultiPathChainView ? translateText("最大延迟") : translateText("合计")}</span>
+        <span className={cn("font-semibold tabular-nums", totalLatency !== null ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground")}>
+          {effectiveTesting ? translateText("探测中") : !hasResult ? translateText("等待探测") : parsed.tunnelProbeTimedOut && totalLatency === null ? translateText("超时") : formatLatencyMs(totalLatency)}
         </span>
       </div>
     </div>
   );
 }
-function renderLatencyValue(latencyMs: number | null | undefined) {
-  return <LatencyRating latencyMs={latencyMs} emptyText="--" icon="none" className="text-sm" />;
-}
 
-export function LinkTestLatencySummary({
-  parsed,
-  fallbackLatencyMs,
-  isSuccess,
-  isTesting,
-}: {
-  parsed: ParsedLinkTestMessage;
-  fallbackLatencyMs?: number | null;
-  isSuccess: boolean;
-  isTesting: boolean;
+const renderLatencyValue = (latencyMs: number | null | undefined) => <LatencyRating latencyMs={latencyMs} emptyText="--" icon="none" className="text-sm" />;
+
+export function LinkTestLatencySummary({ parsed, fallbackLatencyMs, isSuccess, isTesting }: {
+  parsed: ParsedLinkTestMessage; fallbackLatencyMs?: number | null; isSuccess: boolean; isTesting: boolean;
 }) {
   if (isTesting || hasPendingLinkTestDetails(parsed)) return <span className="text-sm font-semibold tabular-nums">{translateText("正在测试中")}</span>;
-
-  const details = parsed.details || [];
-  const visibleDetails = details.filter((detail) => detail.pending || detail.success || detail.message || hasLatencyValue(detail));
-  const successfulLatencyDetails = visibleDetails.filter((detail) => detail.success && hasLatencyValue(detail));
-
-  if (visibleDetails.length > 0) {
+  const visible = (parsed.details || []).filter((d) => d.pending || d.success || d.message || hasLatencyValue(d));
+  const okDetails = visible.filter((d) => d.success && hasLatencyValue(d));
+  if (visible.length > 0) {
     const totalLatency = getLinkTestTotalLatency({ parsed, fallbackLatencyMs, isSuccess });
     const totalLabel = parsed.kind === "tunnel-load-balance-summary" ? translateText("最大延迟") : translateText("总延迟");
-
-    if (visibleDetails.length === 1 && successfulLatencyDetails.length === 1) {
-      return <span className="text-sm font-semibold">{renderLatencyValue(visibleDetails[0].latencyMs)}</span>;
-    }
-
+    if (visible.length === 1 && okDetails.length === 1) return <span className="text-sm font-semibold">{renderLatencyValue(visible[0].latencyMs)}</span>;
     return (
       <div className="flex min-w-0 flex-1 flex-col items-end gap-1 text-right text-sm font-semibold">
         <div className="flex max-w-full flex-col items-end gap-1">
-          {visibleDetails.map((detail, index) => (
-            <div
-              key={`${detail.hopLabel || detail.routeLabel || index}`}
-              className={detail.success
-                ? "flex max-w-full flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5 break-words"
-                : "flex max-w-full flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5 break-words text-destructive"}
-            >
-              <span className="min-w-0 break-words">{formatLinkTestRoute(detail)}</span>
-              {detail.pending ? (
-                <span className="font-normal text-primary">{translateText("探测中")}</span>
-              ) : detail.success && hasLatencyValue(detail) ? (
-                renderLatencyValue(detail.latencyMs)
-              ) : (
-                <>
-                  <span>{translateText("失败")}</span>
-                  {detail.message ? <span className="font-normal">: {detail.message}</span> : null}
-                </>
-              )}
+          {visible.map((d, i) => (
+            <div key={`${d.hopLabel || d.routeLabel || i}`} className={cn("flex max-w-full flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5 break-words", !d.success && "text-destructive")}>
+              <span className="min-w-0 break-words">{formatLinkTestRoute(d)}</span>
+              {d.pending ? <span className="font-normal text-primary">{translateText("探测中")}</span>
+                : d.success && hasLatencyValue(d) ? renderLatencyValue(d.latencyMs)
+                : <><span>{translateText("失败")}</span>{d.message && <span className="font-normal">: {translateErrorNotificationText(d.message)}</span>}</>}
             </div>
           ))}
         </div>
-        {totalLatency !== null ? (
-          <span className="inline-flex max-w-full flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5">
-            <span>{totalLabel}</span>
-            {renderLatencyValue(totalLatency)}
-          </span>
-        ) : null}
+        {totalLatency !== null && <span className="inline-flex max-w-full flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5"><span>{totalLabel}</span>{renderLatencyValue(totalLatency)}</span>}
       </div>
     );
   }
-
-  if (isSuccess && fallbackLatencyMs !== null && fallbackLatencyMs !== undefined) {
-    return <span className="text-sm font-semibold">{renderLatencyValue(fallbackLatencyMs)}</span>;
-  }
-
-  if (!isSuccess && parsed.message) {
-    return <span className="min-w-0 flex-1 break-words text-right text-sm font-medium text-destructive">{parsed.message}</span>;
-  }
-
-  if (fallbackLatencyMs !== null && fallbackLatencyMs !== undefined) {
-    return <span className="text-sm font-semibold">{renderLatencyValue(fallbackLatencyMs)}</span>;
-  }
-
+  if (isSuccess && fallbackLatencyMs != null) return <span className="text-sm font-semibold">{renderLatencyValue(fallbackLatencyMs)}</span>;
+  if (!isSuccess && parsed.message) return <span className="min-w-0 flex-1 break-words text-right text-sm font-medium text-destructive">{translateErrorNotificationText(parsed.message)}</span>;
+  if (fallbackLatencyMs != null) return <span className="text-sm font-semibold">{renderLatencyValue(fallbackLatencyMs)}</span>;
   return <span className="text-sm font-semibold tabular-nums">--</span>;
 }

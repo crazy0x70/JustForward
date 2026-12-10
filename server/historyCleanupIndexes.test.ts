@@ -109,6 +109,8 @@ test("history cleanup predicates use time-leading SQLite indexes", async () => {
       ["forward_group_latency_stats", "recordedAt"],
       ["probe_counter_snapshots", "recordedAt"],
       ["forward_tests", "updatedAt"],
+      ["auth_sessions", "expiresAt"],
+      ["auth_sessions", "revokedAt"],
     ] as const;
     for (const [table, column] of cases) {
       const plan = sqlite.prepare(
@@ -118,6 +120,13 @@ test("history cleanup predicates use time-leading SQLite indexes", async () => {
       assert.match(detail, /USING INDEX/i, `${table}.${column}: ${detail}`);
       assert.match(detail, new RegExp(column, "i"), `${table}.${column}: ${detail}`);
     }
+    const revokedSelectPlan = sqlite.prepare(
+      `EXPLAIN QUERY PLAN SELECT "id" FROM "auth_sessions" WHERE "revokedAt" IS NOT NULL AND "revokedAt" < ? ORDER BY "revokedAt" ASC, "id" ASC LIMIT 2000`,
+    ).all(1) as Array<{ detail?: string }>;
+    const revokedDetail = revokedSelectPlan.map((row) => String(row.detail || "")).join(" | ");
+    assert.match(revokedDetail, /USING (?:COVERING )?INDEX/i, revokedDetail);
+    assert.match(revokedDetail, /revokedAt/i, revokedDetail);
+    assert.doesNotMatch(revokedDetail, /USE TEMP B-TREE/i, revokedDetail);
   } finally {
     sqlite.close();
   }

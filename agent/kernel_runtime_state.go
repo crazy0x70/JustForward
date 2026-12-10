@@ -4,103 +4,81 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"net"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
+var (
+	readLocalRuntimeReadinessFn = readLocalRuntimeReadiness
+	gostRuntimeNeedles          = []string{"gost", "justforward-run"}
+)
+
 func readLocalRuntimeReadiness() localRuntimeReadiness {
-	readiness := localRuntimeReadiness{
-		runtimePorts:               map[int]bool{},
-		gostRuntimePorts:           map[int]bool{},
-		tunnelRuntimePorts:         map[int]bool{},
-		gostRuntimePortProtocols:   map[int]map[string]bool{},
-		tunnelRuntimePortProtocols: map[int]map[string]bool{},
-		gostRuntimeReady:           true,
-		tunnelRuntimeReady:         true,
-		sharedRuntimeReady:         true,
-		serviceActiveCache:         map[string]bool{},
-		kernelSnapshot:             newKernelForwardSnapshot(),
-		listenSnapshot:             newRuntimeListenSnapshot(),
+	r := localRuntimeReadiness{
+		runtimePorts: map[int]bool{}, gostRuntimePorts: map[int]bool{}, tunnelRuntimePorts: map[int]bool{},
+		gostRuntimePortProtocols: map[int]map[string]bool{}, tunnelRuntimePortProtocols: map[int]map[string]bool{},
+		gostRuntimeReady: true, tunnelRuntimeReady: true, sharedRuntimeReady: true,
+		serviceActiveCache: map[string]bool{}, kernelSnapshot: newKernelForwardSnapshot(), listenSnapshot: newRuntimeListenSnapshot(),
 	}
-	configs := []struct {
-		path    string
-		service string
-		kind    string
+	scopes := []struct {
+		path, service, kind string
+		ports               map[int]bool
+		protos              map[int]map[string]bool
+		ready               *bool
 	}{
-		{runtimeConfigPath, runtimeServiceName, "gost"},
-		{tunnelRuntimeConfigPath, tunnelRuntimeServiceName, "tunnel-gost"},
+		{runtimeConfigPath, runtimeServiceName, "gost", r.gostRuntimePorts, r.gostRuntimePortProtocols, &r.gostRuntimeReady},
+		{tunnelRuntimeConfigPath, tunnelRuntimeServiceName, "tunnel-gost", r.tunnelRuntimePorts, r.tunnelRuntimePortProtocols, &r.tunnelRuntimeReady},
 	}
-	for _, cfg := range configs {
-		listens, ok := readGostRuntimeServiceListens(cfg.path)
+	for _, sc := range scopes {
+		listens, ok := readGostRuntimeServiceListens(sc.path)
 		hasWork := ok && len(listens) > 0
 		if !ok {
-			if _, statErr := os.Stat(cfg.path); statErr == nil && shouldLogAgentReport("runtime-config-unreadable:"+cfg.kind, agentReportLogInterval) {
-				logf("runtime readiness config unreadable kind=%s service=%s path=%s", cfg.kind, cfg.service, cfg.path)
+			if _, statErr := os.Stat(sc.path); statErr == nil {
+				logRateLimited("runtime-config-unreadable:"+sc.kind, agentReportLogInterval, "runtime readiness config unreadable kind=%s service=%s path=%s", sc.kind, sc.service, sc.path)
 			}
-		} else if len(listens) == 0 && shouldLogAgentReport("runtime-config-empty:"+cfg.kind, 5*time.Minute) {
-			logf("runtime readiness config empty kind=%s service=%s path=%s", cfg.kind, cfg.service, cfg.path)
+		} else if len(listens) == 0 {
+			logRateLimited("runtime-config-empty:"+sc.kind, 5*time.Minute, "runtime readiness config empty kind=%s service=%s path=%s", sc.kind, sc.service, sc.path)
 		}
 		for _, listen := range listens {
 			if port := addrPort(listen.Addr); port > 0 {
-				readiness.runtimePorts[port] = true
-				protocol := normalizeRuntimeProtocol(listen.Protocol)
-				switch cfg.kind {
-				case "tunnel-gost":
-					readiness.tunnelRuntimePorts[port] = true
-					addRuntimePortProtocol(readiness.tunnelRuntimePortProtocols, port, protocol)
-				default:
-					readiness.gostRuntimePorts[port] = true
-					addRuntimePortProtocol(readiness.gostRuntimePortProtocols, port, protocol)
-				}
+				r.runtimePorts[port], sc.ports[port] = true, true
+				addRuntimePortProtocol(sc.protos, port, normalizeRuntimeProtocol(listen.Protocol))
 			}
 		}
-		active := false
-		if hasWork {
-			active = managedServiceActive(cfg.service)
-		}
-		readiness.serviceActiveCache[cfg.service] = active
+		active := hasWork && managedServiceActive(sc.service)
+		r.serviceActiveCache[sc.service] = active
 		if hasWork && !active {
-			if shouldLogAgentReport("runtime-service-inactive:"+cfg.kind, agentReportLogInterval) {
-				logf("runtime readiness service inactive kind=%s service=%s listeners=%d path=%s", cfg.kind, cfg.service, len(listens), cfg.path)
-			}
-			readiness.sharedRuntimeReady = false
-			switch cfg.kind {
-			case "tunnel-gost":
-				readiness.tunnelRuntimeReady = false
-			default:
-				readiness.gostRuntimeReady = false
-			}
+			logRateLimited("runtime-service-inactive:"+sc.kind, agentReportLogInterval, "runtime readiness service inactive kind=%s service=%s listeners=%d path=%s", sc.kind, sc.service, len(listens), sc.path)
+			r.sharedRuntimeReady, *sc.ready = false, false
 		}
-		readiness.serviceStates = append(readiness.serviceStates, localRuntimeServiceState{
-			Name:    cfg.service,
-			Active:  active,
-			HasWork: hasWork,
-		})
+		r.serviceStates = append(r.serviceStates, localRuntimeServiceState{Name: sc.service, Active: active, HasWork: hasWork})
 	}
-	return readiness
+	return r
 }
 
-// readLocalRuntimeReadinessCached 返回带 TTL 缓存的 readLocalRuntimeReadiness 结果。
-// 相同 TTL 窗口内多次调用（SSE 唤醒风暴、primeDesiredRuntimeReadyCacheForActions）
-// 只产生一次 ss/systemctl/config 读取。
-// 调用 invalidateLocalRuntimeReadinessCache() 可提前失效（如 action 执行完毕后）。
+func cloneLocalRuntimeReadiness(src localRuntimeReadiness) localRuntimeReadiness {
+	src.serviceActiveCache = maps.Clone(src.serviceActiveCache)
+	if src.serviceActiveCache == nil {
+		src.serviceActiveCache = map[string]bool{}
+	}
+	return src
+}
+
 func readLocalRuntimeReadinessCached() localRuntimeReadiness {
 	localRuntimeReadinessCacheMu.Lock()
 	defer localRuntimeReadinessCacheMu.Unlock()
-	if !localRuntimeReadinessCacheInvalid &&
-		localRuntimeReadinessCacheResult != nil &&
-		time.Since(localRuntimeReadinessCachedAt) < localRuntimeReadinessCacheTTL {
-		return *localRuntimeReadinessCacheResult
+	if !localRuntimeReadinessCacheInvalid && localRuntimeReadinessCacheResult != nil && time.Since(localRuntimeReadinessCachedAt) < localRuntimeReadinessCacheTTL {
+		return cloneLocalRuntimeReadiness(*localRuntimeReadinessCacheResult)
 	}
-	r := readLocalRuntimeReadiness()
-	localRuntimeReadinessCacheResult = &r
-	localRuntimeReadinessCachedAt = time.Now()
-	localRuntimeReadinessCacheInvalid = false
-	return r
+	r := readLocalRuntimeReadinessFn()
+	localRuntimeReadinessCacheResult, localRuntimeReadinessCachedAt, localRuntimeReadinessCacheInvalid = &r, time.Now(), false
+	return cloneLocalRuntimeReadiness(r)
 }
 
 func invalidateLocalRuntimeReadinessCache() {
@@ -114,8 +92,7 @@ func invalidateLocalRuntimeReadinessCache() {
 }
 
 func (r *localRuntimeReadiness) managedServiceActiveCached(name string) bool {
-	name = sanitizeServiceName(name)
-	if name == "" {
+	if name = sanitizeServiceName(name); name == "" {
 		return false
 	}
 	if r.serviceActiveCache == nil {
@@ -133,83 +110,54 @@ func addRuntimePortProtocol(ports map[int]map[string]bool, port int, protocol st
 	if ports == nil || port <= 0 {
 		return
 	}
-	protocol = normalizeRuntimeProtocol(protocol)
 	if ports[port] == nil {
 		ports[port] = map[string]bool{}
 	}
-	for _, proto := range runtimeProtocols(protocol) {
+	for _, proto := range runtimeProtocols(normalizeRuntimeProtocol(protocol)) {
 		ports[port][proto] = true
 	}
 }
 
 func runtimePortProtocolConfigured(ports map[int]map[string]bool, port int, protocol string) bool {
-	if ports == nil || port <= 0 {
-		return false
-	}
-	configured := ports[port]
-	if len(configured) == 0 {
+	if ports == nil || port <= 0 || len(ports[port]) == 0 {
 		return false
 	}
 	for _, proto := range runtimeProtocols(protocol) {
-		if !configured[proto] && !configured["both"] {
+		if !ports[port][proto] && !ports[port]["both"] {
 			return false
 		}
 	}
 	return true
 }
 
-func (r *localRuntimeReadiness) gostReadyForPort(port int, protocol string) bool {
-	if r == nil || port <= 0 {
-		return false
-	}
-	return r.gostMainReadyForPort(port, protocol) || r.gostTunnelReadyForPort(port, protocol)
+func (r *localRuntimeReadiness) gostReadyForScope(ready bool, ports map[int]bool, protos map[int]map[string]bool, port int, protocol string) bool {
+	return r != nil && port > 0 && ready && ports[port] &&
+		runtimePortProtocolConfigured(protos, port, protocol) &&
+		runtimeListenPortReady(r.listenSnapshot, port, protocol, gostRuntimeNeedles)
 }
 
 func (r *localRuntimeReadiness) gostMainReadyForPort(port int, protocol string) bool {
-	if r == nil || port <= 0 {
-		return false
-	}
-	// runtimeServiceName ("justforward-runtime") is the actual binary; Linux ss(8)
-	// truncates comm to 15 chars so it appears as "justforward-run" in ss output.
-	// Keep "gost" for environments that still run the upstream gost binary directly.
-	runtimeNeedles := []string{"gost", "justforward-run"}
-	return r.gostRuntimeReady &&
-		r.gostRuntimePorts[port] &&
-		runtimePortProtocolConfigured(r.gostRuntimePortProtocols, port, protocol) &&
-		runtimeListenPortReady(r.listenSnapshot, port, protocol, runtimeNeedles)
+	return r != nil && r.gostReadyForScope(r.gostRuntimeReady, r.gostRuntimePorts, r.gostRuntimePortProtocols, port, protocol)
 }
 
 func (r *localRuntimeReadiness) gostTunnelReadyForPort(port int, protocol string) bool {
-	if r == nil || port <= 0 {
-		return false
-	}
-	runtimeNeedles := []string{"gost", "justforward-run"}
-	return r.tunnelRuntimeReady &&
-		r.tunnelRuntimePorts[port] &&
-		runtimePortProtocolConfigured(r.tunnelRuntimePortProtocols, port, protocol) &&
-		runtimeListenPortReady(r.listenSnapshot, port, protocol, runtimeNeedles)
+	return r != nil && r.gostReadyForScope(r.tunnelRuntimeReady, r.tunnelRuntimePorts, r.tunnelRuntimePortProtocols, port, protocol)
 }
 
-// Prefer the runtime family that owns the action. Falling back only when the
-// preferred config does not declare the port keeps rolling upgrades compatible,
-// while preventing a stale duplicate in the other config from marking a healthy
-// TLS listener as failed.
-func (r *localRuntimeReadiness) gostReadyForPortInScope(port int, protocol string, scope string) bool {
+func (r *localRuntimeReadiness) gostReadyForPortInScope(port int, protocol, scope string) bool {
 	if r == nil || port <= 0 {
 		return false
 	}
-	switch strings.TrimSpace(scope) {
-	case desiredGostTunnelRuntimeScope:
+	if strings.TrimSpace(scope) == desiredGostTunnelRuntimeScope {
 		if r.tunnelRuntimePorts[port] {
 			return r.gostTunnelReadyForPort(port, protocol)
 		}
 		return r.gostMainReadyForPort(port, protocol)
-	default:
-		if r.gostRuntimePorts[port] {
-			return r.gostMainReadyForPort(port, protocol)
-		}
-		return r.gostTunnelReadyForPort(port, protocol)
 	}
+	if r.gostRuntimePorts[port] {
+		return r.gostMainReadyForPort(port, protocol)
+	}
+	return r.gostTunnelReadyForPort(port, protocol)
 }
 
 func addrPort(addr string) int {
@@ -228,38 +176,27 @@ func addrPort(addr string) int {
 		}
 		rawPort = text[idx+1:]
 	}
-	port, err := strconv.Atoi(strings.Trim(strings.TrimSpace(rawPort), "[]"))
-	if err != nil || port <= 0 || port > 65535 {
-		return 0
+	if port, err := strconv.Atoi(strings.Trim(strings.TrimSpace(rawPort), "[]")); err == nil && validActionPort(port) {
+		return port
 	}
-	return port
+	return 0
 }
 
 func localRuleManagedServiceGroups(forwardType string, port int, protocol string) [][]string {
 	if port <= 0 {
 		return nil
 	}
-	portText := strconv.Itoa(port)
-	normalizedProtocol := normalizeRuntimeProtocol(protocol)
-	switch strings.TrimSpace(forwardType) {
-	case "realm":
-		alternatives := []string{"justforward-realm-" + normalizedProtocol + "-" + portText}
-		if normalizedProtocol != "udp" {
-			alternatives = append(alternatives, "justforward-realm-"+portText)
+	portText, proto := strconv.Itoa(port), normalizeRuntimeProtocol(protocol)
+	switch ft := strings.TrimSpace(forwardType); ft {
+	case "realm", "socat":
+		if ft == "socat" && proto == "both" {
+			return [][]string{{"justforward-socat-tcp-" + portText}, {"justforward-socat-udp-" + portText}}
 		}
-		return [][]string{alternatives}
-	case "socat":
-		if normalizedProtocol == "both" {
-			return [][]string{
-				{"justforward-socat-tcp-" + portText},
-				{"justforward-socat-udp-" + portText},
-			}
+		alts := []string{"justforward-" + ft + "-" + proto + "-" + portText}
+		if proto != "udp" {
+			alts = append(alts, "justforward-"+ft+"-"+portText)
 		}
-		alternatives := []string{"justforward-socat-" + normalizedProtocol + "-" + portText}
-		if normalizedProtocol != "udp" {
-			alternatives = append(alternatives, "justforward-socat-"+portText)
-		}
-		return [][]string{alternatives}
+		return [][]string{alts}
 	default:
 		return nil
 	}
@@ -269,9 +206,9 @@ func managedServiceGroupsActiveCached(readiness *localRuntimeReadiness, groups [
 	if readiness == nil || len(groups) == 0 {
 		return false
 	}
-	for _, alternatives := range groups {
+	for _, alts := range groups {
 		active := false
-		for _, name := range alternatives {
+		for _, name := range alts {
 			if readiness.managedServiceActiveCached(name) {
 				active = true
 				break
@@ -285,22 +222,17 @@ func managedServiceGroupsActiveCached(readiness *localRuntimeReadiness, groups [
 }
 
 func managedRuleListenProcessNeedles(forwardType string) []string {
-	switch strings.TrimSpace(forwardType) {
-	case "realm":
-		return []string{"realm"}
-	case "socat":
-		return []string{"socat"}
+	switch ft := strings.TrimSpace(forwardType); ft {
+	case "realm", "socat":
+		return []string{ft}
 	default:
 		return nil
 	}
 }
 
 func managedRuleServiceListenReady(forwardType string, port int, protocol string, readiness *localRuntimeReadiness) bool {
-	groups := localRuleManagedServiceGroups(forwardType, port, protocol)
-	if !managedServiceGroupsActiveCached(readiness, groups) {
-		return false
-	}
-	return runtimeListenPortReady(readiness.listenSnapshot, port, protocol, managedRuleListenProcessNeedles(forwardType))
+	return managedServiceGroupsActiveCached(readiness, localRuleManagedServiceGroups(forwardType, port, protocol)) &&
+		runtimeListenPortReady(readiness.listenSnapshot, port, protocol, managedRuleListenProcessNeedles(forwardType))
 }
 
 func localRuleStateReady(state localRuleState, readiness *localRuntimeReadiness) bool {
@@ -308,40 +240,32 @@ func localRuleStateReady(state localRuleState, readiness *localRuntimeReadiness)
 	if port <= 0 || readiness == nil {
 		return false
 	}
-	forwardType := strings.TrimSpace(state.ForwardType)
-	switch forwardType {
+	switch ft := strings.TrimSpace(state.ForwardType); ft {
 	case "guard":
 		return protocolGuardRuleStateReady(state, readiness)
 	case "realm", "socat":
-		return managedRuleServiceListenReady(forwardType, port, state.Protocol, readiness)
-	case "iptables":
-		return readiness.kernelSnapshot != nil && readiness.kernelSnapshot.localRuleStateReady(state)
-	case "nftables":
+		return managedRuleServiceListenReady(ft, port, state.Protocol, readiness)
+	case "iptables", "nftables":
 		return readiness.kernelSnapshot != nil && readiness.kernelSnapshot.localRuleStateReady(state)
 	case "gost", "gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop":
-		return readiness.gostReadyForPortInScope(
-			port,
-			gostRuntimeListenProtocol(forwardType, state.Protocol),
-			desiredGostRuntimeScope(forwardType),
-		)
+		return readiness.gostReadyForPortInScope(port, gostRuntimeListenProtocol(ft, state.Protocol), desiredGostRuntimeScope(ft))
 	default:
 		return true
 	}
 }
 
-func localTunnelStateReady(tunnelID int, port int, forwardType string, readiness *localRuntimeReadiness) bool {
+func localTunnelStateReady(tunnelID, port int, forwardType string, readiness *localRuntimeReadiness) bool {
 	if tunnelID <= 0 || port <= 0 || readiness == nil {
 		return false
 	}
-	switch strings.TrimSpace(forwardType) {
-	case "gost-tunnel":
+	if strings.TrimSpace(forwardType) == "gost-tunnel" {
 		return readiness.gostReadyForPortInScope(port, "tcp", desiredGostTunnelRuntimeScope)
-	default:
-		return true
 	}
+	return true
 }
 
 type kernelForwardSnapshot struct {
+	mu                         sync.Mutex
 	nftLoaded                  bool
 	nftTable                   string
 	nftRulesetLoaded           bool
@@ -356,10 +280,8 @@ type kernelForwardSnapshot struct {
 
 func newKernelForwardSnapshot() *kernelForwardSnapshot {
 	return &kernelForwardSnapshot{
-		iptablesLoaded:             map[string]bool{},
-		iptablesNatRule:            map[string]string{},
-		iptablesFilterLoaded:       map[string]bool{},
-		iptablesFilterForward:      map[string]string{},
+		iptablesLoaded: map[string]bool{}, iptablesNatRule: map[string]string{},
+		iptablesFilterLoaded: map[string]bool{}, iptablesFilterForward: map[string]string{},
 		iptablesJustForwardMarkers: map[int]bool{},
 	}
 }
@@ -368,12 +290,8 @@ func actionRequiresKernelForwardConsistency(a action) bool {
 	if a.SourcePort <= 0 || strings.TrimSpace(a.StatusType) == "runtime" || strings.TrimSpace(a.StatusType) == "tunnel" {
 		return false
 	}
-	switch strings.TrimSpace(a.ForwardType) {
-	case "iptables", "nftables":
-		return true
-	default:
-		return false
-	}
+	ft := strings.TrimSpace(a.ForwardType)
+	return ft == "iptables" || ft == "nftables"
 }
 
 func (s *kernelForwardSnapshot) desiredActionConsistent(a action) bool {
@@ -384,7 +302,7 @@ func (s *kernelForwardSnapshot) desiredActionConsistent(a action) bool {
 	case "apply":
 		return s.actionApplyReady(a)
 	case "remove":
-		return s.actionRemoveDone(a)
+		return !s.kernelRuleResiduePresent(a.ForwardType, a.RuleID, a.SourcePort, a.Protocol)
 	default:
 		return true
 	}
@@ -395,33 +313,17 @@ func (s *kernelForwardSnapshot) actionApplyReady(a action) bool {
 }
 
 func accessLimitActionSerialKeys(a action) []string {
-	seen := map[string]bool{}
-	keys := make([]string, 0)
-	addKey := func(k string) {
-		if k != "" && !seen[k] {
-			seen[k] = true
-			keys = append(keys, k)
-		}
-	}
+	keys := make([]string, 0, 3)
 	if a.PortAccessLimits != nil {
-		addKey("access-limit:port")
+		keys = append(keys, "access-limit:port")
 	}
 	if a.IPAccessLimits != nil {
-		addKey("access-limit:ip")
+		keys = append(keys, "access-limit:ip")
 	}
 	if a.ConnectionLimits != nil {
-		addKey("access-limit:conn")
+		keys = append(keys, "access-limit:conn")
 	}
 	return keys
-}
-
-func scheduleAccessLimitMaintenance(actions []action, completed []<-chan struct{}) {
-	// Structured access limits (PortAccessLimits, IPAccessLimits, ConnectionLimits)
-	// are applied natively via direct nft/iptables/ipset commands on action apply.
-}
-
-func (s *kernelForwardSnapshot) actionRemoveDone(a action) bool {
-	return !s.kernelRuleResiduePresent(a.ForwardType, a.RuleID, a.SourcePort, a.Protocol)
 }
 
 func (s *kernelForwardSnapshot) localRuleStateReady(state localRuleState) bool {
@@ -429,51 +331,37 @@ func (s *kernelForwardSnapshot) localRuleStateReady(state localRuleState) bool {
 }
 
 func readLocalRuntimeRuleStates() []localRuleState {
-	states := readLocalRuleStates()
-	return appendKernelForwardResidueStates(states)
+	return appendKernelForwardResidueStates(readLocalRuleStates())
 }
 
 type kernelForwardResidueState struct {
-	state localRuleState
-	tcp   bool
-	udp   bool
+	state    localRuleState
+	tcp, udp bool
 }
 
 func appendKernelForwardResidueStates(states []localRuleState) []localRuleState {
-	existingPorts := map[string]bool{}
+	existingPorts := make(map[string]bool, len(states))
 	for _, state := range states {
 		if strings.TrimSpace(state.Port) != "" {
 			existingPorts[state.Port] = true
 		}
 	}
-	residue := newKernelForwardSnapshot().localResidueStates(existingPorts)
-	if len(residue) == 0 {
-		return states
-	}
-	return append(states, residue...)
+	return append(states, newKernelForwardSnapshot().localResidueStates(existingPorts)...)
 }
 
 func (s *kernelForwardSnapshot) localResidueStates(existingPorts map[string]bool) []localRuleState {
 	byPort := map[string]*kernelForwardResidueState{}
-	add := func(forwardType string, ruleID int, port int, proto string, targetIP string, targetPort int) {
+	add := func(forwardType string, ruleID, port int, proto, targetIP string, targetPort int) {
 		if port <= 0 {
 			return
 		}
 		portText := strconv.Itoa(port)
-		if existingPorts != nil && existingPorts[portText] {
+		if existingPorts[portText] {
 			return
 		}
 		item := byPort[portText]
 		if item == nil {
-			item = &kernelForwardResidueState{
-				state: localRuleState{
-					Port:        portText,
-					RuleID:      ruleID,
-					ForwardType: forwardType,
-					TargetIP:    targetIP,
-					TargetPort:  targetPort,
-				},
-			}
+			item = &kernelForwardResidueState{state: localRuleState{Port: portText, RuleID: ruleID, ForwardType: forwardType, TargetIP: targetIP, TargetPort: targetPort}}
 			byPort[portText] = item
 		}
 		if item.state.RuleID <= 0 && ruleID > 0 {
@@ -485,38 +373,28 @@ func (s *kernelForwardSnapshot) localResidueStates(existingPorts map[string]bool
 		if item.state.TargetPort <= 0 && targetPort > 0 {
 			item.state.TargetPort = targetPort
 		}
-		switch proto {
-		case "udp":
+		if proto == "udp" {
 			item.udp = true
-		default:
+		} else {
 			item.tcp = true
 		}
 	}
 	for _, rawLine := range strings.Split(s.nftTableText(), "\n") {
-		line := kernelNormalizeLine(rawLine)
-		if line == "" || !strings.Contains(line, "dnat") {
-			continue
+		if line := kernelNormalizeLine(rawLine); strings.Contains(line, "dnat") {
+			if proto, port, ok := kernelLineDport(line); ok {
+				targetIP, targetPort, _ := kernelLineDnatTarget(line)
+				add("nftables", kernelLineRuleID(line), port, proto, targetIP, targetPort)
+			}
 		}
-		proto, port, ok := kernelLineDport(line)
-		if !ok {
-			continue
-		}
-		ruleID := kernelLineRuleID(line)
-		targetIP, targetPort, _ := kernelLineDnatTarget(line)
-		add("nftables", ruleID, port, proto, targetIP, targetPort)
 	}
 	for _, binary := range iptablesAgentBinaries() {
 		for _, rawLine := range strings.Split(s.iptablesNatPreroutingText(binary), "\n") {
-			line := kernelNormalizeLine(rawLine)
-			if line == "" || !strings.Contains(line, "-j DNAT") || !lineBelongsToCurrentInstanceIptables(line) {
-				continue
+			if line := kernelNormalizeLine(rawLine); strings.Contains(line, "-j DNAT") && lineBelongsToCurrentInstanceIptables(line) {
+				if proto, port, ok := kernelLineDport(line); ok && s.iptablesJustForwardMarkerSeenForPort(port) {
+					targetIP, targetPort, _ := kernelLineDnatTarget(line)
+					add("iptables", 0, port, proto, targetIP, targetPort)
+				}
 			}
-			proto, port, ok := kernelLineDport(line)
-			if !ok || !s.iptablesJustForwardMarkerSeenForPort(port) {
-				continue
-			}
-			targetIP, targetPort, _ := kernelLineDnatTarget(line)
-			add("iptables", 0, port, proto, targetIP, targetPort)
 		}
 	}
 	if len(byPort) == 0 {
@@ -530,11 +408,12 @@ func (s *kernelForwardSnapshot) localResidueStates(existingPorts map[string]bool
 	out := make([]localRuleState, 0, len(ports))
 	for _, port := range ports {
 		item := byPort[port]
-		if item.tcp && item.udp {
+		switch {
+		case item.tcp && item.udp:
 			item.state.Protocol = "both"
-		} else if item.udp {
+		case item.udp:
 			item.state.Protocol = "udp"
-		} else {
+		default:
 			item.state.Protocol = "tcp"
 		}
 		out = append(out, item.state)
@@ -542,7 +421,7 @@ func (s *kernelForwardSnapshot) localResidueStates(existingPorts map[string]bool
 	return out
 }
 
-func (s *kernelForwardSnapshot) kernelRuleApplyPresent(forwardType string, ruleID int, sourcePort int, targetIP string, targetPort int, protocol string) bool {
+func (s *kernelForwardSnapshot) kernelRuleApplyPresent(forwardType string, ruleID, sourcePort int, targetIP string, targetPort int, protocol string) bool {
 	if sourcePort <= 0 {
 		return false
 	}
@@ -556,7 +435,7 @@ func (s *kernelForwardSnapshot) kernelRuleApplyPresent(forwardType string, ruleI
 	}
 }
 
-func (s *kernelForwardSnapshot) kernelRuleResiduePresent(forwardType string, ruleID int, sourcePort int, protocol string) bool {
+func (s *kernelForwardSnapshot) kernelRuleResiduePresent(forwardType string, ruleID, sourcePort int, protocol string) bool {
 	if sourcePort <= 0 {
 		return false
 	}
@@ -570,104 +449,86 @@ func (s *kernelForwardSnapshot) kernelRuleResiduePresent(forwardType string, rul
 	}
 }
 
+func (s *kernelForwardSnapshot) nftCachedOutput(loaded *bool, cache *string, args ...string) string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !*loaded {
+		*loaded = true
+		if nftBin, ok := resolveNftExecutable(); ok {
+			if raw, err := commandOutputWithTimeout(5*time.Second, nftBin, args...); err == nil {
+				*cache = string(raw)
+			}
+		}
+	}
+	return *cache
+}
+
+func (s *kernelForwardSnapshot) iptablesCachedOutput(loaded *map[string]bool, cache *map[string]string, binary string, args ...string) string {
+	if s == nil || strings.TrimSpace(binary) == "" {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if *loaded == nil {
+		*loaded = map[string]bool{}
+	}
+	if *cache == nil {
+		*cache = map[string]string{}
+	}
+	if !(*loaded)[binary] {
+		(*loaded)[binary] = true
+		if resolved, ok := resolveIptablesExecutable(binary == "ip6tables"); ok {
+			if raw, err := commandOutputWithTimeout(5*time.Second, resolved, args...); err == nil {
+				(*cache)[binary] = string(raw)
+			}
+		}
+	}
+	return (*cache)[binary]
+}
+
 func (s *kernelForwardSnapshot) nftTableText() string {
-	if s == nil {
-		return ""
-	}
-	if s.nftLoaded {
-		return s.nftTable
-	}
-	s.nftLoaded = true
-	nftBin, ok := resolveNftExecutable()
-	if !ok {
-		return ""
-	}
-	raw, err := commandOutputWithTimeout(5*time.Second, nftBin, "-a", "list", "table", "inet", nftForwardTableName)
-	if err != nil {
-		return ""
-	}
-	s.nftTable = string(raw)
-	return s.nftTable
+	return s.nftCachedOutput(&s.nftLoaded, &s.nftTable, "-a", "list", "table", "inet", nftForwardTableName)
 }
-
 func (s *kernelForwardSnapshot) iptablesNatPreroutingText(binary string) string {
-	if s == nil || strings.TrimSpace(binary) == "" {
-		return ""
-	}
-	if s.iptablesLoaded == nil {
-		s.iptablesLoaded = map[string]bool{}
-	}
-	if s.iptablesNatRule == nil {
-		s.iptablesNatRule = map[string]string{}
-	}
-	if s.iptablesLoaded[binary] {
-		return s.iptablesNatRule[binary]
-	}
-	s.iptablesLoaded[binary] = true
-	resolved, ok := resolveIptablesExecutable(binary == "ip6tables")
-	if !ok {
-		return ""
-	}
-	raw, err := commandOutputWithTimeout(5*time.Second, resolved, "-w", "5", "-t", "nat", "-S", "PREROUTING")
-	if err != nil {
-		return ""
-	}
-	s.iptablesNatRule[binary] = string(raw)
-	return s.iptablesNatRule[binary]
+	return s.iptablesCachedOutput(&s.iptablesLoaded, &s.iptablesNatRule, binary, "-w", "5", "-t", "nat", "-S", "PREROUTING")
 }
-
 func (s *kernelForwardSnapshot) nftRulesetText() string {
-	if s == nil {
-		return ""
-	}
-	if s.nftRulesetLoaded {
-		return s.nftRuleset
-	}
-	s.nftRulesetLoaded = true
-	nftBin, ok := resolveNftExecutable()
-	if !ok {
-		return ""
-	}
-	raw, err := commandOutputWithTimeout(5*time.Second, nftBin, "-a", "list", "ruleset")
-	if err != nil {
-		return ""
-	}
-	s.nftRuleset = string(raw)
-	return s.nftRuleset
+	return s.nftCachedOutput(&s.nftRulesetLoaded, &s.nftRuleset, "-a", "list", "ruleset")
 }
-
 func (s *kernelForwardSnapshot) iptablesFilterForwardText(binary string) string {
-	if s == nil || strings.TrimSpace(binary) == "" {
-		return ""
-	}
-	if s.iptablesFilterLoaded == nil {
-		s.iptablesFilterLoaded = map[string]bool{}
-	}
-	if s.iptablesFilterForward == nil {
-		s.iptablesFilterForward = map[string]string{}
-	}
-	if s.iptablesFilterLoaded[binary] {
-		return s.iptablesFilterForward[binary]
-	}
-	s.iptablesFilterLoaded[binary] = true
-	resolved, ok := resolveIptablesExecutable(binary == "ip6tables")
-	if !ok {
-		return ""
-	}
-	raw, err := commandOutputWithTimeout(5*time.Second, resolved, "-w", "5", "-t", "filter", "-S", "FORWARD")
-	if err != nil {
-		return ""
-	}
-	s.iptablesFilterForward[binary] = string(raw)
-	return s.iptablesFilterForward[binary]
+	return s.iptablesCachedOutput(&s.iptablesFilterLoaded, &s.iptablesFilterForward, binary, "-w", "5", "-t", "filter", "-S", "FORWARD")
 }
 
-func (s *kernelForwardSnapshot) nftForwardRulePresent(ruleID int, sourcePort int, targetIP string, targetPort int, protocol string) bool {
-	text := s.nftTableText()
-	if text == "" {
-		return false
+func (s *kernelForwardSnapshot) externalForwardAllowPresent(ruleID int, target, iptBinary string, assumeIptHandled bool) bool {
+	fwdText := s.iptablesFilterForwardText(iptBinary)
+	iptHandled := assumeIptHandled
+	if iptablesFilterForwardIsRestrictive(fwdText) {
+		if !lineHasJustForwardRuleMarker(fwdText, ruleID) {
+			return false
+		}
+		iptHandled = true
 	}
-	if !strings.Contains(text, "jf-dnat-masquerade") {
+	targetFamily := "ip"
+	if isIPv6Host(target) {
+		targetFamily = "ip6"
+	}
+	if ruleset := s.nftRulesetText(); ruleset != "" {
+		inComment, outComment := jfRuleComment(ruleID)+"-in", jfRuleComment(ruleID)+"-out"
+		for _, ext := range findRestrictiveExternalNftForwardChains(ruleset, targetFamily, iptHandled) {
+			if !strings.Contains(ext.Body, inComment) || !strings.Contains(ext.Body, outComment) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *kernelForwardSnapshot) nftForwardRulePresent(ruleID, sourcePort int, targetIP string, targetPort int, protocol string) bool {
+	text := s.nftTableText()
+	if text == "" || !strings.Contains(text, "jf-dnat-masquerade") {
 		return false
 	}
 	for _, proto := range runtimeProtocols(protocol) {
@@ -676,37 +537,16 @@ func (s *kernelForwardSnapshot) nftForwardRulePresent(ruleID int, sourcePort int
 		}
 	}
 	if ruleID > 0 {
-		inComment := jfRuleComment(ruleID) + "-in"
-		outComment := jfRuleComment(ruleID) + "-out"
-		if !strings.Contains(text, inComment) || !strings.Contains(text, outComment) {
+		if !strings.Contains(text, jfRuleComment(ruleID)+"-in") || !strings.Contains(text, jfRuleComment(ruleID)+"-out") {
 			return false
 		}
 		target := kernelCleanAddress(targetIP)
-		iptBinary := iptablesAgentBinaryForTarget(target)
-		fwdText := s.iptablesFilterForwardText(iptBinary)
-		iptHandled := false
-		if iptablesFilterForwardIsRestrictive(fwdText) {
-			if !lineHasJustForwardRuleMarker(fwdText, ruleID) {
-				return false
-			}
-			iptHandled = true
-		}
-		targetFamily := "ip"
-		if isIPv6Host(target) {
-			targetFamily = "ip6"
-		}
-		if ruleset := s.nftRulesetText(); ruleset != "" {
-			for _, ext := range findRestrictiveExternalNftForwardChains(ruleset, targetFamily, iptHandled) {
-				if !strings.Contains(ext.Body, inComment) || !strings.Contains(ext.Body, outComment) {
-					return false
-				}
-			}
-		}
+		return s.externalForwardAllowPresent(ruleID, target, iptablesAgentBinaryForTarget(target), false)
 	}
 	return true
 }
 
-func (s *kernelForwardSnapshot) nftForwardRuleResiduePresent(ruleID int, sourcePort int, protocol string) bool {
+func (s *kernelForwardSnapshot) nftForwardRuleResiduePresent(ruleID, sourcePort int, protocol string) bool {
 	text := s.nftTableText()
 	if text == "" {
 		return false
@@ -732,19 +572,14 @@ func (s *kernelForwardSnapshot) nftForwardRuleResiduePresent(ruleID int, sourceP
 
 func nftDnatLinePresent(text string, ruleID int, proto string, sourcePort int, targetIP string, targetPort int) bool {
 	for _, rawLine := range strings.Split(text, "\n") {
-		line := kernelNormalizeLine(rawLine)
-		if line == "" || !strings.Contains(line, "dnat") || !kernelLineHasProtoDport(line, proto, sourcePort) {
-			continue
+		if line := kernelNormalizeLine(rawLine); strings.Contains(line, "dnat") && kernelLineHasProtoDport(line, proto, sourcePort) && kernelLineDnatTargetMatches(line, targetIP, targetPort) {
+			return true
 		}
-		if !kernelLineDnatTargetMatches(line, targetIP, targetPort) {
-			continue
-		}
-		return true
 	}
 	return false
 }
 
-func (s *kernelForwardSnapshot) iptablesForwardRulePresent(ruleID int, sourcePort int, targetIP string, targetPort int, protocol string) bool {
+func (s *kernelForwardSnapshot) iptablesForwardRulePresent(ruleID, sourcePort int, targetIP string, targetPort int, protocol string) bool {
 	target := kernelCleanAddress(targetIP)
 	iptBinary := iptablesAgentBinaryForTarget(target)
 	for _, proto := range runtimeProtocols(protocol) {
@@ -752,39 +587,17 @@ func (s *kernelForwardSnapshot) iptablesForwardRulePresent(ruleID int, sourcePor
 			return false
 		}
 	}
-	if ruleID > 0 {
-		fwdText := s.iptablesFilterForwardText(iptBinary)
-		if iptablesFilterForwardIsRestrictive(fwdText) && !lineHasJustForwardRuleMarker(fwdText, ruleID) {
-			return false
-		}
-		targetFamily := "ip"
-		if isIPv6Host(target) {
-			targetFamily = "ip6"
-		}
-		if ruleset := s.nftRulesetText(); ruleset != "" {
-			inComment := jfRuleComment(ruleID) + "-in"
-			outComment := jfRuleComment(ruleID) + "-out"
-			for _, ext := range findRestrictiveExternalNftForwardChains(ruleset, targetFamily, true) {
-				if !strings.Contains(ext.Body, inComment) || !strings.Contains(ext.Body, outComment) {
-					return false
-				}
-			}
-		}
-	}
-	return true
+	return ruleID <= 0 || s.externalForwardAllowPresent(ruleID, target, iptBinary, true)
 }
 
 func (s *kernelForwardSnapshot) iptablesForwardRuleResiduePresent(sourcePort int, protocol string) bool {
 	for _, binary := range iptablesAgentBinaries() {
-		text := s.iptablesNatPreroutingText(binary)
-		for _, rawLine := range strings.Split(text, "\n") {
-			line := kernelNormalizeLine(rawLine)
-			if line == "" || !strings.Contains(line, "-j DNAT") || !lineBelongsToCurrentInstanceIptables(line) {
-				continue
-			}
-			for _, proto := range runtimeProtocols(protocol) {
-				if kernelLineHasProtoDport(line, proto, sourcePort) {
-					return true
+		for _, rawLine := range strings.Split(s.iptablesNatPreroutingText(binary), "\n") {
+			if line := kernelNormalizeLine(rawLine); strings.Contains(line, "-j DNAT") && lineBelongsToCurrentInstanceIptables(line) {
+				for _, proto := range runtimeProtocols(protocol) {
+					if kernelLineHasProtoDport(line, proto, sourcePort) {
+						return true
+					}
 				}
 			}
 		}
@@ -792,28 +605,21 @@ func (s *kernelForwardSnapshot) iptablesForwardRuleResiduePresent(sourcePort int
 	return false
 }
 
-func iptablesDnatLinePresent(text string, proto string, sourcePort int, targetIP string, targetPort int) bool {
+func iptablesDnatLinePresent(text, proto string, sourcePort int, targetIP string, targetPort int) bool {
 	for _, rawLine := range strings.Split(text, "\n") {
-		line := kernelNormalizeLine(rawLine)
-		if line == "" || !strings.Contains(line, "-j DNAT") || !lineBelongsToCurrentInstanceIptables(line) || !kernelLineHasProtoDport(line, proto, sourcePort) {
-			continue
-		}
-		if kernelLineDnatTargetMatches(line, targetIP, targetPort) {
+		if line := kernelNormalizeLine(rawLine); strings.Contains(line, "-j DNAT") && lineBelongsToCurrentInstanceIptables(line) && kernelLineHasProtoDport(line, proto, sourcePort) && kernelLineDnatTargetMatches(line, targetIP, targetPort) {
 			return true
 		}
 	}
 	return false
 }
 
-func kernelNormalizeLine(line string) string {
-	return strings.Join(strings.Fields(line), " ")
+func kernelNormalizeLine(line string) string { return strings.Join(strings.Fields(line), " ") }
+func kernelCleanAddress(v string) string {
+	return strings.ToLower(strings.Trim(strings.TrimSpace(v), "[]"))
 }
 
-func kernelCleanAddress(value string) string {
-	return strings.ToLower(strings.Trim(strings.TrimSpace(value), "[]"))
-}
-
-func kernelLineHasProtoDport(line string, proto string, port int) bool {
+func kernelLineHasProtoDport(line, proto string, port int) bool {
 	if port <= 0 {
 		return false
 	}
@@ -821,41 +627,35 @@ func kernelLineHasProtoDport(line string, proto string, port int) bool {
 	return ok && lineProto == strings.TrimSpace(proto) && linePort == port
 }
 
-func kernelLineDnatTargetMatches(line string, targetIP string, targetPort int) bool {
+func kernelLineDnatTargetMatches(line, targetIP string, targetPort int) bool {
 	target := kernelCleanAddress(targetIP)
-	if target == "" || targetPort <= 0 || net.ParseIP(target) == nil {
+	targetParsed := net.ParseIP(target)
+	if target == "" || targetPort <= 0 || targetParsed == nil {
 		return true
 	}
 	lineTarget, linePort, ok := kernelLineDnatTarget(strings.ToLower(line))
-	if ok == false {
+	if !ok || linePort != targetPort {
 		return false
 	}
-	return kernelCleanAddress(lineTarget) == target && linePort == targetPort
+	lineClean := kernelCleanAddress(lineTarget)
+	if lineParsed := net.ParseIP(lineClean); lineParsed != nil {
+		return targetParsed.Equal(lineParsed)
+	}
+	return lineClean == target
 }
 
 func kernelLineDport(line string) (string, int, bool) {
 	for _, proto := range []string{"tcp", "udp"} {
-		prefixes := []string{"--dport ", proto + " dport "}
 		if !strings.Contains(line, "-p "+proto+" ") && !strings.Contains(line, "meta l4proto "+proto) && !strings.Contains(line, proto+" dport ") {
 			continue
 		}
-		for _, prefix := range prefixes {
-			idx := strings.Index(line, prefix)
-			if idx < 0 {
-				continue
-			}
-			rest := strings.TrimSpace(line[idx+len(prefix):])
-			if rest == "" {
-				continue
-			}
-			fields := strings.Fields(rest)
-			if len(fields) == 0 {
-				continue
-			}
-			portText := strings.Trim(fields[0], "[];,")
-			port, err := strconv.Atoi(portText)
-			if err == nil && port > 0 && port <= 65535 {
-				return proto, port, true
+		for _, prefix := range []string{"--dport ", proto + " dport "} {
+			if idx := strings.Index(line, prefix); idx >= 0 {
+				if fields := strings.Fields(line[idx+len(prefix):]); len(fields) > 0 {
+					if port, err := strconv.Atoi(strings.Trim(fields[0], "[];,")); err == nil && validActionPort(port) {
+						return proto, port, true
+					}
+				}
 			}
 		}
 	}
@@ -863,20 +663,19 @@ func kernelLineDport(line string) (string, int, bool) {
 }
 
 func kernelLineRuleID(line string) int {
-	match := jfRuleIDRegex().FindStringSubmatch(line)
-	if len(match) < 2 {
-		return 0
+	if m := jfRuleIDRegex().FindStringSubmatch(line); len(m) >= 2 {
+		id, _ := strconv.Atoi(m[1])
+		return id
 	}
-	id, _ := strconv.Atoi(match[1])
-	return id
+	return 0
 }
 
 func kernelLineDnatTarget(line string) (string, int, bool) {
-	tail := line
-	if idx := strings.Index(tail, "--to-destination "); idx >= 0 {
-		tail = tail[idx+len("--to-destination "):]
-	} else if idx := strings.Index(tail, " to "); idx >= 0 {
-		tail = tail[idx+len(" to "):]
+	tail := ""
+	if idx := strings.Index(line, "--to-destination "); idx >= 0 {
+		tail = line[idx+len("--to-destination "):]
+	} else if idx := strings.Index(line, " to "); idx >= 0 {
+		tail = line[idx+len(" to "):]
 	} else {
 		return "", 0, false
 	}
@@ -887,8 +686,7 @@ func kernelLineDnatTarget(line string) (string, int, bool) {
 	token := strings.Trim(fields[0], "\"'`;")
 	if strings.HasPrefix(token, "[") {
 		if end := strings.Index(token, "]"); end > 0 && len(token) > end+2 && token[end+1] == ':' {
-			port, err := strconv.Atoi(strings.Trim(token[end+2:], "[];,"))
-			if err == nil && port > 0 {
+			if port, err := strconv.Atoi(strings.Trim(token[end+2:], "[];,")); err == nil && port > 0 {
 				return strings.Trim(token[1:end], "[]"), port, true
 			}
 		}
@@ -897,20 +695,24 @@ func kernelLineDnatTarget(line string) (string, int, bool) {
 	if idx <= 0 || idx >= len(token)-1 {
 		return strings.Trim(token, "[]"), 0, false
 	}
-	port, err := strconv.Atoi(strings.Trim(token[idx+1:], "[];,"))
-	if err != nil || port <= 0 {
-		return strings.Trim(token, "[]"), 0, false
+	if port, err := strconv.Atoi(strings.Trim(token[idx+1:], "[];,")); err == nil && port > 0 {
+		return strings.Trim(token[:idx], "[]"), port, true
 	}
-	return strings.Trim(token[:idx], "[]"), port, true
+	return strings.Trim(token, "[]"), 0, false
 }
 
 func (s *kernelForwardSnapshot) iptablesJustForwardMarkerSeenForPort(port int) bool {
 	if s == nil || port <= 0 {
 		return false
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.iptablesJustForwardMarkers == nil {
+		s.iptablesJustForwardMarkers = map[int]bool{}
+	}
 	if !s.iptablesMangleLoaded {
 		s.iptablesMangleLoaded = true
-		markerPattern := jfStatPortPrefixRegex()
+		pattern := jfStatPortPrefixRegex()
 		for _, binary := range iptablesAgentBinaries() {
 			resolved, ok := resolveIptablesExecutable(binary == "ip6tables")
 			if !ok {
@@ -920,13 +722,11 @@ func (s *kernelForwardSnapshot) iptablesJustForwardMarkerSeenForPort(port int) b
 			if err != nil {
 				continue
 			}
-			for _, match := range markerPattern.FindAllStringSubmatch(string(raw), -1) {
-				if len(match) < 2 {
-					continue
-				}
-				markerPort, err := strconv.Atoi(match[1])
-				if err == nil && markerPort > 0 {
-					s.iptablesJustForwardMarkers[markerPort] = true
+			for _, m := range pattern.FindAllStringSubmatch(string(raw), -1) {
+				if len(m) >= 2 {
+					if mp, err := strconv.Atoi(m[1]); err == nil && mp > 0 {
+						s.iptablesJustForwardMarkers[mp] = true
+					}
 				}
 			}
 		}
@@ -936,48 +736,34 @@ func (s *kernelForwardSnapshot) iptablesJustForwardMarkerSeenForPort(port int) b
 
 func readLocalRuntimeStatePayload() localRuntimeStatePayload {
 	readiness := readLocalRuntimeReadinessCached()
-	ruleStates := readLocalRuntimeRuleStates()
-	ruleStates = mergeDesiredDisjointRuleStates(ruleStates, desiredRunningRuleStatesSnapshot())
+	ruleStates := mergeDesiredDisjointRuleStates(readLocalRuntimeRuleStates(), desiredRunningRuleStatesSnapshot())
 	rules := make([]localRuntimeRuleState, 0, len(ruleStates))
 	for _, state := range ruleStates {
-		port := atoi(state.Port)
-		if port <= 0 {
-			continue
+		if port := atoi(state.Port); port > 0 {
+			rules = append(rules, localRuntimeRuleState{
+				Port: port, RuleID: state.RuleID, TunnelID: state.TunnelID,
+				ForwardType: strings.TrimSpace(state.ForwardType), TargetIP: strings.TrimSpace(state.TargetIP),
+				TargetPort: state.TargetPort, Protocol: strings.TrimSpace(state.Protocol),
+				Ready: localRuleStateReady(state, &readiness),
+			})
 		}
-		rules = append(rules, localRuntimeRuleState{
-			Port:        port,
-			RuleID:      state.RuleID,
-			TunnelID:    state.TunnelID,
-			ForwardType: strings.TrimSpace(state.ForwardType),
-			TargetIP:    strings.TrimSpace(state.TargetIP),
-			TargetPort:  state.TargetPort,
-			Protocol:    strings.TrimSpace(state.Protocol),
-			Ready:       localRuleStateReady(state, &readiness),
-		})
 	}
 	tunnels := []localRuntimeTunnelState{}
-	files, err := os.ReadDir(agentStateDir)
-	if err == nil {
+	if files, err := os.ReadDir(agentStateDir); err == nil {
 		for _, f := range files {
 			name := f.Name()
 			if !strings.HasPrefix(name, "tunnel_") || !strings.HasSuffix(name, ".id") {
 				continue
 			}
 			port := strings.TrimSuffix(strings.TrimPrefix(name, "tunnel_"), ".id")
-			portValue := atoi(port)
-			if portValue <= 0 {
+			portValue, tunnelID := atoi(port), readTunnelIDByPort(port)
+			if portValue <= 0 || tunnelID <= 0 {
 				continue
 			}
-			tunnelID := readTunnelIDByPort(port)
-			if tunnelID <= 0 {
-				continue
-			}
-			forwardType := strings.TrimSpace(readTunnelForwardTypeByPort(port))
+			ft := strings.TrimSpace(readTunnelForwardTypeByPort(port))
 			tunnels = append(tunnels, localRuntimeTunnelState{
-				Port:        portValue,
-				TunnelID:    tunnelID,
-				ForwardType: forwardType,
-				Ready:       localTunnelStateReady(tunnelID, portValue, forwardType, &readiness),
+				Port: portValue, TunnelID: tunnelID, ForwardType: ft,
+				Ready: localTunnelStateReady(tunnelID, portValue, ft, &readiness),
 			})
 		}
 	}
@@ -996,34 +782,29 @@ func readLocalRuntimeStatePayload() localRuntimeStatePayload {
 	return localRuntimeStatePayload{Rules: rules, Tunnels: tunnels, Services: readiness.serviceStates}
 }
 
-func mergeDesiredDisjointRuleStates(ruleStates []localRuleState, desiredStates []localRuleState) []localRuleState {
-	seenRuleStates := map[string]bool{}
+func mergeDesiredDisjointRuleStates(ruleStates, desiredStates []localRuleState) []localRuleState {
+	seen := make(map[string]bool, len(ruleStates))
 	reportedProtocolsByPort := map[string][]string{}
-	for _, state := range ruleStates {
-		key := fmt.Sprintf("%d:%s:%s", state.RuleID, state.Port, normalizeRuntimeProtocol(state.Protocol))
-		seenRuleStates[key] = true
-		reportedProtocolsByPort[state.Port] = append(reportedProtocolsByPort[state.Port], state.Protocol)
+	for _, s := range ruleStates {
+		seen[fmt.Sprintf("%d:%s:%s", s.RuleID, s.Port, normalizeRuntimeProtocol(s.Protocol))] = true
+		reportedProtocolsByPort[s.Port] = append(reportedProtocolsByPort[s.Port], s.Protocol)
 	}
-	// The legacy on-disk marker is keyed only by port. Merge the desired rule
-	// snapshot only when another disjoint protocol is already recorded on that
-	// port, so a completely missing listener cannot be mistaken for desired state.
-	for _, state := range desiredStates {
-		key := fmt.Sprintf("%d:%s:%s", state.RuleID, state.Port, normalizeRuntimeProtocol(state.Protocol))
-		if seenRuleStates[key] {
+	for _, s := range desiredStates {
+		key := fmt.Sprintf("%d:%s:%s", s.RuleID, s.Port, normalizeRuntimeProtocol(s.Protocol))
+		if seen[key] {
 			continue
 		}
-		hasDisjointReportedProtocol := false
-		for _, reportedProtocol := range reportedProtocolsByPort[state.Port] {
-			if !runtimeProtocolsOverlap(reportedProtocol, state.Protocol) {
-				hasDisjointReportedProtocol = true
+		disjoint := false
+		for _, rp := range reportedProtocolsByPort[s.Port] {
+			if !runtimeProtocolsOverlap(rp, s.Protocol) {
+				disjoint = true
 				break
 			}
 		}
-		if !hasDisjointReportedProtocol {
-			continue
+		if disjoint {
+			seen[key] = true
+			ruleStates = append(ruleStates, s)
 		}
-		seenRuleStates[key] = true
-		ruleStates = append(ruleStates, state)
 	}
 	return ruleStates
 }
@@ -1040,209 +821,183 @@ func localRuntimeStateSignature(state localRuntimeStatePayload) string {
 
 func localRuntimeStateForHeartbeat() (string, *localRuntimeStatePayload) {
 	state := readLocalRuntimeStatePayload()
-	signature := localRuntimeStateSignature(state)
+	sig := localRuntimeStateSignature(state)
 	localRuntimeStateMu.Lock()
-	sendFull := forceSendLocalRuntimeState || signature != lastLocalRuntimeStateSignature
+	sendFull := forceSendLocalRuntimeState || sig != lastLocalRuntimeStateSignature
 	if sendFull {
-		lastLocalRuntimeStateSignature = signature
-		forceSendLocalRuntimeState = false
+		lastLocalRuntimeStateSignature, forceSendLocalRuntimeState = sig, false
 	}
 	localRuntimeStateMu.Unlock()
 	if sendFull {
-		return signature, &state
+		return sig, &state
 	}
-	return signature, nil
+	return sig, nil
 }
 
 func requestLocalRuntimeStateUpload() {
 	localRuntimeStateMu.Lock()
 	forceSendLocalRuntimeState = true
 	localRuntimeStateMu.Unlock()
-	// 运行时状态有变化，丢弃 readiness 缓存以便下次心跳重新采集。
 	invalidateLocalRuntimeReadinessCache()
 }
 
-func handleAction(cfg Config, a action) bool {
-	return handleActionWithRuntimeGate(cfg, a, nil)
+func runLimitSyncRuntimeAction(cfg Config, a action, err error, logKey, errPrefix, okMsg string) bool {
+	ok := err == nil
+	if logKey == "port-access-limit-sync" {
+		rememberPortLimitHealth(a, ok)
+	}
+	rememberRuntimeActionResult(a, ok)
+	msg := okMsg
+	if err != nil {
+		msg = errPrefix + err.Error()
+		logRateLimited(logKey, agentReportLogInterval, "%s", msg)
+	}
+	if a.ReportStatus != nil && *a.ReportStatus {
+		reportActionStatus(cfg, a, ok, msg)
+	}
+	return ok
 }
 
-func handleActionWithRuntimeGate(cfg Config, a action, releaseRuntimeGate func()) bool {
-	return handleActionWithRuntimeSnapshot(cfg, a, releaseRuntimeGate, nil)
-}
+func handleRuntimeAction(cfg Config, a action, actionMessage *actionMessage, jobResult *actionJobResult) bool {
+	if shouldSkipRuntimeAction(a) {
+		return true
+	}
+	ft := strings.TrimSpace(a.ForwardType)
+	switch ft {
+	case "ip-access-limit-sync":
+		return runLimitSyncRuntimeAction(cfg, a, configureIPAccessLimits(a.IPAccessLimits, false), "ip-access-limit-sync", "IP限制未生效: ",
+			fmt.Sprintf("IP限制已同步 users=%d; different source IPs share entry-host quota; probation=5s bidirectionalBytes>=512", len(a.IPAccessLimits)))
+	case "connection-limit-sync":
+		return runLimitSyncRuntimeAction(cfg, a, syncConnectionLimits(a.ConnectionLimits, false), "connection-limit-sync", "",
+			fmt.Sprintf("连接数限制已同步 users=%d; TCP/UDP IPv4/IPv6 share entry-host user quota", len(a.ConnectionLimits)))
+	case "port-access-limit-sync":
+		return runLimitSyncRuntimeAction(cfg, a, syncPortAccessLimits(systemPortLimitFirewall{}, a.PortAccessLimits, false), "port-access-limit-sync", "",
+			fmt.Sprintf("TCP port access limits synchronized users=%d; existing forwarding connections preserved", len(a.PortAccessLimits)))
+	case "realm-tunnel-sync":
+		ok := true
+		var tx *managedConfigTransaction
+		if len(a.ManagedConfigs) > 0 {
+			var err error
+			if tx, err = applyManagedConfigs(a.ManagedConfigs); err != nil {
+				ok = false
+				actionMessage.set("realm tunnel managed config failed: %v", err)
+				logf("realm tunnel config apply failed error=%v", err)
+			}
+		}
+		if ok {
+			prepareRealmTunnelBeforeSync(a.ForceRuntimeSync)
+			if err := syncRealmTunnelExitRuntime(a.ForceRuntimeSync); err != nil {
+				ok = false
+				actionMessage.set("realm tunnel exit sync failed: %v", err)
+				logf("realm tunnel exit sync failed error=%v", err)
+			}
+		}
+		if tx != nil {
+			if ok {
+				tx.commit()
+			} else {
+				tx.rollback()
+			}
+		}
+		if ok {
+			reconcileHostFirewallPortsIfChanged()
+		}
+		rememberRuntimeActionResult(a, ok)
+		invalidateLocalRuntimeReadinessCache()
+		if a.ReportStatus != nil && *a.ReportStatus {
+			reportActionStatus(cfg, a, ok, actionMessage.get())
+		}
+		return ok
+	case "gost-runtime-sync":
+	default:
+		actionMessage.set("unsupported runtime action: %s", ft)
+		logf("rejected unsupported runtime action forwardType=%s", ft)
+		return false
+	}
 
-func handleActionWithRuntimeSnapshot(cfg Config, a action, releaseRuntimeGate func(), previousRuntime *localActionRuntimeSnapshot) bool {
-	return handleActionJobWithRuntimeSnapshot(cfg, a, releaseRuntimeGate, previousRuntime, nil)
+	ok := true
+	var tx *managedConfigTransaction
+	if a.ForceRuntimeSync {
+		logf("runtime reconciliation start forwardType=%s configs=%d", ft, len(a.ManagedConfigs))
+	}
+	logVerbosef("action start op=%s statusType=%s rule=%d tunnel=%d forwardType=%s port=%d protocol=%s", a.Op, a.StatusType, a.RuleID, a.TunnelID, a.ForwardType, a.SourcePort, a.Protocol)
+	if len(a.ManagedConfigs) > 0 {
+		var err error
+		if tx, err = applyManagedConfigs(a.ManagedConfigs); err != nil {
+			ok = false
+			actionMessage.set("managed config validation failed: %v", err)
+			logf("managed config apply failed forwardType=%s configs=%d error=%v", a.ForwardType, len(a.ManagedConfigs), err)
+		}
+	}
+	if ok {
+		prepareGostRuntimeBeforeSync(tx, a.ForceRuntimeSync)
+		if !a.ForceRuntimeSync {
+			protectGostRuntimeRollback(tx)
+		}
+		ok = syncGostRuntimeNative(tx, a.ForceRuntimeSync, actionMessage)
+	}
+	if ok && shouldVerifyManagedRuntimeSync(a) {
+		invalidateLocalRuntimeReadinessCache()
+		if !waitForManagedRuntimeSyncReady(a, 12*time.Second) {
+			ok = false
+			actionMessage.set("managed runtime listeners not ready after sync: %s", ft)
+			logf("managed runtime sync listener verification failed forwardType=%s configs=%d; rolling back", ft, len(a.ManagedConfigs))
+		}
+	}
+	if tx != nil {
+		if !ok {
+			logf("managed config rollback complete forwardType=%s ok=%v configs=%d", a.ForwardType, tx.rollback(), len(a.ManagedConfigs))
+		} else if jobResult != nil && jobResult.hasDependents() {
+			jobResult.setFinalizers(tx.commit, func() {
+				sharedGostRuntimeSyncGate.Lock()
+				defer sharedGostRuntimeSyncGate.Unlock()
+				if isOlderAction(a, false) {
+					tx.commit()
+					logf("managed config dependent rollback skipped by newer desired state forwardType=%s configs=%d", a.ForwardType, len(a.ManagedConfigs))
+					return
+				}
+				rollbackOK := tx.rollback()
+				invalidateLocalRuntimeReadinessCache()
+				requestLocalRuntimeStateUpload()
+				logf("managed config dependent rollback complete forwardType=%s ok=%v configs=%d", a.ForwardType, rollbackOK, len(a.ManagedConfigs))
+			})
+		} else {
+			tx.commit()
+		}
+	}
+	logGostRuntimeProxySummary(runtimeConfigPath, runtimeServiceName)
+	logGostRuntimeProxySummary(tunnelRuntimeConfigPath, tunnelRuntimeServiceName)
+	if ok {
+		reconcileHostFirewallPortsIfChanged()
+	}
+	if a.ForceRuntimeSync || !ok || agentVerboseLogs {
+		logf("runtime action complete forwardType=%s ok=%v", a.ForwardType, ok)
+	}
+	rememberRuntimeActionResult(a, ok)
+	invalidateLocalRuntimeReadinessCache()
+	if a.ReportStatus != nil && *a.ReportStatus {
+		if !ok {
+			msg := strings.TrimSpace(actionMessage.get())
+			if msg == "" {
+				msg = strings.TrimSpace(a.FailureMessage)
+			}
+			if msg == "" {
+				msg = fmt.Sprintf("runtime action failed: %s", ft)
+			}
+			actionMessage.set("%s", msg)
+		}
+		reportActionStatus(cfg, a, ok, actionMessage.get())
+	}
+	return ok
 }
 
 func handleActionJobWithRuntimeSnapshot(cfg Config, a action, releaseRuntimeGate func(), previousRuntime *localActionRuntimeSnapshot, jobResult *actionJobResult) bool {
 	if agentSuperseded.Load() {
 		return false
 	}
-	ok := true
 	actionMessage := &actionMessage{}
-	skippedStaleRemove := false
 	if strings.TrimSpace(a.StatusType) == "runtime" {
-		var managedConfigTx *managedConfigTransaction
-		if shouldSkipRuntimeAction(a) {
-			return true
-		}
-		if a.ForwardType == "ip-access-limit-sync" {
-			err := configureIPAccessLimits(a.IPAccessLimits, false)
-			ok = err == nil
-			rememberRuntimeActionResult(a, ok)
-			if err != nil {
-				actionMessage.set("IP限制未生效: %v", err)
-				if shouldLogAgentReport("ip-access-limit-sync", agentReportLogInterval) {
-					logf("%s", actionMessage.get())
-				}
-			} else {
-				actionMessage.set("IP限制已同步 users=%d; different source IPs share entry-host quota; probation=5s bidirectionalBytes>=512", len(a.IPAccessLimits))
-			}
-			if a.ReportStatus != nil && *a.ReportStatus {
-				reportActionStatus(cfg, a, ok, actionMessage.get())
-			}
-			return ok
-		}
-		if a.ForwardType == "connection-limit-sync" {
-			err := syncConnectionLimits(a.ConnectionLimits, false)
-			ok = err == nil
-			rememberRuntimeActionResult(a, ok)
-			if err != nil {
-				actionMessage.set("%v", err)
-				if shouldLogAgentReport("connection-limit-sync", agentReportLogInterval) {
-					logf("%v", err)
-				}
-			} else {
-				actionMessage.set("连接数限制已同步 users=%d; TCP/UDP IPv4/IPv6 share entry-host user quota", len(a.ConnectionLimits))
-			}
-			if a.ReportStatus != nil && *a.ReportStatus {
-				reportActionStatus(cfg, a, ok, actionMessage.get())
-			}
-			return ok
-		}
-		if a.ForwardType == "port-access-limit-sync" {
-			err := syncPortAccessLimits(systemPortLimitFirewall{}, a.PortAccessLimits, false)
-			ok = err == nil
-			rememberPortLimitHealth(a, ok)
-			rememberRuntimeActionResult(a, ok)
-			if err != nil {
-				actionMessage.set("%v", err)
-				if shouldLogAgentReport("port-access-limit-sync", agentReportLogInterval) {
-					logf("%v", err)
-				}
-			} else {
-				actionMessage.set("TCP port access limits synchronized users=%d; existing forwarding connections preserved", len(a.PortAccessLimits))
-			}
-			if a.ReportStatus != nil && *a.ReportStatus {
-				reportActionStatus(cfg, a, ok, actionMessage.get())
-			}
-			return ok
-		}
-		if strings.TrimSpace(a.ForwardType) == "realm-tunnel-sync" {
-			if len(a.ManagedConfigs) > 0 {
-				var err error
-				managedConfigTx, err = applyManagedConfigs(a.ManagedConfigs)
-				if err != nil {
-					ok = false
-					actionMessage.set("realm tunnel managed config failed: %v", err)
-					logf("realm tunnel config apply failed error=%v", err)
-				}
-			}
-			if ok {
-				prepareRealmTunnelBeforeSync(a.ForceRuntimeSync)
-				if err := syncRealmTunnelExitRuntime(a.ForceRuntimeSync); err != nil {
-					ok = false
-					actionMessage.set("realm tunnel exit sync failed: %v", err)
-					logf("realm tunnel exit sync failed error=%v", err)
-				}
-			}
-			if !ok && managedConfigTx != nil {
-				managedConfigTx.rollback()
-			} else if ok && managedConfigTx != nil {
-				managedConfigTx.commit()
-			}
-			if ok {
-				reconcileHostFirewallPortsIfChanged()
-			}
-			rememberRuntimeActionResult(a, ok)
-			if a.ReportStatus != nil && *a.ReportStatus {
-				reportActionStatus(cfg, a, ok, actionMessage.get())
-			}
-			return ok
-		}
-		if strings.TrimSpace(a.ForwardType) != "gost-runtime-sync" {
-			actionMessage.set("unsupported runtime action: %s", strings.TrimSpace(a.ForwardType))
-			logf("rejected unsupported runtime action forwardType=%s", strings.TrimSpace(a.ForwardType))
-			return false
-		}
-		if a.ForceRuntimeSync {
-			logf("runtime reconciliation start forwardType=%s configs=%d", strings.TrimSpace(a.ForwardType), len(a.ManagedConfigs))
-		}
-		logVerbosef("action start op=%s statusType=%s rule=%d tunnel=%d forwardType=%s port=%d protocol=%s", a.Op, a.StatusType, a.RuleID, a.TunnelID, a.ForwardType, a.SourcePort, a.Protocol)
-		if len(a.ManagedConfigs) > 0 {
-			var err error
-			managedConfigTx, err = applyManagedConfigs(a.ManagedConfigs)
-			if err != nil {
-				ok = false
-				actionMessage.set("managed config validation failed: %v", err)
-				logf("managed config apply failed forwardType=%s configs=%d error=%v", a.ForwardType, len(a.ManagedConfigs), err)
-			}
-		}
-		if ok {
-			prepareGostRuntimeBeforeSync(managedConfigTx, a.ForceRuntimeSync)
-			protectGostRuntimeRollback(managedConfigTx)
-			ok = syncGostRuntimeNative(managedConfigTx, a.ForceRuntimeSync, actionMessage) && ok
-		}
-		if ok && shouldVerifyManagedRuntimeSync(a) {
-			invalidateLocalRuntimeReadinessCache()
-			if !waitForManagedRuntimeSyncReady(a, 12*time.Second) {
-				ok = false
-				actionMessage.set("managed runtime listeners not ready after sync: %s", strings.TrimSpace(a.ForwardType))
-				logf("managed runtime sync listener verification failed forwardType=%s configs=%d; rolling back", strings.TrimSpace(a.ForwardType), len(a.ManagedConfigs))
-			}
-		}
-		if !ok && managedConfigTx != nil {
-			rollbackOK := managedConfigTx.rollback()
-			logf("managed config rollback complete forwardType=%s ok=%v configs=%d", a.ForwardType, rollbackOK, len(a.ManagedConfigs))
-		} else if ok && managedConfigTx != nil {
-			if jobResult != nil && jobResult.hasDependents() {
-				jobResult.setFinalizers(
-					managedConfigTx.commit,
-					func() {
-						rollbackOK := managedConfigTx.rollback()
-						invalidateLocalRuntimeReadinessCache()
-						requestLocalRuntimeStateUpload()
-						logf("managed config dependent rollback complete forwardType=%s ok=%v configs=%d", a.ForwardType, rollbackOK, len(a.ManagedConfigs))
-					},
-				)
-			} else {
-				managedConfigTx.commit()
-			}
-		}
-		logGostRuntimeProxySummary(runtimeConfigPath, runtimeServiceName)
-		logGostRuntimeProxySummary(tunnelRuntimeConfigPath, tunnelRuntimeServiceName)
-		if ok {
-			reconcileHostFirewallPortsIfChanged()
-		}
-		if a.ForceRuntimeSync || !ok || agentVerboseLogs {
-			logf("runtime action complete forwardType=%s ok=%v", a.ForwardType, ok)
-		}
-		rememberRuntimeActionResult(a, ok)
-		invalidateLocalRuntimeReadinessCache()
-		if a.ReportStatus != nil && *a.ReportStatus {
-			if !ok {
-				message := strings.TrimSpace(actionMessage.get())
-				if message == "" {
-					message = strings.TrimSpace(a.FailureMessage)
-				}
-				if message == "" {
-					message = fmt.Sprintf("runtime action failed: %s", strings.TrimSpace(a.ForwardType))
-				}
-				actionMessage.set("%s", message)
-			}
-			reportActionStatus(cfg, a, ok, actionMessage.get())
-		}
-		return ok
+		return handleRuntimeAction(cfg, a, actionMessage, jobResult)
 	}
 	if a.HandoffOnly {
 		logf("runtime handoff cleanup start %s", actionLogSummary(a))
@@ -1253,6 +1008,7 @@ func handleActionJobWithRuntimeSnapshot(cfg Config, a action, releaseRuntimeGate
 	logVerbosef("action start op=%s statusType=%s rule=%d tunnel=%d forwardType=%s port=%d protocol=%s", a.Op, a.StatusType, a.RuleID, a.TunnelID, a.ForwardType, a.SourcePort, a.Protocol)
 	logIPv6ActionDiagnostic(a)
 	logActionPortHandoff(a)
+	ok, skippedStaleRemove := true, false
 	if a.Op == "apply" {
 		cleanup := cleanupStaleRuntimeBeforeApply(cfg, a, actionMessage, previousRuntime)
 		if !cleanup.ok {
@@ -1264,46 +1020,46 @@ func handleActionJobWithRuntimeSnapshot(cfg Config, a action, releaseRuntimeGate
 				reclaimOrphanedPortProcessesBeforeApply(a)
 				ok = applyPortForwardAction(a, actionMessage) && ok
 			case "gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop", "guard":
-				// Managed via gost-runtime-sync or syncProtocolGuardsAfterActions.
 			default:
 				if a.PortForward != nil {
 					reclaimOrphanedPortProcessesBeforeApply(a)
 					ok = applyPortForwardAction(a, actionMessage) && ok
 				}
 			}
-		}
-		if cleanup.ok && a.Failover != nil && a.Failover.Enabled {
-			failoverOK := startFailoverProxy(a.RuleID, a.SourcePort, *a.Failover, actionMessage)
-			if !failoverOK || agentVerboseLogs {
-				logf("action failover rule=%d listen=%d targets=%d ok=%v", a.RuleID, a.Failover.ListenPort, len(a.Failover.Targets), failoverOK)
+			if a.Failover != nil && a.Failover.Enabled {
+				failoverOK := startFailoverProxy(a.RuleID, a.SourcePort, *a.Failover, actionMessage)
+				if !failoverOK || agentVerboseLogs {
+					logf("action failover rule=%d listen=%d targets=%d ok=%v", a.RuleID, a.Failover.ListenPort, len(a.Failover.Targets), failoverOK)
+				}
+				ok = failoverOK && ok
 			}
-			ok = failoverOK && ok
 		}
 		if releaseRuntimeGate != nil {
 			releaseRuntimeGate()
 		}
-		if ok && shouldVerifyManagedRuntimeListen(a) && !waitForManagedRuntimeActionListenReady(a, 12*time.Second) {
-			ok = false
-			message := fmt.Sprintf("managed runtime listener not ready after apply port=%d protocol=%s forwardType=%s", a.SourcePort, normalizeRuntimeProtocol(a.Protocol), strings.TrimSpace(a.ForwardType))
-			actionMessage.set("%s", message)
-			if shouldLogAgentReport(fmt.Sprintf("managed-runtime-listen-missing:%d:%s:%s", a.SourcePort, normalizeRuntimeProtocol(a.Protocol), a.ForwardType), agentReportLogInterval) {
-				logf("%s %s readiness={%s} owner=%s", message, actionLogSummary(a), managedRuntimeActionReadinessDiagnostic(a), listenPortOwnerSummary(a.SourcePort))
+		if ok && shouldVerifyManagedRuntimeListen(a) {
+			invalidateLocalRuntimeReadinessCache()
+			if !waitForManagedRuntimeActionListenReady(a, 12*time.Second) {
+				ok = false
+				msg := fmt.Sprintf("managed runtime listener not ready after apply port=%d protocol=%s forwardType=%s", a.SourcePort, normalizeRuntimeProtocol(a.Protocol), strings.TrimSpace(a.ForwardType))
+				actionMessage.set("%s", msg)
+				logRateLimited(fmt.Sprintf("managed-runtime-listen-missing:%d:%s:%s", a.SourcePort, normalizeRuntimeProtocol(a.Protocol), a.ForwardType), agentReportLogInterval,
+					"%s %s readiness={%s} owner=%s", msg, actionLogSummary(a), managedRuntimeActionReadinessDiagnostic(a), listenPortOwnerSummary(a.SourcePort))
+				requestLocalRuntimeStateUpload()
 			}
-			requestLocalRuntimeStateUpload()
 		}
 		if ok && shouldReportActionStatus(a) {
 			writeState(a)
 		}
 	} else {
 		if shouldSkipRemoveForReassignedPort(a) {
-			ok = true
 			skippedStaleRemove = true
 		} else {
 			stopFailoverProxy(a.RuleID, a.SourcePort)
 			ok = removePortForwardAction(a, actionMessage) && ok
 			reclaimOrphanedPortProcesses(a.SourcePort, a.Protocol, "remove-action")
 			cleanupLocalManagedRuleServices(a)
-			if shouldReportActionStatus(a) && !actionRequiresKernelForwardConsistency(a) {
+			if shouldReportActionStatus(a) && !actionRequiresKernelForwardConsistency(a) && shouldRemovePortStateForAction(a) {
 				removeState(a.SourcePort)
 			}
 		}
@@ -1313,11 +1069,9 @@ func handleActionJobWithRuntimeSnapshot(cfg Config, a action, releaseRuntimeGate
 	}
 	if ok && !skippedStaleRemove && actionRequiresKernelForwardConsistency(a) && !newKernelForwardSnapshot().desiredActionConsistent(a) {
 		ok = false
-		message := fmt.Sprintf("kernel firewall state mismatch after %s", strings.TrimSpace(a.Op))
-		actionMessage.set("%s", message)
-		if shouldLogAgentReport(fmt.Sprintf("kernel-forward-mismatch:%d:%d:%s:%s", a.RuleID, a.SourcePort, a.ForwardType, a.Op), agentReportLogInterval) {
-			logf("%s %s", message, actionLogSummary(a))
-		}
+		msg := fmt.Sprintf("kernel firewall state mismatch after %s", strings.TrimSpace(a.Op))
+		actionMessage.set("%s", msg)
+		logRateLimited(fmt.Sprintf("kernel-forward-mismatch:%d:%d:%s:%s", a.RuleID, a.SourcePort, a.ForwardType, a.Op), agentReportLogInterval, "%s %s", msg, actionLogSummary(a))
 		requestLocalRuntimeStateUpload()
 	}
 	if ok && !skippedStaleRemove && a.Op == "apply" {
@@ -1325,37 +1079,23 @@ func handleActionJobWithRuntimeSnapshot(cfg Config, a action, releaseRuntimeGate
 			ensureCountingChainsIfNeeded(desired)
 		}
 	}
-
-	if ok && !skippedStaleRemove && a.Op == "remove" && shouldReportActionStatus(a) && actionRequiresKernelForwardConsistency(a) {
+	if ok && !skippedStaleRemove && a.Op == "remove" && shouldReportActionStatus(a) && actionRequiresKernelForwardConsistency(a) && shouldRemovePortStateForAction(a) {
 		removeState(a.SourcePort)
-	}
-	if !skippedStaleRemove {
-		reconcileHostFirewallPortsIfChanged()
 	}
 	if skippedStaleRemove {
 		requestLocalRuntimeStateUpload()
 		return ok
 	}
-	if !shouldReportActionStatus(a) {
-		invalidateLocalRuntimeReadinessCache()
-		return ok
+	reconcileHostFirewallPortsIfChanged()
+	if shouldReportActionStatus(a) {
+		reportActionStatus(cfg, a, ok && a.Op == "apply", actionMessage.get())
 	}
-	running := ok && a.Op == "apply"
-	reportActionStatus(cfg, a, running, actionMessage.get())
 	invalidateLocalRuntimeReadinessCache()
 	return ok
 }
 
 func shouldVerifyManagedRuntimeListen(a action) bool {
-	if strings.TrimSpace(a.Op) != "apply" || strings.TrimSpace(a.StatusType) == "runtime" || a.SourcePort <= 0 {
-		return false
-	}
-	switch strings.TrimSpace(a.ForwardType) {
-	case "realm", "socat", "gost", "gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop":
-		return true
-	default:
-		return false
-	}
+	return strings.TrimSpace(a.Op) == "apply" && strings.TrimSpace(a.StatusType) != "runtime" && a.SourcePort > 0 && actionUsesManagedListener(a)
 }
 
 func effectiveActionListenPort(a action) int {
@@ -1374,95 +1114,76 @@ func waitForManagedRuntimeActionListenReady(a action, timeout time.Duration) boo
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		// 优先响应 invalidateLocalRuntimeReadinessCache 发出的信号（另一个 worker
-		// 刚完成了影响 runtime 的动作），其次是 200ms 周期 tick，最后是超时。
-		signal := managedRuntimeListenReadySignal()
 		select {
-		case <-signal:
+		case <-managedRuntimeListenReadySignal():
 		case <-ticker.C:
 		case <-deadlineTimer.C:
-			return managedRuntimeActionListenReady(a)
+			return managedRuntimeActionListenReadyFresh(a)
 		}
-		if managedRuntimeActionListenReady(a) {
+		if managedRuntimeActionListenReadyFresh(a) {
 			return true
 		}
 	}
 }
 
 func managedRuntimeActionListenReady(a action) bool {
+	return managedRuntimeActionListenReadyWithCache(a, true)
+}
+func managedRuntimeActionListenReadyFresh(a action) bool {
+	return managedRuntimeActionListenReadyWithCache(a, false)
+}
+
+func managedRuntimeActionListenReadyWithCache(a action, useCache bool) bool {
 	port := effectiveActionListenPort(a)
 	switch strings.TrimSpace(a.ForwardType) {
 	case "realm", "socat":
-		readiness := readLocalRuntimeReadinessCached()
+		readiness := readLocalRuntimeReadinessFn()
+		if useCache {
+			readiness = readLocalRuntimeReadinessCached()
+		}
 		return managedRuleServiceListenReady(a.ForwardType, port, a.Protocol, &readiness)
 	case "gost", "gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop":
-		return desiredGostRuntimeReady(port, a.Protocol, a.ForwardType)
+		if useCache {
+			return desiredGostRuntimeReady(port, a.Protocol, a.ForwardType)
+		}
+		if port <= 0 {
+			return false
+		}
+		readiness := readLocalRuntimeReadinessFn()
+		return readiness.gostReadyForPortInScope(port, gostRuntimeListenProtocol(a.ForwardType, a.Protocol), desiredGostRuntimeScope(a.ForwardType))
 	default:
 		return true
 	}
 }
 
 func managedRuntimeActionReadinessDiagnostic(a action) string {
-	port := effectiveActionListenPort(a)
-	protocol := gostRuntimeListenProtocol(a.ForwardType, a.Protocol)
-	readiness := readLocalRuntimeReadiness()
-	configPath := ""
-	serviceName := ""
-	configured := false
-	protocolConfigured := false
-	serviceActive := false
-	socketReady := false
-	ready := false
-	scope := ""
-
-	switch strings.TrimSpace(a.ForwardType) {
+	port, protocol, r := effectiveActionListenPort(a), gostRuntimeListenProtocol(a.ForwardType, a.Protocol), readLocalRuntimeReadiness()
+	var configPath, serviceName, scope string
+	var configured, protocolConfigured, serviceActive, socketReady, ready bool
+	switch ft := strings.TrimSpace(a.ForwardType); ft {
 	case "realm", "socat":
-		scope = strings.TrimSpace(a.ForwardType)
-		serviceNames := managedRuleProtocolServiceNames(a.ForwardType, port, protocol)
-		serviceName = strings.Join(serviceNames, ",")
-		configured = len(serviceNames) > 0
-		protocolConfigured = configured
-		serviceActive = managedServiceGroupsActiveCached(&readiness, localRuleManagedServiceGroups(a.ForwardType, port, protocol))
-		socketReady = runtimeListenPortReady(readiness.listenSnapshot, port, protocol, managedRuleListenProcessNeedles(a.ForwardType))
+		scope = ft
+		names := managedRuleProtocolServiceNames(ft, port, protocol)
+		serviceName, configured, protocolConfigured = strings.Join(names, ","), len(names) > 0, len(names) > 0
+		serviceActive = managedServiceGroupsActiveCached(&r, localRuleManagedServiceGroups(ft, port, protocol))
+		socketReady = runtimeListenPortReady(r.listenSnapshot, port, protocol, managedRuleListenProcessNeedles(ft))
 		ready = serviceActive && socketReady
 	default:
-		scope = desiredGostRuntimeScope(a.ForwardType)
-		useTunnelRuntime := scope == desiredGostTunnelRuntimeScope
-		if useTunnelRuntime && !readiness.tunnelRuntimePorts[port] && readiness.gostRuntimePorts[port] {
-			useTunnelRuntime = false
-		} else if !useTunnelRuntime && !readiness.gostRuntimePorts[port] && readiness.tunnelRuntimePorts[port] {
-			useTunnelRuntime = true
-		}
-		if useTunnelRuntime {
-			configPath = tunnelRuntimeConfigPath
-			serviceName = tunnelRuntimeServiceName
-			configured = readiness.tunnelRuntimePorts[port]
-			protocolConfigured = runtimePortProtocolConfigured(readiness.tunnelRuntimePortProtocols, port, protocol)
-			socketReady = runtimeListenPortReady(readiness.listenSnapshot, port, protocol, []string{"gost", "justforward-run"})
-			ready = readiness.gostTunnelReadyForPort(port, protocol)
+		scope = desiredGostRuntimeScope(ft)
+		useTunnel := (scope == desiredGostTunnelRuntimeScope && (r.tunnelRuntimePorts[port] || !r.gostRuntimePorts[port])) ||
+			(scope != desiredGostTunnelRuntimeScope && !r.gostRuntimePorts[port] && r.tunnelRuntimePorts[port])
+		socketReady = runtimeListenPortReady(r.listenSnapshot, port, protocol, gostRuntimeNeedles)
+		if useTunnel {
+			configPath, serviceName, configured = tunnelRuntimeConfigPath, tunnelRuntimeServiceName, r.tunnelRuntimePorts[port]
+			protocolConfigured, ready = runtimePortProtocolConfigured(r.tunnelRuntimePortProtocols, port, protocol), r.gostTunnelReadyForPort(port, protocol)
 		} else {
-			configPath = runtimeConfigPath
-			serviceName = runtimeServiceName
-			configured = readiness.gostRuntimePorts[port]
-			protocolConfigured = runtimePortProtocolConfigured(readiness.gostRuntimePortProtocols, port, protocol)
-			socketReady = runtimeListenPortReady(readiness.listenSnapshot, port, protocol, []string{"gost", "justforward-run"})
-			ready = readiness.gostMainReadyForPort(port, protocol)
+			configPath, serviceName, configured = runtimeConfigPath, runtimeServiceName, r.gostRuntimePorts[port]
+			protocolConfigured, ready = runtimePortProtocolConfigured(r.gostRuntimePortProtocols, port, protocol), r.gostMainReadyForPort(port, protocol)
 		}
-		serviceActive = readiness.serviceActiveCache[serviceName]
+		serviceActive = r.serviceActiveCache[serviceName]
 	}
-
-	return fmt.Sprintf(
-		"scope=%s config=%s listener=%s configured=%v protocolConfigured=%v service=%s active=%v socketReady=%v ready=%v",
-		scope,
-		configPath,
-		managedRuntimeConfigListenSummary(configPath, port),
-		configured,
-		protocolConfigured,
-		serviceName,
-		serviceActive,
-		socketReady,
-		ready,
-	)
+	return fmt.Sprintf("scope=%s config=%s listener=%s configured=%v protocolConfigured=%v service=%s active=%v socketReady=%v ready=%v",
+		scope, configPath, managedRuntimeConfigListenSummary(configPath, port), configured, protocolConfigured, serviceName, serviceActive, socketReady, ready)
 }
 
 func managedRuntimeConfigListenSummary(path string, port int) string {
@@ -1473,10 +1194,10 @@ func managedRuntimeConfigListenSummary(path string, port int) string {
 	if !ok {
 		return "unreadable"
 	}
-	matches := make([]string, 0, 2)
-	for _, listen := range listens {
-		if addrUsesPort(listen.Addr, port) {
-			matches = append(matches, fmt.Sprintf("%s@%s", strings.TrimSpace(listen.Protocol), strings.TrimSpace(listen.Addr)))
+	var matches []string
+	for _, l := range listens {
+		if addrUsesPort(l.Addr, port) {
+			matches = append(matches, fmt.Sprintf("%s@%s", strings.TrimSpace(l.Protocol), strings.TrimSpace(l.Addr)))
 		}
 	}
 	if len(matches) == 0 {
@@ -1487,10 +1208,9 @@ func managedRuntimeConfigListenSummary(path string, port int) string {
 }
 
 func reportActionStatus(cfg Config, a action, running bool, message string) {
-	if !shouldReportActionStatus(a) {
-		return
+	if shouldReportActionStatus(a) {
+		enqueueActionStatusReport(cfg, a, running, message)
 	}
-	enqueueActionStatusReport(cfg, a, running, message)
 }
 
 func shouldSkipRemoveForReassignedPort(a action) bool {
@@ -1516,10 +1236,9 @@ func shouldSkipRemoveForReassignedPort(a action) bool {
 		}
 	}
 	port := strconv.Itoa(a.SourcePort)
-	localRuleID := readRuleIDByPort(port)
-	localRuleTunnelID := readRuleTunnelIDByPort(port)
-	if localRuleID > 0 && localRuleID == a.RuleID && localRuleTunnelID != a.TunnelID && (localRuleTunnelID > 0 || a.TunnelID > 0) {
-		logf("skip stale remove for tunnel reassigned port=%d rule=%d removeTunnel=%d currentTunnel=%d forwardType=%s", a.SourcePort, a.RuleID, a.TunnelID, localRuleTunnelID, a.ForwardType)
+	localRuleID, localTunnelID := readRuleIDByPort(port), readRuleTunnelIDByPort(port)
+	if localRuleID > 0 && localRuleID == a.RuleID && localTunnelID != a.TunnelID && (localTunnelID > 0 || a.TunnelID > 0) {
+		logf("skip stale remove for tunnel reassigned port=%d rule=%d removeTunnel=%d currentTunnel=%d forwardType=%s", a.SourcePort, a.RuleID, a.TunnelID, localTunnelID, a.ForwardType)
 		return true
 	}
 	if localRuleID <= 0 || localRuleID == a.RuleID {
@@ -1533,8 +1252,7 @@ func shouldSkipRemoveForReassignedPort(a action) bool {
 }
 
 func rememberDesiredRunningRules(rules []runningRule) {
-	next := map[string]runningRule{}
-	nextByRulePort := map[string]runningRule{}
+	next, nextByRulePort := map[string]runningRule{}, map[string]runningRule{}
 	for _, r := range rules {
 		if r.RuleID <= 0 || r.SourcePort <= 0 {
 			continue
@@ -1545,8 +1263,7 @@ func rememberDesiredRunningRules(rules []runningRule) {
 		}
 	}
 	desiredRunningRuleMu.Lock()
-	desiredRunningRulesByPort = next
-	desiredRunningRulesByRulePort = nextByRulePort
+	desiredRunningRulesByPort, desiredRunningRulesByRulePort = next, nextByRulePort
 	desiredRunningRuleMu.Unlock()
 }
 
@@ -1554,19 +1271,14 @@ func desiredRunningRuleStatesSnapshot() []localRuleState {
 	desiredRunningRuleMu.Lock()
 	defer desiredRunningRuleMu.Unlock()
 	states := make([]localRuleState, 0, len(desiredRunningRulesByRulePort))
-	for _, rule := range desiredRunningRulesByRulePort {
-		if rule.RuleID <= 0 || rule.SourcePort <= 0 {
-			continue
+	for _, r := range desiredRunningRulesByRulePort {
+		if r.RuleID > 0 && r.SourcePort > 0 {
+			states = append(states, localRuleState{
+				Port: strconv.Itoa(r.SourcePort), RuleID: r.RuleID, TunnelID: r.TunnelID,
+				ForwardType: r.ForwardType, TargetIP: r.TargetIP, TargetPort: r.TargetPort,
+				Protocol: normalizeRuntimeProtocol(r.Protocol),
+			})
 		}
-		states = append(states, localRuleState{
-			Port:        strconv.Itoa(rule.SourcePort),
-			RuleID:      rule.RuleID,
-			TunnelID:    rule.TunnelID,
-			ForwardType: rule.ForwardType,
-			TargetIP:    rule.TargetIP,
-			TargetPort:  rule.TargetPort,
-			Protocol:    normalizeRuntimeProtocol(rule.Protocol),
-		})
 	}
 	return states
 }
@@ -1575,9 +1287,9 @@ func desiredRunningRuleForAction(a action) (runningRule, bool) {
 	if a.SourcePort <= 0 {
 		return runningRule{}, false
 	}
-	protocol := normalizeRuntimeProtocol(a.Protocol)
-	keys := []string{actionPortProtocolKey(a.SourcePort, protocol)}
-	if protocol == "both" {
+	proto := normalizeRuntimeProtocol(a.Protocol)
+	keys := []string{actionPortProtocolKey(a.SourcePort, proto)}
+	if proto == "both" {
 		keys = append(keys, actionPortProtocolKey(a.SourcePort, "tcp"), actionPortProtocolKey(a.SourcePort, "udp"))
 	} else {
 		keys = append(keys, actionPortProtocolKey(a.SourcePort, "both"))
@@ -1585,10 +1297,7 @@ func desiredRunningRuleForAction(a action) (runningRule, bool) {
 	desiredRunningRuleMu.Lock()
 	defer desiredRunningRuleMu.Unlock()
 	for _, key := range keys {
-		if key == "" {
-			continue
-		}
-		if r, ok := desiredRunningRulesByPort[key]; ok {
+		if r, ok := desiredRunningRulesByPort[key]; key != "" && ok {
 			return r, true
 		}
 	}
@@ -1600,16 +1309,14 @@ func desiredRunningRuleForAction(a action) (runningRule, bool) {
 	return runningRule{}, false
 }
 
-func desiredRunningRuleForStatePort(ruleID int, port int) (runningRule, bool) {
+func desiredRunningRuleForStatePort(ruleID, port int) (runningRule, bool) {
 	if ruleID <= 0 || port <= 0 {
 		return runningRule{}, false
 	}
 	desiredRunningRuleMu.Lock()
 	defer desiredRunningRuleMu.Unlock()
-	if r, ok := desiredRunningRulesByRulePort[runningRuleIDPortKey(ruleID, port)]; ok {
-		return r, true
-	}
-	return runningRule{}, false
+	r, ok := desiredRunningRulesByRulePort[runningRuleIDPortKey(ruleID, port)]
+	return r, ok
 }
 
 func hasDesiredRunningRuleOnPort(port int) bool {
@@ -1626,38 +1333,45 @@ func hasDesiredRunningRuleOnPort(port int) bool {
 	return false
 }
 
+func shouldRemovePortStateForAction(a action) bool {
+	if a.SourcePort <= 0 {
+		return false
+	}
+	if a.RuleID <= 0 {
+		return true
+	}
+	localRuleID := readRuleIDByPort(strconv.Itoa(a.SourcePort))
+	return localRuleID == 0 || localRuleID == a.RuleID
+}
+
 func cleanupKernelForwardPortBeforeApply(a action) {
 	if a.Op != "apply" || a.SourcePort <= 0 {
 		return
 	}
 	port := strconv.Itoa(a.SourcePort)
-	localRuleID := readRuleIDByPort(port)
-	localForwardType := readForwardTypeByPort(port)
-	_, _, localProtocol, hasLocalTarget := readTargetInfo(port)
-	cleanupProtocol := normalizeRuntimeProtocol(a.Protocol)
-	if localRuleID == a.RuleID && hasLocalTarget {
-		cleanupProtocol = normalizeRuntimeProtocol(localProtocol)
-		switch localForwardType {
-		case "iptables":
-			removeIptablesForwardForPort(localRuleID, a.SourcePort, cleanupProtocol)
-		case "nftables":
-			removeNftablesForwardForPort(localRuleID, a.SourcePort, cleanupProtocol)
+	localRuleID, localFT := readRuleIDByPort(port), readForwardTypeByPort(port)
+	_, _, localProto, hasLocalTarget := readTargetInfo(port)
+	cleanupProto := normalizeRuntimeProtocol(a.Protocol)
+	removeKernel := func(ft string, ruleID int, proto string) {
+		if ft == "iptables" {
+			removeIptablesForwardForPort(ruleID, a.SourcePort, proto)
+		} else if ft == "nftables" {
+			removeNftablesForwardForPort(ruleID, a.SourcePort, proto)
 		}
 	}
-	reassignedRule := a.RuleID > 0 && localRuleID > 0 && localRuleID != a.RuleID
-	changedFromKernelForward := reassignedRule && (localForwardType == "iptables" || localForwardType == "nftables")
-	if changedFromKernelForward && a.ForwardType != "iptables" {
-		removeIptablesForwardForPort(localRuleID, a.SourcePort, cleanupProtocol)
+	if localRuleID == a.RuleID && hasLocalTarget {
+		cleanupProto = normalizeRuntimeProtocol(localProto)
+		removeKernel(localFT, localRuleID, cleanupProto)
 	}
-	if changedFromKernelForward && a.ForwardType != "nftables" {
-		removeNftablesForwardForPort(localRuleID, a.SourcePort, cleanupProtocol)
+	disjoint := a.RuleID > 0 && localRuleID > 0 && localRuleID != a.RuleID && hasLocalTarget && !runtimeProtocolsOverlap(localProto, a.Protocol)
+	if a.RuleID > 0 && localRuleID > 0 && localRuleID != a.RuleID && !disjoint && (localFT == "iptables" || localFT == "nftables") && localFT != a.ForwardType {
+		removeKernel(localFT, localRuleID, cleanupProto)
 	}
-	switch a.ForwardType {
-	case "iptables":
-		removeIptablesForwardForPort(localRuleID, a.SourcePort, cleanupProtocol)
-	case "nftables":
-		removeNftablesForwardForPort(localRuleID, a.SourcePort, cleanupProtocol)
+	cleanupRuleID := localRuleID
+	if disjoint {
+		cleanupRuleID, cleanupProto = a.RuleID, normalizeRuntimeProtocol(a.Protocol)
 	}
+	removeKernel(a.ForwardType, cleanupRuleID, cleanupProto)
 }
 
 func logIPv6ActionDiagnostic(a action) {
@@ -1665,96 +1379,69 @@ func logIPv6ActionDiagnostic(a action) {
 		return
 	}
 	target := strings.Trim(strings.TrimSpace(a.TargetIP), "[]")
-	targetIPv6 := strings.Contains(target, ":")
-	if !targetIPv6 {
+	if !strings.Contains(target, ":") || !shouldLogAgentReport(fmt.Sprintf("ipv6-forward-diag:%d:%d:%s", a.RuleID, a.SourcePort, a.ForwardType), 5*time.Minute) {
 		return
 	}
-	if !shouldLogAgentReport(fmt.Sprintf("ipv6-forward-diag:%d:%d:%s", a.RuleID, a.SourcePort, a.ForwardType), 5*time.Minute) {
-		return
-	}
-	_, ip6tablesInstalled := resolveIptablesExecutable(true)
-	logf(
-		"ipv6-forward diag op=%s rule=%d tunnel=%d type=%s port=%d protocol=%s target=%s:%d failover=%v ip6tablesInstalled=%v",
-		a.Op,
-		a.RuleID,
-		a.TunnelID,
-		a.ForwardType,
-		a.SourcePort,
-		a.Protocol,
-		target,
-		a.TargetPort,
-		a.Failover != nil && a.Failover.Enabled,
-		ip6tablesInstalled,
-	)
+	_, ip6Installed := resolveIptablesExecutable(true)
+	logf("ipv6-forward diag op=%s rule=%d tunnel=%d type=%s port=%d protocol=%s target=%s:%d failover=%v ip6tablesInstalled=%v",
+		a.Op, a.RuleID, a.TunnelID, a.ForwardType, a.SourcePort, a.Protocol, target, a.TargetPort, a.Failover != nil && a.Failover.Enabled, ip6Installed)
 }
 
 func shouldSkipRuntimeAction(a action) bool {
 	if a.ForceRuntimeSync {
 		return false
 	}
-	key := runtimeActionKey(a)
-	signature := actionCommandSignature(a)
-	now := time.Now()
+	key, sig, now := runtimeActionKey(a), actionCommandSignature(a), time.Now()
 	runtimeActionMu.Lock()
 	state := runtimeActionCache[key]
-	recentMatch := state.Success && state.Signature == signature && !state.CheckedAt.IsZero() && now.Sub(state.CheckedAt) < runtimeActionRefreshInterval
+	recentMatch := state.Success && state.Signature == sig && !state.CheckedAt.IsZero() && now.Sub(state.CheckedAt) < runtimeActionRefreshInterval
 	runtimeActionMu.Unlock()
 	if recentMatch && runtimeActionReady(a) {
 		return true
 	}
 	runtimeActionMu.Lock()
-	runtimeActionCache[key] = runtimeActionState{Signature: signature, CheckedAt: now, Success: false}
+	runtimeActionCache[key] = runtimeActionState{Signature: sig, CheckedAt: now, Success: false}
 	runtimeActionMu.Unlock()
 	return false
 }
 
 func rememberRuntimeActionResult(a action, ok bool) {
-	key := runtimeActionKey(a)
-	signature := actionCommandSignature(a)
+	key, sig := runtimeActionKey(a), actionCommandSignature(a)
 	runtimeActionMu.Lock()
-	state := runtimeActionCache[key]
-	if state.Signature == signature {
-		state.Success = ok
-		state.CheckedAt = time.Now()
+	if state := runtimeActionCache[key]; state.Signature == sig {
+		state.Success, state.CheckedAt = ok, time.Now()
 		runtimeActionCache[key] = state
 	}
 	runtimeActionMu.Unlock()
 }
 
 func runtimeActionKey(a action) string {
-	key := strings.TrimSpace(a.ForwardType)
-	if key == "" {
-		key = "runtime"
+	if key := strings.TrimSpace(a.ForwardType); key != "" {
+		return key
 	}
-	return key
+	return "runtime"
 }
 
 func runtimeActionServicesHealthy(a action) bool {
-	if a.ForwardType == "connection-limit-sync" {
+	switch a.ForwardType {
+	case "connection-limit-sync":
 		return syncConnectionLimits(a.ConnectionLimits, true) == nil
-	}
-	if a.ForwardType == "port-access-limit-sync" {
+	case "port-access-limit-sync":
 		return portAccessLimitsReady(a)
-	}
-	if a.ForwardType == "ip-access-limit-sync" {
+	case "ip-access-limit-sync":
 		return configureIPAccessLimits(a.IPAccessLimits, true) == nil
-	}
-	if a.ForwardType == "realm-tunnel-sync" {
+	case "realm-tunnel-sync":
 		for _, spec := range a.ManagedConfigs {
 			if !managedConfigMatchesDesired(spec) {
 				return false
 			}
 		}
 		raw, err := os.ReadFile(realmTunnelExitConfigPath)
-		wantsRealmExit := err == nil && strings.Contains(string(raw), "[[endpoints]]")
-		return managedServiceActive(realmTunnelExitServiceName) == wantsRealmExit
+		return managedServiceActive(realmTunnelExitServiceName) == (err == nil && strings.Contains(string(raw), "[[endpoints]]"))
 	}
-	services := requiredGostRuntimeServicesFromLocalConfig()
-	for _, name := range services {
+	for _, name := range requiredGostRuntimeServicesFromLocalConfig() {
 		if !managedServiceActive(name) {
-			if shouldLogAgentReport("runtime-action-service-inactive:"+strings.TrimSpace(a.ForwardType)+":"+name, agentReportLogInterval) {
-				logf("runtime action service inactive service=%s forwardType=%s op=%s", name, strings.TrimSpace(a.ForwardType), strings.TrimSpace(a.Op))
-			}
+			logRateLimited("runtime-action-service-inactive:"+strings.TrimSpace(a.ForwardType)+":"+name, agentReportLogInterval, "runtime action service inactive service=%s forwardType=%s op=%s", name, strings.TrimSpace(a.ForwardType), strings.TrimSpace(a.Op))
 			return false
 		}
 	}
@@ -1769,18 +1456,14 @@ func runtimeActionReady(a action) bool {
 }
 
 func shouldVerifyManagedRuntimeSync(a action) bool {
-	if strings.TrimSpace(a.StatusType) != "runtime" || strings.TrimSpace(a.Op) != "apply" || len(a.ManagedConfigs) == 0 {
-		return false
-	}
-	return strings.TrimSpace(a.ForwardType) == "gost-runtime-sync"
+	return strings.TrimSpace(a.StatusType) == "runtime" && strings.TrimSpace(a.Op) == "apply" && len(a.ManagedConfigs) > 0 && strings.TrimSpace(a.ForwardType) == "gost-runtime-sync"
 }
 
 func waitForManagedRuntimeSyncReady(a action, timeout time.Duration) bool {
 	if managedRuntimeSyncReady(a) {
 		return true
 	}
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); {
 		time.Sleep(300 * time.Millisecond)
 		if managedRuntimeSyncReady(a) {
 			return true
@@ -1812,13 +1495,11 @@ func managedRuntimeSyncReady(a action) bool {
 		if !managedServiceActive(service) {
 			return false
 		}
-		needles := []string{"gost", "justforward-run"}
 		for _, listen := range listens {
 			if listen.Protocol == "rtcp" || listen.Protocol == "rudp" {
 				continue
 			}
-			port := addrPort(listen.Addr)
-			if port <= 0 || !runtimeListenPortReady(snapshot, port, listen.Protocol, needles) {
+			if port := addrPort(listen.Addr); port <= 0 || !runtimeListenPortReady(snapshot, port, listen.Protocol, gostRuntimeNeedles) {
 				return false
 			}
 		}
@@ -1827,24 +1508,14 @@ func managedRuntimeSyncReady(a action) bool {
 }
 
 func managedConfigRuntimeListens(spec managedConfigSpec) ([]runtimeListenConfig, bool) {
-	spec = remapManagedConfigSpec(spec)
-	path := strings.TrimSpace(spec.Path)
-	if strings.HasSuffix(strings.ToLower(path), ".json") {
+	if path := strings.TrimSpace(remapManagedConfigSpec(spec).Path); strings.HasSuffix(strings.ToLower(path), ".json") {
 		return readGostRuntimeServiceListens(path)
 	}
 	return nil, true
 }
 
-func requiredRuntimeServicesFromLocalConfig() []string {
-	return requiredGostRuntimeServicesFromLocalConfig()
-}
-
-func requiredSharedRuntimeServicesFromLocalConfig() []string {
-	return requiredGostRuntimeServicesFromLocalConfig()
-}
-
 func requiredGostRuntimeServicesFromLocalConfig() []string {
-	services := []string{}
+	var services []string
 	if gostRuntimeConfigHasServices(runtimeConfigPath) {
 		services = append(services, runtimeServiceName)
 	}
@@ -1855,124 +1526,83 @@ func requiredGostRuntimeServicesFromLocalConfig() []string {
 }
 
 func validNetworkInterfaceName(name string) bool {
-	name = strings.TrimSpace(name)
-	if name == "" || len(name) > 32 {
+	if name = strings.TrimSpace(name); name == "" || len(name) > 32 {
 		return false
 	}
 	for _, r := range name {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
-			r == '_' || r == '-' || r == '.' || r == ':' || r == '@' {
-			continue
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' || r == ':' || r == '@') {
+			return false
 		}
-		return false
 	}
 	return true
 }
 
 func gostRuntimeConfigHasServices(path string) bool {
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) == 0 {
-		return false
-	}
-	var cfg struct {
-		Services []json.RawMessage `json:"services"`
-	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return false
-	}
-	return len(cfg.Services) > 0
+	listens, ok := readGostRuntimeServiceListens(path)
+	return ok && len(listens) > 0
 }
 
-func logGostRuntimeProxySummary(path string, label string) {
+func logGostRuntimeProxySummary(path, label string) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return
 	}
+	type nodeSpec struct {
+		Name, Addr string
+		Metadata   map[string]any
+	}
 	var cfg struct {
 		Services []struct {
-			Name     string         `json:"name"`
-			Addr     string         `json:"addr"`
-			Metadata map[string]any `json:"metadata"`
-			Handler  struct {
-				Type     string         `json:"type"`
-				Chain    string         `json:"chain"`
-				Metadata map[string]any `json:"metadata"`
-			} `json:"handler"`
-			Listener struct {
-				Type string `json:"type"`
-			} `json:"listener"`
-			Forwarder struct {
-				Nodes []struct {
-					Name string `json:"name"`
-					Addr string `json:"addr"`
-				} `json:"nodes"`
-			} `json:"forwarder"`
-		} `json:"services"`
+			Name, Addr string
+			Metadata   map[string]any
+			Handler    struct {
+				Type, Chain string
+				Metadata    map[string]any
+			}
+			Listener  struct{ Type string }
+			Forwarder struct{ Nodes []nodeSpec }
+		}
 		Chains []struct {
-			Name string `json:"name"`
+			Name string
 			Hops []struct {
-				Name     string         `json:"name"`
-				Metadata map[string]any `json:"metadata"`
-				Nodes    []struct {
-					Name     string         `json:"name"`
-					Addr     string         `json:"addr"`
-					Metadata map[string]any `json:"metadata"`
-				} `json:"nodes"`
-			} `json:"hops"`
-		} `json:"chains"`
+				Name     string
+				Metadata map[string]any
+				Nodes    []nodeSpec
+			}
+		}
 	}
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		logf("proxy-debug %s config parse failed path=%s: %v", label, path, err)
 		return
 	}
-	lines := make([]string, 0)
+	var lines []string
 	for _, svc := range cfg.Services {
-		receive := hasProxyProtocolMetadata(svc.Metadata)
-		send := hasProxyProtocolMetadata(svc.Handler.Metadata)
-		targets := make([]string, 0, len(svc.Forwarder.Nodes))
-		for _, node := range svc.Forwarder.Nodes {
-			targets = append(targets, fmt.Sprintf("%s@%s", emptyDash(node.Name), emptyDash(node.Addr)))
+		receive, send := hasProxyProtocolMetadata(svc.Metadata), hasProxyProtocolMetadata(svc.Handler.Metadata)
+		if !receive && !send && strings.TrimSpace(svc.Handler.Chain) == "" {
+			continue
+		}
+		targets := make([]string, 0, max(len(svc.Forwarder.Nodes), 1))
+		for _, n := range svc.Forwarder.Nodes {
+			targets = append(targets, fmt.Sprintf("%s@%s", emptyDash(n.Name), emptyDash(n.Addr)))
 		}
 		if len(targets) == 0 {
 			targets = append(targets, "-")
 		}
-		if receive || send || strings.TrimSpace(svc.Handler.Chain) != "" {
-			lines = append(lines, fmt.Sprintf(
-				"service=%s addr=%s listener=%s handler=%s chain=%s acceptProxy=%v sendProxy=%v targets=%s",
-				emptyDash(svc.Name),
-				emptyDash(svc.Addr),
-				emptyDash(svc.Listener.Type),
-				emptyDash(svc.Handler.Type),
-				emptyDash(svc.Handler.Chain),
-				receive,
-				send,
-				strings.Join(targets, ","),
-			))
-		}
+		lines = append(lines, fmt.Sprintf("service=%s addr=%s listener=%s handler=%s chain=%s acceptProxy=%v sendProxy=%v targets=%s",
+			emptyDash(svc.Name), emptyDash(svc.Addr), emptyDash(svc.Listener.Type), emptyDash(svc.Handler.Type), emptyDash(svc.Handler.Chain), receive, send, strings.Join(targets, ",")))
 	}
 	for _, chain := range cfg.Chains {
 		for _, hop := range chain.Hops {
-			hopSend := hasProxyProtocolMetadata(hop.Metadata)
-			nodeSend := false
+			hopSend, nodeSend := hasProxyProtocolMetadata(hop.Metadata), false
 			targets := make([]string, 0, len(hop.Nodes))
-			for _, node := range hop.Nodes {
-				if hasProxyProtocolMetadata(node.Metadata) {
-					nodeSend = true
-				}
-				targets = append(targets, fmt.Sprintf("%s@%s", emptyDash(node.Name), emptyDash(node.Addr)))
+			for _, n := range hop.Nodes {
+				nodeSend = nodeSend || hasProxyProtocolMetadata(n.Metadata)
+				targets = append(targets, fmt.Sprintf("%s@%s", emptyDash(n.Name), emptyDash(n.Addr)))
 			}
-			if !hopSend && !nodeSend {
-				continue
+			if hopSend || nodeSend {
+				lines = append(lines, fmt.Sprintf("chain=%s hop=%s sendProxy=%v hopProxy=%v nodeProxy=%v nodes=%s",
+					emptyDash(chain.Name), emptyDash(hop.Name), hopSend || nodeSend, hopSend, nodeSend, strings.Join(targets, ",")))
 			}
-			lines = append(lines, fmt.Sprintf(
-				"chain=%s hop=%s sendProxy=%v hopProxy=%v nodeProxy=%v nodes=%s",
-				emptyDash(chain.Name),
-				emptyDash(hop.Name),
-				hopSend || nodeSend,
-				hopSend,
-				nodeSend,
-				strings.Join(targets, ","),
-			))
 		}
 	}
 	sort.Strings(lines)
@@ -1995,9 +1625,6 @@ func logGostRuntimeProxySummary(path string, label string) {
 }
 
 func hasProxyProtocolMetadata(metadata map[string]any) bool {
-	if len(metadata) == 0 {
-		return false
-	}
 	value, ok := metadata["proxyProtocol"]
 	if !ok {
 		return false
@@ -2008,19 +1635,18 @@ func hasProxyProtocolMetadata(metadata map[string]any) bool {
 	case float64:
 		return v != 0
 	case string:
-		text := strings.ToLower(strings.TrimSpace(v))
-		return text != "" && text != "0" && text != "false"
+		t := strings.ToLower(strings.TrimSpace(v))
+		return t != "" && t != "0" && t != "false"
 	default:
 		return value != nil
 	}
 }
 
-func emptyDash(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
+func emptyDash(v string) string {
+	if v = strings.TrimSpace(v); v == "" {
 		return "-"
 	}
-	return value
+	return v
 }
 
 func actionCommandSignature(a action) string {
@@ -2029,49 +1655,38 @@ func actionCommandSignature(a action) string {
 		_, _ = h.Write([]byte(value))
 		_, _ = h.Write([]byte{0})
 	}
-	write(a.Op)
-	write(a.StatusType)
-	write(a.ForwardType)
-	write(strings.TrimSpace(a.RuntimeBackendForwardType))
-	write(strconv.Itoa(a.RuleID))
-	write(strconv.Itoa(a.TunnelID))
-	write(strconv.Itoa(a.SourcePort))
-	write(strings.TrimSpace(a.TargetIP))
-	write(strconv.Itoa(a.TargetPort))
-	write(normalizeRuntimeProtocol(a.Protocol))
-	write(strings.TrimSpace(a.NetworkInterface))
-	if a.PortForward != nil {
-		if raw, err := json.Marshal(a.PortForward); err == nil {
-			write("port-forward:" + string(raw))
+	writeJSON := func(prefix string, v any) {
+		if raw, err := json.Marshal(v); err == nil {
+			write(prefix + string(raw))
 		}
+	}
+	for _, field := range []string{
+		a.Op, a.StatusType, a.ForwardType, strings.TrimSpace(a.RuntimeBackendForwardType),
+		strconv.Itoa(a.RuleID), strconv.Itoa(a.TunnelID), strconv.Itoa(a.SourcePort),
+		strings.TrimSpace(a.TargetIP), strconv.Itoa(a.TargetPort), normalizeRuntimeProtocol(a.Protocol), strings.TrimSpace(a.NetworkInterface),
+	} {
+		write(field)
+	}
+	if a.PortForward != nil {
+		writeJSON("port-forward:", a.PortForward)
 	}
 	if len(a.PortAccessLimits) > 0 {
-		if raw, err := json.Marshal(a.PortAccessLimits); err == nil {
-			write(string(raw))
-		}
+		writeJSON("", a.PortAccessLimits)
 	}
 	if len(a.IPAccessLimits) > 0 {
-		if raw, err := json.Marshal(a.IPAccessLimits); err == nil {
-			write("ip-access-limits:" + string(raw))
-		}
+		writeJSON("ip-access-limits:", a.IPAccessLimits)
 	}
 	if len(a.ConnectionLimits) > 0 {
-		if raw, err := json.Marshal(a.ConnectionLimits); err == nil {
-			write("connection-limits:" + string(raw))
-		}
+		writeJSON("connection-limits:", a.ConnectionLimits)
 	}
 	if a.ForceRuntimeSync {
 		write("force-runtime-sync")
 	}
-	for _, config := range a.ManagedConfigs {
-		if raw, err := json.Marshal(config); err == nil {
-			write(string(raw))
-		}
+	for _, cfg := range a.ManagedConfigs {
+		writeJSON("", cfg)
 	}
 	if a.Failover != nil {
-		if raw, err := json.Marshal(a.Failover); err == nil {
-			write(string(raw))
-		}
+		writeJSON("", a.Failover)
 	}
 	return strconv.FormatUint(h.Sum64(), 16)
 }
@@ -2081,32 +1696,14 @@ func logActionPortHandoff(a action) {
 		return
 	}
 	port := strconv.Itoa(a.SourcePort)
-	localRuleID := readRuleIDByPort(port)
-	localForwardType := readForwardTypeByPort(port)
-	if localRuleID <= 0 && localForwardType == "" {
+	localRuleID, localFT := readRuleIDByPort(port), readForwardTypeByPort(port)
+	if localRuleID <= 0 && localFT == "" {
 		return
 	}
-	if a.Op == "apply" && (localRuleID != a.RuleID || (localForwardType != "" && localForwardType != a.ForwardType)) {
-		logf(
-			"runtime handoff port=%d oldRule=%d oldForwardType=%s newRule=%d newForwardType=%s tunnel=%d",
-			a.SourcePort,
-			localRuleID,
-			localForwardType,
-			a.RuleID,
-			a.ForwardType,
-			a.TunnelID,
-		)
-	}
-	if a.Op == "remove" {
-		logf(
-			"runtime remove port=%d localRule=%d localForwardType=%s rule=%d forwardType=%s tunnel=%d",
-			a.SourcePort,
-			localRuleID,
-			localForwardType,
-			a.RuleID,
-			a.ForwardType,
-			a.TunnelID,
-		)
+	if a.Op == "apply" && (localRuleID != a.RuleID || (localFT != "" && localFT != a.ForwardType)) {
+		logf("runtime handoff port=%d oldRule=%d oldForwardType=%s newRule=%d newForwardType=%s tunnel=%d", a.SourcePort, localRuleID, localFT, a.RuleID, a.ForwardType, a.TunnelID)
+	} else if a.Op == "remove" {
+		logf("runtime remove port=%d localRule=%d localForwardType=%s rule=%d forwardType=%s tunnel=%d", a.SourcePort, localRuleID, localFT, a.RuleID, a.ForwardType, a.TunnelID)
 	}
 }
 
@@ -2114,80 +1711,68 @@ type staleRuntimeCleanupResult struct {
 	ok bool
 }
 
-func sharedRuntimeOwnerTransition(a action, previousRuntime *localActionRuntimeSnapshot) (string, string, bool) {
-	if previousRuntime == nil || !previousRuntime.valid {
+func sharedRuntimeOwnerTransition(a action, prev *localActionRuntimeSnapshot) (string, string, bool) {
+	if prev == nil || !prev.valid {
 		return "", "", false
 	}
-	previousOwner := sharedRuntimeOwnerForForwardType(previousRuntime.forwardType)
-	desiredOwner := sharedRuntimeOwnerForAction(a)
-	return previousOwner, desiredOwner, previousOwner != "" && previousOwner != desiredOwner
+	prevOwner, desiredOwner := sharedRuntimeOwnerForForwardType(prev.forwardType), sharedRuntimeOwnerForAction(a)
+	return prevOwner, desiredOwner, prevOwner != "" && prevOwner != desiredOwner
 }
 
-func previousSharedRuntimeServiceNames(previousRuntime *localActionRuntimeSnapshot, listenPort int, protocol string) []string {
-	if previousRuntime == nil {
+func previousSharedRuntimeServiceNames(prev *localActionRuntimeSnapshot, listenPort int, protocol string) []string {
+	if prev == nil || sharedRuntimeOwnerForForwardType(strings.TrimSpace(prev.forwardType)) != "gost-runtime-sync" {
 		return nil
 	}
-	previousForwardType := strings.TrimSpace(previousRuntime.forwardType)
-	if sharedRuntimeOwnerForForwardType(previousForwardType) != "gost-runtime-sync" {
-		return nil
-	}
-	seen := map[string]bool{}
-	services := make([]string, 0, 2)
-	appendService := func(name string) {
-		name = sanitizeServiceName(name)
-		if name == "" || seen[name] {
-			return
+	seen, services := map[string]bool{}, make([]string, 0, 2)
+	add := func(name string) {
+		if name = sanitizeServiceName(name); name != "" && !seen[name] {
+			seen[name] = true
+			services = append(services, name)
 		}
-		seen[name] = true
-		services = append(services, name)
 	}
 	for _, path := range managedGostConfigPathsForListenPortProtocol(listenPort, protocol) {
-		appendService(managedGostServiceNameForConfig(path))
+		add(managedGostServiceNameForConfig(path))
 	}
 	if len(services) > 0 {
 		return services
 	}
-	candidates := []string{runtimeConfigPath}
-	if !isNamedAgentInstance() {
-		candidates = append(candidates, legacyRuntimeConfigPath, legacyGostConfigPath)
-	}
-	fallback := runtimeServiceName
-	if desiredGostRuntimeScope(previousForwardType) == desiredGostTunnelRuntimeScope {
-		candidates = []string{tunnelRuntimeConfigPath}
+	candidates, fallback := []string{runtimeConfigPath}, runtimeServiceName
+	if desiredGostRuntimeScope(strings.TrimSpace(prev.forwardType)) == desiredGostTunnelRuntimeScope {
+		candidates, fallback = []string{tunnelRuntimeConfigPath}, tunnelRuntimeServiceName
 		if !isNamedAgentInstance() {
 			candidates = append(candidates, legacyTunnelRuntimeConfigPath, legacyTunnelConfigPath)
 		}
-		fallback = tunnelRuntimeServiceName
+	} else if !isNamedAgentInstance() {
+		candidates = append(candidates, legacyRuntimeConfigPath, legacyGostConfigPath)
 	}
 	for _, path := range candidates {
 		if managedRuntimeConfigUsesPort(path, listenPort) {
-			appendService(managedGostServiceNameForConfig(path))
+			add(managedGostServiceNameForConfig(path))
 		}
 	}
 	if len(services) == 0 {
-		appendService(fallback)
+		add(fallback)
 	}
 	return services
 }
 
-func stopPreviousSharedRuntimeForHandoff(a action, previousRuntime *localActionRuntimeSnapshot, actionMessage *actionMessage) bool {
-	previousOwner, desiredOwner, changed := sharedRuntimeOwnerTransition(a, previousRuntime)
+func stopPreviousSharedRuntimeForHandoff(a action, prev *localActionRuntimeSnapshot, actionMessage *actionMessage) bool {
+	prevOwner, desiredOwner, changed := sharedRuntimeOwnerTransition(a, prev)
 	if !changed {
 		return true
 	}
-	if previousRuntime.handoffState == nil {
-		previousRuntime.handoffState = &actionHandoffState{}
+	if prev.handoffState == nil {
+		prev.handoffState = &actionHandoffState{}
 	}
-	protocol := a.Protocol
-	if previousRuntime.hasProtocol {
-		protocol = previousRuntime.protocol
+	proto := a.Protocol
+	if prev.hasProtocol {
+		proto = prev.protocol
 	}
-	services := previousSharedRuntimeServiceNames(previousRuntime, a.SourcePort, protocol)
-	for _, service := range services {
-		if !previousRuntime.handoffState.registerStoppedSharedService(service) {
+	for _, service := range previousSharedRuntimeServiceNames(prev, a.SourcePort, proto) {
+		if !prev.handoffState.registerStoppedSharedService(service) {
 			continue
 		}
-		logf("shared runtime handoff stopping old service=%s owner=%s desiredOwner=%s port=%d protocol=%s", service, previousOwner, desiredOwner, a.SourcePort, normalizeRuntimeProtocol(protocol))
+		logf("shared runtime handoff stopping old service=%s owner=%s desiredOwner=%s port=%d protocol=%s", service, prevOwner, desiredOwner, a.SourcePort, normalizeRuntimeProtocol(proto))
 		if !stopManagedServiceProcessForHandoff(service) {
 			actionMessage.set("shared runtime handoff failed stopping %s for port=%d", service, a.SourcePort)
 			return false
@@ -2195,52 +1780,58 @@ func stopPreviousSharedRuntimeForHandoff(a action, previousRuntime *localActionR
 	}
 	invalidateLocalRuntimeReadinessCache()
 	oldAction := a
-	oldAction.ForwardType = previousRuntime.forwardType
-	oldAction.Protocol = protocol
+	oldAction.ForwardType, oldAction.Protocol = prev.forwardType, proto
 	if !waitForActionListenPortFree(oldAction, 3*time.Second) {
-		actionMessage.set("shared runtime handoff port still busy after stopping owner=%s port=%d protocol=%s", previousOwner, a.SourcePort, normalizeRuntimeProtocol(protocol))
-		logf("shared runtime handoff port still busy owner=%s desiredOwner=%s port=%d protocol=%s listeners=%s", previousOwner, desiredOwner, a.SourcePort, normalizeRuntimeProtocol(protocol), listenPortOwnerSummary(a.SourcePort))
+		actionMessage.set("shared runtime handoff port still busy after stopping owner=%s port=%d protocol=%s", prevOwner, a.SourcePort, normalizeRuntimeProtocol(proto))
+		logf("shared runtime handoff port still busy owner=%s desiredOwner=%s port=%d protocol=%s listeners=%s", prevOwner, desiredOwner, a.SourcePort, normalizeRuntimeProtocol(proto), listenPortOwnerSummary(a.SourcePort))
 		return false
 	}
 	return true
 }
 
-func cleanupStaleRuntimeBeforeApply(cfg Config, a action, actionMessage *actionMessage, previousRuntime *localActionRuntimeSnapshot) staleRuntimeCleanupResult {
+func cleanupUnknownListenerIfNeeded(a action, listenPort int, requireManaged, wait bool) {
+	if requireManaged && !actionUsesManagedListener(a) {
+		return
+	}
+	if proto := gostRuntimeListenProtocol(a.ForwardType, a.Protocol); unknownManagedListenerCleanupNeeded(listenPort, proto) {
+		cleanupUnknownManagedListener(strconv.Itoa(listenPort), listenPort, a.ForwardType, proto)
+		if wait {
+			waitForActionListenPortFree(a, 2*time.Second)
+		}
+	}
+}
+
+func cleanupUnknownAndBusyPort(a action, listenPort int, requireManaged, waitBeforeBusy bool) staleRuntimeCleanupResult {
+	cleanupUnknownListenerIfNeeded(a, listenPort, requireManaged, waitBeforeBusy)
+	cleanupGostRuntimeIfPortBusy(listenPort, gostRuntimeListenProtocol(a.ForwardType, a.Protocol))
+	waitForActionListenPortFree(a, 2*time.Second)
+	return staleRuntimeCleanupResult{ok: true}
+}
+
+func cleanupStaleRuntimeBeforeApply(cfg Config, a action, actionMessage *actionMessage, prev *localActionRuntimeSnapshot) staleRuntimeCleanupResult {
 	if a.Op != "apply" || !validActionPort(a.SourcePort) {
 		return staleRuntimeCleanupResult{ok: true}
 	}
-	if a.HandoffOnly && !stopPreviousSharedRuntimeForHandoff(a, previousRuntime, actionMessage) {
+	if a.HandoffOnly && !stopPreviousSharedRuntimeForHandoff(a, prev, actionMessage) {
 		return staleRuntimeCleanupResult{}
 	}
 	port := strconv.Itoa(a.SourcePort)
 	if a.StatusType == "tunnel" && a.TunnelID > 0 {
-		localTunnelID := readTunnelIDByPort(port)
-		localForwardType := readTunnelForwardTypeByPort(port)
-		if shouldUsePreviousTunnelRuntime(a, localTunnelID, localForwardType, previousRuntime) {
-			localTunnelID = previousRuntime.tunnelID
-			localForwardType = previousRuntime.forwardType
-			logf("tunnel runtime cleanup uses queued owner snapshot port=%d oldTunnel=%d oldForwardType=%s", a.SourcePort, localTunnelID, localForwardType)
+		localTID, localFT := readTunnelIDByPort(port), readTunnelForwardTypeByPort(port)
+		if shouldUsePreviousTunnelRuntime(a, localTID, localFT, prev) {
+			localTID, localFT = prev.tunnelID, prev.forwardType
+			logf("tunnel runtime cleanup uses queued owner snapshot port=%d oldTunnel=%d oldForwardType=%s", a.SourcePort, localTID, localFT)
 		}
-		if localTunnelID <= 0 && localForwardType == "" {
-			if actionUsesManagedListener(a) && unknownManagedListenerCleanupNeeded(a.SourcePort, gostRuntimeListenProtocol(a.ForwardType, a.Protocol)) {
-				cleanupUnknownManagedListener(port, a.SourcePort, a.ForwardType, gostRuntimeListenProtocol(a.ForwardType, a.Protocol))
-				waitForActionListenPortFree(a, 2*time.Second)
-			}
-			cleanupGostRuntimeIfPortBusy(a.SourcePort, gostRuntimeListenProtocol(a.ForwardType, a.Protocol))
-			waitForActionListenPortFree(a, 2*time.Second)
-			return staleRuntimeCleanupResult{ok: true}
+		if localTID <= 0 && localFT == "" {
+			return cleanupUnknownAndBusyPort(a, a.SourcePort, true, true)
 		}
-		if localTunnelID == a.TunnelID && (localForwardType == "" || localForwardType == a.ForwardType) {
-			if desiredActionLocalRuntimeReady(a) {
-				return staleRuntimeCleanupResult{ok: true}
-			}
-			if actionUsesManagedListener(a) && unknownManagedListenerCleanupNeeded(a.SourcePort, gostRuntimeListenProtocol(a.ForwardType, a.Protocol)) {
-				cleanupUnknownManagedListener(port, a.SourcePort, a.ForwardType, gostRuntimeListenProtocol(a.ForwardType, a.Protocol))
-				waitForActionListenPortFree(a, 2*time.Second)
+		if localTID == a.TunnelID && (localFT == "" || localFT == a.ForwardType) {
+			if !desiredActionLocalRuntimeReady(a) {
+				cleanupUnknownListenerIfNeeded(a, a.SourcePort, true, true)
 			}
 			return staleRuntimeCleanupResult{ok: true}
 		}
-		logf("tunnel runtime cleanup before apply port=%d oldTunnel=%d oldForwardType=%s newTunnel=%d newForwardType=%s", a.SourcePort, localTunnelID, localForwardType, a.TunnelID, a.ForwardType)
+		logf("tunnel runtime cleanup before apply port=%d oldTunnel=%d oldForwardType=%s newTunnel=%d newForwardType=%s", a.SourcePort, localTID, localFT, a.TunnelID, a.ForwardType)
 		cleanupAllPortForwardBackends(0, a.SourcePort, a.Protocol)
 		waitForActionListenPortFree(a, 2*time.Second)
 		removeTunnelStateByPort(port)
@@ -2249,66 +1840,52 @@ func cleanupStaleRuntimeBeforeApply(cfg Config, a action, actionMessage *actionM
 	if a.RuleID <= 0 {
 		return staleRuntimeCleanupResult{ok: true}
 	}
-	localRuleID := readRuleIDByPort(port)
-	localForwardType := readForwardTypeByPort(port)
-	localRuleTunnelID := readRuleTunnelIDByPort(port)
-	_, _, localProtocol, hasLocalProtocol := readTargetInfo(port)
-	if shouldUsePreviousRuleRuntime(a, localRuleID, localForwardType, localRuleTunnelID, localProtocol, hasLocalProtocol, previousRuntime) {
-		localRuleID = previousRuntime.ruleID
-		localForwardType = previousRuntime.forwardType
-		localRuleTunnelID = previousRuntime.tunnelID
-		localProtocol = previousRuntime.protocol
-		hasLocalProtocol = previousRuntime.hasProtocol
-		logf("rule runtime cleanup uses queued owner snapshot port=%d oldRule=%d oldTunnel=%d oldForwardType=%s", a.SourcePort, localRuleID, localRuleTunnelID, localForwardType)
+	localRuleID, localFT, localRuleTID := readRuleIDByPort(port), readForwardTypeByPort(port), readRuleTunnelIDByPort(port)
+	_, _, localProto, hasLocalProto := readTargetInfo(port)
+	if shouldUsePreviousRuleRuntime(a, localRuleID, localFT, localRuleTID, localProto, hasLocalProto, prev) {
+		localRuleID, localFT, localRuleTID, localProto, hasLocalProto = prev.ruleID, prev.forwardType, prev.tunnelID, prev.protocol, prev.hasProtocol
+		logf("rule runtime cleanup uses queued owner snapshot port=%d oldRule=%d oldTunnel=%d oldForwardType=%s", a.SourcePort, localRuleID, localRuleTID, localFT)
 	}
-	if localRuleID <= 0 && localForwardType == "" {
-		if actionUsesManagedListener(a) && unknownManagedListenerCleanupNeeded(a.SourcePort, gostRuntimeListenProtocol(a.ForwardType, a.Protocol)) {
-			cleanupUnknownManagedListener(port, a.SourcePort, a.ForwardType, gostRuntimeListenProtocol(a.ForwardType, a.Protocol))
-			waitForActionListenPortFree(a, 2*time.Second)
-		}
-		cleanupGostRuntimeIfPortBusy(a.SourcePort, gostRuntimeListenProtocol(a.ForwardType, a.Protocol))
-		waitForActionListenPortFree(a, 2*time.Second)
-		return staleRuntimeCleanupResult{ok: true}
+	if localRuleID <= 0 && localFT == "" {
+		return cleanupUnknownAndBusyPort(a, a.SourcePort, true, true)
 	}
 	if !isGuardedBackendAction(a) && strings.TrimSpace(a.ForwardType) != "guard" {
 		stopProtocolGuardsBlockingPort(a.SourcePort, a.Protocol)
 	}
-	if localRuleID == a.RuleID && (localRuleTunnelID <= 0 || localRuleTunnelID == a.TunnelID) && (localForwardType == "" || desiredActionForwardTypeCompatible(localForwardType, a)) {
+	if localRuleID == a.RuleID && (localRuleTID <= 0 || localRuleTID == a.TunnelID) && (localFT == "" || desiredActionForwardTypeCompatible(localFT, a)) {
+		cleanupType := localFT
+		if cleanupType == "guard" && isGuardedBackendAction(a) {
+			cleanupType = a.ForwardType
+		}
+		if hasLocalProto && normalizeRuntimeProtocol(localProto) == "both" && normalizeRuntimeProtocol(a.Protocol) != "both" {
+			droppedProto := "udp"
+			if normalizeRuntimeProtocol(a.Protocol) == "udp" {
+				droppedProto = "tcp"
+			}
+			if cleanupManagedRuleProtocol(cleanupType, effectiveActionListenPort(a), droppedProto) {
+				invalidateLocalRuntimeReadinessCache()
+				droppedAction := a
+				droppedAction.Protocol = droppedProto
+				waitForActionListenPortFree(droppedAction, 2*time.Second)
+			}
+		}
 		if desiredActionLocalRuntimeReady(a) {
 			return staleRuntimeCleanupResult{ok: true}
 		}
-		if hasLocalProtocol && normalizeRuntimeProtocol(localProtocol) != normalizeRuntimeProtocol(a.Protocol) {
-			cleanupPort := effectiveActionListenPort(a)
-			cleanupType := localForwardType
-			if cleanupType == "guard" && isGuardedBackendAction(a) {
-				cleanupType = a.ForwardType
-			}
-			if cleanupManagedRuleProtocol(cleanupType, cleanupPort, localProtocol) {
+		if hasLocalProto && normalizeRuntimeProtocol(localProto) != normalizeRuntimeProtocol(a.Protocol) {
+			if cleanupManagedRuleProtocol(cleanupType, effectiveActionListenPort(a), localProto) {
 				waitForActionListenPortFree(a, 2*time.Second)
 			}
 		}
-		if actionUsesManagedListener(a) {
-			listenPort := effectiveActionListenPort(a)
-			if unknownManagedListenerCleanupNeeded(listenPort, gostRuntimeListenProtocol(a.ForwardType, a.Protocol)) {
-				cleanupUnknownManagedListener(strconv.Itoa(listenPort), listenPort, a.ForwardType, gostRuntimeListenProtocol(a.ForwardType, a.Protocol))
-				waitForActionListenPortFree(a, 2*time.Second)
-			}
-		}
+		cleanupUnknownListenerIfNeeded(a, effectiveActionListenPort(a), true, true)
 		return staleRuntimeCleanupResult{ok: true}
 	}
-	if localRuleID > 0 && localRuleID != a.RuleID && hasLocalProtocol && !runtimeProtocolsOverlap(localProtocol, a.Protocol) {
-		listenPort := effectiveActionListenPort(a)
-		if unknownManagedListenerCleanupNeeded(listenPort, gostRuntimeListenProtocol(a.ForwardType, a.Protocol)) {
-			cleanupUnknownManagedListener(strconv.Itoa(listenPort), listenPort, a.ForwardType, gostRuntimeListenProtocol(a.ForwardType, a.Protocol))
-		}
-		cleanupGostRuntimeIfPortBusy(listenPort, gostRuntimeListenProtocol(a.ForwardType, a.Protocol))
-		waitForActionListenPortFree(a, 2*time.Second)
-		return staleRuntimeCleanupResult{ok: true}
+	if localRuleID > 0 && localRuleID != a.RuleID && hasLocalProto && !runtimeProtocolsOverlap(localProto, a.Protocol) {
+		return cleanupUnknownAndBusyPort(a, effectiveActionListenPort(a), false, false)
 	}
-	logf("runtime cleanup before apply port=%d oldRule=%d oldForwardType=%s newRule=%d newForwardType=%s", a.SourcePort, localRuleID, localForwardType, a.RuleID, a.ForwardType)
+	logf("runtime cleanup before apply port=%d oldRule=%d oldForwardType=%s newRule=%d newForwardType=%s", a.SourcePort, localRuleID, localFT, a.RuleID, a.ForwardType)
 	if isGuardedBackendAction(a) {
-		listenPort := effectiveActionListenPort(a)
-		if !isPortOwnedByAnotherActiveRule(a.RuleID, listenPort) {
+		if listenPort := effectiveActionListenPort(a); !isPortOwnedByAnotherActiveRule(a.RuleID, listenPort) {
 			cleanupAllPortForwardBackends(localRuleID, listenPort, "both")
 			reclaimOrphanedPortProcesses(listenPort, "both", "stale-runtime-cleanup")
 		}
@@ -2324,38 +1901,29 @@ func cleanupStaleRuntimeBeforeApply(cfg Config, a action, actionMessage *actionM
 	return staleRuntimeCleanupResult{ok: true}
 }
 
-func shouldUsePreviousTunnelRuntime(a action, localTunnelID int, localForwardType string, previous *localActionRuntimeSnapshot, targetReadyOverride ...bool) bool {
-	if previous == nil || !previous.valid || !previous.tunnel {
-		return false
+func targetReadyWithOverride(a action, override []bool) bool {
+	if len(override) > 0 {
+		return override[0]
 	}
-	currentMatches := !tunnelActionNeedsPreRuntimeHandoff(a, localTunnelID, localForwardType)
-	previousDiffers := tunnelActionNeedsPreRuntimeHandoff(a, previous.tunnelID, previous.forwardType)
-	targetReady := false
-	if len(targetReadyOverride) > 0 {
-		targetReady = targetReadyOverride[0]
-	} else {
-		targetReady = desiredActionLocalRuntimeReady(a)
-	}
-	return currentMatches && previousDiffers && !targetReady
+	return desiredActionLocalRuntimeReady(a)
 }
 
-func shouldUsePreviousRuleRuntime(a action, localRuleID int, localForwardType string, localTunnelID int, localProtocol string, hasLocalProtocol bool, previous *localActionRuntimeSnapshot, targetReadyOverride ...bool) bool {
-	if previous == nil || !previous.valid || previous.tunnel {
-		return false
-	}
-	currentMatches := !ruleActionNeedsPreRuntimeHandoff(a, localRuleID, localForwardType, localTunnelID, localProtocol, hasLocalProtocol)
-	previousDiffers := ruleActionNeedsPreRuntimeHandoff(a, previous.ruleID, previous.forwardType, previous.tunnelID, previous.protocol, previous.hasProtocol)
-	targetReady := false
-	if len(targetReadyOverride) > 0 {
-		targetReady = targetReadyOverride[0]
-	} else {
-		targetReady = desiredActionLocalRuntimeReady(a)
-	}
-	return currentMatches && previousDiffers && !targetReady
+func shouldUsePreviousTunnelRuntime(a action, localTunnelID int, localForwardType string, prev *localActionRuntimeSnapshot, targetReadyOverride ...bool) bool {
+	return prev != nil && prev.valid && prev.tunnel &&
+		!tunnelActionNeedsPreRuntimeHandoff(a, localTunnelID, localForwardType) &&
+		tunnelActionNeedsPreRuntimeHandoff(a, prev.tunnelID, prev.forwardType) &&
+		!targetReadyWithOverride(a, targetReadyOverride)
+}
+
+func shouldUsePreviousRuleRuntime(a action, localRuleID int, localForwardType string, localTunnelID int, localProtocol string, hasLocalProtocol bool, prev *localActionRuntimeSnapshot, targetReadyOverride ...bool) bool {
+	return prev != nil && prev.valid && !prev.tunnel &&
+		!ruleActionNeedsPreRuntimeHandoff(a, localRuleID, localForwardType, localTunnelID, localProtocol, hasLocalProtocol) &&
+		ruleActionNeedsPreRuntimeHandoff(a, prev.ruleID, prev.forwardType, prev.tunnelID, prev.protocol, prev.hasProtocol) &&
+		!targetReadyWithOverride(a, targetReadyOverride)
 }
 
 func actionUsesManagedListener(a action) bool {
-	switch a.ForwardType {
+	switch strings.TrimSpace(a.ForwardType) {
 	case "realm", "socat", "gost", "gost-tunnel", "gost-tunnel-exit", "gost-tunnel-hop":
 		return true
 	default:
@@ -2363,7 +1931,7 @@ func actionUsesManagedListener(a action) bool {
 	}
 }
 
-func cleanupUnknownManagedListener(port string, listenPort int, forwardType string, protocol string) {
+func cleanupUnknownManagedListener(port string, listenPort int, forwardType, protocol string) {
 	logf("runtime cleanup unknown local state port=%s protocol=%s newForwardType=%s", port, normalizeRuntimeProtocol(protocol), forwardType)
 	removeRealmForwardForPort(listenPort, protocol)
 	removeSocatForwardForPort(listenPort, protocol)
@@ -2377,28 +1945,21 @@ func managedListenerServiceNamesForProtocol(port int, protocol string) []string 
 	if !validActionPort(port) {
 		return nil
 	}
-	portText := strconv.Itoa(port)
-	seen := map[string]bool{}
-	names := []string{}
-	appendName := func(name string) {
-		if name == "" || seen[name] {
-			return
+	p, seen, names := strconv.Itoa(port), map[string]bool{}, []string{}
+	add := func(items ...string) {
+		for _, n := range items {
+			if !seen[n] {
+				seen[n] = true
+				names = append(names, n)
+			}
 		}
-		seen[name] = true
-		names = append(names, name)
 	}
 	for _, proto := range runtimeProtocols(protocol) {
 		if proto == "udp" {
-			appendName("justforward-socat-udp-" + portText)
-			appendName("justforward-realm-udp-" + portText)
-			appendName("justforward-realm-both-" + portText)
-			continue
+			add("justforward-socat-udp-"+p, "justforward-realm-udp-"+p, "justforward-realm-both-"+p)
+		} else {
+			add("justforward-socat-"+p, "justforward-socat-tcp-"+p, "justforward-realm-"+p, "justforward-realm-tcp-"+p, "justforward-realm-both-"+p)
 		}
-		appendName("justforward-socat-" + portText)
-		appendName("justforward-socat-tcp-" + portText)
-		appendName("justforward-realm-" + portText)
-		appendName("justforward-realm-tcp-" + portText)
-		appendName("justforward-realm-both-" + portText)
 	}
 	return names
 }
@@ -2423,20 +1984,18 @@ func cleanupGostRuntimeProtocolIfPortBusy(port int, protocol string) {
 		if svcName == "" {
 			continue
 		}
+		handled = true
 		if managedRuntimeConfigUsesPortProtocol(configPath, port, protocol) {
 			logf("runtime cleanup keeps shared %s for busy port=%d protocol=%s config=%s", svcName, port, protocol, configPath)
-			handled = true
 			continue
 		}
-		serviceCount, ok := managedRuntimeConfigServiceCount(configPath)
-		if !ok || serviceCount > 0 {
+		if addrs, ok := readGostRuntimeServiceAddrs(configPath); !ok || len(addrs) > 0 {
 			logf("runtime cleanup restarting %s for stale gost listener port=%d protocol=%s config=%s", svcName, port, protocol, configPath)
 			restartManagedService(svcName)
 		} else {
 			logf("runtime cleanup stopping %s for stale gost listener port=%d protocol=%s config=%s", svcName, port, protocol, configPath)
 			cleanupManagedService(svcName)
 		}
-		handled = true
 	}
 	if !handled {
 		logf("runtime cleanup found busy port=%d protocol=%s but owner is not a managed shared runtime: %s", port, protocol, listenPortOwnerSummary(port))
@@ -2446,34 +2005,11 @@ func cleanupGostRuntimeProtocolIfPortBusy(port int, protocol string) {
 func sharedManagedRuntimeOwnsPort(configPath string, port int) bool {
 	return validActionPort(port) && managedRuntimeConfigUsesPort(configPath, port)
 }
-
 func sharedManagedRuntimeOwnsPortProtocol(configPath string, port int, protocol string) bool {
 	return validActionPort(port) && managedRuntimeConfigUsesPortProtocol(configPath, port, protocol)
 }
 
 func managedRuntimeConfigUsesPort(path string, port int) bool {
-	return gostRuntimeConfigUsesPort(path, port)
-}
-
-func managedRuntimeConfigUsesPortProtocol(path string, port int, protocol string) bool {
-	listens, ok := readGostRuntimeServiceListens(path)
-	if !ok {
-		return false
-	}
-	protocol = normalizeRuntimeProtocol(protocol)
-	for _, listen := range listens {
-		if addrUsesPort(listen.Addr, port) && normalizeRuntimeProtocol(listen.Protocol) == protocol {
-			return true
-		}
-	}
-	return false
-}
-
-func managedRuntimeConfigServiceCount(path string) (int, bool) {
-	return gostRuntimeConfigServiceCount(path)
-}
-
-func gostRuntimeConfigUsesPort(path string, port int) bool {
 	addrs, ok := readGostRuntimeServiceAddrs(path)
 	if !ok {
 		return false
@@ -2486,14 +2022,22 @@ func gostRuntimeConfigUsesPort(path string, port int) bool {
 	return false
 }
 
-func gostRuntimeConfigServiceCount(path string) (int, bool) {
-	addrs, ok := readGostRuntimeServiceAddrs(path)
-	return len(addrs), ok
+func managedRuntimeConfigUsesPortProtocol(path string, port int, protocol string) bool {
+	listens, ok := readGostRuntimeServiceListens(path)
+	if !ok {
+		return false
+	}
+	protocol = normalizeRuntimeProtocol(protocol)
+	for _, l := range listens {
+		if addrUsesPort(l.Addr, port) && normalizeRuntimeProtocol(l.Protocol) == protocol {
+			return true
+		}
+	}
+	return false
 }
 
 type runtimeListenConfig struct {
-	Addr     string
-	Protocol string
+	Addr, Protocol string
 }
 
 func readGostRuntimeServiceListens(path string) ([]runtimeListenConfig, bool) {
@@ -2509,16 +2053,20 @@ func readGostRuntimeServiceListens(path string) ([]runtimeListenConfig, bool) {
 			} `json:"listener"`
 		} `json:"services"`
 	}
-	if err := json.Unmarshal(b, &cfg); err != nil {
+	if json.Unmarshal(b, &cfg) != nil {
 		return nil, false
 	}
 	listens := make([]runtimeListenConfig, 0, len(cfg.Services))
 	for _, svc := range cfg.Services {
-		protocol := strings.TrimSpace(svc.Listener.Type)
-		if protocol == "" {
-			protocol = protocolFromListenAddr(svc.Addr)
+		proto := strings.TrimSpace(svc.Listener.Type)
+		if proto == "" {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(svc.Addr)), "udp://") {
+				proto = "udp"
+			} else {
+				proto = "tcp"
+			}
 		}
-		listens = append(listens, runtimeListenConfig{Addr: svc.Addr, Protocol: protocol})
+		listens = append(listens, runtimeListenConfig{Addr: svc.Addr, Protocol: proto})
 	}
 	return listens, true
 }
@@ -2528,23 +2076,11 @@ func readGostRuntimeServiceAddrs(path string) ([]string, bool) {
 	if !ok {
 		return nil, false
 	}
-	addrs := make([]string, 0, len(listens))
-	for _, listen := range listens {
-		addrs = append(addrs, listen.Addr)
+	addrs := make([]string, len(listens))
+	for i, l := range listens {
+		addrs[i] = l.Addr
 	}
 	return addrs, true
-}
-
-func protocolFromListenAddr(addr string) string {
-	value := strings.ToLower(strings.TrimSpace(addr))
-	switch {
-	case strings.HasPrefix(value, "udp://"):
-		return "udp"
-	case strings.HasPrefix(value, "tcp://"):
-		return "tcp"
-	default:
-		return "tcp"
-	}
 }
 
 func addrUsesPort(addr string, port int) bool {
@@ -2552,43 +2088,31 @@ func addrUsesPort(addr string, port int) bool {
 	if text == "" || port <= 0 {
 		return false
 	}
-	if text == ":"+strconv.Itoa(port) {
+	portText := strconv.Itoa(port)
+	if text == ":"+portText {
 		return true
 	}
 	_, rawPort, err := net.SplitHostPort(text)
 	if err != nil {
-		return strings.HasSuffix(text, ":"+strconv.Itoa(port))
+		return strings.HasSuffix(text, ":"+portText)
 	}
 	value, err := strconv.Atoi(rawPort)
 	return err == nil && value == port
 }
 
-func managedGostConfigPathsForListenPort(port int) []string {
-	paths := map[string]bool{}
-	for _, protocol := range []string{"tcp", "udp"} {
-		for _, path := range managedGostConfigPathsForListenPortProtocol(port, protocol) {
-			paths[path] = true
-		}
-	}
-	result := make([]string, 0, len(paths))
-	for path := range paths {
-		result = append(result, path)
-	}
-	sort.Strings(result)
-	return result
+type managedRuntimeConfigEntry struct {
+	path, service string
 }
 
 func managedGostConfigPathsForListenPortProtocol(port int, protocol string) []string {
 	paths := map[string]bool{}
 	for _, pid := range listenPortOwnerPIDsForProtocol(port, protocol) {
-		cmdline, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
-		if err != nil {
-			continue
-		}
-		cmd := strings.ReplaceAll(string(cmdline), "\x00", " ")
-		for _, item := range managedRuntimeConfigs() {
-			if strings.Contains(cmd, item.path) {
-				paths[item.path] = true
+		if cmdline, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil {
+			cmd := strings.ReplaceAll(string(cmdline), "\x00", " ")
+			for _, item := range managedRuntimeConfigs() {
+				if strings.Contains(cmd, item.path) {
+					paths[item.path] = true
+				}
 			}
 		}
 	}
@@ -2609,32 +2133,17 @@ func managedGostServiceNameForConfig(path string) string {
 	return ""
 }
 
-func managedRuntimeConfigs() []struct {
-	path    string
-	service string
-} {
+func managedRuntimeConfigs() []managedRuntimeConfigEntry {
+	base := []managedRuntimeConfigEntry{{runtimeConfigPath, runtimeServiceName}, {tunnelRuntimeConfigPath, tunnelRuntimeServiceName}}
 	if isNamedAgentInstance() {
-		return []struct {
-			path    string
-			service string
-		}{
-			{runtimeConfigPath, runtimeServiceName},
-			{tunnelRuntimeConfigPath, tunnelRuntimeServiceName},
-		}
+		return base
 	}
-	return []struct {
-		path    string
-		service string
-	}{
-		{runtimeConfigPath, runtimeServiceName},
-		{tunnelRuntimeConfigPath, tunnelRuntimeServiceName},
-		{legacyRuntimeConfigPath, runtimeServiceName},
-		{legacyTunnelRuntimeConfigPath, tunnelRuntimeServiceName},
-		{legacyGostConfigPath, legacyGostServiceName},
-		{legacyTunnelConfigPath, legacyTunnelServiceName},
-	}
+	return append(base,
+		managedRuntimeConfigEntry{legacyRuntimeConfigPath, runtimeServiceName},
+		managedRuntimeConfigEntry{legacyTunnelRuntimeConfigPath, tunnelRuntimeServiceName},
+		managedRuntimeConfigEntry{legacyGostConfigPath, legacyGostServiceName},
+		managedRuntimeConfigEntry{legacyTunnelConfigPath, legacyTunnelServiceName},
+	)
 }
 
-func shouldReportActionStatus(a action) bool {
-	return a.ReportStatus == nil || *a.ReportStatus
-}
+func shouldReportActionStatus(a action) bool { return a.ReportStatus == nil || *a.ReportStatus }

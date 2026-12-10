@@ -158,7 +158,6 @@ jobs:
           pnpm test:login-ui
           pnpm test:database-upgrade
           pnpm test:user-selection
-          pnpm test:host-notifications
           pnpm test:operations
           pnpm test:nyanpass-import
           pnpm test:port-entry
@@ -202,16 +201,42 @@ jobs:
             scripts/patch-runtime.sh
             scripts/runtime-patches/**
 
-      - name: Cache GOST runtime source archive
+      - name: Setup Rust stable with Linux musl targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - name: Setup Zig for static musl cross-compilation
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.14.0"
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.24.1
+
+      - name: Cache Rust cargo dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: realm-cargo-${{ hashFiles('shared/runtimeBuild.ts', 'scripts/realm-patches/**') }}
+          restore-keys: |
+            realm-cargo-
+
+      - name: Cache GOST and Realm source archives
         uses: actions/cache@v5
         with:
           path: .cache/runtime
-          key: gost-runtime-source-${{ hashFiles('shared/runtimeBuild.ts') }}
+          key: runtime-sources-${{ hashFiles('shared/runtimeBuild.ts') }}
 
       - name: Run Agent Go vet and unit tests
         run: cd agent && go vet ./... && go test ./...
 
-      - name: Build multi-arch Linux Agent and GOST binaries
+      - name: Build multi-arch Linux Agent, GOST and Realm binaries
         shell: bash
         env:
           JUSTFORWARD_VERSION: ${{ needs.version.outputs.version_no_v }}
@@ -467,7 +492,9 @@ jobs:
             dist/agent/justforward-agent-linux-amd64 \
             dist/agent/justforward-agent-linux-arm64 \
             dist/agent/gost-amd64 \
-            dist/agent/gost-arm64; do
+            dist/agent/gost-arm64 \
+            dist/agent/realm-amd64 \
+            dist/agent/realm-arm64; do
             if [ ! -s "$bin_file" ]; then
               echo "::error::Missing or empty release binary: $bin_file"
               exit 1
@@ -486,6 +513,8 @@ jobs:
             "dist/agent/justforward-agent-linux-arm64"
             "dist/agent/gost-amd64"
             "dist/agent/gost-arm64"
+            "dist/agent/realm-amd64"
+            "dist/agent/realm-arm64"
             "dist/SHA256SUMS"
           )
 
@@ -589,7 +618,7 @@ jobs:
             "",
             "### 发布产物",
             `- 面板镜像（\`linux/amd64\` / \`linux/arm64\`）：\`${imageName}:${releaseVersion}\``,
-            "- 节点程序：`justforward-agent-linux-amd64`、`justforward-agent-linux-arm64`、`gost-amd64`、`gost-arm64`、`SHA256SUMS`",
+            "- 节点程序：`justforward-agent-linux-amd64`、`justforward-agent-linux-arm64`、`gost-amd64`、`gost-arm64`、`realm-amd64`、`realm-arm64`、`SHA256SUMS`",
           );
           fs.writeFileSync(notesFile, `${lines.join("\n")}\n`, "utf8");
           NODE

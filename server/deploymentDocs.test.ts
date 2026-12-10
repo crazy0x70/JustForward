@@ -134,8 +134,9 @@ test("proxy and Docker deployment guides remain discoverable and removed SSH/mob
 
   for (const file of ["docs/guide/upgrade-backup.md", "docs/guide/env-vars.md"]) {
     const text = read(file);
-    assert.ok(text.includes("启用 GitHub 加速地址"), `${file}: must document master GitHub accelerator toggle`);
-    assert.ok(text.includes("面板更新使用加速站"), `${file}: must document panel-update GitHub accelerator toggle`);
+    assert.match(text, /GitHub.*CNB|CNB.*GitHub/, `${file}: must document automatic GitHub/CNB latency selection`);
+    assert.ok(text.includes("docker.cnb.cool/crazy0x70/justforward"), `${file}: must document official CNB Docker mirror`);
+    assert.doesNotMatch(text, /启用 GitHub 加速地址|面板更新使用加速站/, `${file}: must not reference removed GitHub accelerator toggles`);
     assert.doesNotMatch(text, /安装包检测/, `${file}: must not reference removed panel bundle detection`);
   }
 });
@@ -311,6 +312,8 @@ test("build-release.yml enforces Docker-only panel deployment, publishes verifie
     "dist/agent/justforward-agent-linux-arm64",
     "dist/agent/gost-amd64",
     "dist/agent/gost-arm64",
+    "dist/agent/realm-amd64",
+    "dist/agent/realm-arm64",
     "dist/SHA256SUMS",
   ]) {
     assert.ok(releaseJob.includes(`"${requiredAsset}"`), `release job missing asset ${requiredAsset}`);

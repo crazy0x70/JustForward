@@ -1,10 +1,3 @@
-/**
- * Database entrypoint.
- *
- * JustForward uses the configured SQLite, MySQL, or PostgreSQL database as the
- * source of truth and reuses existing users during normal startup.
- */
-
 import { eq } from "drizzle-orm";
 import { users } from "../drizzle/schema";
 import { hashPassword } from "./password";
@@ -40,147 +33,95 @@ export * from "./repositories/permissionRepository";
 export * from "./repositories/settingsRepository";
 export * from "./repositories/forwardGroupRepository";
 
-// ==================== Initialization ====================
+const q = quoteIdentifier;
+const nowSec = () => String(Math.floor(Date.now() / 1000));
 
 function summarizeDatabaseStartupError(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   const code = String((error as any)?.code || "");
-  const hostname = String((error as any)?.hostname || "").trim();
   if (code === "ENOTFOUND" || /getaddrinfo ENOTFOUND/i.test(message)) {
-    const hostMatch = message.match(/ENOTFOUND\s+([^\s]+)/i);
-    const host = hostname || hostMatch?.[1] || "database host";
+    const host = String((error as any)?.hostname || "").trim() || message.match(/ENOTFOUND\s+([^\s]+)/i)?.[1] || "database host";
     return `cannot resolve database host ${host}; check the address from inside the panel container`;
   }
   return message;
 }
 
+async function runOnceMigration<T>(marker: string, fallback: T, work: () => Promise<T>): Promise<T> {
+  if (await getSetting(marker)) return fallback;
+  const result = await work();
+  await setSetting(marker, nowSec());
+  return result;
+}
+
 async function backfillTunnelProxyProtocolSplit() {
-  const marker = "proxy-protocol-split-v1";
-  if (await getSetting(marker)) return;
-  const db = await getDb();
-  if (!db) return;
-  const q = quoteIdentifier;
-  await executeRaw(
-    `UPDATE ${q("forward_rules")}
-       SET ${q("proxyProtocolExitReceive")} = ${boolLiteral(true)},
-           ${q("proxyProtocolExitSend")} = ${boolLiteral(true)}
-     WHERE ${q("tunnelId")} IS NOT NULL
-       AND ${q("proxyProtocolSend")} = ${boolLiteral(true)}`,
-  );
-  await setSetting(marker, String(Math.floor(Date.now() / 1000)));
+  if (await getSetting("proxy-protocol-split-v1")) return;
+  if (!await getDb()) return;
+  await executeRaw(`UPDATE ${q("forward_rules")} SET ${q("proxyProtocolExitReceive")} = ${boolLiteral(true)}, ${q("proxyProtocolExitSend")} = ${boolLiteral(true)} WHERE ${q("tunnelId")} IS NOT NULL AND ${q("proxyProtocolSend")} = ${boolLiteral(true)}`);
+  await setSetting("proxy-protocol-split-v1", nowSec());
   console.log("[Database] Backfilled split PROXY Protocol settings for tunnel rules");
 }
 
-async function dropRetiredRuleGroupTablesOnce() {
-  const marker = "drop-retired-rule-groups-v1";
-  if (await getSetting(marker)) return;
-  const q = quoteIdentifier;
+const dropRetiredRuleGroupTablesOnce = () => runOnceMigration("drop-retired-rule-groups-v1", undefined, async () => {
   await executeRaw(`DROP TABLE IF EXISTS ${q("rule_group_members")}`);
   await executeRaw(`DROP TABLE IF EXISTS ${q("rule_groups")}`);
-  await setSetting(marker, String(Math.floor(Date.now() / 1000)));
-}
+});
 
-async function clearLegacyTrafficPaddingOnce() {
-  const marker = "legacy-traffic-padding-disabled-v1";
-  if (await getSetting(marker)) return 0;
-  const q = quoteIdentifier;
+const clearLegacyTrafficPaddingOnce = () => runOnceMigration("legacy-traffic-padding-disabled-v1", 0, async () => {
   const result = await executeRaw(
-    `UPDATE ${q("tunnels")}
-        SET ${q("trafficPaddingEnabled")} = ${boolLiteral(false)},
-            ${q("trafficPaddingRatio")} = 0,
-            ${q("trafficPaddingMaxMbps")} = 0
-      WHERE ${q("trafficPaddingEnabled")} = ${boolLiteral(true)}
-         OR ${q("trafficPaddingRatio")} <> 0
-         OR ${q("trafficPaddingMaxMbps")} <> 0`,
+    `UPDATE ${q("tunnels")} SET ${q("trafficPaddingEnabled")} = ${boolLiteral(false)}, ${q("trafficPaddingRatio")} = 0, ${q("trafficPaddingMaxMbps")} = 0
+      WHERE ${q("trafficPaddingEnabled")} = ${boolLiteral(true)} OR ${q("trafficPaddingRatio")} <> 0 OR ${q("trafficPaddingMaxMbps")} <> 0`,
   );
-  const cleared = rawAffectedRows(result);
-  await setSetting(marker, String(Math.floor(Date.now() / 1000)));
-  return cleared;
-}
+  return rawAffectedRows(result);
+});
 
 function legacyRateLimitMbpsExpr(column: string) {
-  const q = quoteIdentifier;
   const col = q(column);
   const rounded = castInteger(`ROUND(${col} / 1048576.0)`);
   return `CASE WHEN ${col} >= 10240 THEN CASE WHEN ${rounded} < 1 THEN 1 ELSE ${rounded} END ELSE ${col} END`;
 }
 
-async function backfillRateLimitsToMbps() {
-  const marker = "rate-limit-mbps-v1";
-  if (await getSetting(marker)) return;
-  const q = quoteIdentifier;
-  await executeRaw(
-    `UPDATE ${q("users")}
-        SET ${q("gostRateLimitIn")} = ${legacyRateLimitMbpsExpr("gostRateLimitIn")},
-            ${q("gostRateLimitOut")} = ${legacyRateLimitMbpsExpr("gostRateLimitOut")}
-      WHERE ${q("gostRateLimitIn")} >= 10240 OR ${q("gostRateLimitOut")} >= 10240`,
-  );
-  await setSetting(marker, String(Math.floor(Date.now() / 1000)));
+const backfillRateLimitsToMbps = () => runOnceMigration("rate-limit-mbps-v1", undefined, async () => {
+  await executeRaw(`UPDATE ${q("users")} SET ${q("gostRateLimitIn")} = ${legacyRateLimitMbpsExpr("gostRateLimitIn")}, ${q("gostRateLimitOut")} = ${legacyRateLimitMbpsExpr("gostRateLimitOut")} WHERE ${q("gostRateLimitIn")} >= 10240 OR ${q("gostRateLimitOut")} >= 10240`);
   console.log("[Database] Backfilled tunnel rate limits from legacy byte-rate storage to Mbps values");
-}
+});
 
 async function repairFractionalPorts() {
   if (getDatabaseKind() !== "sqlite") return;
-  const marker = "repair-fractional-ports-v1";
-  if (await getSetting(marker)) return;
-  const q = quoteIdentifier;
-  const targets: Array<[string, string[]]> = [
-    ["forward_rules", ["sourcePort", "targetPort", "gostRelayPort", "tunnelExitPort", "udpOverTcpPort"]],
-    ["tunnels", ["listenPort"]],
-  ];
-  let repaired = 0;
-  for (const [table, columns] of targets) {
-    for (const column of columns) {
-      const result = await executeRaw(
-        `UPDATE ${q(table)} SET ${q(column)} = CAST(${q(column)} AS INTEGER) WHERE typeof(${q(column)}) = 'real'`,
-      );
-      repaired += rawAffectedRows(result);
+  const repaired = await runOnceMigration("repair-fractional-ports-v1", 0, async () => {
+    const targets: Array<[string, string[]]> = [
+      ["forward_rules", ["sourcePort", "targetPort", "gostRelayPort", "tunnelExitPort", "udpOverTcpPort"]],
+      ["tunnels", ["listenPort"]],
+    ];
+    let count = 0;
+    for (const [table, columns] of targets) {
+      for (const column of columns) {
+        count += rawAffectedRows(await executeRaw(`UPDATE ${q(table)} SET ${q(column)} = CAST(${q(column)} AS INTEGER) WHERE typeof(${q(column)}) = 'real'`));
+      }
     }
-  }
-  await setSetting(marker, String(Math.floor(Date.now() / 1000)));
+    return count;
+  });
   if (repaired > 0) console.warn(`[Database] Truncated fractional port values to integers rows=${repaired}`);
 }
 
-async function backfillLinkManagementSortOrder() {
-  const marker = "link-management-sort-order-v1";
-  if (await getSetting(marker)) return;
-  const q = quoteIdentifier;
+const backfillLinkManagementSortOrder = () => runOnceMigration("link-management-sort-order-v1", undefined, async () => {
   const fillTableOrder = async (table: string, whereSql = "", params: any[] = []) => {
-    const rows = await queryRaw<{ id: number }>(
-      `SELECT ${q("id")} FROM ${q(table)}${whereSql} ORDER BY ${q("createdAt")} DESC, ${q("id")} DESC`,
-      params,
-    );
+    const rows = await queryRaw<{ id: number }>(`SELECT ${q("id")} FROM ${q(table)}${whereSql} ORDER BY ${q("createdAt")} DESC, ${q("id")} DESC`, params);
     for (const [index, row] of rows.entries()) {
       await executeRaw(`UPDATE ${q(table)} SET ${q("sortOrder")} = ? WHERE ${q("id")} = ?`, [index, Number(row.id)]);
     }
   };
   await fillTableOrder("tunnels");
   await fillTableOrder("forward_groups", ` WHERE ${q("groupMode")} = ?`, ["port"]);
-  await setSetting(marker, String(Math.floor(Date.now() / 1000)));
   console.log("[Database] Backfilled link management display order");
-}
+});
 
-async function backfillForwardRuleSortOrder() {
-  const marker = "forward-rule-sort-order-v1";
-  if (await getSetting(marker)) return;
-  const q = quoteIdentifier;
-  const categorySql = `CASE
-    WHEN g.${q("groupMode")} = 'port' THEN 'local'
-    WHEN r.${q("tunnelId")} IS NOT NULL AND r.${q("tunnelId")} <> 0 THEN 'tunnel'
-    ELSE 'local'
-  END`;
+const backfillForwardRuleSortOrder = () => runOnceMigration("forward-rule-sort-order-v1", undefined, async () => {
+  const categorySql = `CASE WHEN g.${q("groupMode")} = 'port' THEN 'local' WHEN r.${q("tunnelId")} IS NOT NULL AND r.${q("tunnelId")} <> 0 THEN 'tunnel' ELSE 'local' END`;
   const rows = await queryRaw<{ id: number; userId: number; category: string }>(
-    `SELECT
-        r.${q("id")} AS ${q("id")},
-        r.${q("userId")} AS ${q("userId")},
-        ${categorySql} AS ${q("category")}
-       FROM ${q("forward_rules")} r
-       LEFT JOIN ${q("forward_groups")} g ON g.${q("id")} = r.${q("forwardGroupId")}
-      WHERE r.${q("pendingDelete")} = ${boolLiteral(false)}
-        AND r.${q("forwardGroupRuleId")} IS NULL
-        AND r.${q("id")} NOT IN (
-          SELECT ${q("ruleId")} FROM ${q("forward_group_members")} WHERE ${q("ruleId")} IS NOT NULL
-        )
+    `SELECT r.${q("id")} AS ${q("id")}, r.${q("userId")} AS ${q("userId")}, ${categorySql} AS ${q("category")}
+       FROM ${q("forward_rules")} r LEFT JOIN ${q("forward_groups")} g ON g.${q("id")} = r.${q("forwardGroupId")}
+      WHERE r.${q("pendingDelete")} = ${boolLiteral(false)} AND r.${q("forwardGroupRuleId")} IS NULL
+        AND r.${q("id")} NOT IN (SELECT ${q("ruleId")} FROM ${q("forward_group_members")} WHERE ${q("ruleId")} IS NOT NULL)
       ORDER BY r.${q("userId")} ASC, ${categorySql} ASC, r.${q("createdAt")} DESC, r.${q("id")} DESC`,
   );
   const counters = new Map<string, number>();
@@ -190,59 +131,25 @@ async function backfillForwardRuleSortOrder() {
     counters.set(key, index + 1);
     await executeRaw(`UPDATE ${q("forward_rules")} SET ${q("sortOrder")} = ? WHERE ${q("id")} = ?`, [index, Number(row.id)]);
   }
-  await setSetting(marker, String(Math.floor(Date.now() / 1000)));
   console.log("[Database] Backfilled forward rule display order");
-}
+});
 
-async function backfillTunnelExitGroups() {
-  const marker = "tunnel-exit-group-reference-v1";
-  if (await getSetting(marker)) return;
+const backfillTunnelExitGroups = () => runOnceMigration("tunnel-exit-group-reference-v1", undefined, async () => {
   const count = await backfillTunnelExitGroupReferences();
-  await setSetting(marker, String(Math.floor(Date.now() / 1000)));
   if (count > 0) console.log(`[Database] Backfilled tunnel exit group references count=${count}`);
-}
+});
+const repairPortForwardRuleHostReferencesOnce = () => runOnceMigration("port-forward-rule-host-reference-repair-v1", [] as any[], repairPortForwardRuleHostReferences);
+const migrateLegacyUserAvatarsOnce = () => runOnceMigration("legacy-user-avatar-preset-migration-v1", 0, migrateLegacyUserAvatars);
 
-async function repairPortForwardRuleHostReferencesOnce() {
-  const marker = "port-forward-rule-host-reference-repair-v1";
-  if (await getSetting(marker)) return [];
-  const repairs = await repairPortForwardRuleHostReferences();
-  await setSetting(marker, String(Math.floor(Date.now() / 1000)));
-  return repairs;
-}
+export const clearLegacyTunnelRuleLatencyHistoryOnce = () => runOnceMigration("tunnel-rule-exit-latency-v1", 0, async () =>
+  rawAffectedRows(await executeRaw(`DELETE FROM ${q("tcping_stats")} WHERE ${q("ruleId")} IN (SELECT ${q("id")} FROM ${q("forward_rules")} WHERE ${q("tunnelId")} IS NOT NULL AND ${q("tunnelId")} <> 0)`)),
+);
 
-async function migrateLegacyUserAvatarsOnce() {
-  const marker = "legacy-user-avatar-preset-migration-v1";
-  if (await getSetting(marker)) return 0;
-  const migrated = await migrateLegacyUserAvatars();
-  await setSetting(marker, String(Math.floor(Date.now() / 1000)));
-  return migrated;
-}
-
-export async function clearLegacyTunnelRuleLatencyHistoryOnce() {
-  const marker = "tunnel-rule-exit-latency-v1";
-  if (await getSetting(marker)) return 0;
-  const q = quoteIdentifier;
-  const result = await executeRaw(
-    `DELETE FROM ${q("tcping_stats")}
-      WHERE ${q("ruleId")} IN (
-        SELECT ${q("id")}
-          FROM ${q("forward_rules")}
-         WHERE ${q("tunnelId")} IS NOT NULL
-           AND ${q("tunnelId")} <> 0
-      )`,
-  );
-  const deleted = rawAffectedRows(result);
-  await setSetting(marker, String(Math.floor(Date.now() / 1000)));
-  return deleted;
-}
-
-export async function initDatabase() {
-  return withDatabaseMaintenanceBudget(() => initializeDatabaseWithBudget());
-}
+export const initDatabase = () => withDatabaseMaintenanceBudget(() => initializeDatabaseWithBudget());
 
 async function initializeDatabaseWithBudget() {
   const initializationStartedAt = Date.now();
-  const runInitializationStep = async <T>(name: string, work: () => Promise<T> | T) => {
+  const runStep = async <T>(name: string, work: () => Promise<T> | T) => {
     const startedAt = Date.now();
     const pendingWarning = setInterval(() => {
       console.warn(`[Database] initialization step pending step=${name} durationMs=${Date.now() - startedAt}; check database load, locks and permissions`);
@@ -256,13 +163,14 @@ async function initializeDatabaseWithBudget() {
     } finally {
       clearInterval(pendingWarning);
       const durationMs = Date.now() - startedAt;
-      if (durationMs >= 2_000) {
-        console.warn(`[Database] initialization step slow step=${name} durationMs=${durationMs}`);
-      }
+      if (durationMs >= 2_000) console.warn(`[Database] initialization step slow step=${name} durationMs=${durationMs}`);
     }
   };
+  const runOptional = (name: string, skipLabel: string, work: () => Promise<unknown>) =>
+    runStep(name, () => work().catch((error) => console.warn(`${skipLabel}:`, error instanceof Error ? error.message : String(error))));
+
   try {
-    const db = await runInitializationStep("connect", () => connectDatabase());
+    const db = await runStep("connect", () => connectDatabase());
     const kind = getDatabaseKind();
     if (!db || !kind) {
       databaseHealth.notConfigured();
@@ -270,95 +178,56 @@ async function initializeDatabaseWithBudget() {
       return { configured: false, ready: false, hasAdmin: false } as const;
     }
 
-    await runInitializationStep("schema", () => ensureDatabaseSchema());
-    await runInitializationStep("drop-retired-rule-groups", () => dropRetiredRuleGroupTablesOnce().catch((error) => {
-      console.warn("[Database] Retired rule group table cleanup skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("clear-legacy-traffic-padding", () => clearLegacyTrafficPaddingOnce().then((count) => {
-      if (count > 0) console.log(`[Database] Cleared legacy traffic padding settings count=${count}`);
-    }).catch((error) => {
-      console.warn("[Database] Legacy traffic padding cleanup skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("refresh-pool-settings", () => refreshDatabasePoolSettings().catch((error) => {
-      console.warn("[Database] Automatic pool sizing skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("clear-legacy-latency", () => clearLegacyTunnelRuleLatencyHistoryOnce().then((count) => {
-      if (count > 0) console.log(`[Database] Cleared legacy tunnel rule latency samples count=${count}`);
-    }).catch((error) => {
-      console.warn("[Database] Legacy tunnel rule latency cleanup skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("repair-rule-hosts", () => repairPortForwardRuleHostReferencesOnce().then((repairs) => {
-      if (repairs.length > 0) console.log(`[Database] Repaired stale port-forward rule hosts count=${repairs.length}`);
-    }).catch((error) => {
-      console.warn("[Database] Port-forward rule host repair skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("repair-port-conflicts", () => repairConflictingProtocolPortRules().then((repairs) => {
-      if (repairs.length > 0) console.warn(`[Database] Disabled conflicting same-port rules count=${repairs.length}`);
-    }).catch((error) => {
-      console.warn("[Database] Same-port rule conflict repair skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("repair-forward-groups", () => repairForwardGroupRuleIntegrity().then((repair) => {
-      const total = repair.orphanRules + repair.legacyRules + repair.legacyPointers + repair.orphanTemplates;
-      if (total > 0) {
-        console.warn(
-          `[Database] Repaired historical forward-group rule references orphanRules=${repair.orphanRules}`
-          + ` legacyRules=${repair.legacyRules} legacyPointers=${repair.legacyPointers}`
-          + ` orphanTemplates=${repair.orphanTemplates}`,
-        );
-      }
-    }).catch((error) => {
-      console.warn("[Database] Forward-group rule integrity repair skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("purge-pending-rules", () => purgeSettledPendingForwardRuleDeletes().then((count) => {
-      if (count > 0) console.log(`[Database] Purged settled pending forward rules count=${count}`);
-    }).catch((error) => {
-      console.warn("[Database] Pending forward rule purge skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("backfill-proxy-protocol", () => backfillTunnelProxyProtocolSplit().catch((error) => {
-      console.warn("[Database] PROXY Protocol split backfill skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("backfill-rate-limits", () => backfillRateLimitsToMbps().catch((error) => {
-      console.warn("[Database] Rate limit unit backfill skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("backfill-link-order", () => backfillLinkManagementSortOrder().catch((error) => {
-      console.warn("[Database] Link management sort order backfill skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("repair-fractional-ports", () => repairFractionalPorts().catch((error) => {
-      console.warn("[Database] Fractional port repair skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("backfill-rule-order", () => backfillForwardRuleSortOrder().catch((error) => {
-      console.warn("[Database] Forward rule sort order backfill skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("backfill-tunnel-exit-groups", () => backfillTunnelExitGroups().catch((error) => {
-      console.warn("[Database] Tunnel exit group reference backfill skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("backfill-traffic-buckets", () => ensureTrafficStatBucketsBackfilled().catch((error) => {
-      console.warn("[TrafficSummary] Startup bucket backfill skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("backfill-traffic-counters", () => ensureUserTrafficCountersBackfilled().catch((error) => {
-      console.warn("[TrafficCounter] Startup cumulative counter backfill skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("backfill-manual-entitlements", () => backfillManualEntitlementsFromEffectiveUsers().catch((error) => {
-      console.warn("[Database] Manual entitlement backfill skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("seed-dev-panel", () => seedDevPanelData().catch((error) => {
-      console.warn("[DevPanel] Seed data skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("postgres-health-check", () => maintainCurrentPostgresqlDatabase().catch((error) => {
-      console.warn("[PostgreSQL] Startup health check skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    await runInitializationStep("mysql-health-check", () => maintainCurrentMysqlDatabase().catch((error) => {
-      console.warn("[MySQL] Startup health check skipped:", error instanceof Error ? error.message : String(error));
-    }));
-    const migratedAvatars = await runInitializationStep("migrate-avatars", () => migrateLegacyUserAvatarsOnce());
-    if (migratedAvatars > 0) {
-      console.log(`[Database] Migrated legacy preset avatars count=${migratedAvatars}`);
-    }
-    const seededDefaultAdmin = await runInitializationStep("seed-default-admin", () => ensureDefaultAdminUser());
-    if (seededDefaultAdmin) {
-      console.log(`[Database] Seeded default administrator account (${DEFAULT_ADMIN_USERNAME}); password change required on first login`);
-    }
-    const hasAdmin = await runInitializationStep("check-admin", () => hasAdminUser());
+    await runStep("schema", () => ensureDatabaseSchema());
+    const optionalSteps: Array<[string, string, () => Promise<unknown>]> = [
+      ["drop-retired-rule-groups", "[Database] Retired rule group table cleanup skipped", dropRetiredRuleGroupTablesOnce],
+      ["clear-legacy-traffic-padding", "[Database] Legacy traffic padding cleanup skipped", async () => {
+        const count = await clearLegacyTrafficPaddingOnce();
+        if (count > 0) console.log(`[Database] Cleared legacy traffic padding settings count=${count}`);
+      }],
+      ["refresh-pool-settings", "[Database] Automatic pool sizing skipped", refreshDatabasePoolSettings],
+      ["clear-legacy-latency", "[Database] Legacy tunnel rule latency cleanup skipped", async () => {
+        const count = await clearLegacyTunnelRuleLatencyHistoryOnce();
+        if (count > 0) console.log(`[Database] Cleared legacy tunnel rule latency samples count=${count}`);
+      }],
+      ["repair-rule-hosts", "[Database] Port-forward rule host repair skipped", async () => {
+        const repairs = await repairPortForwardRuleHostReferencesOnce();
+        if (repairs.length > 0) console.log(`[Database] Repaired stale port-forward rule hosts count=${repairs.length}`);
+      }],
+      ["repair-port-conflicts", "[Database] Same-port rule conflict repair skipped", async () => {
+        const repairs = await repairConflictingProtocolPortRules();
+        if (repairs.length > 0) console.warn(`[Database] Disabled conflicting same-port rules count=${repairs.length}`);
+      }],
+      ["repair-forward-groups", "[Database] Forward-group rule integrity repair skipped", async () => {
+        const r = await repairForwardGroupRuleIntegrity();
+        if (r.orphanRules + r.legacyRules + r.legacyPointers + r.orphanTemplates > 0) {
+          console.warn(`[Database] Repaired historical forward-group rule references orphanRules=${r.orphanRules} legacyRules=${r.legacyRules} legacyPointers=${r.legacyPointers} orphanTemplates=${r.orphanTemplates}`);
+        }
+      }],
+      ["purge-pending-rules", "[Database] Pending forward rule purge skipped", async () => {
+        const count = await purgeSettledPendingForwardRuleDeletes();
+        if (count > 0) console.log(`[Database] Purged settled pending forward rules count=${count}`);
+      }],
+      ["backfill-proxy-protocol", "[Database] PROXY Protocol split backfill skipped", backfillTunnelProxyProtocolSplit],
+      ["backfill-rate-limits", "[Database] Rate limit unit backfill skipped", backfillRateLimitsToMbps],
+      ["backfill-link-order", "[Database] Link management sort order backfill skipped", backfillLinkManagementSortOrder],
+      ["repair-fractional-ports", "[Database] Fractional port repair skipped", repairFractionalPorts],
+      ["backfill-rule-order", "[Database] Forward rule sort order backfill skipped", backfillForwardRuleSortOrder],
+      ["backfill-tunnel-exit-groups", "[Database] Tunnel exit group reference backfill skipped", backfillTunnelExitGroups],
+      ["backfill-traffic-buckets", "[TrafficSummary] Startup bucket backfill skipped", ensureTrafficStatBucketsBackfilled],
+      ["backfill-traffic-counters", "[TrafficCounter] Startup cumulative counter backfill skipped", ensureUserTrafficCountersBackfilled],
+      ["backfill-manual-entitlements", "[Database] Manual entitlement backfill skipped", backfillManualEntitlementsFromEffectiveUsers],
+      ["seed-dev-panel", "[DevPanel] Seed data skipped", seedDevPanelData],
+      ["postgres-health-check", "[PostgreSQL] Startup health check skipped", maintainCurrentPostgresqlDatabase],
+      ["mysql-health-check", "[MySQL] Startup health check skipped", maintainCurrentMysqlDatabase],
+    ];
+    for (const [name, label, work] of optionalSteps) await runOptional(name, label, work);
+
+    const migratedAvatars = await runStep("migrate-avatars", migrateLegacyUserAvatarsOnce);
+    if (migratedAvatars > 0) console.log(`[Database] Migrated legacy preset avatars count=${migratedAvatars}`);
+    const seededDefaultAdmin = await runStep("seed-default-admin", ensureDefaultAdminUser);
+    if (seededDefaultAdmin) console.log(`[Database] Seeded default administrator account (${DEFAULT_ADMIN_USERNAME}); password change required on first login`);
+    const hasAdmin = await runStep("check-admin", hasAdminUser);
     console.log(`[Database] Initialization complete (${kind}, ${hasAdmin ? "admin exists" : "no admin yet"}) durationMs=${Date.now() - initializationStartedAt}`);
     databaseHealth.healthy();
     return { configured: true, ready: true, hasAdmin, kind } as const;
@@ -370,49 +239,28 @@ async function initializeDatabaseWithBudget() {
   }
 }
 
-export async function ensureConfiguredDatabase() {
-  const db = await getDb();
-  if (!db || !getDatabaseKind()) return false;
-  await ensureDatabaseSchema();
-  return true;
-}
-
 export const DEFAULT_ADMIN_USERNAME = "JustForward";
 export const DEFAULT_ADMIN_PASSWORD = "JustForward";
 
 export async function hasAdminUser() {
   const db = await getDb();
   if (!db) return false;
-  const rows = await db.select({ id: users.id }).from(users).where(eq(users.role, "admin")).limit(1);
-  return rows.length > 0;
+  return (await db.select({ id: users.id }).from(users).where(eq(users.role, "admin")).limit(1)).length > 0;
 }
 
 async function lockDefaultAdminInit() {
   const kind = getDatabaseKind();
   if (!kind || kind === "sqlite") return;
-  const table = quoteIdentifier("system_settings");
-  const key = quoteIdentifier("key");
-  const value = quoteIdentifier("value");
-  const updatedAt = quoteIdentifier("updatedAt");
-  const now = Math.floor(Date.now() / 1000);
-  if (kind === "postgresql") {
-    await executeRaw(
-      `INSERT INTO ${table} (${key}, ${value}, ${updatedAt}) VALUES (?, ?, ?) ON CONFLICT (${key}) DO NOTHING`,
-      ["setupAdminInitLock", "1", now],
-    );
-  } else {
-    await executeRaw(
-      `INSERT IGNORE INTO ${table} (${key}, ${value}, ${updatedAt}) VALUES (?, ?, ?)`,
-      ["setupAdminInitLock", "1", now],
-    );
-  }
+  const table = q("system_settings"), key = q("key"), value = q("value"), updatedAt = q("updatedAt");
+  const sql = kind === "postgresql"
+    ? `INSERT INTO ${table} (${key}, ${value}, ${updatedAt}) VALUES (?, ?, ?) ON CONFLICT (${key}) DO NOTHING`
+    : `INSERT IGNORE INTO ${table} (${key}, ${value}, ${updatedAt}) VALUES (?, ?, ?)`;
+  await executeRaw(sql, ["setupAdminInitLock", "1", Math.floor(Date.now() / 1000)]);
   await queryRaw(`SELECT ${key} FROM ${table} WHERE ${key} = ? FOR UPDATE`, ["setupAdminInitLock"]);
 }
 
 export async function ensureDefaultAdminUser(): Promise<boolean> {
-  if (isDevPanelMode()) return false;
-  const db = await getDb();
-  if (!db) return false;
+  if (isDevPanelMode() || !await getDb()) return false;
   return withDatabaseTransaction(async () => {
     await lockDefaultAdminInit();
     if (await hasAdminUser()) return false;

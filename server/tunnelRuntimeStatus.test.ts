@@ -233,6 +233,103 @@ test("tunnels.delete with confirmRules deletes associated rules post-commit and 
       await tunnelCaller.delete({ id: migSrc.id, migrateToTunnelId: migDst.id });
       migHandles.forEach((h) => h.close());
       assert.deepEqual(migRefreshed.sort((a, b) => a - b), [1, 2, 3, 4, 5, 6], "migrateToTunnelId must refresh sourceHops and targetHops in addition to entry/exit hosts");
+
+      // replaceForwardGroupMembers must validate targetHostIdForMember before modifying existing members/rules (atomic transaction)
+      const groupRepo = await import(url("server/repositories/forwardGroupRepository.ts"));
+      const protectedGroupId = await groupRepo.createForwardGroup({
+        name: "atomic-members-group",
+        groupMode: "port",
+        groupType: "host",
+        forwardType: "gost",
+        protocol: "tcp",
+        sourcePort: 18500,
+        targetIp: "203.0.113.88",
+        targetPort: 443,
+        userId: 1,
+        isEnabled: true,
+      }, [{ memberType: "host", hostId: 1, priority: 0, isEnabled: true }]);
+      await assert.rejects(
+        () => groupRepo.replaceForwardGroupMembers(protectedGroupId, [{ memberType: "host", hostId: 999999, priority: 0, isEnabled: true }]),
+        /不存在|Host|主机/,
+      );
+      const intactMembers = await runtime.queryRaw('SELECT "hostId" FROM "forward_group_members" WHERE "groupId" = ?', [protectedGroupId]);
+      assert.deepEqual(intactMembers.map((m) => Number(m.hostId)), [1], "failed replacement must not delete existing members");
+
+      // deleteForwardGroup must reject deleting entry/exit groups referenced by chain groups or tunnels,
+      // while multi-entry -> single-entry tunnel downgrade clears entryGroupId before cleaning up __tunnel_entry_*.
+      const sharedEntryId = await groupRepo.createForwardGroup({
+        name: "chain-ref-entry",
+        groupMode: "entry",
+        groupType: "host",
+        domain: "entry-ref.example.test",
+        recordType: "A",
+        forwardType: "gost",
+        protocol: "both",
+        sourcePort: 1,
+        targetIp: "0.0.0.0",
+        targetPort: 1,
+        userId: 1,
+        isEnabled: true,
+      }, [{ memberType: "host", hostId: 1, priority: 0, isEnabled: true }]);
+      await runtime.executeRaw(
+        'INSERT INTO "forward_groups" ("id", "userId", "name", "groupMode", "groupType", "entryGroupId", "targetIp", "isEnabled") VALUES (701, 1, ?, ?, ?, ?, ?, 1)',
+        ["ref-chain", "chain", "host", sharedEntryId, "203.0.113.70"],
+      );
+      await assert.rejects(() => groupRepo.deleteForwardGroup(sharedEntryId), /转发链|引用/);
+      await runtime.executeRaw('DELETE FROM "forward_groups" WHERE "id" = 701');
+
+      const multiEntryTunnel = await tunnelCaller.create({
+        name: "downgrade-multi-entry",
+        entryHostIds: [1, 2],
+        exitHostIds: [3],
+        mode: "tls",
+      });
+      const multiTunnelRow = (await runtime.queryRaw('SELECT "entryGroupId" FROM "tunnels" WHERE "id" = ?', [multiEntryTunnel.id]))[0];
+      const internalEntryGroupId = Number(multiTunnelRow.entryGroupId);
+      assert.ok(internalEntryGroupId > 0);
+      await assert.rejects(() => groupRepo.deleteForwardGroup(internalEntryGroupId), /隧道引用/);
+      await tunnelCaller.update({ id: multiEntryTunnel.id, entryHostIds: [1], exitHostIds: [3] });
+      assert.equal((await runtime.queryRaw('SELECT "entryGroupId" FROM "tunnels" WHERE "id" = ?', [multiEntryTunnel.id]))[0].entryGroupId, null);
+      assert.equal((await runtime.queryRaw('SELECT "id" FROM "forward_groups" WHERE "id" = ?', [internalEntryGroupId])).length, 0, "downgrading multi-entry tunnel must clean up obsolete internal entry group");
+
+      // Cross-host concurrent tunnel runtime status updates must serialize under tunnel-runtime-status:<id>
+      const express = (await import("express")).default;
+      const { registerAgentStatusRoutes } = await import(url("server/agentStatusRoutes.ts"));
+      await runtime.executeRaw('UPDATE "hosts" SET "agentToken" = ? WHERE "id" = 3', ["st-tok-3"]);
+      await runtime.executeRaw('UPDATE "hosts" SET "agentToken" = ? WHERE "id" = 4', ["st-tok-4"]);
+      const lbTunnel = await tunnelCaller.create({
+        name: "concurrent-status-lb",
+        entryHostIds: [1],
+        exitHostIds: [3, 4],
+        mode: "tls",
+        loadBalanceEnabled: true,
+        loadBalanceStrategy: "round_robin",
+      });
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => { req.agentToken = String(req.headers["x-agent-token"] || ""); next(); });
+      registerAgentStatusRoutes(app);
+      const statusServer = app.listen(0, "127.0.0.1");
+      await new Promise((resolve) => statusServer.once("listening", resolve));
+      const postStatus = async (token, isRunning) => {
+        const res = await fetch("http://127.0.0.1:" + statusServer.address().port + "/api/agent/rule-status", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-agent-token": token },
+          body: JSON.stringify({ statusType: "tunnel", tunnelId: lbTunnel.id, isRunning }),
+        });
+        assert.equal(res.status, 200);
+      };
+      try {
+        await Promise.all([postStatus("st-tok-3", true), postStatus("st-tok-4", false)]);
+        const lbRow = (await runtime.queryRaw('SELECT "isRunning" FROM "tunnels" WHERE "id" = ?', [lbTunnel.id]))[0];
+        assert.equal(Boolean(lbRow.isRunning), true, "DB isRunning must stay synchronized with aggregated multi-exit status");
+        await postStatus("st-tok-3", false);
+        const lbRowAfterBothDown = (await runtime.queryRaw('SELECT "isRunning" FROM "tunnels" WHERE "id" = ?', [lbTunnel.id]))[0];
+        assert.equal(Boolean(lbRowAfterBothDown.isRunning), false);
+      } finally {
+        statusServer.closeAllConnections();
+        await new Promise((resolve) => statusServer.close(resolve));
+      }
     } finally {
       await runtime.closeDatabase();
     }

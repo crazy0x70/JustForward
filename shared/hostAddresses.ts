@@ -1,5 +1,4 @@
 export type HostIpFamily = "ipv4" | "ipv6";
-export type HostDdnsIpVersion = HostIpFamily | "both";
 export const MAX_HOST_ADDRESSES = 128;
 
 /** Canonical IP literals only; usable by the server and browser alike. */
@@ -29,8 +28,4 @@ export function withHostPrimary(addresses: string[], primary: unknown, family: H
   const list = parseHostAddresses(addresses, family);
   if (!ip || list.includes(ip)) return list;
   return [...list.slice(0, MAX_HOST_ADDRESSES - 1), ip].sort();
-}
-export function normalizeHostDdnsIpVersion(value: unknown, recordType?: unknown): HostDdnsIpVersion {
-  if (value === "both" || (!value && recordType === "BOTH")) return "both";
-  return value === "ipv6" || (!value && recordType === "AAAA") ? "ipv6" : "ipv4";
 }

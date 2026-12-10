@@ -6,7 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,20 +14,7 @@ import (
 	"time"
 )
 
-func listenPortOwnerPIDs(port int) []int {
-	seen := map[int]bool{}
-	for _, protocol := range []string{"tcp", "udp"} {
-		for _, pid := range listenPortOwnerPIDsForProtocol(port, protocol) {
-			seen[pid] = true
-		}
-	}
-	pids := make([]int, 0, len(seen))
-	for pid := range seen {
-		pids = append(pids, pid)
-	}
-	sort.Ints(pids)
-	return pids
-}
+var ssPIDPattern = regexp.MustCompile(`pid=([0-9]+)`)
 
 func listenPortOwnerPIDsForProtocol(port int, protocol string) []int {
 	if port <= 0 {
@@ -36,28 +23,24 @@ func listenPortOwnerPIDsForProtocol(port int, protocol string) []int {
 	if _, err := exec.LookPath("ss"); err != nil {
 		return nil
 	}
-	portText := strconv.Itoa(port)
 	args := []string{"-H", "-ltnp"}
 	if normalizeRuntimeProtocol(protocol) == "udp" {
 		args = []string{"-H", "-lunp"}
 	}
 	out, _ := commandCombinedOutputWithTimeout(3*time.Second, "ss", args...)
-	text := filterListenPortLines(string(out), portText)
+	text := filterListenPortLines(string(out), strconv.Itoa(port))
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	re := regexp.MustCompile(`pid=([0-9]+)`)
 	seen := map[int]bool{}
 	var pids []int
-	for _, match := range re.FindAllStringSubmatch(text, -1) {
-		pid, err := strconv.Atoi(match[1])
-		if err != nil || pid <= 0 || seen[pid] {
-			continue
+	for _, match := range ssPIDPattern.FindAllStringSubmatch(text, -1) {
+		if pid, err := strconv.Atoi(match[1]); err == nil && pid > 0 && !seen[pid] {
+			seen[pid] = true
+			pids = append(pids, pid)
 		}
-		seen[pid] = true
-		pids = append(pids, pid)
 	}
-	sort.Ints(pids)
+	slices.Sort(pids)
 	return pids
 }
 
@@ -216,44 +199,29 @@ func (s *runtimeListenSnapshot) protocolPortReady(port int, protocol string, pro
 	ownerSeen := false
 	enforceInstancePID := isNamedAgentInstance() || hostHasOtherAgentInstances()
 	var ownedPIDs map[int]bool
-	var pidPattern *regexp.Regexp
 	for _, line := range lines {
 		lower := strings.ToLower(line)
-		if strings.Contains(lower, "users:") || strings.Contains(lower, "pid=") {
-			ownerSeen = true
-			needleMatched := false
-			for _, needle := range needles {
-				if strings.Contains(lower, needle) {
-					needleMatched = true
-					break
-				}
-			}
-			if !needleMatched {
-				continue
-			}
-			if enforceInstancePID && strings.Contains(lower, "pid=") {
-				if pidPattern == nil {
-					pidPattern = regexp.MustCompile(`pid=([0-9]+)`)
-				}
-				matches := pidPattern.FindAllStringSubmatch(line, -1)
-				if len(matches) > 0 {
-					if ownedPIDs == nil {
-						ownedPIDs = instanceOwnedListenerPIDs()
-					}
-					pidOwned := false
-					for _, m := range matches {
-						if pid, err := strconv.Atoi(m[1]); err == nil && ownedPIDs[pid] {
-							pidOwned = true
-							break
-						}
-					}
-					if !pidOwned {
-						continue
-					}
-				}
-			}
-			return true
+		if !strings.Contains(lower, "users:") && !strings.Contains(lower, "pid=") {
+			continue
 		}
+		ownerSeen = true
+		if !slices.ContainsFunc(needles, func(needle string) bool { return strings.Contains(lower, needle) }) {
+			continue
+		}
+		if enforceInstancePID && strings.Contains(lower, "pid=") {
+			if matches := ssPIDPattern.FindAllStringSubmatch(line, -1); len(matches) > 0 {
+				if ownedPIDs == nil {
+					ownedPIDs = instanceOwnedListenerPIDs()
+				}
+				if !slices.ContainsFunc(matches, func(m []string) bool {
+					pid, err := strconv.Atoi(m[1])
+					return err == nil && ownedPIDs[pid]
+				}) {
+					continue
+				}
+			}
+		}
+		return true
 	}
 	return !ownerSeen
 }
@@ -321,12 +289,36 @@ func waitForActionListenPortFree(a action, timeout time.Duration) bool {
 	}
 }
 
+func parseExplicitDynamicRealmServiceName(name string) (proto string, port int, ok bool) {
+	kind, pr, p, matched := parseManagedPerPortServiceName(name)
+	if !matched || kind != "realm" {
+		return "", 0, false
+	}
+	// Only match explicit-protocol service names (justforward-realm-<tcp|udp|both>-<port>).
+	// Legacy proto-less "justforward-realm-<port>" is emitted alongside TCP rules
+	// and must not be treated as proto="both" against a sibling UDP endpoint.
+	if name != realmProcessName(p, pr) {
+		return "", 0, false
+	}
+	return pr, p, true
+}
+
+func detectSystemInitForService(name string) (agentServiceManagerKind, string) {
+	_, alpineErr := os.Stat("/etc/alpine-release")
+	_, systemdErr := os.Stat("/run/systemd/system")
+	return detectInitSystemWithSysV(alpineErr == nil, systemdErr == nil, findExecutableSysVScript(name), exec.LookPath)
+}
+
 func managedServiceActive(name string) bool {
 	name = sanitizeServiceName(name)
 	if name == "" {
 		return false
 	}
 	if processSupervisor.isActive(name) {
+		cacheManagedServiceActivity(name, true)
+		return true
+	}
+	if proto, port, ok := parseExplicitDynamicRealmServiceName(name); ok && isDynamicRealmPortActive(port, proto) {
 		cacheManagedServiceActivity(name, true)
 		return true
 	}
@@ -342,10 +334,7 @@ func managedServiceActive(name string) bool {
 		return false
 	}
 	active := false
-	_, alpineErr := os.Stat("/etc/alpine-release")
-	_, systemdErr := os.Stat("/run/systemd/system")
-	kind, bin := detectInitSystemWithSysV(alpineErr == nil, systemdErr == nil, findExecutableSysVScript(name), exec.LookPath)
-	switch kind {
+	switch kind, bin := detectSystemInitForService(name); kind {
 	case serviceManagerOpenRC:
 		_, err := commandCombinedOutputWithTimeout(10*time.Second, bin, name, "status")
 		active = err == nil
@@ -411,26 +400,32 @@ func cleanupLocalManagedRuleServices(a action) {
 }
 
 func cleanupManagedService(name string) {
-	name = sanitizeServiceName(name)
-	if name == "" {
+	if !stopManagedServiceProcess(name) {
 		return
 	}
-	processSupervisor.stop(name)
-	reclaimOrphanedManagedServiceByName(name)
-	_ = os.Remove(agentStateDir + "/service_" + name + ".signature")
-	cacheManagedServiceActivity(name, false)
+	_ = os.Remove(agentStateDir + "/service_" + sanitizeServiceName(name) + ".signature")
 }
 
-var stopManagedServiceProcessForHandoff = stopManagedServiceProcess
-var restartManagedServiceProcessForHandoff = restartManagedService
+var (
+	stopManagedServiceProcessForHandoff    = stopManagedServiceProcess
+	restartManagedServiceProcessForHandoff = restartManagedService
+)
 
 func stopManagedServiceProcess(name string) bool {
 	name = sanitizeServiceName(name)
 	if name == "" {
 		return false
 	}
+	if proto, port, ok := parseExplicitDynamicRealmServiceName(name); ok {
+		removeDynamicRealmEndpoint(port, proto)
+	}
 	processSupervisor.stop(name)
 	reclaimOrphanedManagedServiceByName(name)
+	if name == realmTunnelExitServiceName {
+		_ = os.Remove(realmTunnelExitSocketPath())
+	} else if name == realmRuntimeServiceName {
+		_ = os.Remove(realmSharedSocketPath())
+	}
 	cacheManagedServiceActivity(name, false)
 	return true
 }
@@ -438,6 +433,9 @@ func stopManagedServiceProcess(name string) bool {
 func unknownManagedListenerCleanupNeeded(port int, protocol string) bool {
 	if !validActionPort(port) {
 		return false
+	}
+	if isDynamicRealmPortActive(port, protocol) {
+		return true
 	}
 	for _, proto := range runtimeProtocols(protocol) {
 		if listenPortBusy(proto, port) {
@@ -457,38 +455,37 @@ func restartManagedService(name string) {
 	if name == "" {
 		return
 	}
+	var err error
+	handled := true
 	switch name {
 	case runtimeServiceName:
-		err := startOrRestartManagedGostRuntime(runtimeServiceName, runtimeConfigPath, true)
-		cacheManagedServiceActivity(name, err == nil)
-		return
+		err = startOrRestartManagedGostRuntime(runtimeServiceName, runtimeConfigPath, true)
 	case tunnelRuntimeServiceName:
-		err := startOrRestartManagedGostRuntime(tunnelRuntimeServiceName, tunnelRuntimeConfigPath, true)
-		cacheManagedServiceActivity(name, err == nil)
-		return
+		err = startOrRestartManagedGostRuntime(tunnelRuntimeServiceName, tunnelRuntimeConfigPath, true)
 	case realmTunnelExitServiceName:
-		err := syncRealmTunnelExitRuntime(true)
-		cacheManagedServiceActivity(name, err == nil)
+		err = syncRealmTunnelExitRuntime(true)
+	default:
+		handled = false
+	}
+	if handled {
+		cacheManagedServiceActivity(name, err == nil && (processSupervisor.isActive(name) || hasHealthyAdoptedUnmanagedService(name)))
 		return
 	}
 	if isNamedAgentInstance() {
 		cacheManagedServiceActivity(name, false)
 		return
 	}
-	_, alpineErr := os.Stat("/etc/alpine-release")
-	_, systemdErr := os.Stat("/run/systemd/system")
-	kind, bin := detectInitSystemWithSysV(alpineErr == nil, systemdErr == nil, findExecutableSysVScript(name), exec.LookPath)
 	ok := false
-	switch kind {
+	switch kind, bin := detectSystemInitForService(name); kind {
 	case serviceManagerOpenRC:
-		_, err := commandCombinedOutputWithTimeout(30*time.Second, bin, name, "restart")
+		_, err = commandCombinedOutputWithTimeout(30*time.Second, bin, name, "restart")
 		ok = err == nil
 	case serviceManagerSystemd:
 		_, _ = commandCombinedOutputWithTimeout(10*time.Second, bin, "reset-failed", name+".service")
-		_, err := commandCombinedOutputWithTimeout(30*time.Second, bin, "restart", name+".service")
+		_, err = commandCombinedOutputWithTimeout(30*time.Second, bin, "restart", name+".service")
 		ok = err == nil
 	case serviceManagerSysV:
-		_, err := commandCombinedOutputWithTimeout(30*time.Second, bin, "restart")
+		_, err = commandCombinedOutputWithTimeout(30*time.Second, bin, "restart")
 		ok = err == nil
 	}
 	cacheManagedServiceActivity(name, ok)
@@ -508,22 +505,16 @@ func sanitizeServiceName(name string) string {
 	return name
 }
 
-func commandExists(name string) bool {
-	_, err := exec.LookPath(name)
-	return err == nil
-}
-
-func isSystemdHost() bool {
-	if _, err := os.Stat("/etc/alpine-release"); err == nil {
-		return false
+func writeRulePortStateFiles(sourcePort, ruleID, tunnelID int, forwardType, targetIP string, targetPort int, protocol string) {
+	_ = os.MkdirAll(agentStateDir, 0755)
+	port := strconv.Itoa(sourcePort)
+	resetTrafficStateIfRuleChanged(port, ruleID)
+	_ = os.WriteFile(agentStateDir+"/port_"+port+".rule", []byte(strconv.Itoa(ruleID)), 0644)
+	_ = os.WriteFile(agentStateDir+"/port_"+port+".fwtype", []byte(forwardType), 0644)
+	writeRuleTunnelState(port, tunnelID)
+	if targetIP != "" && targetPort > 0 {
+		_ = os.WriteFile(agentStateDir+"/target_"+port+".info", []byte(fmt.Sprintf("%s\n%d\n%s\n", targetIP, targetPort, normalizeRuntimeProtocol(protocol))), 0644)
 	}
-	if !commandExists("systemctl") {
-		return false
-	}
-	if st, err := os.Stat("/run/systemd/system"); err == nil && st.IsDir() {
-		return true
-	}
-	return false
 }
 
 func writeState(a action) {
@@ -534,15 +525,7 @@ func writeState(a action) {
 	if a.RuleID <= 0 {
 		return
 	}
-	_ = os.MkdirAll(agentStateDir, 0755)
-	port := strconv.Itoa(a.SourcePort)
-	resetTrafficStateIfRuleChanged(port, a.RuleID)
-	_ = os.WriteFile(agentStateDir+"/port_"+port+".rule", []byte(strconv.Itoa(a.RuleID)), 0644)
-	_ = os.WriteFile(agentStateDir+"/port_"+port+".fwtype", []byte(a.ForwardType), 0644)
-	writeRuleTunnelState(port, a.TunnelID)
-	if a.TargetIP != "" && a.TargetPort > 0 {
-		_ = os.WriteFile(agentStateDir+"/target_"+port+".info", []byte(fmt.Sprintf("%s\n%d\n%s\n", a.TargetIP, a.TargetPort, normalizeRuntimeProtocol(a.Protocol))), 0644)
-	}
+	writeRulePortStateFiles(a.SourcePort, a.RuleID, a.TunnelID, a.ForwardType, a.TargetIP, a.TargetPort, a.Protocol)
 }
 
 func writeTunnelState(a action) {
@@ -565,68 +548,30 @@ func writeRuleTunnelState(port string, tunnelID int) {
 }
 
 func writeRunningRuleState(r runningRule) {
-	if r.RuleID <= 0 || r.SourcePort <= 0 {
-		return
-	}
-	_ = os.MkdirAll(agentStateDir, 0755)
-	port := strconv.Itoa(r.SourcePort)
-	resetTrafficStateIfRuleChanged(port, r.RuleID)
-	_ = os.WriteFile(agentStateDir+"/port_"+port+".rule", []byte(strconv.Itoa(r.RuleID)), 0644)
-	_ = os.WriteFile(agentStateDir+"/port_"+port+".fwtype", []byte(r.ForwardType), 0644)
-	writeRuleTunnelState(port, r.TunnelID)
-	if r.TargetIP != "" && r.TargetPort > 0 {
-		_ = os.WriteFile(agentStateDir+"/target_"+port+".info", []byte(fmt.Sprintf("%s\n%d\n%s\n", r.TargetIP, r.TargetPort, normalizeRuntimeProtocol(r.Protocol))), 0644)
+	if r.RuleID > 0 && r.SourcePort > 0 {
+		writeRulePortStateFiles(r.SourcePort, r.RuleID, r.TunnelID, r.ForwardType, r.TargetIP, r.TargetPort, r.Protocol)
 	}
 }
 
 func runningRuleStateWriteProtected(r runningRule, protectedPorts map[string]bool) bool {
-	if r.SourcePort <= 0 {
-		return false
-	}
-	return protectedActionMatchesPort(protectedPorts, strconv.Itoa(r.SourcePort), r.Protocol)
+	return r.SourcePort > 0 && protectedActionMatchesPort(protectedPorts, strconv.Itoa(r.SourcePort), r.Protocol)
 }
 
-func readRuleIDByPort(port string) int {
-	b, err := os.ReadFile(agentStateDir + "/port_" + port + ".rule")
-	if err != nil {
-		return 0
-	}
-	id, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	return id
-}
-
-func readForwardTypeByPort(port string) string {
-	b, err := os.ReadFile(agentStateDir + "/port_" + port + ".fwtype")
+func readStateText(relPath string) string {
+	b, err := os.ReadFile(agentStateDir + "/" + relPath)
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(b))
 }
 
-func readRuleTunnelIDByPort(port string) int {
-	b, err := os.ReadFile(agentStateDir + "/port_" + port + ".tunnel")
-	if err != nil {
-		return 0
-	}
-	id, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	return id
-}
-
-func readTunnelIDByPort(port string) int {
-	b, err := os.ReadFile(agentStateDir + "/tunnel_" + port + ".id")
-	if err != nil {
-		return 0
-	}
-	id, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	return id
-}
-
+func readStateInt(relPath string) int          { return atoi(readStateText(relPath)) }
+func readRuleIDByPort(port string) int         { return readStateInt("port_" + port + ".rule") }
+func readForwardTypeByPort(port string) string { return readStateText("port_" + port + ".fwtype") }
+func readRuleTunnelIDByPort(port string) int   { return readStateInt("port_" + port + ".tunnel") }
+func readTunnelIDByPort(port string) int       { return readStateInt("tunnel_" + port + ".id") }
 func readTunnelForwardTypeByPort(port string) string {
-	b, err := os.ReadFile(agentStateDir + "/tunnel_" + port + ".fwtype")
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
+	return readStateText("tunnel_" + port + ".fwtype")
 }
 
 func resetTrafficStateIfRuleChanged(port string, nextRuleID int) {
@@ -737,11 +682,12 @@ func iptablesAgentIsIPAddress(value string) bool {
 }
 
 func removeStateByPort(port string) {
-	_ = os.Remove(agentStateDir + "/port_" + port + ".rule")
-	_ = os.Remove(agentStateDir + "/port_" + port + ".fwtype")
-	_ = os.Remove(agentStateDir + "/port_" + port + ".tunnel")
-	_ = os.Remove(agentStateDir + "/target_" + port + ".info")
-	_ = os.Remove(agentStateDir + "/traffic_" + port + ".prev")
+	for _, rel := range []string{
+		"/port_" + port + ".rule", "/port_" + port + ".fwtype", "/port_" + port + ".tunnel",
+		"/target_" + port + ".info", "/traffic_" + port + ".prev",
+	} {
+		_ = os.Remove(agentStateDir + rel)
+	}
 	invalidateTrafficPrev(port)
 	clearFreshProcessConnectionCounter(port, 0)
 	removeTunnelStateByPort(port)
@@ -814,20 +760,19 @@ func nftProcessConnectionLayoutPresent(port int, protocol string) bool {
 	p := strconv.Itoa(port)
 	marker := jfStatComment(p, "conn")
 	for _, proto := range runtimeProtocols(protocol) {
-		inMatch := proto + " dport " + p
-		found := false
-		for _, line := range strings.Split(chainOut, "\n") {
-			if strings.Contains(line, marker) && strings.Contains(line, inMatch) &&
-				strings.Contains(line, "ct state new") && strings.Contains(line, "ct status != confirmed") {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !nftLinesMatchAll(chainOut, marker, proto+" dport "+p, "ct state new", "ct status != confirmed") {
 			return false
 		}
 	}
 	return true
+}
+
+func addNftProcessCounterRule(chain, proto, portMatch, p, marker string) bool {
+	if _, err := nftExec("add", "rule", "inet", nftProcessTrafficTable, chain, "meta", "l4proto", proto, proto, portMatch, p, "counter", "comment", fmt.Sprintf("%q", marker)); err == nil {
+		return true
+	}
+	_, err2 := nftExec("add", "rule", "inet", nftProcessTrafficTable, chain, "meta", "l4proto", proto, proto, portMatch, p, "comment", fmt.Sprintf("%q", marker), "counter")
+	return err2 == nil
 }
 
 func installNftProcessCountingRules(port int, protocol string, skipExisting bool) bool {
@@ -835,30 +780,18 @@ func installNftProcessCountingRules(port int, protocol string, skipExisting bool
 		return false
 	}
 	p := strconv.Itoa(port)
-	inMarker := jfStatComment(p, "in")
-	outMarker := jfStatComment(p, "out")
-	connMarker := jfStatComment(p, "conn")
+	inMarker, outMarker, connMarker := jfStatComment(p, "in"), jfStatComment(p, "out"), jfStatComment(p, "conn")
 	var inputOut, outputOut string
 	if skipExisting {
-		inputOut = nftProcessChainOutput("input")
-		outputOut = nftProcessChainOutput("output")
+		inputOut, outputOut = nftProcessChainOutput("input"), nftProcessChainOutput("output")
 	}
 	for _, proto := range runtimeProtocols(protocol) {
-		inMatch := proto + " dport " + p
-		outMatch := proto + " sport " + p
-		if !skipExisting || !nftLinesMatchAll(inputOut, inMarker, inMatch) {
-			if _, err := nftExec("add", "rule", "inet", nftProcessTrafficTable, "input", "meta", "l4proto", proto, proto, "dport", p, "counter", "comment", fmt.Sprintf("%q", inMarker)); err != nil {
-				if _, err2 := nftExec("add", "rule", "inet", nftProcessTrafficTable, "input", "meta", "l4proto", proto, proto, "dport", p, "comment", fmt.Sprintf("%q", inMarker), "counter"); err2 != nil {
-					return false
-				}
-			}
+		inMatch, outMatch := proto+" dport "+p, proto+" sport "+p
+		if (!skipExisting || !nftLinesMatchAll(inputOut, inMarker, inMatch)) && !addNftProcessCounterRule("input", proto, "dport", p, inMarker) {
+			return false
 		}
-		if !skipExisting || !nftLinesMatchAll(outputOut, outMarker, outMatch) {
-			if _, err := nftExec("add", "rule", "inet", nftProcessTrafficTable, "output", "meta", "l4proto", proto, proto, "sport", p, "counter", "comment", fmt.Sprintf("%q", outMarker)); err != nil {
-				if _, err2 := nftExec("add", "rule", "inet", nftProcessTrafficTable, "output", "meta", "l4proto", proto, proto, "sport", p, "comment", fmt.Sprintf("%q", outMarker), "counter"); err2 != nil {
-					return false
-				}
-			}
+		if (!skipExisting || !nftLinesMatchAll(outputOut, outMarker, outMatch)) && !addNftProcessCounterRule("output", proto, "sport", p, outMarker) {
+			return false
 		}
 		if !skipExisting || !nftLinesMatchAll(inputOut, connMarker, inMatch, "ct state new", "ct status != confirmed") {
 			if _, err := nftExec("add", "rule", "inet", nftProcessTrafficTable, "input", "meta", "l4proto", proto, proto, "dport", p, "ct", "state", "new", "ct", "status", "!=", "confirmed", "counter", "comment", fmt.Sprintf("%q", connMarker)); err != nil {
@@ -927,22 +860,18 @@ func installIptablesProcessCountingRules(port int, protocol string) bool {
 		binaries = append(binaries, v6)
 	}
 	p := strconv.Itoa(port)
-	inMarker := jfStatComment(p, "in")
-	outMarker := jfStatComment(p, "out")
+	inMarker, outMarker := jfStatComment(p, "in"), jfStatComment(p, "out")
 	for _, binary := range binaries {
 		for _, proto := range runtimeProtocols(protocol) {
-			if err := iptablesEnsureRule(binary, "mangle", "INPUT", []string{"-p", proto, "--dport", p, "-m", "comment", "--comment", inMarker}); err != nil {
-				if binary == v4 {
-					return false
-				}
-			}
-			if err := iptablesEnsureRule(binary, "mangle", "OUTPUT", []string{"-p", proto, "--sport", p, "-m", "comment", "--comment", outMarker}); err != nil {
-				if binary == v4 {
-					return false
-				}
-			}
-			if err := iptablesEnsureRule(binary, "mangle", "INPUT", iptablesProcessConnectionRuleArgs(port, proto)); err != nil {
-				if binary == v4 {
+			for _, rule := range []struct {
+				chain string
+				args  []string
+			}{
+				{"INPUT", []string{"-p", proto, "--dport", p, "-m", "comment", "--comment", inMarker}},
+				{"OUTPUT", []string{"-p", proto, "--sport", p, "-m", "comment", "--comment", outMarker}},
+				{"INPUT", iptablesProcessConnectionRuleArgs(port, proto)},
+			} {
+				if err := iptablesEnsureRule(binary, "mangle", rule.chain, rule.args); err != nil && binary == v4 {
 					return false
 				}
 			}
@@ -980,10 +909,6 @@ func installIptablesKernelCountingRules(rule runningRule) bool {
 	return true
 }
 
-func ensureCountingChains(rule runningRule) bool {
-	return ensureCountingChainsWithCleanup(rule, true)
-}
-
 func ensureCountingChainsWithCleanup(rule runningRule, cleanup bool) bool {
 	if rule.SourcePort <= 0 {
 		return true
@@ -996,9 +921,8 @@ func ensureCountingChainsWithCleanup(rule runningRule, cleanup bool) bool {
 	if mode == countingRuleKernel {
 		target := iptablesAgentAddress(rule.TargetIP)
 		if !iptablesAgentIsIPAddress(target) || rule.TargetPort <= 0 {
-			if shouldLogAgentReport("traffic-counting-unresolved:"+p, 5*time.Minute) {
-				logf("traffic counting repair deferred port=%s target=%s:%d type=%s reason=target-unresolved", p, rule.TargetIP, rule.TargetPort, rule.ForwardType)
-			}
+			logRateLimited("traffic-counting-unresolved:"+p, 5*time.Minute,
+				"traffic counting repair deferred port=%s target=%s:%d type=%s reason=target-unresolved", p, rule.TargetIP, rule.TargetPort, rule.ForwardType)
 			return false
 		}
 	}
@@ -1007,36 +931,38 @@ func ensureCountingChainsWithCleanup(rule runningRule, cleanup bool) bool {
 	}
 
 	removeCountingRulesNative(rule.SourcePort)
-	installOK := false
-	backend := string(mode)
+	installOK, backend := false, string(mode)
 	switch mode {
 	case countingRuleNone:
 		installOK = true
 	case countingRuleKernel:
-		backend = iptablesAgentBinaryForTarget(rule.TargetIP)
-		installOK = installIptablesKernelCountingRules(rule)
+		backend, installOK = iptablesAgentBinaryForTarget(rule.TargetIP), installIptablesKernelCountingRules(rule)
 	case countingRuleProcess:
 		if _, nftOK := resolveNftExecutable(); nftOK && installNftProcessCountingRules(rule.SourcePort, rule.Protocol, false) {
-			backend = "nft"
-			installOK = true
+			backend, installOK = "nft", true
 		} else {
 			removeCountingRulesNative(rule.SourcePort)
-			backend = "iptables"
-			installOK = installIptablesProcessCountingRules(rule.SourcePort, rule.Protocol)
+			backend, installOK = "iptables", installIptablesProcessCountingRules(rule.SourcePort, rule.Protocol)
 		}
 	}
 	if installOK && cleanup && mode == countingRuleProcess {
 		markFreshProcessConnectionCounter(rule.SourcePort, rule.RuleID)
 	}
-	if !installOK && shouldLogAgentReport("traffic-counting-repair:"+p, 5*time.Minute) {
-		logf("traffic counting repair failed port=%s target=%s:%d protocol=%s type=%s mode=%s backend=%s", p, rule.TargetIP, rule.TargetPort, rule.Protocol, rule.ForwardType, mode, backend)
+	if !installOK {
+		logRateLimited("traffic-counting-repair:"+p, 5*time.Minute,
+			"traffic counting repair failed port=%s target=%s:%d protocol=%s type=%s mode=%s backend=%s", p, rule.TargetIP, rule.TargetPort, rule.Protocol, rule.ForwardType, mode, backend)
 	}
 	return installOK
 }
 
-// ensureCountingChainsNonDestructive repairs missing rules without flushing
-// existing chains. This preserves counters when only the Agent process was
-// restarted and the firewall layout is still present.
+func updateFreshProcessConnectionCounter(rule runningRule, hadLayout bool) {
+	if hadLayout {
+		clearFreshProcessConnectionCounter(strconv.Itoa(rule.SourcePort), rule.RuleID)
+	} else {
+		markFreshProcessConnectionCounter(rule.SourcePort, rule.RuleID)
+	}
+}
+
 func ensureCountingChainsNonDestructive(rule runningRule, mode countingRuleMode) bool {
 	if mode == countingRuleNone {
 		return true
@@ -1045,23 +971,15 @@ func ensureCountingChainsNonDestructive(rule runningRule, mode countingRuleMode)
 		return installIptablesKernelCountingRules(rule)
 	}
 	_, nftAvailable := resolveNftExecutable()
-	nftConnectionLayoutPresent := nftAvailable && nftProcessConnectionLayoutPresent(rule.SourcePort, rule.Protocol)
+	nftConnPresent := nftAvailable && nftProcessConnectionLayoutPresent(rule.SourcePort, rule.Protocol)
 	if nftAvailable && installNftProcessCountingRules(rule.SourcePort, rule.Protocol, true) {
-		if nftConnectionLayoutPresent {
-			clearFreshProcessConnectionCounter(strconv.Itoa(rule.SourcePort), rule.RuleID)
-		} else {
-			markFreshProcessConnectionCounter(rule.SourcePort, rule.RuleID)
-		}
+		updateFreshProcessConnectionCounter(rule, nftConnPresent)
 		return true
 	}
-	iptablesConnectionLayoutPresent := iptablesProcessConnectionLayoutPresent(rule.SourcePort, rule.Protocol)
+	iptConnPresent := iptablesProcessConnectionLayoutPresent(rule.SourcePort, rule.Protocol)
 	ok := installIptablesProcessCountingRules(rule.SourcePort, rule.Protocol)
 	if ok {
-		if iptablesConnectionLayoutPresent {
-			clearFreshProcessConnectionCounter(strconv.Itoa(rule.SourcePort), rule.RuleID)
-		} else {
-			markFreshProcessConnectionCounter(rule.SourcePort, rule.RuleID)
-		}
+		updateFreshProcessConnectionCounter(rule, iptConnPresent)
 	}
 	return ok
 }
@@ -1071,16 +989,13 @@ func ensureCountingChainsIfNeeded(r runningRule) {
 		return
 	}
 	if countingRuleModeForForwardType(r.ForwardType) != countingRuleNone && kernelTrafficUnavailable() {
-		if shouldLogAgentReport("traffic-counting-no-net-admin", 5*time.Minute) {
-			logf("traffic kernel counting unavailable reason=CAP_NET_ADMIN-not-in-bounding-set; GOST/JustForward can use native traffic counters; other engines need host permissions")
-		}
+		logRateLimited("traffic-counting-no-net-admin", 5*time.Minute,
+			"traffic kernel counting unavailable reason=CAP_NET_ADMIN-not-in-bounding-set; GOST/JustForward can use native traffic counters; other engines need host permissions")
 		return
 	}
-	signature := countingChainRuleSignature(r)
-	key := strconv.Itoa(r.SourcePort)
+	signature, key := countingChainRuleSignature(r), strconv.Itoa(r.SourcePort)
 	countingChainMu.Lock()
-	lastSig := countingChainSignatures[key]
-	lastChecked := countingChainCheckedAt[key]
+	lastSig, lastChecked := countingChainSignatures[key], countingChainCheckedAt[key]
 	if (lastSig == signature && !lastChecked.IsZero()) || countingChainRepairPending[key] {
 		countingChainMu.Unlock()
 		return
@@ -1089,8 +1004,7 @@ func ensureCountingChainsIfNeeded(r runningRule) {
 	if lastSig != signature {
 		countingChainCheckedAt[key] = time.Time{}
 	}
-	countingChainRepairCleanup[key] = lastSig != signature
-	countingChainRepairPending[key] = true
+	countingChainRepairCleanup[key], countingChainRepairPending[key] = lastSig != signature, true
 	countingChainMu.Unlock()
 	countingChainRepairWorkersOnce.Do(startCountingChainRepairWorkers)
 	select {
@@ -1101,9 +1015,7 @@ func ensureCountingChainsIfNeeded(r runningRule) {
 		delete(countingChainRepairCleanup, key)
 		countingChainCheckedAt[key] = time.Time{}
 		countingChainMu.Unlock()
-		if shouldLogAgentReport("traffic-counting-queue-full", agentReportLogInterval) {
-			logf("traffic counting repair queue full pending=%d", len(countingChainRepairQueue))
-		}
+		logRateLimited("traffic-counting-queue-full", agentReportLogInterval, "traffic counting repair queue full pending=%d", len(countingChainRepairQueue))
 	}
 }
 
@@ -1197,25 +1109,7 @@ func (m *actionMessage) get() string {
 }
 
 func listenPortBusy(proto string, port int) bool {
-	if port <= 0 {
-		return false
-	}
-	switch proto {
-	case "udp":
-		conn, err := net.ListenPacket("udp", ":"+strconv.Itoa(port))
-		if err != nil {
-			return true
-		}
-		_ = conn.Close()
-		return false
-	default:
-		ln, err := net.Listen("tcp", ":"+strconv.Itoa(port))
-		if err != nil {
-			return true
-		}
-		_ = ln.Close()
-		return false
-	}
+	return runtimePortOccupiedByProtocol(port, proto)
 }
 
 func runtimeProtocols(protocol string) []string {

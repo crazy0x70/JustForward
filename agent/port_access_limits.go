@@ -1,13 +1,14 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -118,7 +119,7 @@ func normalizedPortLimits(specs []portAccessLimitSpec) ([]portAccessLimitSpec, e
 		copySpec := spec
 		copySpec.Ports = nil
 		for _, port := range spec.Ports {
-			if port < 1 || port > 65535 || (ports[port] && !seen[port]) {
+			if !validActionPort(port) || (ports[port] && !seen[port]) {
 				return nil, fmt.Errorf("invalid or overlapping port access limit port=%d", port)
 			}
 			if !seen[port] {
@@ -126,12 +127,12 @@ func normalizedPortLimits(specs []portAccessLimitSpec) ([]portAccessLimitSpec, e
 			}
 			seen[port], ports[port] = true, true
 		}
-		sort.Ints(copySpec.Ports)
+		slices.Sort(copySpec.Ports)
 		if len(copySpec.Ports) > 0 {
 			out = append(out, copySpec)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].UserID < out[j].UserID })
+	slices.SortFunc(out, func(a, b portAccessLimitSpec) int { return cmp.Compare(a.UserID, b.UserID) })
 	return out, nil
 }
 
@@ -155,10 +156,7 @@ func portLimitRules(specs []portAccessLimitSpec, ipv6 bool) (string, map[string]
 		}
 		rules[counter] = append(rules[counter], []string{"-j", "RETURN"})
 		for start := 0; start < len(spec.Ports); start += 15 {
-			end := start + 15
-			if end > len(spec.Ports) {
-				end = len(spec.Ports)
-			}
+			end := min(start+15, len(spec.Ports))
 			ports := make([]string, 0, end-start)
 			for _, port := range spec.Ports[start:end] {
 				ports = append(ports, strconv.Itoa(port))
@@ -241,7 +239,7 @@ func reconcileLimitPlan(fw portLimitFirewall, binary, dispatch string, desired m
 			names = append(names, name)
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	if dispatch != "" {
 		names = append(names, dispatch)
 	}

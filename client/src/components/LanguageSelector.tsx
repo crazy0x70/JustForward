@@ -1,5 +1,5 @@
 import { CheckIcon, TranslateIcon } from "@phosphor-icons/react";
-import { getLanguage, initializeLanguage, setLanguagePreference, t, type Language } from "@/i18n";
+import { getLanguage, getLanguagePreference, initializeLanguage, setLanguagePreference, t, useLanguage, type Language } from "@/i18n";
 import { toast } from "@/lib/localizedToast";
 import { cn } from "@/lib/utils";
 import {
@@ -16,7 +16,6 @@ const LANGUAGE_OPTIONS: ReadonlyArray<{ value: Language; label: string }> = [
 ];
 
 export default function LanguageSelector({
-  setup = false,
   onLanguageChange,
   align = "end",
   side = "bottom",
@@ -29,21 +28,22 @@ export default function LanguageSelector({
   side?: "top" | "bottom";
   className?: string;
 }) {
-  const current = getLanguage();
+  const current = useLanguage();
   const title = t("界面语言");
 
   const selectLanguage = async (next: Language) => {
     if (next === current) return;
+    const previousPreference = getLanguagePreference();
     if (!setLanguagePreference(next)) {
       toast.error(t("浏览器禁止保存语言偏好，请允许本地存储后重试。"));
       return;
     }
-    if (setup || onLanguageChange) {
-      await initializeLanguage();
-      onLanguageChange?.();
-    } else {
-      window.location.reload();
+    await initializeLanguage();
+    if (getLanguage() !== next) {
+      if (getLanguagePreference() === next) setLanguagePreference(previousPreference);
+      return;
     }
+    onLanguageChange?.();
   };
 
   return (

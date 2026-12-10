@@ -74,7 +74,7 @@ func discoverForwardTools(lookup func(string) (string, error), executable func(s
 	return map[string]bool{
 		"iptables": linux && hasIptables,
 		"nftables": linux && hasNftables,
-		"realm":    linux && executable("/usr/local/bin/realm"),
+		"realm":    linux && anyExecutable(realmBinaryPath, "/usr/local/bin/realm"),
 		"socat":    linux && hasSocat,
 		"gost":     linux && (anyExecutable(runtimeBinaryPath, "/usr/local/bin/justforward-runtime", "/usr/local/bin/gost") || command("gost")),
 	}

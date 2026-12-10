@@ -5,7 +5,16 @@ import path from "node:path";
 import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import test from "node:test";
 import { generateInstallScript } from "./agentInstallScripts";
-import { JUSTFORWARD_RUNTIME_VERSION, JUSTFORWARD_RUNTIME_SOURCE_COMMIT, JUSTFORWARD_RUNTIME_SOURCE_SHA256 } from "../shared/runtimeBuild";
+import {
+  JUSTFORWARD_REALM_KAMINARI_SHA256,
+  JUSTFORWARD_REALM_LIGHTWS_SHA256,
+  JUSTFORWARD_REALM_SOURCE_COMMIT,
+  JUSTFORWARD_REALM_SOURCE_SHA256,
+  JUSTFORWARD_REALM_VERSION,
+  JUSTFORWARD_RUNTIME_SOURCE_COMMIT,
+  JUSTFORWARD_RUNTIME_SOURCE_SHA256,
+  JUSTFORWARD_RUNTIME_VERSION,
+} from "../shared/runtimeBuild";
 
 const script = generateInstallScript("https://panel.example.com");
 function section(start: string, end: string) {
@@ -58,12 +67,15 @@ test("runtime builds use pinned source, checksums and transparent identity", () 
   assert.match(patch, /-skip '\^\(TestNodeProbe\|TestHopFailoverWithProbe\)'/);
   assert.doesNotMatch(build + bundle, /gost_\$\{GOST_VERSION\}_linux_|download_gost_runtime|upx -|openssl rand|install-panel-local\.sh/);
   assert.match(bundle, /bash "\$ROOT_DIR\/scripts\/build-runtime\.sh"/);
-  assert.match(bundle, /sha256sum justforward-agent-linux-\* gost-amd64 gost-arm64/);
+  assert.match(bundle, /bash "\$ROOT_DIR\/scripts\/build-realm\.sh"/);
+  assert.match(bundle, /sha256sum justforward-agent-linux-\* gost-amd64 gost-arm64 realm-amd64 realm-arm64/);
   assert.doesNotMatch(bundle, /justforward-runtime-|RUNTIME_LICENSE\.txt|RUNTIME_BUILD\.txt/);
   assert.equal(fs.existsSync("scripts/fetch-runtime.sh"), false);
   const release = fs.readFileSync(".github/workflows/build-release.yml", "utf8");
   assert.match(release, /dist\/agent\/gost-amd64/);
   assert.match(release, /dist\/agent\/gost-arm64/);
+  assert.match(release, /dist\/agent\/realm-amd64/);
+  assert.match(release, /dist\/agent\/realm-arm64/);
   assert.doesNotMatch(release, /justforward-runtime-|darwin|windows|RUNTIME_LICENSE\.txt|RUNTIME_BUILD\.txt/i);
   const installSh = fs.readFileSync("scripts/install-agent.sh", "utf8");
   const escapedRuntimeVersion = JUSTFORWARD_RUNTIME_VERSION.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -72,6 +84,85 @@ test("runtime builds use pinned source, checksums and transparent identity", () 
     new RegExp(`RUNTIME_VERSION="(?:\\$\\{JUSTFORWARD_RUNTIME_VERSION:-)?${escapedRuntimeVersion}(?:\\})?"`),
     "scripts/install-agent.sh must pin the same runtime version as shared/runtimeBuild.ts",
   );
+  const escapedRealmVersion = JUSTFORWARD_REALM_VERSION.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  assert.match(
+    installSh,
+    new RegExp(`REALM_VERSION="(?:\\$\\{JUSTFORWARD_REALM_VERSION:-)?${escapedRealmVersion}(?:\\})?"`),
+    "scripts/install-agent.sh must pin the same realm version as shared/runtimeBuild.ts",
+  );
+  assert.doesNotMatch(installSh, /github\.com\/zhboner\/realm\/releases\/download/);
+});
+
+test("realm builds use pinned source, checksums, stable-Rust patches and transparent identity", () => {
+  assert.match(JUSTFORWARD_REALM_SOURCE_COMMIT, /^[a-f0-9]{40}$/);
+  assert.match(JUSTFORWARD_REALM_SOURCE_SHA256, /^[a-f0-9]{64}$/);
+  assert.match(JUSTFORWARD_REALM_KAMINARI_SHA256, /^[a-f0-9]{64}$/);
+  assert.match(JUSTFORWARD_REALM_LIGHTWS_SHA256, /^[a-f0-9]{64}$/);
+  const build = fs.readFileSync("scripts/build-realm.sh", "utf8");
+  const patch = fs.readFileSync("scripts/patch-realm.sh", "utf8");
+  assert.ok(build.indexOf("verify_sha256") < build.indexOf("tar -xzf"));
+  assert.match(build, /codeload\.github\.com\/zhboner\/realm\/tar\.gz\/\$SOURCE_COMMIT/);
+  assert.match(build, /static\.crates\.io\/crates\/kaminari\/kaminari-\$KAMINARI_VERSION\.crate/);
+  assert.match(build, /static\.crates\.io\/crates\/lightws\/lightws-\$LIGHTWS_VERSION\.crate/);
+  assert.match(build, /\$OUT_DIR\/realm-\$arch/);
+  assert.match(build, /--no-default-features --features default-ring --bin realm/);
+  assert.match(build, /b1cc335547bea8bb2a88178bef12ec7f2363e36200e7ea1d4e1e67627929bf65/);
+  assert.match(build, /f4c0318dd86854da483dcb7645b4f39cae2cc3f91c688fef969d53220b949488/);
+  assert.match(patch, /rm -f "\$SOURCE_DIR\/rust-toolchain\.toml"/);
+  assert.match(patch, /\[patch\.crates-io\]/);
+  assert.match(patch, /kaminari = \{ path = "vendor\/kaminari" \}/);
+  assert.match(patch, /lightws = \{ path = "vendor\/lightws" \}/);
+  assert.match(patch, /cargo test -p realm_core/);
+});
+
+test("realm installer rejects upstream and stale builds, atomically installs branded builds and preserves files on failure", t => {
+  if (!bash) { t.skip("Bash unavailable"); return; }
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "justforward-realm-install-"));
+  const shellDir = directory.replace(/\\/g, "/");
+  const helpers = section("realm_self_check() {", "install_go_agent() {")
+    + section("install_realm() {", "is_alpine_host() {");
+  const original = '#!/bin/sh\ncase "$1" in -v|--version) echo "realm 2.9.6";; -h) echo "-c <config>";; esac\n';
+  const branded = `#!/bin/sh\ncase "$1" in -v|--version) echo "justforward-realm ${JUSTFORWARD_REALM_VERSION} [brutal][proxy][balance][transport]";; -h) echo "-c <config> --api-unix <path>";; esac\n`;
+  const existing = path.join(directory, "realm"), fixture = path.join(directory, "fixture");
+  const harness = `
+    set -e
+    ${helpers}
+    ensure_release_version() { :; }
+    detect_arch() { echo amd64; }
+    download_release_binary() { printf '%s\\n' "$1" >> "$TEST_DIR/downloads"; cp "$TEST_DIR/fixture" "$2"; chmod +x "$2"; }
+    REALM_BIN="$TEST_DIR/realm"
+    REALM_VERSION="${JUSTFORWARD_REALM_VERSION}"
+    RELEASE_VERSION=1.0.0
+    if install_realm; then echo INSTALLED; else echo PRESERVED; fi
+  `;
+  try {
+    for (const [name, source, expected] of [
+      ["branded source build", branded, "INSTALLED"],
+      ["upstream fallback", original, "PRESERVED"],
+      ["stale branded fallback", branded.replace(JUSTFORWARD_REALM_VERSION, "2.9.6-justforward.0"), "PRESERVED"],
+      ["invalid payload", "not executable content", "PRESERVED"],
+    ]) {
+      fs.writeFileSync(existing, original, { mode: 0o755 });
+      fs.writeFileSync(fixture, source, { mode: 0o755 });
+      fs.writeFileSync(path.join(directory, "downloads"), "");
+      const result: SpawnSyncReturns<string> = spawnSync(bash, ["-s"], { input: harness, encoding: "utf8", timeout: 10000,
+        env: { ...process.env, TEST_DIR: shellDir } });
+      assert.equal(result.status, 0, `${name}: ${result.stderr}`);
+      assert.match(result.stdout, new RegExp(expected), name);
+      assert.equal(fs.readFileSync(existing, "utf8"), expected === "INSTALLED" ? branded : original, name);
+      const downloads = fs.readFileSync(path.join(directory, "downloads"), "utf8");
+      assert.match(downloads, /^realm-amd64$/m);
+      assert.doesNotMatch(downloads, /zhboner\/realm/);
+      assert.equal(fs.readdirSync(directory).filter(name => name.includes("candidate.")).length, 0);
+    }
+    fs.writeFileSync(existing, branded, { mode: 0o755 });
+    fs.writeFileSync(path.join(directory, "downloads"), "");
+    const already = spawnSync(bash, ["-s"], { input: harness, encoding: "utf8", timeout: 10000,
+      env: { ...process.env, TEST_DIR: shellDir } });
+    assert.equal(already.status, 0, already.stderr);
+    assert.match(already.stdout, /INSTALLED/);
+    assert.equal(fs.readFileSync(path.join(directory, "downloads"), "utf8"), "");
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });
 
 test("runtime installer rejects upstream and stale builds, atomically installs branded builds and preserves files on failure", t => {

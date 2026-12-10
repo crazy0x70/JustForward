@@ -40,7 +40,7 @@ const TabsTrigger = React.forwardRef<
   <TabsPrimitive.Tab
     ref={ref}
     className={cn(
-      "inline-flex min-w-0 items-center justify-center gap-1.5 whitespace-normal text-center [overflow-wrap:anywhere] [&_svg]:shrink-0 rounded-md border border-transparent px-3 py-1.5 text-sm font-medium text-kumo-subtle transition-colors hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 aria-selected:bg-kumo-base aria-selected:font-semibold aria-selected:text-kumo-strong aria-selected:ring-1 aria-selected:ring-kumo-line data-[active]:bg-kumo-base data-[active]:font-semibold data-[active]:text-kumo-strong data-[active]:ring-1 data-[active]:ring-kumo-line",
+      "relative inline-flex min-w-0 items-center justify-center gap-1.5 whitespace-normal text-center [overflow-wrap:anywhere] [&_svg]:shrink-0 rounded-md border border-transparent px-3 py-1.5 text-sm font-medium text-kumo-subtle transition-colors hover:text-kumo-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-kumo-brand focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 aria-selected:bg-kumo-base aria-selected:font-semibold aria-selected:text-kumo-strong aria-selected:ring-1 aria-selected:ring-kumo-line data-[active]:bg-kumo-base data-[active]:font-semibold data-[active]:text-kumo-strong data-[active]:ring-1 data-[active]:ring-kumo-line",
       className,
     )}
     {...props}

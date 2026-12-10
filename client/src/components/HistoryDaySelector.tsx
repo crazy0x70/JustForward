@@ -55,12 +55,12 @@ export function HistoryDaySelector({ items, selectedDay, onSelect, ariaLabel }: 
       {items.map(item => <Tooltip key={item.date}><TooltipTrigger asChild>
         <button type="button" data-history-day={item.date} data-health={item.health} data-partial={item.partial || false}
           aria-label={`${item.date} ${item.label}`} aria-pressed={selectedDay === item.date} onClick={() => onSelect(item.date)}
-          className={cn("group/day relative h-7 min-w-0 flex-1 overflow-hidden rounded-[4px] hover:basis-12 focus-visible:basis-12 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+          className={cn("group/day relative h-7 min-w-0 flex-1 rounded-[4px] hover:basis-12 focus-visible:basis-12 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
             motionEnabled ? "transition-colors duration-150 ease-[cubic-bezier(0.22,1,0.36,1)]" : "transition-none",
             healthClasses[item.health], selectedDay === item.date && "ring-2 ring-primary ring-inset")}
           style={item.partial ? partialStyle : undefined}>
           {item.trend && <span aria-hidden="true" data-history-trend-preview="true"
-            className={cn("pointer-events-none absolute inset-0 opacity-0 group-hover/day:opacity-100 group-focus-visible/day:opacity-100",
+            className={cn("pointer-events-none absolute inset-0 overflow-hidden rounded-[4px] opacity-0 group-hover/day:opacity-100 group-focus-visible/day:opacity-100",
               motionEnabled ? "transition-opacity duration-150" : "transition-none")}>
             {item.trend}
             {item.partial && <span className="absolute inset-0" style={partialStyle} />}

@@ -41,7 +41,7 @@ test("real auth survives pool errors and bursts; revocation and account checks r
     import assert from "node:assert/strict";
     import jwt from "jsonwebtoken";
     const runtime = await import("./server/dbRuntime.ts");
-    const { createContext, updateMultiDeviceLoginSettingCache } = await import("./server/_core/context.ts");
+    const { createContext } = await import("./server/_core/context.ts");
     const sessions = await import("./server/repositories/sessionRepository.ts");
     const { encodeSessionLease } = await import("./server/session.ts");
     const { databaseHealth } = await import("./server/databaseHealthState.ts");
@@ -57,7 +57,6 @@ test("real auth survives pool errors and bursts; revocation and account checks r
       await runtime.executeRaw('INSERT INTO users (id,username,password,role,browserSessionToken) VALUES (1,?,?,?,?),(2,?,?,?,?)',
         ["alice","x","user",encodeSessionLease("a"),"bob","x","admin",encodeSessionLease("b")]);
       for (const [userId,sid] of [[1,"a"],[2,"b"]]) await sessions.createAuthSession({ userId,sid,kind:"browser",expiresAt:new Date(Date.now()+60000) });
-      updateMultiDeviceLoginSettingCache(false);
       databaseHealth.healthy();
       const token = jwt.sign({ userId:1,sid:"a",kind:"browser" },ENV.cookieSecret,{expiresIn:"1h"});
       const request = async (value=token,bearer=false) => {

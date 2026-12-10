@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"net"
 	"reflect"
 	"testing"
 )
@@ -65,5 +67,42 @@ func TestPublicAddressInventorySnapshot(t *testing.T) {
 	v4, v6 = publicAddressInventory()
 	if v4[0] != "1.1.1.1" || v6[0] != "2606:4700:4700::1111" {
 		t.Fatal("inventory leaked mutable cache")
+	}
+}
+
+func TestLocalPublicAddressesFromNetInterfacesSkipsDisappearingInterface(t *testing.T) {
+	ifaces := []net.Interface{
+		{Index: 1, Name: "veth-gone", Flags: net.FlagUp},
+		{Index: 2, Name: "lo", Flags: net.FlagUp | net.FlagLoopback},
+		{Index: 3, Name: "eth-down", Flags: 0},
+		{Index: 4, Name: "eth0", Flags: net.FlagUp | net.FlagBroadcast},
+	}
+	v4, v6, err := localPublicAddressesFromNetInterfaces(
+		func() ([]net.Interface, error) { return ifaces, nil },
+		func(iface net.Interface) ([]net.Addr, error) {
+			switch iface.Name {
+			case "veth-gone":
+				return nil, errors.New("no such network interface")
+			case "lo":
+				return []net.Addr{&net.IPNet{IP: net.ParseIP("9.9.9.9"), Mask: net.CIDRMask(32, 32)}}, nil
+			case "eth0":
+				return []net.Addr{
+					&net.IPNet{IP: net.ParseIP("10.0.0.2"), Mask: net.CIDRMask(24, 32)},
+					&net.IPNet{IP: net.ParseIP("1.1.1.1"), Mask: net.CIDRMask(32, 32)},
+					&net.IPNet{IP: net.ParseIP("2606:4700:4700::1111"), Mask: net.CIDRMask(128, 128)},
+				}, nil
+			default:
+				return nil, nil
+			}
+		},
+	)
+	if err != nil {
+		t.Fatalf("transient interface error aborted scan: %v", err)
+	}
+	if !reflect.DeepEqual(v4, []string{"1.1.1.1"}) {
+		t.Fatalf("unexpected IPv4 addresses: %v", v4)
+	}
+	if !reflect.DeepEqual(v6, []string{"2606:4700:4700::1111"}) {
+		t.Fatalf("unexpected IPv6 addresses: %v", v6)
 	}
 }

@@ -59,7 +59,7 @@ func TestSingleInstanceLockBlocksSecondInstanceAndRecordsPID(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Fatalf("expected non-blocking lock failure, took %s", elapsed)
 	}
-	if !errors.Is(err, errAgentInstanceLocked) && runtime.GOOS != "windows" {
+	if !errors.Is(err, errAgentInstanceLocked) {
 		t.Fatalf("expected errAgentInstanceLocked, got: %v", err)
 	}
 	if !strings.Contains(err.Error(), wantPID) {

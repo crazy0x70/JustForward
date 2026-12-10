@@ -94,6 +94,7 @@ export function HostMultiSelect({
             const hid = Number(host.id);
             const checked = selectedSet.has(hid);
             const isDisabled = !checked && !!disabledHostIds?.has(hid);
+            const primaryIp = hostPrimaryIp(host);
             return (
               <div
                 key={hid}
@@ -129,15 +130,15 @@ export function HostMultiSelect({
                     />
                   </span>
                   <span className={cn("h-2 w-2 shrink-0 rounded-full", host.isOnline ? "bg-emerald-500" : "bg-destructive/80")} />
-                  <span className="truncate font-medium">{host.name}</span>
+                  <span className="truncate font-medium" title={host.name}>{host.name}</span>
                 </span>
-                <span className="flex shrink-0 items-center gap-1.5">
+                <span className="flex max-w-[45%] shrink-0 items-center gap-1.5">
                   {isDisabled && disabledReason ? (
                     <Badge variant="outline" className="px-1.5 py-0 text-[11px] font-normal">
                       {disabledReason}
                     </Badge>
                   ) : (
-                    <span className="font-mono text-xs tabular-nums text-kumo-subtle">{hostPrimaryIp(host)}</span>
+                    <span className="truncate font-mono text-xs tabular-nums text-kumo-subtle" title={primaryIp}>{primaryIp}</span>
                   )}
                 </span>
               </div>

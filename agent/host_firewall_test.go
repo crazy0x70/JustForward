@@ -837,3 +837,18 @@ func TestReconcileHostFirewallPortsDeduplicatesRulesAndInvalidatesCacheOnDeleteE
 		t.Fatalf("expected retry after failed stale-rule deletion, got %d deletes", iptDeletes)
 	}
 }
+
+func TestIptablesRuleHasJumpTargetRejectsEmptyChainName(t *testing.T) {
+	if iptablesRuleHasJumpTarget("-A INPUT -p tcp --dport 80", "") {
+		t.Fatal("empty chainName must not match a rule with no -j target")
+	}
+	if iptablesRuleHasJumpTarget("-A INPUT -j JF_INPUT", "") {
+		t.Fatal("empty chainName must not match a rule with a -j target")
+	}
+	if !iptablesRuleHasJumpTarget("-A INPUT -j JF_INPUT -m comment --comment test", "JF_INPUT") {
+		t.Fatal("expected matching -j target to return true")
+	}
+	if iptablesRuleHasJumpTarget("-A INPUT -j OTHER_CHAIN", "JF_INPUT") {
+		t.Fatal("expected non-matching -j target to return false")
+	}
+}

@@ -23,3 +23,21 @@ test("port inputs are integers in every router schema and the install script rou
   assert.match(fs.readFileSync("server/index.ts", "utf8"), /process\.on\("unhandledRejection"/);
   assert.match(fs.readFileSync("server/routers/hosts.ts", "utf8"), /limit: z\.number\(\)\.int\(\)\.min\(1\)\.max\(1440\)/);
 });
+
+test("AGENT_TUNNEL_PATHS omits orphaned endpoints and server/index.ts has no duplicate dedicated-backend agent guard", () => {
+  const middlewareSrc = fs.readFileSync("server/agentEncryptionMiddleware.ts", "utf8");
+  for (const orphaned of [
+    "/api/agent/stream-unlock-progress",
+    "/api/agent/stream-unlock-result",
+    "/api/agent/ip-switch-claim",
+    "/api/agent/ip-switch-result",
+    "/api/agent/plugin-action-result",
+    "/api/agent/support-bundle-result",
+    "/api/agent/migration-rollback",
+  ]) {
+    assert.equal(middlewareSrc.includes(orphaned), false, `orphaned path must be pruned: ${orphaned}`);
+  }
+  const serverIndex = fs.readFileSync("server/index.ts", "utf8");
+  const dedicatedGuardMatches = serverIndex.match(/getActiveDedicatedBackendPort\(\)\s*>\s*0/g) || [];
+  assert.equal(dedicatedGuardMatches.length, 1, "dedicated backend port guard should appear once before body parsing");
+});

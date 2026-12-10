@@ -2,7 +2,6 @@ import { Router, Request, Response } from "express";
 import * as db from "./db";
 import { sourceAnalyticsEnabled, parseSourceObservations } from "./repositories/operationsRepository";
 import { isHostMetricsWatching } from "./agentEvents";
-import { clearTunnelRuntimeStatus } from "./tunnelRuntimeStatus";
 import { resolveEnabledTunnelEntryHostIds } from "./userAgentRefresh";
 import {
   enqueueTrafficIngest,
@@ -43,107 +42,61 @@ import { withKeyedTaskLock } from "./keyedTaskLock";
 import { isTunnelRelayFailover, tunnelRelayCandidates } from "../shared/tunnelRelay";
 import { exitGroupUsesMultipleExits } from "../shared/exitStrategy";
 import { isRuleLatencyReportMethodCompatible } from "../shared/latencyProbe";
-import {
-  combineTunnelRuleLatencySample,
-  validateTunnelRuleLatencyReport,
-} from "./ruleLatency";
+import { combineTunnelRuleLatencySample, validateTunnelRuleLatencyReport } from "./ruleLatency";
 import { resolveChainedPeriodicDownstreamLatency } from "./ruleChainedTopology";
 import { clearRuleLatencyQueryCaches } from "./ruleLatencyQueryCache";
 import { agentTcpingReportGate } from "./agentTcpingReportGate";
 import { selectAgentTrafficReportInterval } from "./agentHeartbeatGate";
-import { afterDatabaseCommit } from "./dbRuntime";
 import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
 import { probeCounterSnapshot, type ProbeCounterSnapshot } from "./repositories/probeCounterRepository";
 import { agentProbeCounterReportGate } from "./agentProbeCounterReportGate";
 
 const VERBOSE_AGENT_REPORTS = /^(1|true|yes|on)$/i.test(String(process.env.JUSTFORWARD_VERBOSE_AGENT_REPORTS || ""));
-
 const trafficReportLogIntervalMs = 10_000;
 const tcpingReportLogIntervalMs = 30_000;
-// Keep one operational traffic summary per host every few minutes. Per-rule
-// samples remain opt-in via JUSTFORWARD_VERBOSE_AGENT_REPORTS.
 const trafficReportSummaryLogIntervalMs = 5 * 60_000;
 const REPORT_LOG_CACHE_MAX = 20_000;
 const REPORT_LOG_CACHE_RETENTION_MS = 60 * 60 * 1000;
 
-type TrafficReportLogBucket = {
-  lastLoggedAt: number;
-  updatedAt: number;
-  samples: number;
-  bytesIn: number;
-  bytesOut: number;
-  connectionsMax: number;
-};
-
+type TrafficReportLogBucket = { lastLoggedAt: number; updatedAt: number; samples: number; bytesIn: number; bytesOut: number; connectionsMax: number };
 const trafficReportLogBuckets = new Map<string, TrafficReportLogBucket>();
 const reportLogTimes = new Map<string, number>();
 
-function pruneReportLogCaches(now = Date.now()) {
-  pruneMapEntries(
-    trafficReportLogBuckets,
-    (bucket) => !Number.isFinite(bucket.updatedAt) || now - bucket.updatedAt >= REPORT_LOG_CACHE_RETENTION_MS,
-  );
-  pruneMapEntries(
-    reportLogTimes,
-    (loggedAt) => !Number.isFinite(loggedAt) || now - loggedAt >= REPORT_LOG_CACHE_RETENTION_MS,
-  );
-}
-
-const reportLogCacheCleanupTimer = setInterval(() => pruneReportLogCaches(), 10 * 60 * 1000);
+const reportLogCacheCleanupTimer = setInterval(() => {
+  const now = Date.now();
+  const expired = (ts: number) => !Number.isFinite(ts) || now - ts >= REPORT_LOG_CACHE_RETENTION_MS;
+  pruneMapEntries(trafficReportLogBuckets, (b) => expired(b.updatedAt));
+  pruneMapEntries(reportLogTimes, expired);
+}, 10 * 60 * 1000);
 reportLogCacheCleanupTimer.unref?.();
 
 function logTrafficReportSample(key: string, label: string, bytesIn: number, bytesOut: number, connections: number) {
   if (!VERBOSE_AGENT_REPORTS) return;
   const now = Date.now();
-  const bucket = trafficReportLogBuckets.get(key) || {
-    lastLoggedAt: 0,
-    updatedAt: now,
-    samples: 0,
-    bytesIn: 0,
-    bytesOut: 0,
-    connectionsMax: 0,
-  };
-  bucket.samples += 1;
-  bucket.bytesIn += Math.max(0, Number(bytesIn) || 0);
-  bucket.bytesOut += Math.max(0, Number(bytesOut) || 0);
-  bucket.connectionsMax = Math.max(bucket.connectionsMax, Number(connections) || 0);
-  bucket.updatedAt = now;
-  if (bucket.lastLoggedAt === 0 || now - bucket.lastLoggedAt >= trafficReportLogIntervalMs) {
-    console.log(`${label} samples=${bucket.samples} in=${bucket.bytesIn} out=${bucket.bytesOut} connectionsMax=${bucket.connectionsMax}`);
-    setBoundedMapValue(trafficReportLogBuckets, key, {
-      lastLoggedAt: now,
-      updatedAt: now,
-      samples: 0,
-      bytesIn: 0,
-      bytesOut: 0,
-      connectionsMax: 0,
-    }, REPORT_LOG_CACHE_MAX);
+  const b = trafficReportLogBuckets.get(key) || { lastLoggedAt: 0, updatedAt: now, samples: 0, bytesIn: 0, bytesOut: 0, connectionsMax: 0 };
+  b.samples += 1;
+  b.bytesIn += Math.max(0, Number(bytesIn) || 0);
+  b.bytesOut += Math.max(0, Number(bytesOut) || 0);
+  b.connectionsMax = Math.max(b.connectionsMax, Number(connections) || 0);
+  b.updatedAt = now;
+  if (b.lastLoggedAt === 0 || now - b.lastLoggedAt >= trafficReportLogIntervalMs) {
+    console.log(`${label} samples=${b.samples} in=${b.bytesIn} out=${b.bytesOut} connectionsMax=${b.connectionsMax}`);
+    setBoundedMapValue(trafficReportLogBuckets, key, { lastLoggedAt: now, updatedAt: now, samples: 0, bytesIn: 0, bytesOut: 0, connectionsMax: 0 }, REPORT_LOG_CACHE_MAX);
     return;
   }
-  setBoundedMapValue(trafficReportLogBuckets, key, bucket, REPORT_LOG_CACHE_MAX);
+  setBoundedMapValue(trafficReportLogBuckets, key, b, REPORT_LOG_CACHE_MAX);
 }
 
 function shouldLogReport(key: string, intervalMs: number) {
   const now = Date.now();
-  const last = reportLogTimes.get(key) || 0;
-  if (now - last < intervalMs) return false;
+  if (now - (reportLogTimes.get(key) || 0) < intervalMs) return false;
   setBoundedMapValue(reportLogTimes, key, now, REPORT_LOG_CACHE_MAX);
   return true;
 }
 
 function logTrafficReportSummary(input: {
-  hostId: number;
-  hostName?: string;
-  reported: number;
-  accepted: number;
-  routedAway: number;
-  ignored: number;
-  bytesIn: number;
-  bytesOut: number;
-  hostBytesIn?: number;
-  hostBytesOut?: number;
-  duplicate?: boolean;
-  durationMs: number;
+  hostId: number; hostName?: string; reported: number; accepted: number; routedAway: number; ignored: number;
+  bytesIn: number; bytesOut: number; hostBytesIn?: number; hostBytesOut?: number; duplicate?: boolean; durationMs: number;
 }) {
   if (input.hostId <= 0 || !shouldLogReport(`traffic-summary:${input.hostId}`, trafficReportSummaryLogIntervalMs)) return;
   const name = String(input.hostName || "-").replace(/[\r\n\t]+/g, " ").slice(0, 96);
@@ -158,23 +111,13 @@ function logTrafficReportSummary(input: {
   );
 }
 
-function logTcpingReportSummary(
-  hostId: number,
-  results: AgentTcpingResult[],
-  tunnelResults: AgentTunnelTcpingResult[],
-  forwardGroupResults: AgentForwardGroupLatencyResult[],
-) {
-  if (!VERBOSE_AGENT_REPORTS) return;
-  if (!shouldLogReport(`tcping:${hostId}`, tcpingReportLogIntervalMs)) return;
+function logTcpingReportSummary(hostId: number, results: AgentTcpingResult[], tunnelResults: AgentTunnelTcpingResult[], forwardGroupResults: AgentForwardGroupLatencyResult[]) {
+  if (!VERBOSE_AGENT_REPORTS || !shouldLogReport(`tcping:${hostId}`, tcpingReportLogIntervalMs)) return;
   const all = [...results, ...tunnelResults, ...forwardGroupResults] as Array<{ latencyMs?: unknown; isTimeout?: unknown }>;
   const timeouts = all.filter((item) => !!item.isTimeout).length;
-  const latencies = all
-    .map((item) => Number(item.latencyMs))
-    .filter((value) => Number.isFinite(value) && value > 0);
-  const avgLatency = latencies.length
-    ? `${Math.round(latencies.reduce((sum, value) => sum + value, 0) / latencies.length)}ms`
-    : "-";
-  console.info(`[Agent TCPing] host=${hostId} rules=${results.length} tunnels=${tunnelResults.length} groups=${forwardGroupResults.length} timeouts=${timeouts}/${all.length} avg=${avgLatency}`);
+  const latencies = all.map((item) => Number(item.latencyMs)).filter((v) => Number.isFinite(v) && v > 0);
+  const avg = latencies.length ? `${Math.round(latencies.reduce((s, v) => s + v, 0) / latencies.length)}ms` : "-";
+  console.info(`[Agent TCPing] host=${hostId} rules=${results.length} tunnels=${tunnelResults.length} groups=${forwardGroupResults.length} timeouts=${timeouts}/${all.length} avg=${avg}`);
 }
 
 function compactTrafficStats(value: unknown): AgentTrafficStat[] {
@@ -183,18 +126,28 @@ function compactTrafficStats(value: unknown): AgentTrafficStat[] {
   for (const row of value) {
     if (!Array.isArray(row)) continue;
     const ruleId = Number(row[0]);
-    if (!Number.isFinite(ruleId)) continue;
-    stats.push({
-      ruleId,
-      bytesIn: Number(row[1]) || 0,
-      bytesOut: Number(row[2]) || 0,
-      connections: Number(row[3]) || 0,
-    });
+    if (Number.isFinite(ruleId)) stats.push({ ruleId, bytesIn: Number(row[1]) || 0, bytesOut: Number(row[2]) || 0, connections: Number(row[3]) || 0 });
   }
   return stats;
 }
 
 const tunnelEntryHostIds = resolveEnabledTunnelEntryHostIds;
+
+function positiveLatency(v: unknown): number | null {
+  return typeof v === "number" && v > 0 ? v : null;
+}
+
+function groupByPositiveId<T>(items: T[], getId: (item: T) => unknown) {
+  const map = new Map<number, T[]>();
+  for (const item of items) {
+    const id = Number(getId(item) || 0);
+    if (id <= 0) continue;
+    const rows = map.get(id);
+    if (rows) rows.push(item);
+    else map.set(id, [item]);
+  }
+  return map;
+}
 
 export function tunnelProbeTargetHostId(
   tunnel: any,
@@ -399,272 +352,197 @@ function compactHostTraffic(value: unknown): AgentHostTrafficStat | null {
   return { bytesIn, bytesOut };
 }
 
+function postAgentReport(
+  agentRouter: Router,
+  path: string,
+  handler: (host: any, req: Request, res: Response) => Promise<void> | void,
+  options: { logLabel?: string; errorMessage?: string } = {},
+) {
+  agentRouter.post(path, async (req: Request, res: Response) => {
+    try {
+      const host = await getAgentHostIdentityFromRequest(req);
+      if (!host) { res.status(401).json({ error: "Invalid token" }); return; }
+      await handler(host, req, res);
+    } catch (error) {
+      if (options.logLabel) console.error(`${options.logLabel} Error:`, error);
+      res.status(500).json({ error: options.errorMessage || "Internal server error" });
+    }
+  });
+}
+
+function requireTaskResult(req: Request, res: Response) {
+  const result = req.body?.result;
+  if (!result?.taskId) { res.status(400).json({ error: "result.taskId is required" }); return null; }
+  return result;
+}
+
 export function registerAgentReportRoutes(agentRouter: Router) {
-agentRouter.post("/api/agent/looking-glass-result", async (req: Request, res: Response) => {
-  try {
-    const host = await getAgentHostIdentityFromRequest(req);
-    if (!host) {
-      res.status(401).json({ error: "Invalid token" });
-      return;
-    }
-
-    const result = req.body?.result;
-    if (!result?.taskId) {
-      res.status(400).json({ error: "result.taskId is required" });
-      return;
-    }
-    const ok = completeLookingGlassAgentTask(host.id, {
-      taskId: String(result.taskId),
-      method: result.method as LookingGlassMethod,
-      target: String(result.target || ""),
-      port: result.port === undefined || result.port === null ? undefined : Number(result.port),
-      resolvedAddress: String(result.resolvedAddress || ""),
-      resolvedAddresses: Array.isArray(result.resolvedAddresses) ? result.resolvedAddresses.map(String) : [],
-      output: String(result.output || ""),
-      exitCode: result.exitCode === undefined || result.exitCode === null ? null : Number(result.exitCode),
-      timedOut: !!result.timedOut,
-      durationMs: Number(result.durationMs || 0),
-      startedAt: String(result.startedAt || new Date().toISOString()),
-      finishedAt: String(result.finishedAt || new Date().toISOString()),
-      error: result.error ? String(result.error) : undefined,
-    });
-    res.json({ success: ok });
-  } catch (error) {
-    console.error("[Agent LookingGlass] Error:", error);
-    res.status(500).json({ error: "Internal server error" });
-  }
-});
-
-agentRouter.post("/api/agent/looking-glass-progress", async (req: Request, res: Response) => {
-  try {
-    const host = await getAgentHostIdentityFromRequest(req);
-    if (!host) {
-      res.status(401).json({ error: "Invalid token" });
-      return;
-    }
-
-    const result = req.body?.result;
-    if (!result?.taskId) {
-      res.status(400).json({ error: "result.taskId is required" });
-      return;
-    }
-    const ok = updateLookingGlassAgentTaskProgress(host.id, {
-      taskId: String(result.taskId),
-      output: String(result.output || ""),
-      durationMs: Number(result.durationMs || 0),
-      startedAt: String(result.startedAt || new Date().toISOString()),
-      error: result.error ? String(result.error) : undefined,
-    });
-    res.json({ success: ok });
-  } catch (error) {
-    console.error("[Agent LookingGlassProgress] Error:", error);
-    res.status(500).json({ error: "Internal server error" });
-  }
-});
-
-agentRouter.post("/api/agent/link-speed-claim", async (req: Request, res: Response) => {
-  try {
-    const host = await getAgentHostIdentityFromRequest(req);
-    if (!host) { res.status(401).json({ error: "Invalid token" }); return; }
-    res.json({ allowed: claimLinkSpeedTask(host.id, String(req.body?.taskId || ""), String(req.body?.jobId || "")) });
-  } catch { res.status(500).json({ error: "Speed test claim failed" }); }
-});
-agentRouter.post("/api/agent/link-speed-result", async (req: Request, res: Response) => {
-  try {
-    const host = await getAgentHostIdentityFromRequest(req);
-    if (!host) { res.status(401).json({ error: "Invalid token" }); return; }
-    res.json({ success: reportLinkSpeedTask(host.id, req.body?.result) });
-  } catch { res.status(500).json({ error: "Speed test report failed" }); }
-});
-agentRouter.post("/api/agent/iperf3-result", async (req: Request, res: Response) => {
-  try {
-    const host = await getAgentHostIdentityFromRequest(req);
-    if (!host) {
-      res.status(401).json({ error: "Invalid token" });
-      return;
-    }
-
-    const result = req.body?.result;
-    if (!result?.taskId) {
-      res.status(400).json({ error: "result.taskId is required" });
-      return;
-    }
-    const ok = completeIperf3AgentTask(host.id, {
-      taskId: String(result.taskId),
-      op: result.op === "stop" ? "stop" : "start",
-      port: Number(result.port || 5201),
-      status: result.status === "stopped" ? "stopped" : result.status === "error" ? "error" : "running",
-      output: String(result.output || ""),
-      pid: result.pid === undefined || result.pid === null ? null : Number(result.pid),
-      startedAt: result.startedAt ? String(result.startedAt) : undefined,
-      updatedAt: result.updatedAt ? String(result.updatedAt) : undefined,
-      error: result.error ? String(result.error) : undefined,
-    });
-    res.json({ success: ok });
-  } catch (error) {
-    console.error("[Agent Iperf3] Error:", error);
-    res.status(500).json({ error: "Internal server error" });
-  }
-});
-
-agentRouter.post("/api/agent/traffic", async (req: Request, res: Response) => {
-  const requestStartedAt = Date.now();
-  let logHostId = 0;
-  let logHostName = "";
-  let reportedStatCount = 0;
-  try {
-    const host = await getAgentHostIdentityFromRequest(req);
-    if (!host) {
-      res.status(401).json({ error: "Invalid token" });
-      return;
-    }
-    logHostId = Number((host as any).id || 0);
-    const analyticsEnabled = await sourceAnalyticsEnabled();
-    const sourceSamples = analyticsEnabled && typeof req.body?.reportId === "string" ? parseSourceObservations(req.body?.sourceSamples) : [];
-    const reportedRuleIds = sourceSamples.map(row => row.ruleId);
-    logHostName = cleanTunnelSeriesLabel((host as any).name, "-");
-    const trafficReportId = typeof req.body?.reportId === "string"
-      ? req.body.reportId.trim().slice(0, 128)
-      : "";
-    const trafficReportProducerId = typeof req.body?.reportProducerId === "string"
-      ? req.body.reportProducerId.trim().slice(0, 128)
-      : "";
-
-    const objectStats = Array.isArray(req.body?.stats)
-      ? req.body.stats.filter(isAgentTrafficStat)
-      : [];
-    const compactStats = compactTrafficStats(req.body?.s);
-    const stats: AgentTrafficStat[] = objectStats.length > 0 ? objectStats : compactStats;
-    reportedStatCount = stats.length;
-    const hostTraffic: AgentHostTrafficStat | null = isAgentHostTrafficStat(req.body?.hostTraffic)
-      ? req.body.hostTraffic
-      : compactHostTraffic(req.body?.h);
-    if (!Array.isArray(req.body?.stats) && !Array.isArray(req.body?.s) && !hostTraffic) {
-      res.status(400).json({ error: "stats array or hostTraffic is required" });
-      return;
-    }
-
-    const outcome = await enqueueTrafficIngest({
-      host,
-      analyticsEnabled,
-      sourceSamples,
-      reportedRuleIds,
-      sourceStatus: req.body?.sourceStatus,
-      sourceSampledAt: req.body?.sourceSampledAt,
-      trafficReportId,
-      trafficReportProducerId,
-      stats,
-      hostTraffic,
-      logSample: logTrafficReportSample,
-    });
-
-    const durationMs = Date.now() - requestStartedAt;
-    if (outcome.duplicate) {
-      logTrafficReportSummary({
-        hostId: logHostId,
-        hostName: logHostName,
-        reported: reportedStatCount,
-        accepted: 0,
-        routedAway: 0,
-        ignored: 0,
-        bytesIn: 0,
-        bytesOut: 0,
-        hostBytesIn: !outcome.hasRuleOrSourceWork && hostTraffic ? Number(hostTraffic.bytesIn) || 0 : undefined,
-        hostBytesOut: !outcome.hasRuleOrSourceWork && hostTraffic ? Number(hostTraffic.bytesOut) || 0 : undefined,
-        duplicate: true,
-        durationMs,
-      });
-      res.json({ success: true, duplicate: true, sourceAnalyticsEnabled: analyticsEnabled });
-      return;
-    }
-
-    logTrafficReportSummary({
-      hostId: logHostId,
-      hostName: logHostName,
-      reported: reportedStatCount,
-      accepted: outcome.acceptedStatCount,
-      routedAway: outcome.routedAwayStatCount,
-      ignored: outcome.ignoredStatCount,
-      bytesIn: outcome.acceptedBytesIn,
-      bytesOut: outcome.acceptedBytesOut,
-      hostBytesIn: hostTraffic ? Number(hostTraffic.bytesIn) || 0 : undefined,
-      hostBytesOut: hostTraffic ? Number(hostTraffic.bytesOut) || 0 : undefined,
-      durationMs,
-    });
-    if (durationMs >= 2_000 && shouldLogReport(`traffic-slow:${logHostId}`, 60_000)) {
-      console.warn(`[Agent Traffic] slow host=${logHostId} name=${logHostName || "-"} stats=${reportedStatCount} duration=${durationMs}ms`);
-    }
-
-    if (!outcome.hasRuleOrSourceWork) {
-      // No rule delta means the panel cannot infer whether this host is on a
-      // strict quota/billing path. Preserve the Agent's last confirmed policy.
-      res.json({ success: true, sourceAnalyticsEnabled: analyticsEnabled });
-      return;
-    }
-
+  postAgentReport(agentRouter, "/api/agent/looking-glass-result", (host, req, res) => {
+    const result = requireTaskResult(req, res);
+    if (!result) return;
     res.json({
-      success: true,
-      sourceAnalyticsEnabled: analyticsEnabled,
-      trafficReportInterval: selectAgentTrafficReportInterval({
-        metricsWatching: isHostMetricsWatching(Number(host.id)),
-        strictAccounting: outcome.strictTrafficAccounting,
+      success: completeLookingGlassAgentTask(host.id, {
+        taskId: String(result.taskId),
+        method: result.method as LookingGlassMethod,
+        target: String(result.target || ""),
+        port: result.port == null ? undefined : Number(result.port),
+        resolvedAddress: String(result.resolvedAddress || ""),
+        resolvedAddresses: Array.isArray(result.resolvedAddresses) ? result.resolvedAddresses.map(String) : [],
+        output: String(result.output || ""),
+        exitCode: result.exitCode == null ? null : Number(result.exitCode),
+        timedOut: !!result.timedOut,
+        durationMs: Number(result.durationMs || 0),
+        startedAt: String(result.startedAt || new Date().toISOString()),
+        finishedAt: String(result.finishedAt || new Date().toISOString()),
+        error: result.error ? String(result.error) : undefined,
       }),
     });
-  } catch (error) {
-    console.error(`[Agent Traffic] Error host=${logHostId || "-"} name=${logHostName || "-"}:`, error);
-    res.status(500).json({ error: "Internal server error" });
-  }
-});
+  }, { logLabel: "[Agent LookingGlass]" });
 
-// Agent TCPing 上报接口
-agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
-  try {
-    const host = await getAgentHostIdentityFromRequest(req);
-    if (!host) {
-      res.status(401).json({ error: "Invalid token" });
-      return;
+  postAgentReport(agentRouter, "/api/agent/looking-glass-progress", (host, req, res) => {
+    const result = requireTaskResult(req, res);
+    if (!result) return;
+    res.json({
+      success: updateLookingGlassAgentTaskProgress(host.id, {
+        taskId: String(result.taskId),
+        output: String(result.output || ""),
+        durationMs: Number(result.durationMs || 0),
+        startedAt: String(result.startedAt || new Date().toISOString()),
+        error: result.error ? String(result.error) : undefined,
+      }),
+    });
+  }, { logLabel: "[Agent LookingGlassProgress]" });
+
+  postAgentReport(agentRouter, "/api/agent/link-speed-claim", (host, req, res) => {
+    res.json({ allowed: claimLinkSpeedTask(host.id, String(req.body?.taskId || ""), String(req.body?.jobId || "")) });
+  }, { errorMessage: "Speed test claim failed" });
+
+  postAgentReport(agentRouter, "/api/agent/link-speed-result", (host, req, res) => {
+    res.json({ success: reportLinkSpeedTask(host.id, req.body?.result) });
+  }, { errorMessage: "Speed test report failed" });
+
+  postAgentReport(agentRouter, "/api/agent/iperf3-result", (host, req, res) => {
+    const result = requireTaskResult(req, res);
+    if (!result) return;
+    res.json({
+      success: completeIperf3AgentTask(host.id, {
+        taskId: String(result.taskId),
+        op: result.op === "stop" ? "stop" : "start",
+        port: Number(result.port || 5201),
+        status: result.status === "stopped" ? "stopped" : result.status === "error" ? "error" : "running",
+        output: String(result.output || ""),
+        pid: result.pid == null ? null : Number(result.pid),
+        startedAt: result.startedAt ? String(result.startedAt) : undefined,
+        updatedAt: result.updatedAt ? String(result.updatedAt) : undefined,
+        error: result.error ? String(result.error) : undefined,
+      }),
+    });
+  }, { logLabel: "[Agent Iperf3]" });
+
+  agentRouter.post("/api/agent/traffic", async (req: Request, res: Response) => {
+    const requestStartedAt = Date.now();
+    let logHostId = 0;
+    let logHostName = "";
+    try {
+      const host = await getAgentHostIdentityFromRequest(req);
+      if (!host) { res.status(401).json({ error: "Invalid token" }); return; }
+      logHostId = Number((host as any).id || 0);
+      logHostName = cleanTunnelSeriesLabel((host as any).name, "-");
+      const analyticsEnabled = await sourceAnalyticsEnabled();
+      const sourceSamples = analyticsEnabled && typeof req.body?.reportId === "string" ? parseSourceObservations(req.body?.sourceSamples) : [];
+      const trafficReportId = typeof req.body?.reportId === "string" ? req.body.reportId.trim().slice(0, 128) : "";
+      const trafficReportProducerId = typeof req.body?.reportProducerId === "string" ? req.body.reportProducerId.trim().slice(0, 128) : "";
+
+      const objectStats = Array.isArray(req.body?.stats) ? req.body.stats.filter(isAgentTrafficStat) : [];
+      const stats: AgentTrafficStat[] = objectStats.length > 0 ? objectStats : compactTrafficStats(req.body?.s);
+      const hostTraffic: AgentHostTrafficStat | null = isAgentHostTrafficStat(req.body?.hostTraffic)
+        ? req.body.hostTraffic
+        : compactHostTraffic(req.body?.h);
+      if (!Array.isArray(req.body?.stats) && !Array.isArray(req.body?.s) && !hostTraffic) {
+        res.status(400).json({ error: "stats array or hostTraffic is required" });
+        return;
+      }
+
+      const outcome = await enqueueTrafficIngest({
+        host,
+        analyticsEnabled,
+        sourceSamples,
+        reportedRuleIds: sourceSamples.map((row) => row.ruleId),
+        sourceStatus: req.body?.sourceStatus,
+        sourceSampledAt: req.body?.sourceSampledAt,
+        trafficReportId,
+        trafficReportProducerId,
+        stats,
+        hostTraffic,
+        logSample: logTrafficReportSample,
+      });
+
+      const durationMs = Date.now() - requestStartedAt;
+      if (outcome.duplicate) {
+        logTrafficReportSummary({
+          hostId: logHostId, hostName: logHostName, reported: stats.length,
+          accepted: 0, routedAway: 0, ignored: 0, bytesIn: 0, bytesOut: 0,
+          hostBytesIn: !outcome.hasRuleOrSourceWork && hostTraffic ? Number(hostTraffic.bytesIn) || 0 : undefined,
+          hostBytesOut: !outcome.hasRuleOrSourceWork && hostTraffic ? Number(hostTraffic.bytesOut) || 0 : undefined,
+          duplicate: true, durationMs,
+        });
+        res.json({ success: true, duplicate: true, sourceAnalyticsEnabled: analyticsEnabled });
+        return;
+      }
+
+      logTrafficReportSummary({
+        hostId: logHostId, hostName: logHostName, reported: stats.length,
+        accepted: outcome.acceptedStatCount, routedAway: outcome.routedAwayStatCount, ignored: outcome.ignoredStatCount,
+        bytesIn: outcome.acceptedBytesIn, bytesOut: outcome.acceptedBytesOut,
+        hostBytesIn: hostTraffic ? Number(hostTraffic.bytesIn) || 0 : undefined,
+        hostBytesOut: hostTraffic ? Number(hostTraffic.bytesOut) || 0 : undefined,
+        durationMs,
+      });
+      if (durationMs >= 2_000 && shouldLogReport(`traffic-slow:${logHostId}`, 60_000)) {
+        console.warn(`[Agent Traffic] slow host=${logHostId} name=${logHostName || "-"} stats=${stats.length} duration=${durationMs}ms`);
+      }
+
+      if (!outcome.hasRuleOrSourceWork) {
+        res.json({ success: true, sourceAnalyticsEnabled: analyticsEnabled });
+        return;
+      }
+      res.json({
+        success: true,
+        sourceAnalyticsEnabled: analyticsEnabled,
+        trafficReportInterval: selectAgentTrafficReportInterval({
+          metricsWatching: isHostMetricsWatching(Number(host.id)),
+          strictAccounting: outcome.strictTrafficAccounting,
+        }),
+      });
+    } catch (error) {
+      console.error(`[Agent Traffic] Error host=${logHostId || "-"} name=${logHostName || "-"}:`, error);
+      res.status(500).json({ error: "Internal server error" });
     }
+  });
 
-    const parsedResults: AgentTcpingResult[] = Array.isArray(req.body?.results)
-      ? req.body.results.filter(isAgentTcpingResult)
-      : [];
-    const rawTunnelResults = Array.isArray(req.body?.tunnels)
-      ? req.body.tunnels
-      : (Array.isArray(req.body?.tunnelResults) ? req.body.tunnelResults : []);
+  postAgentReport(agentRouter, "/api/agent/tcping", async (host, req, res) => {
+    const parsedResults: AgentTcpingResult[] = Array.isArray(req.body?.results) ? req.body.results.filter(isAgentTcpingResult) : [];
+    const rawTunnelResults = Array.isArray(req.body?.tunnels) ? req.body.tunnels : (Array.isArray(req.body?.tunnelResults) ? req.body.tunnelResults : []);
     const parsedTunnelResults: AgentTunnelTcpingResult[] = rawTunnelResults.filter(isAgentTunnelTcpingResult);
-    const rawForwardGroupResults = Array.isArray(req.body?.forwardGroups)
-      ? req.body.forwardGroups
-      : (Array.isArray(req.body?.forwardGroupResults) ? req.body.forwardGroupResults : []);
+    const rawForwardGroupResults = Array.isArray(req.body?.forwardGroups) ? req.body.forwardGroups : (Array.isArray(req.body?.forwardGroupResults) ? req.body.forwardGroupResults : []);
     const parsedForwardGroupResults: AgentForwardGroupLatencyResult[] = rawForwardGroupResults.filter(isAgentForwardGroupLatencyResult);
-    for (const report of [
-      ...parsedResults,
-      ...parsedTunnelResults,
-      ...parsedForwardGroupResults,
-    ]) {
+    for (const report of [...parsedResults, ...parsedTunnelResults, ...parsedForwardGroupResults]) {
       const probeCounts = normalizeAgentProbeCounts(report, { legacyZeroAsSuccess: false });
       Object.assign(report, probeCounts);
       report.isTimeout = probeCounts.probeSuccesses <= 0;
     }
-    if (parsedResults.length === 0 && parsedTunnelResults.length === 0 && parsedForwardGroupResults.length === 0) {
+    if (!parsedResults.length && !parsedTunnelResults.length && !parsedForwardGroupResults.length) {
       res.status(400).json({ error: "results, tunnels or forwardGroups array is required" });
       return;
     }
     const force = req.body?.force === true;
     const topologyGatePlan = agentTcpingReportGate.plan({
-      hostId: Number(host.id),
-      force,
-      gateRules: false,
-      results: parsedResults,
-      tunnels: parsedTunnelResults,
-      forwardGroups: parsedForwardGroupResults,
-      services: [],
+      hostId: Number(host.id), force, gateRules: false,
+      results: parsedResults, tunnels: parsedTunnelResults, forwardGroups: parsedForwardGroupResults, services: [],
     });
-    const {
-      results,
-      tunnels: tunnelResults,
-      forwardGroups: forwardGroupResults,
-    } = topologyGatePlan;
+    const { results, tunnels: tunnelResults, forwardGroups: forwardGroupResults } = topologyGatePlan;
     logTcpingReportSummary(host.id, results, tunnelResults, forwardGroupResults);
+
     const counterSnapshots: ProbeCounterSnapshot[] = [];
     const validatedTopologyReports = new Set<unknown>();
     const collectCounter = (kind: "rule" | "tunnel" | "forwardGroup", refId: number, report: any) => {
@@ -674,8 +552,6 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
     };
     const acceptedTunnelReports = new Set(tunnelResults);
     const acceptedGroupReports = new Set(forwardGroupResults);
-    // Every authenticated/validated hop refreshes live memory, independently
-    // of history throttling (including older Agents without packet counters).
     const counterTunnelReports = parsedTunnelResults;
     const counterGroupReports = parsedForwardGroupResults.filter((report) => acceptedGroupReports.has(report)
       || (hasAgentProbeCounter(report) && !["china", "entry"].includes(String(report.probeType || ""))));
@@ -684,28 +560,25 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
       return;
     }
 
-    const tunnelResultsById = new Map<number, AgentTunnelTcpingResult[]>();
-    for (const report of counterTunnelReports) {
-      const tunnelId = Number(report.tunnelId || 0);
-      if (tunnelId <= 0) continue;
-      const rows = tunnelResultsById.get(tunnelId) || [];
-      rows.push(report);
-      tunnelResultsById.set(tunnelId, rows);
-    }
+    const tunnelResultsById = groupByPositiveId(counterTunnelReports, (r) => r.tunnelId);
     await mapWithConcurrency(Array.from(tunnelResultsById.entries()), 12, async ([tunnelId, reports]) => withKeyedTaskLock(`tunnel-latency:${tunnelId}`, async () => {
       const [tunnel, hops, exitNodes] = await Promise.all([
-        db.getTunnelById(tunnelId),
-        db.getTunnelHops(tunnelId),
-        db.getTunnelExitNodes(tunnelId),
+        db.getTunnelById(tunnelId), db.getTunnelHops(tunnelId), db.getTunnelExitNodes(tunnelId),
       ]) as [any, any[], any[]];
       if (!tunnel) return;
       const entryHostIds = await tunnelEntryHostIds(tunnel);
       const topologyKey = tunnelProbeTopologyKey(tunnel, hops, exitNodes);
-      const orderedEntryHostIds = Array.from(entryHostIds).sort((left, right) => left - right);
+      const orderedEntryHostIds = Array.from(entryHostIds).sort((a, b) => a - b);
       const multiEntry = orderedEntryHostIds.length > 1;
       const multiEntryGeneration = `${topologyKey}:entries:${orderedEntryHostIds.join(",")}`;
       const relayFailover = isTunnelRelayFailover(tunnel, hops);
       const relayCandidateCount = relayFailover ? tunnelRelayCandidates(hops).length : 0;
+      const ensureTunnelRunning = async (ok: boolean) => {
+        if (ok && !tunnel.isRunning) {
+          await db.updateTunnelRunningStatus(tunnelId, true);
+          tunnel.isRunning = true;
+        }
+      };
       const liveProbeMessage = (pathKey: string, hopCount: number, totalLatencyMs: number | null) => {
         const snapshot = tunnelMultiEntryProbeMessage({
           tunnelId, expectedEntryHostIds: orderedEntryHostIds, hopCount,
@@ -719,170 +592,92 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
       };
       const branchByKey = new Map<string, { key: string; label: string; latencyMs: number | null; isTimeout: boolean; probeCount?: number; probeSuccesses?: number }>();
       const incompletePaths = new Map<string, number>();
+
       for (const report of reports) {
         if (!await validateTunnelProbeSource(Number(host.id), tunnel, report, { hops, exitNodes, entryHostIds, topologyKey })) continue;
         collectCounter("tunnel", tunnelId, report);
         const accepted = acceptedTunnelReports.has(report);
-        const latencyValue = typeof report.latencyMs === "number" && report.latencyMs > 0 ? report.latencyMs : null;
+        const latencyValue = positiveLatency(report.latencyMs);
         const isTimeout = !!report.isTimeout || latencyValue === null;
         if (isReverseTunnel(tunnel)) observeReverseTunnelConnection(tunnel, !isTimeout);
         const seriesKey = cleanTunnelSeriesKey(report.seriesKey);
         const hopIndex = Number(report.hopIndex);
         const hopCount = Number(report.hopCount);
         const hasHop = Number.isInteger(hopIndex) && Number.isInteger(hopCount) && hopCount > 0;
+        const toHostId = tunnelProbeTargetHostId(tunnel, hops, exitNodes, report, seriesKey);
+        const probeSuccesses = isTimeout ? 0 : report.probeSuccesses;
+
         if (multiEntry) {
           const aggregate = recordTunnelMultiEntryLatency({
-            tunnelId,
-            sourceHostId: Number(host.id),
-            sourceLabel: String((host as any).name || `入口 ${host.id}`),
-            expectedEntryHostIds: orderedEntryHostIds,
-            hopIndex: hasHop ? hopIndex : 0,
-            hopCount: hasHop ? hopCount : 1,
-            latencyMs: latencyValue,
-            isTimeout,
-            probeCount: report.probeCount,
-            probeSuccesses: isTimeout ? 0 : report.probeSuccesses,
-            generation: multiEntryGeneration,
-            pathKey: seriesKey || "default",
-            toHostId: tunnelProbeTargetHostId(tunnel, hops, exitNodes, report, seriesKey),
+            tunnelId, sourceHostId: Number(host.id), sourceLabel: String((host as any).name || `入口 ${host.id}`),
+            expectedEntryHostIds: orderedEntryHostIds, hopIndex: hasHop ? hopIndex : 0, hopCount: hasHop ? hopCount : 1,
+            latencyMs: latencyValue, isTimeout, probeCount: report.probeCount, probeSuccesses,
+            generation: multiEntryGeneration, pathKey: seriesKey || "default", toHostId,
           });
           if (!accepted) continue;
-          if (!aggregate) {
-            incompletePaths.set(seriesKey || "default", hasHop ? hopCount : 1);
-            continue;
-          }
+          if (!aggregate) { incompletePaths.set(seriesKey || "default", hasHop ? hopCount : 1); continue; }
           incompletePaths.delete(seriesKey || "default");
           const recordedAt = new Date();
           await mapWithConcurrency(aggregate.details, 4, async (detail) => {
-            const detailSeriesKey = cleanTunnelSeriesKey(`entry-${detail.hostId}${seriesKey ? `-${seriesKey}` : ""}`);
             const branchLabel = seriesKey ? cleanTunnelSeriesLabel(report.seriesLabel, seriesKey) : "";
             await db.insertTunnelLatencyStat({
-              tunnelId,
-              latencyMs: detail.isTimeout ? null : detail.latencyMs,
-              isTimeout: detail.isTimeout,
-              probeCount: detail.probeCount ?? 1,
-              probeSuccesses: detail.probeSuccesses ?? (detail.isTimeout ? 0 : 1),
-              seriesKey: detailSeriesKey,
-              seriesLabel: cleanTunnelSeriesLabel(
-                branchLabel ? `${detail.label} / ${branchLabel}` : detail.label,
-                `入口 ${detail.hostId}`,
-              ),
+              tunnelId, latencyMs: detail.isTimeout ? null : detail.latencyMs, isTimeout: detail.isTimeout,
+              probeCount: detail.probeCount ?? 1, probeSuccesses: detail.probeSuccesses ?? (detail.isTimeout ? 0 : 1),
+              seriesKey: cleanTunnelSeriesKey(`entry-${detail.hostId}${seriesKey ? `-${seriesKey}` : ""}`),
+              seriesLabel: cleanTunnelSeriesLabel(branchLabel ? `${detail.label} / ${branchLabel}` : detail.label, `入口 ${detail.hostId}`),
               recordedAt,
             }, { preserveMessage: true, updateTunnel: false });
           });
           if (seriesKey) {
-            const label = cleanTunnelSeriesLabel(report.seriesLabel, seriesKey === "primary" ? "主出口" : seriesKey);
             branchByKey.set(seriesKey, {
-              key: seriesKey,
-              label,
-              latencyMs: aggregate.success ? aggregate.latencyMs : null,
-              isTimeout: !aggregate.success,
-              probeCount: aggregate.probeCount ?? 1,
-              probeSuccesses: aggregate.probeSuccesses ?? (aggregate.success ? 1 : 0),
+              key: seriesKey, label: cleanTunnelSeriesLabel(report.seriesLabel, seriesKey === "primary" ? "主出口" : seriesKey),
+              latencyMs: aggregate.success ? aggregate.latencyMs : null, isTimeout: !aggregate.success,
+              probeCount: aggregate.probeCount ?? 1, probeSuccesses: aggregate.probeSuccesses ?? (aggregate.success ? 1 : 0),
             });
             continue;
           }
           await db.insertTunnelLatencyStat({
-            tunnelId,
-            latencyMs: aggregate.success ? aggregate.latencyMs : null,
-            isTimeout: !aggregate.success,
-            probeCount: aggregate.probeCount ?? 1,
-            probeSuccesses: aggregate.probeSuccesses ?? (aggregate.success ? 1 : 0),
-            seriesKey: "total",
-            seriesLabel: aggregate.partial ? "可用入口最大延迟" : "多入口最大延迟",
-            recordedAt,
+            tunnelId, latencyMs: aggregate.success ? aggregate.latencyMs : null, isTimeout: !aggregate.success,
+            probeCount: aggregate.probeCount ?? 1, probeSuccesses: aggregate.probeSuccesses ?? (aggregate.success ? 1 : 0),
+            seriesKey: "total", seriesLabel: aggregate.partial ? "可用入口最大延迟" : "多入口最大延迟", recordedAt,
           }, { preserveMessage: true, message: liveProbeMessage("default", hasHop ? hopCount : 1, aggregate.latencyMs) });
-          if (aggregate.success && !tunnel.isRunning) {
-            await db.updateTunnelRunningStatus(tunnelId, true);
-            tunnel.isRunning = true;
-          }
+          await ensureTunnelRunning(aggregate.success);
           continue;
         }
         if (!accepted) continue;
+        const autoHopBase = {
+          tunnelId, latencyMs: latencyValue, isTimeout, probeCount: report.probeCount, probeSuccesses,
+          generation: topologyKey, fromHostId: Number(host.id), toHostId,
+        };
         if (relayFailover && seriesKey && /^relay-\d+$/.test(seriesKey)) {
-          recordTunnelAutoHopLatency({
-            tunnelId,
-            hopIndex: Number(report.hopIndex),
-            hopCount: 2,
-            latencyMs: latencyValue,
-            isTimeout,
-            probeCount: report.probeCount,
-            probeSuccesses: isTimeout ? 0 : report.probeSuccesses,
-            generation: topologyKey,
-            pathKey: seriesKey,
-            allowEarlyFailure: true,
-            fromHostId: Number(host.id),
-            toHostId: tunnelProbeTargetHostId(tunnel, hops, exitNodes, report, seriesKey),
-          });
+          recordTunnelAutoHopLatency({ ...autoHopBase, hopIndex: Number(report.hopIndex), hopCount: 2, pathKey: seriesKey, allowEarlyFailure: true });
           continue;
         }
         if (seriesKey) {
-          recordTunnelAutoHopLatency({
-            tunnelId,
-            hopIndex: hasHop ? hopIndex : 0,
-            hopCount: hasHop ? hopCount : 1,
-            latencyMs: latencyValue,
-            isTimeout,
-            probeCount: report.probeCount,
-            probeSuccesses: isTimeout ? 0 : report.probeSuccesses,
-            generation: topologyKey,
-            pathKey: seriesKey,
-            fromHostId: Number(host.id),
-            toHostId: tunnelProbeTargetHostId(tunnel, hops, exitNodes, report, seriesKey),
-          });
-          const label = cleanTunnelSeriesLabel(report.seriesLabel, seriesKey === "primary" ? "主出口" : seriesKey);
+          recordTunnelAutoHopLatency({ ...autoHopBase, hopIndex: hasHop ? hopIndex : 0, hopCount: hasHop ? hopCount : 1, pathKey: seriesKey });
           branchByKey.set(seriesKey, {
-            key: seriesKey,
-            label,
-            latencyMs: latencyValue,
-            isTimeout,
-            probeCount: Number(report.probeCount) || 1,
-            probeSuccesses: isTimeout ? 0 : (Number(report.probeSuccesses) || 0),
+            key: seriesKey, label: cleanTunnelSeriesLabel(report.seriesLabel, seriesKey === "primary" ? "主出口" : seriesKey),
+            latencyMs: latencyValue, isTimeout, probeCount: Number(report.probeCount) || 1, probeSuccesses: isTimeout ? 0 : (Number(report.probeSuccesses) || 0),
           });
           continue;
         }
         if (hasHop) {
-          const aggregate = recordTunnelAutoHopLatency({
-            tunnelId,
-            hopIndex,
-            hopCount,
-            latencyMs: latencyValue,
-            isTimeout,
-            probeCount: report.probeCount,
-            probeSuccesses: isTimeout ? 0 : report.probeSuccesses,
-            generation: topologyKey,
-            fromHostId: Number(host.id),
-            toHostId: tunnelProbeTargetHostId(tunnel, hops, exitNodes, report, seriesKey),
-          });
+          const aggregate = recordTunnelAutoHopLatency({ ...autoHopBase, hopIndex, hopCount });
           if (!aggregate) continue;
           await db.insertTunnelLatencyStat({
-            tunnelId,
-            latencyMs: aggregate.success ? aggregate.latencyMs : null,
-            isTimeout: !aggregate.success,
-            probeCount: aggregate.probeCount ?? 1,
-            probeSuccesses: aggregate.probeSuccesses ?? (aggregate.success ? 1 : 0),
-            seriesKey: "total",
-            seriesLabel: "总延迟",
+            tunnelId, latencyMs: aggregate.success ? aggregate.latencyMs : null, isTimeout: !aggregate.success,
+            probeCount: aggregate.probeCount ?? 1, probeSuccesses: aggregate.probeSuccesses ?? (aggregate.success ? 1 : 0),
+            seriesKey: "total", seriesLabel: "总延迟",
           }, { preserveMessage: true });
-          if (aggregate.success && !tunnel.isRunning) {
-            await db.updateTunnelRunningStatus(tunnelId, true);
-            tunnel.isRunning = true;
-          }
+          await ensureTunnelRunning(aggregate.success);
           continue;
         }
         await db.insertTunnelLatencyStat({
-          tunnelId,
-          latencyMs: latencyValue,
-          isTimeout,
-          probeCount: Number(report.probeCount) || 1,
-          probeSuccesses: isTimeout ? 0 : (Number(report.probeSuccesses) || 0),
-          seriesKey: "total",
-          seriesLabel: "总延迟",
+          tunnelId, latencyMs: latencyValue, isTimeout,
+          probeCount: Number(report.probeCount) || 1, probeSuccesses: isTimeout ? 0 : (Number(report.probeSuccesses) || 0),
+          seriesKey: "total", seriesLabel: "总延迟",
         }, { preserveMessage: true });
-        if (!isTimeout && !tunnel.isRunning) {
-          await db.updateTunnelRunningStatus(tunnelId, true);
-          tunnel.isRunning = true;
-        }
+        await ensureTunnelRunning(!isTimeout);
       }
 
       if (!reports.some((report) => acceptedTunnelReports.has(report))) return;
@@ -890,39 +685,23 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
         const aggregates = Array.from({ length: relayCandidateCount }, (_, index) => {
           const key = `relay-${index + 1}`;
           return {
-            key,
-            label: `中转 ${index + 1}`,
+            key, label: `中转 ${index + 1}`,
             aggregate: multiEntry
-              ? getTunnelMultiEntryLatency({
-                tunnelId,
-                expectedEntryHostIds: orderedEntryHostIds,
-                hopCount: 2,
-                generation: multiEntryGeneration,
-                pathKey: key,
-              })
+              ? getTunnelMultiEntryLatency({ tunnelId, expectedEntryHostIds: orderedEntryHostIds, hopCount: 2, generation: multiEntryGeneration, pathKey: key })
               : getTunnelAutoHopAggregate(tunnelId, 2, topologyKey, key, true),
           };
         });
-        const readyAggregates = readyTunnelRelayAggregates(aggregates);
-        if (readyAggregates.length > 0) {
-          for (const item of readyAggregates) {
-            branchByKey.set(item.key, {
-              key: item.key,
-              label: item.label,
-              latencyMs: item.aggregate.success ? item.aggregate.latencyMs : null,
-              isTimeout: !item.aggregate.success,
-              probeCount: item.aggregate.probeCount ?? 1,
-              probeSuccesses: item.aggregate.probeSuccesses ?? (item.aggregate.success ? 1 : 0),
-            });
-          }
+        for (const item of readyTunnelRelayAggregates(aggregates)) {
+          branchByKey.set(item.key, {
+            key: item.key, label: item.label,
+            latencyMs: item.aggregate.success ? item.aggregate.latencyMs : null, isTimeout: !item.aggregate.success,
+            probeCount: item.aggregate.probeCount ?? 1, probeSuccesses: item.aggregate.probeSuccesses ?? (item.aggregate.success ? 1 : 0),
+          });
         }
       }
 
       const branches = Array.from(branchByKey.values());
       if (branches.length === 0) {
-        // Incomplete/shared-hop warm-up still has useful current details.
-        // Do not leave a previous topology's diagram displayed until a total
-        // can be calculated, and do not fabricate packet-loss history.
         const path = [...incompletePaths.keys()].sort((a, b) =>
           Number(b === "default" || b === "primary") - Number(a === "default" || a === "primary") || a.localeCompare(b))[0];
         if (path) {
@@ -934,181 +713,118 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
       const recordedAt = new Date();
       await mapWithConcurrency(branches, 4, async (branch) => {
         await db.insertTunnelLatencyStat({
-          tunnelId,
-          latencyMs: branch.isTimeout ? null : branch.latencyMs,
-          isTimeout: branch.isTimeout,
-          probeCount: branch.probeCount || 1,
-          probeSuccesses: branch.probeSuccesses ?? (branch.isTimeout ? 0 : 1),
-          seriesKey: branch.key,
-          seriesLabel: branch.label,
-          recordedAt,
+          tunnelId, latencyMs: branch.isTimeout ? null : branch.latencyMs, isTimeout: branch.isTimeout,
+          probeCount: branch.probeCount || 1, probeSuccesses: branch.probeSuccesses ?? (branch.isTimeout ? 0 : 1),
+          seriesKey: branch.key, seriesLabel: branch.label, recordedAt,
         }, { preserveMessage: true, updateTunnel: false });
       });
       const branchStrategy = String(tunnel.loadBalanceStrategy || "");
       const summary = summarizeTunnelBranches(branches, { strategy: branchStrategy });
-      // The total is the active fallback branch or maximum available alternative,
-      // not every branch concatenated. Its diagram must describe that same path and generation.
       const representative = pickFallbackTunnelBranch(branches, branchStrategy)
         ?? [...branches].sort((a, b) => Number(b.latencyMs || 0) - Number(a.latencyMs || 0))[0];
       const currentProbeMessage = multiEntry && representative
         ? liveProbeMessage(representative.key, relayFailover ? 2 : Math.max(1, hops.length - 1), summary.latencyMs)
         : undefined;
       await db.insertTunnelLatencyStat({
-        tunnelId,
-        latencyMs: summary.latencyMs,
-        isTimeout: summary.unavailable,
-        probeCount: summary.probeCount ?? 1,
-        probeSuccesses: summary.probeSuccesses ?? (summary.unavailable ? 0 : 1),
-        seriesKey: "total",
-        seriesLabel: summary.partial ? "可用出口最大延迟" : "最大延迟",
-        recordedAt,
+        tunnelId, latencyMs: summary.latencyMs, isTimeout: summary.unavailable,
+        probeCount: summary.probeCount ?? 1, probeSuccesses: summary.probeSuccesses ?? (summary.unavailable ? 0 : 1),
+        seriesKey: "total", seriesLabel: summary.partial ? "可用出口最大延迟" : "最大延迟", recordedAt,
       }, { preserveMessage: true, message: currentProbeMessage });
-      if (!summary.unavailable && !tunnel.isRunning) await db.updateTunnelRunningStatus(tunnelId, true);
+      await ensureTunnelRunning(!summary.unavailable);
     }));
-    const needsForwardGroupHealthTopology = forwardGroupResults.some((report) => {
-      const type = String(report.probeType || "");
-      return type === "china" || type === "entry";
-    });
+
+    const needsForwardGroupHealthTopology = forwardGroupResults.some((r) => ["china", "entry"].includes(String(r.probeType || "")));
     const healthTopology = needsForwardGroupHealthTopology
       ? await db.getForwardGroupProbeTopologyForHost(Number(host.id)) as any
       : { chinaHealthProbes: [], entryHealthProbes: [] };
-    const chinaExpected = healthTopology.chinaHealthProbes || [];
-    const chinaExpectedByKey = new Map(chinaExpected.map((probe: any) => [
-      `${Number(probe.groupId)}:${Number(probe.memberId)}`,
-      probe,
-    ]));
-    const entryExpectedByKey = new Map((healthTopology.entryHealthProbes || []).map((probe: any) => [
-      `${Number(probe.groupId)}:${Number(probe.memberId)}`,
-      probe,
-    ]));
-    const forwardGroupResultsById = new Map<number, AgentForwardGroupLatencyResult[]>();
-    for (const report of counterGroupReports) {
-      const groupId = Number(report.groupId || 0);
-      if (groupId <= 0) continue;
-      const rows = forwardGroupResultsById.get(groupId) || [];
-      rows.push(report);
-      forwardGroupResultsById.set(groupId, rows);
-    }
+    const probeMap = (list: any[]) => new Map((list || []).map((p: any) => [`${Number(p.groupId)}:${Number(p.memberId)}`, p]));
+    const chinaExpectedByKey = probeMap(healthTopology.chinaHealthProbes);
+    const entryExpectedByKey = probeMap(healthTopology.entryHealthProbes);
+    const forwardGroupResultsById = groupByPositiveId(counterGroupReports, (r) => r.groupId);
+
     await mapWithConcurrency(Array.from(forwardGroupResultsById.entries()), 12, async ([groupId, reports]) => {
       const group = await db.getForwardGroupById(groupId) as any;
       if (!group?.isEnabled) return;
-      const chainProbes = String(group.groupMode || "failover") === "chain"
-        ? await db.getForwardGroupChainProbes(groupId)
-        : [];
+      const isChain = String(group.groupMode || "failover") === "chain";
+      const chainProbes = isChain ? await db.getForwardGroupChainProbes(groupId) : [];
       const topologyKey = forwardGroupProbeTopologyKey(groupId, chainProbes);
       for (const report of reports) {
-        if (String(report.probeType || "") === "china") {
+        const probeType = String(report.probeType || "");
+        if (probeType === "china" || probeType === "entry") {
           if (!acceptedGroupReports.has(report)) continue;
-          const expected = chinaExpectedByKey.get(`${groupId}:${Number(report.memberId || 0)}`) as any;
+          const memberId = Number(report.memberId || 0);
+          const expected = (probeType === "china" ? chinaExpectedByKey : entryExpectedByKey).get(`${groupId}:${memberId}`) as any;
           if (!expected) continue;
-          if (report.targetIp && !sameProbeTarget(report.targetIp, expected.targetIp)) continue;
-          if (report.targetPort && Number(report.targetPort) !== Number(expected.targetPort)) continue;
-          validatedTopologyReports.add(report);
-          await db.updateForwardGroupMemberChinaHealth({
-            groupId,
-            memberId: Number(report.memberId || 0),
-            hostId: Number(host.id),
-            latencyMs: typeof report.latencyMs === "number" && report.latencyMs > 0 ? report.latencyMs : null,
-            isTimeout: !!report.isTimeout,
-            healthStatus: report.healthStatus,
-          });
+          if (probeType === "china") {
+            if ((report.targetIp && !sameProbeTarget(report.targetIp, expected.targetIp)) || (report.targetPort && Number(report.targetPort) !== Number(expected.targetPort))) continue;
+            validatedTopologyReports.add(report);
+            await db.updateForwardGroupMemberChinaHealth({
+              groupId, memberId, hostId: Number(host.id),
+              latencyMs: positiveLatency(report.latencyMs), isTimeout: !!report.isTimeout, healthStatus: report.healthStatus,
+            });
+          } else {
+            if (report.healthStatus === undefined) continue;
+            validatedTopologyReports.add(report);
+            await db.updateForwardGroupMemberAgentHealth({ groupId, memberId, hostId: Number(host.id), healthStatus: report.healthStatus });
+          }
           continue;
         }
-        if (String(report.probeType || "") === "entry") {
-          if (!acceptedGroupReports.has(report)) continue;
-          const expected = entryExpectedByKey.get(`${groupId}:${Number(report.memberId || 0)}`) as any;
-          if (!expected || report.healthStatus === undefined) continue;
-          validatedTopologyReports.add(report);
-          await db.updateForwardGroupMemberAgentHealth({
-            groupId,
-            memberId: Number(report.memberId || 0),
-            hostId: Number(host.id),
-            healthStatus: report.healthStatus,
-          });
-          continue;
-        }
-        if (String(group.groupMode || "failover") !== "chain") continue;
-        if (report.topologyKey && report.topologyKey !== topologyKey) continue;
+        if (!isChain || (report.topologyKey && report.topologyKey !== topologyKey)) continue;
         const hopIndex = Number(report.hopIndex);
         const hopCount = Number(report.hopCount);
         if (!Number.isInteger(hopIndex) || !Number.isInteger(hopCount) || hopCount <= 0) continue;
-        const expected = (chainProbes as any[]).find((probe: any) => (
-          Number(probe.fromHostId) === Number(host.id)
-          && Number(probe.hopIndex) === hopIndex
-          && Number(probe.hopCount) === hopCount
-          && (!report.targetIp || sameProbeTarget(report.targetIp, probe.targetIp))
-          && (!report.targetPort || Number(report.targetPort) === Number(probe.targetPort))
-        ));
+        const expected = (chainProbes as any[]).find((p: any) =>
+          Number(p.fromHostId) === Number(host.id) && Number(p.hopIndex) === hopIndex && Number(p.hopCount) === hopCount
+          && (!report.targetIp || sameProbeTarget(report.targetIp, p.targetIp))
+          && (!report.targetPort || Number(report.targetPort) === Number(p.targetPort)));
         if (!expected) continue;
         collectCounter("forwardGroup", groupId, report);
         if (!acceptedGroupReports.has(report)) continue;
         const aggregate = recordForwardGroupAutoHopLatency({
-          groupId,
-          hopIndex,
-          hopCount,
-          latencyMs: typeof report.latencyMs === "number" && report.latencyMs > 0 ? report.latencyMs : null,
-          isTimeout: !!report.isTimeout,
-          probeCount: report.probeCount,
-          probeSuccesses: report.probeSuccesses,
-          generation: topologyKey,
+          groupId, hopIndex, hopCount, latencyMs: positiveLatency(report.latencyMs),
+          isTimeout: !!report.isTimeout, probeCount: report.probeCount, probeSuccesses: report.probeSuccesses, generation: topologyKey,
         });
         if (!aggregate) continue;
         await db.insertForwardGroupLatencyStat({
-          groupId,
-          latencyMs: aggregate.success ? aggregate.latencyMs : null,
-          isTimeout: !aggregate.success,
-          probeCount: aggregate.probeCount ?? 1,
-          probeSuccesses: aggregate.probeSuccesses ?? (aggregate.success ? 1 : 0),
+          groupId, latencyMs: aggregate.success ? aggregate.latencyMs : null, isTimeout: !aggregate.success,
+          probeCount: aggregate.probeCount ?? 1, probeSuccesses: aggregate.probeSuccesses ?? (aggregate.success ? 1 : 0),
         });
       }
     });
 
-    const reportedRuleRows = await db.getForwardRulesByIds(results.map((report) => Number(report.ruleId || 0))) as any[];
+    const reportedRuleRows = await db.getForwardRulesByIds(results.map((r) => Number(r.ruleId || 0))) as any[];
     const reportedRuleById = new Map(reportedRuleRows.map((rule: any) => [Number(rule.id), rule]));
-    const tunnelLatencyById = new Map<number, Promise<any>>();
-    const tunnelContextById = new Map<number, Promise<{ tunnel: any; allowedExitHostIds: number[] } | null>>();
-    const getTunnelContext = (tunnelId: number) => {
-      let work = tunnelContextById.get(tunnelId);
-      if (!work) {
-        work = (async () => {
-          const tunnel = await db.getTunnelById(tunnelId) as any;
-          if (!tunnel) return null;
-          const allowedExitHostIds: number[] = [];
-          const primaryExit = Number(tunnel.exitHostId || 0);
-          if (primaryExit > 0) allowedExitHostIds.push(primaryExit);
-          const multiExit = (tunnel.loadBalanceEnabled === true || Number(tunnel.loadBalanceEnabled) === 1)
-            && exitGroupUsesMultipleExits(tunnel.loadBalanceStrategy);
-          if (multiExit) {
-            const extraNodes = await db.getTunnelExitNodes(tunnelId).catch(() => []) as any[];
-            for (const node of extraNodes) {
-              if (node?.isEnabled === false || Number(node?.isEnabled) === 0) continue;
-              const hid = Number(node?.hostId || 0);
-              if (hid > 0 && !allowedExitHostIds.includes(hid)) allowedExitHostIds.push(hid);
-            }
-          }
-          return { tunnel, allowedExitHostIds };
-        })();
-        tunnelContextById.set(tunnelId, work);
-      }
-      return work;
+    const memoize = <T>(fn: (id: number) => Promise<T>) => {
+      const cache = new Map<number, Promise<T>>();
+      return (id: number) => {
+        let p = cache.get(id);
+        if (!p) { p = fn(id); cache.set(id, p); }
+        return p;
+      };
     };
-    const getLatestTunnelLatency = (tunnelId: number) => {
-      let work = tunnelLatencyById.get(tunnelId);
-      if (!work) {
-        work = db.getLatestTunnelLatency(tunnelId);
-        tunnelLatencyById.set(tunnelId, work);
+    const getTunnelContext = memoize(async (tunnelId: number) => {
+      const tunnel = await db.getTunnelById(tunnelId) as any;
+      if (!tunnel) return null;
+      const allowedExitHostIds: number[] = [];
+      if (Number(tunnel.exitHostId || 0) > 0) allowedExitHostIds.push(Number(tunnel.exitHostId));
+      if ((tunnel.loadBalanceEnabled === true || Number(tunnel.loadBalanceEnabled) === 1) && exitGroupUsesMultipleExits(tunnel.loadBalanceStrategy)) {
+        for (const node of (await db.getTunnelExitNodes(tunnelId).catch(() => []) as any[])) {
+          if (node?.isEnabled === false || Number(node?.isEnabled) === 0) continue;
+          const hid = Number(node?.hostId || 0);
+          if (hid > 0 && !allowedExitHostIds.includes(hid)) allowedExitHostIds.push(hid);
+        }
       }
-      return work;
-    };
+      return { tunnel, allowedExitHostIds };
+    });
+    const getLatestTunnelLatency = memoize((tunnelId: number) => db.getLatestTunnelLatency(tunnelId));
+
     const ruleStats = await mapWithConcurrency(results, 16, async (report) => {
       const ruleId = Number(report.ruleId);
       if (ruleId <= 0) return null;
       const rule = reportedRuleById.get(ruleId) as any;
       if (!rule || rule.pendingDelete || !rule.isEnabled) return null;
       const tunnelId = Number(rule.tunnelId || 0);
-      const baseLatency = typeof report.latencyMs === "number" && Number.isFinite(report.latencyMs) && report.latencyMs >= 0
-        ? Number(report.latencyMs)
-        : null;
+      const baseLatency = typeof report.latencyMs === "number" && Number.isFinite(report.latencyMs) && report.latencyMs >= 0 ? Number(report.latencyMs) : null;
       if (tunnelId <= 0) {
         if (Number(rule.hostId || 0) !== Number(host.id)) return null;
         if (report.sourcePort && Number(report.sourcePort) !== Number(rule.sourcePort || 0)) return null;
@@ -1119,88 +835,53 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
         const latencyMs = isTimeout ? null : baseLatency;
         return {
           stat: {
-            ruleId,
-            hostId: host.id,
-            latencyMs,
-            isTimeout,
-            probeCount: Number(report.probeCount) || 1,
-            probeSuccesses: isTimeout ? 0 : (Number(report.probeSuccesses) || 0),
-            healthStatus: report.healthStatus || null,
-            healthPending: !!report.healthPending,
+            ruleId, hostId: host.id, latencyMs, isTimeout,
+            probeCount: Number(report.probeCount) || 1, probeSuccesses: isTimeout ? 0 : (Number(report.probeSuccesses) || 0),
+            healthStatus: report.healthStatus || null, healthPending: !!report.healthPending,
           },
           gateReport: { ...report, latencyMs, isTimeout },
         };
       }
 
       const tunnelContext = await getTunnelContext(tunnelId);
-      if (!tunnelContext || !validateTunnelRuleLatencyReport({
-        hostId: host.id,
-        rule,
-        tunnel: tunnelContext.tunnel,
-        report,
-        allowedExitHostIds: tunnelContext.allowedExitHostIds,
-      })) return null;
+      if (!tunnelContext || !validateTunnelRuleLatencyReport({ hostId: host.id, rule, tunnel: tunnelContext.tunnel, report, allowedExitHostIds: tunnelContext.allowedExitHostIds })) return null;
       collectCounter("rule", ruleId, report);
       const latestTunnelLatency = report.isTimeout ? null : await getLatestTunnelLatency(tunnelId);
       let combined = combineTunnelRuleLatencySample({
-        targetLatencyMs: baseLatency,
-        targetIsTimeout: !!report.isTimeout,
-        tunnelLatencyMs: latestTunnelLatency?.latencyMs,
-        tunnelIsTimeout: !!latestTunnelLatency?.isTimeout,
-        tunnelRecordedAt: latestTunnelLatency?.recordedAt,
+        targetLatencyMs: baseLatency, targetIsTimeout: !!report.isTimeout,
+        tunnelLatencyMs: latestTunnelLatency?.latencyMs, tunnelIsTimeout: !!latestTunnelLatency?.isTimeout, tunnelRecordedAt: latestTunnelLatency?.recordedAt,
       });
       if (!combined) return null;
       if (!combined.isTimeout && combined.latencyMs !== null) {
         const downstream = await resolveChainedPeriodicDownstreamLatency(rule);
         if (downstream) {
-          if (downstream.isTimeout) {
-            combined = { latencyMs: null, isTimeout: true };
-          } else if (downstream.latencyMs !== null) {
-            combined = { latencyMs: Math.round(combined.latencyMs + downstream.latencyMs), isTimeout: false };
-          }
+          combined = downstream.isTimeout
+            ? { latencyMs: null, isTimeout: true }
+            : downstream.latencyMs !== null
+              ? { latencyMs: Math.round(combined.latencyMs + downstream.latencyMs), isTimeout: false }
+              : combined;
         }
       }
       const tunnelIntroducedTimeout = combined.isTimeout && !report.isTimeout;
-      // Compose target and tunnel counters. If the tunnel path timed out,
-      // no end-to-end packet can be considered successful; otherwise retain
-      // the lower success ratio from either segment.
-      const composedProbeCounts = combineTunnelRuleProbeCounts({
-        target: report,
-        tunnel: latestTunnelLatency,
-        combinedIsTimeout: combined.isTimeout,
-      });
+      const composedProbeCounts = combineTunnelRuleProbeCounts({ target: report, tunnel: latestTunnelLatency, combinedIsTimeout: combined.isTimeout });
       return {
         stat: {
-          ruleId,
-          hostId: host.id,
-          latencyMs: combined.latencyMs,
-          isTimeout: combined.isTimeout,
-          probeCount: composedProbeCounts.probeCount,
-          probeSuccesses: composedProbeCounts.probeSuccesses,
+          ruleId, hostId: host.id, latencyMs: combined.latencyMs, isTimeout: combined.isTimeout,
+          probeCount: composedProbeCounts.probeCount, probeSuccesses: composedProbeCounts.probeSuccesses,
           healthStatus: tunnelIntroducedTimeout ? null : report.healthStatus || null,
           healthPending: tunnelIntroducedTimeout ? false : !!report.healthPending,
         },
-        gateReport: {
-          ...report,
-          tunnelId,
-          latencyMs: combined.latencyMs,
-          isTimeout: combined.isTimeout,
-        },
+        gateReport: { ...report, tunnelId, latencyMs: combined.latencyMs, isTimeout: combined.isTimeout },
       };
     });
+
     const validRuleStats = ruleStats.filter((entry): entry is NonNullable<typeof entry> => !!entry);
     const ruleGatePlan = agentTcpingReportGate.plan({
-      hostId: Number(host.id),
-      force,
-      results: validRuleStats.map((entry) => entry.gateReport),
-      tunnels: [],
-      forwardGroups: [],
-      services: [],
+      hostId: Number(host.id), force, results: validRuleStats.map((entry) => entry.gateReport),
+      tunnels: [], forwardGroups: [], services: [],
     });
-    const acceptedRuleIds = new Set(ruleGatePlan.results.map((report) => Number(report.ruleId)));
-    const stats = validRuleStats
-      .filter((entry) => acceptedRuleIds.has(Number(entry.stat.ruleId)))
-      .map((entry) => entry.stat);
+    const acceptedRuleIds = new Set(ruleGatePlan.results.map((r) => Number(r.ruleId)));
+    const stats = validRuleStats.filter((e) => acceptedRuleIds.has(Number(e.stat.ruleId))).map((e) => e.stat);
 
     if (stats.length > 0) {
       await db.insertTcpingStats(stats);
@@ -1217,10 +898,5 @@ agentRouter.post("/api/agent/tcping", async (req: Request, res: Response) => {
     topologyGatePlan.commit(validatedTopologyReports);
     ruleGatePlan.commit();
     res.json({ success: true });
-  } catch (error) {
-    console.error("[Agent TCPing] Error:", error);
-    res.status(500).json({ error: "Internal server error" });
-  }
-});
-
+  }, { logLabel: "[Agent TCPing]" });
 }

@@ -300,6 +300,49 @@ test("traffic reports batch raw samples and counters without losing totals", () 
       const globalSeries = await metrics.getGlobalTrafficSeries({ bucketMinutes: 30, since: trafficSince, userId: 7 });
       assert.equal(globalSeries.reduce((sum, row) => sum + row.bytesIn, 0), 183);
       assert.equal(globalSeries.reduce((sum, row) => sum + row.bytesOut, 0), 161);
+
+      // Post-commit reconcileRuleLimitsWithStrictIds failure (#21) must NOT trigger rollback replay / double-counting
+      await schema.ensureDatabaseSchema();
+      const { enqueueTrafficIngest } = await import(url("server/trafficIngestPipeline.ts"));
+      await runtime.executeRaw("INSERT INTO hosts (id, name, ip, userId, isOnline) VALUES (50, 'h50', '198.51.100.50', 1, 1), (51, 'h51', '198.51.100.51', 1, 1)");
+      await runtime.executeRaw("INSERT INTO forward_rules (id, hostId, name, sourcePort, targetIp, targetPort, userId, isEnabled, trafficLimit) VALUES (501, 50, 'limit-rule-1', 19501, '1.1.1.1', 443, 7, 1, 100), (502, 51, 'limit-rule-2', 19502, '1.1.1.1', 443, 7, 1, 100)");
+      await runtime.executeRaw("CREATE TRIGGER fail_rule_limit_update BEFORE UPDATE OF ruleLimitReason ON forward_rules BEGIN SELECT RAISE(FAIL, 'simulated post-commit reconcile failure'); END");
+      try {
+        const [r1, r2] = await Promise.all([
+          enqueueTrafficIngest({
+            host: { id: 50, name: "h50", trafficMultiplier: 100, trafficAccountingMode: "both" },
+            analyticsEnabled: false,
+            sourceSamples: [],
+            reportedRuleIds: [],
+            trafficReportId: "",
+            trafficReportProducerId: "",
+            stats: [{ ruleId: 501, bytesIn: 200, bytesOut: 0, connections: 1 }],
+            hostTraffic: null,
+            logSample: () => {},
+          }),
+          enqueueTrafficIngest({
+            host: { id: 51, name: "h51", trafficMultiplier: 100, trafficAccountingMode: "both" },
+            analyticsEnabled: false,
+            sourceSamples: [],
+            reportedRuleIds: [],
+            trafficReportId: "",
+            trafficReportProducerId: "",
+            stats: [{ ruleId: 502, bytesIn: 300, bytesOut: 0, connections: 1 }],
+            hostTraffic: null,
+            logSample: () => {},
+          }),
+        ]);
+        assert.equal(r1.strictTrafficAccounting, true, "defensive strict accounting when post-commit reconcile fails");
+        assert.equal(r2.strictTrafficAccounting, true);
+        const rule501Stats = await runtime.queryRaw("SELECT SUM(bytesIn) AS totalIn, COUNT(*) AS cnt FROM traffic_stats WHERE ruleId = 501");
+        const rule502Stats = await runtime.queryRaw("SELECT SUM(bytesIn) AS totalIn, COUNT(*) AS cnt FROM traffic_stats WHERE ruleId = 502");
+        assert.equal(Number(rule501Stats[0].cnt), 1, "committed batch must not replay and double-count rule 501");
+        assert.equal(Number(rule501Stats[0].totalIn), 200);
+        assert.equal(Number(rule502Stats[0].cnt), 1, "committed batch must not replay and double-count rule 502");
+        assert.equal(Number(rule502Stats[0].totalIn), 300);
+      } finally {
+        await runtime.executeRaw("DROP TRIGGER fail_rule_limit_update");
+      }
     } finally {
       await runtime.closeDatabase();
     }

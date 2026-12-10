@@ -57,7 +57,7 @@ function settingExplicitlyMatchesIp(setting: unknown, remoteIp: string): boolean
   return items.some((item) => normalizeCandidateIp(item) === remoteIp);
 }
 
-function isProxyTrustedForRequest(req: Pick<Request, "app" | "ips" | "socket">): boolean {
+export function isProxyTrustedForRequest(req: Pick<Request, "app" | "ips" | "socket">): boolean {
   const setting = req.app?.get?.("trust proxy");
   if (setting === false || setting === 0) return false;
   const trustFn = req.app?.get?.("trust proxy fn");

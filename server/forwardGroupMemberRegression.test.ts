@@ -84,14 +84,14 @@ test("port self-test fans out after adding members, publishes partial results an
   // Late duplicate reports cannot overwrite the completed batch.
   await request("/api/agent/selftest-result",2,{testId:rows[1].id,targetReachable:false});
   assert.equal((await db.getLatestForwardTest(100)).latencyMs,12);
-  // Pure UDP uses ping, and an offline node remains visible instead of disappearing.
+  // Pure UDP uses connect, and an offline node remains visible instead of disappearing.
   await runtime.executeRaw('UPDATE forward_rules SET protocol=? WHERE forwardGroupId=10',["udp"]);
   await runtime.executeRaw('UPDATE hosts SET isOnline=0,lastHeartbeat=? WHERE id=3',[now-600]);
   await (await import("./server/agentActivity.ts")).clearAuthenticatedAgentActivity(3);
   await caller.startSelfTest({ruleId:100});
   details=JSON.parse((await db.getLatestForwardTest(100)).message).details;
   assert.equal(details.length,3);
-  assert.ok(details.every(row=>row.method==="ping"));
+  assert.ok(details.every(row=>row.method==="connect"));
   assert.match(details.find(row=>row.fromHostId===3).message,/离线/);
   const latestBatch=(await db.getLatestForwardTest(100)).batchId;
   await runtime.executeRaw('UPDATE forward_tests SET createdAt=?,updatedAt=? WHERE batchId=? AND status=?',[now-100,now-100,latestBatch,"pending"]);

@@ -7,16 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -89,17 +91,11 @@ func resolveActionPortForwardSpec(a action) (PortForwardSpec, bool) {
 	switch tool {
 	case "iptables", "nftables", "realm", "socat", "gost":
 		return PortForwardSpec{
-			RuleID:        a.RuleID,
-			Tool:          tool,
-			Protocol:      a.Protocol,
-			ListenPort:    a.SourcePort,
-			TargetHost:    a.TargetIP,
-			TargetPort:    a.TargetPort,
-			InterfaceName: a.NetworkInterface,
+			RuleID: a.RuleID, Tool: tool, Protocol: a.Protocol, ListenPort: a.SourcePort,
+			TargetHost: a.TargetIP, TargetPort: a.TargetPort, InterfaceName: a.NetworkInterface,
 		}, true
-	default:
-		return PortForwardSpec{}, false
 	}
+	return PortForwardSpec{}, false
 }
 
 func normalizePortForwardSpec(spec PortForwardSpec, requireTarget bool) (PortForwardSpec, error) {
@@ -110,16 +106,27 @@ func normalizePortForwardSpec(spec PortForwardSpec, requireTarget bool) (PortFor
 		return PortForwardSpec{}, fmt.Errorf("unsupported port forward tool %q", spec.Tool)
 	}
 	spec.Protocol = normalizeForwardProtocol(spec.Protocol)
-	if spec.ListenPort < 1 || spec.ListenPort > 65535 {
+	if !validActionPort(spec.ListenPort) {
 		return PortForwardSpec{}, fmt.Errorf("invalid listenPort %d", spec.ListenPort)
 	}
 	spec.BindIP = cleanForwardHost(spec.BindIP)
 	if spec.BindIP != "" && net.ParseIP(spec.BindIP) == nil {
 		return PortForwardSpec{}, fmt.Errorf("invalid bindIp %q", spec.BindIP)
 	}
-	spec.InterfaceName = strings.TrimSpace(spec.InterfaceName)
-	if spec.InterfaceName != "" && !validForwardInterfacePattern.MatchString(spec.InterfaceName) {
-		return PortForwardSpec{}, fmt.Errorf("invalid interfaceName %q", spec.InterfaceName)
+	for _, c := range []struct {
+		p  *string
+		re *regexp.Regexp
+		n  string
+	}{
+		{&spec.InterfaceName, validForwardInterfacePattern, "interfaceName"},
+		{&spec.ListenTransport, validRealmTransportPattern, "listenTransport"},
+		{&spec.RemoteTransport, validRealmTransportPattern, "remoteTransport"},
+		{&spec.Balance, validRealmBalancePattern, "balance"},
+	} {
+		*c.p = strings.TrimSpace(*c.p)
+		if *c.p != "" && !c.re.MatchString(*c.p) {
+			return PortForwardSpec{}, fmt.Errorf("invalid %s %q", c.n, *c.p)
+		}
 	}
 	if spec.ProxyProtocolVersion == 0 {
 		spec.ProxyProtocolVersion = 2
@@ -129,18 +136,6 @@ func normalizePortForwardSpec(spec PortForwardSpec, requireTarget bool) (PortFor
 	}
 	if spec.RateLimitMbps < 0 {
 		return PortForwardSpec{}, fmt.Errorf("invalid rateLimitMbps %d", spec.RateLimitMbps)
-	}
-	spec.ListenTransport = strings.TrimSpace(spec.ListenTransport)
-	if spec.ListenTransport != "" && !validRealmTransportPattern.MatchString(spec.ListenTransport) {
-		return PortForwardSpec{}, fmt.Errorf("invalid listenTransport %q", spec.ListenTransport)
-	}
-	spec.RemoteTransport = strings.TrimSpace(spec.RemoteTransport)
-	if spec.RemoteTransport != "" && !validRealmTransportPattern.MatchString(spec.RemoteTransport) {
-		return PortForwardSpec{}, fmt.Errorf("invalid remoteTransport %q", spec.RemoteTransport)
-	}
-	spec.Balance = strings.TrimSpace(spec.Balance)
-	if spec.Balance != "" && !validRealmBalancePattern.MatchString(spec.Balance) {
-		return PortForwardSpec{}, fmt.Errorf("invalid balance %q", spec.Balance)
 	}
 	if len(spec.ExtraRemotes) > 0 {
 		cleaned := make([]string, 0, len(spec.ExtraRemotes))
@@ -154,7 +149,7 @@ func normalizePortForwardSpec(spec PortForwardSpec, requireTarget bool) (PortFor
 				return PortForwardSpec{}, fmt.Errorf("invalid extraRemote %q", trimmed)
 			}
 			portNum, convErr := strconv.Atoi(portStr)
-			if convErr != nil || portNum < 1 || portNum > 65535 {
+			if convErr != nil || !validActionPort(portNum) {
 				return PortForwardSpec{}, fmt.Errorf("invalid extraRemote port in %q", trimmed)
 			}
 			cleanHost := cleanForwardHost(host)
@@ -167,7 +162,7 @@ func normalizePortForwardSpec(spec PortForwardSpec, requireTarget bool) (PortFor
 	}
 	spec.TargetHost = cleanForwardHost(spec.TargetHost)
 	if requireTarget {
-		if spec.TargetPort < 1 || spec.TargetPort > 65535 {
+		if !validActionPort(spec.TargetPort) {
 			return PortForwardSpec{}, fmt.Errorf("invalid targetPort %d", spec.TargetPort)
 		}
 		if err := validateForwardTargetHost(spec.Tool, spec.TargetHost); err != nil {
@@ -193,14 +188,10 @@ func normalizeForwardProtocol(raw string) string {
 }
 
 func expandForwardProtocols(proto string) []string {
-	switch normalizeForwardProtocol(proto) {
-	case "tcp":
-		return []string{"tcp"}
-	case "udp":
-		return []string{"udp"}
-	default:
-		return []string{"tcp", "udp"}
+	if p := normalizeForwardProtocol(proto); p == "tcp" || p == "udp" {
+		return []string{p}
 	}
+	return []string{"tcp", "udp"}
 }
 
 func cleanForwardHost(raw string) string {
@@ -225,10 +216,7 @@ func validateForwardTargetHost(tool, host string) error {
 		}
 		return nil
 	}
-	if ip != nil {
-		return nil
-	}
-	if len(host) > 253 || !validForwardHostPattern.MatchString(host) {
+	if ip == nil && (len(host) > 253 || !validForwardHostPattern.MatchString(host)) {
 		return fmt.Errorf("invalid targetHost %q", host)
 	}
 	return nil
@@ -244,16 +232,18 @@ func isIPv6Host(host string) bool {
 // ---------------------------------------------------------------------------
 
 type supervisedProcess struct {
-	name      string
-	binary    string
-	args      []string
-	signature string
-	cancel    context.CancelFunc
-	done      chan struct{}
-	mu        sync.Mutex
-	pid       int
-	running   bool
-	lastErr   string
+	name       string
+	binary     string
+	args       []string
+	signature  string
+	cancel     context.CancelFunc
+	done       chan struct{}
+	supervisor *managedProcessSupervisor
+	mu         sync.Mutex
+	pid        int
+	generation uint64
+	running    bool
+	lastErr    string
 }
 
 type supervisedOpLock struct {
@@ -262,15 +252,55 @@ type supervisedOpLock struct {
 }
 
 type managedProcessSupervisor struct {
-	mu           sync.Mutex
-	shuttingDown bool
-	processes    map[string]*supervisedProcess
-	opMu         map[string]*supervisedOpLock
+	mu             sync.Mutex
+	shuttingDown   bool
+	processes      map[string]*supervisedProcess
+	opMu           map[string]*supervisedOpLock
+	onRestart      map[string]func()
+	nextGeneration atomic.Uint64
 }
 
 var processSupervisor = &managedProcessSupervisor{
 	processes: map[string]*supervisedProcess{},
 	opMu:      map[string]*supervisedOpLock{},
+	onRestart: map[string]func(){},
+}
+
+func (s *managedProcessSupervisor) setOnRestart(name string, fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.onRestart == nil {
+		s.onRestart = map[string]func(){}
+	}
+	if fn == nil {
+		delete(s.onRestart, name)
+		return
+	}
+	s.onRestart[name] = fn
+}
+
+func (s *managedProcessSupervisor) restartCallback(name string) func() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.onRestart == nil {
+		return nil
+	}
+	return s.onRestart[name]
+}
+
+func (s *managedProcessSupervisor) generation(name string) (uint64, bool) {
+	s.mu.Lock()
+	proc := s.processes[name]
+	s.mu.Unlock()
+	if proc == nil {
+		return 0, false
+	}
+	proc.mu.Lock()
+	defer proc.mu.Unlock()
+	if !proc.running {
+		return 0, false
+	}
+	return proc.generation, true
 }
 
 func (s *managedProcessSupervisor) lockName(name string) func() {
@@ -350,29 +380,18 @@ func (s *managedProcessSupervisor) startOrUpdateLocked(name, binary string, args
 		s.mu.Unlock()
 		return nil
 	}
-	if existing != nil {
-		delete(s.processes, name)
-	}
+	delete(s.processes, name)
 	s.mu.Unlock()
-
 	if existing != nil {
 		existing.stop()
 	}
-
-	// Best-effort stop of any conflicting legacy systemd unit of the exact same
-	// managed name so the native Go supervisor can bind the listener cleanly.
 	stopLegacyManagedSystemdService(name)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	proc := &supervisedProcess{
-		name:      name,
-		binary:    binary,
-		args:      append([]string(nil), args...),
-		signature: signature,
-		cancel:    cancel,
-		done:      make(chan struct{}),
+		name: name, binary: binary, args: slices.Clone(args), signature: signature,
+		cancel: cancel, done: make(chan struct{}), supervisor: s,
 	}
-
 	startedCh := make(chan error, 1)
 	s.mu.Lock()
 	if s.shuttingDown || agentShuttingDown.Load() {
@@ -388,7 +407,6 @@ func (s *managedProcessSupervisor) startOrUpdateLocked(name, binary string, args
 	}
 
 	go proc.superviseLoop(ctx, startedCh)
-
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	select {
@@ -438,22 +456,18 @@ func (s *managedProcessSupervisor) stopLocked(name string) {
 func (s *managedProcessSupervisor) stopAll() {
 	s.mu.Lock()
 	s.shuttingDown = true
-	procs := make([]*supervisedProcess, 0, len(s.processes))
-	for name, proc := range s.processes {
-		procs = append(procs, proc)
-		delete(s.processes, name)
-	}
+	procs := slices.Collect(maps.Values(s.processes))
+	clear(s.processes)
 	s.mu.Unlock()
 	var wg sync.WaitGroup
 	for _, proc := range procs {
-		if proc == nil {
-			continue
+		if proc != nil {
+			wg.Add(1)
+			go func(p *supervisedProcess) {
+				defer wg.Done()
+				p.stop()
+			}(proc)
 		}
-		wg.Add(1)
-		go func(p *supervisedProcess) {
-			defer wg.Done()
-			p.stop()
-		}(proc)
 	}
 	wg.Wait()
 }
@@ -474,7 +488,7 @@ func (s *managedProcessSupervisor) activeNames() []string {
 			names = append(names, name)
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 
@@ -492,17 +506,24 @@ func (p *supervisedProcess) stop() {
 	}
 }
 
+func (p *supervisedProcess) setStopped(err error) {
+	p.mu.Lock()
+	p.running, p.pid = false, 0
+	if err != nil {
+		p.lastErr = err.Error()
+	}
+	p.mu.Unlock()
+}
+
 func (p *supervisedProcess) superviseLoop(ctx context.Context, firstStart chan<- error) {
 	defer close(p.done)
-	backoff := time.Second
-	reportedFirst := false
+	backoff, reportedFirst := time.Second, false
 	reportFirst := func(err error) {
 		if !reportedFirst {
 			reportedFirst = true
 			firstStart <- err
 		}
 	}
-
 	for {
 		if ctx.Err() != nil {
 			reportFirst(ctx.Err())
@@ -513,38 +534,37 @@ func (p *supervisedProcess) superviseLoop(ctx context.Context, firstStart chan<-
 		cmd.Env = append(envWithoutProxyVars(os.Environ()), "GODEBUG=disablethp=1")
 		startedAt := time.Now()
 		if err := cmd.Start(); err != nil {
-			p.mu.Lock()
-			p.running = false
-			p.lastErr = err.Error()
-			p.mu.Unlock()
+			p.setStopped(err)
 			logf("supervised process start failed name=%s binary=%s err=%v", p.name, p.binary, err)
 			reportFirst(err)
 			return
 		}
-
+		isRestart := reportedFirst
+		var gen uint64
+		if p.supervisor != nil {
+			gen = p.supervisor.nextGeneration.Add(1)
+		}
 		p.mu.Lock()
-		p.pid = cmd.Process.Pid
-		p.running = true
-		p.lastErr = ""
+		p.pid, p.generation, p.running, p.lastErr = cmd.Process.Pid, gen, true, ""
 		p.mu.Unlock()
 		logf("supervised process started name=%s pid=%d binary=%s", p.name, cmd.Process.Pid, p.binary)
+		if isRestart {
+			invalidateLocalRuntimeReadinessCache()
+			if p.supervisor != nil {
+				if cb := p.supervisor.restartCallback(p.name); cb != nil {
+					go cb()
+				}
+			}
+		}
 
 		waitDone := make(chan error, 1)
 		go func() { waitDone <- cmd.Wait() }()
-
-		// Give the process a short grace window before declaring initial start ok.
 		if !reportedFirst {
 			timer := time.NewTimer(150 * time.Millisecond)
 			select {
 			case err := <-waitDone:
 				timer.Stop()
-				p.mu.Lock()
-				p.running = false
-				p.pid = 0
-				if err != nil {
-					p.lastErr = err.Error()
-				}
-				p.mu.Unlock()
+				p.setStopped(err)
 				if err == nil {
 					err = fmt.Errorf("process %s exited immediately", p.name)
 				}
@@ -556,27 +576,17 @@ func (p *supervisedProcess) superviseLoop(ctx context.Context, firstStart chan<-
 				timer.Stop()
 			}
 		}
-
 		var waitErr error
 		select {
 		case waitErr = <-waitDone:
 		case <-ctx.Done():
 			terminateChildProcess(cmd, waitDone)
-			p.mu.Lock()
-			p.running = false
-			p.pid = 0
-			p.mu.Unlock()
+			p.setStopped(nil)
 			reportFirst(ctx.Err())
 			return
 		}
-
-		p.mu.Lock()
-		p.running = false
-		p.pid = 0
-		if waitErr != nil {
-			p.lastErr = waitErr.Error()
-		}
-		p.mu.Unlock()
+		p.setStopped(waitErr)
+		invalidateLocalRuntimeReadinessCache()
 		if ctx.Err() != nil {
 			reportFirst(ctx.Err())
 			return
@@ -592,10 +602,7 @@ func (p *supervisedProcess) superviseLoop(ctx context.Context, firstStart chan<-
 			timer.Stop()
 			return
 		}
-		backoff *= 2
-		if backoff > 10*time.Second {
-			backoff = 10 * time.Second
-		}
+		backoff = min(backoff*2, 10*time.Second)
 	}
 }
 
@@ -650,8 +657,7 @@ func stopLegacyManagedSystemdService(name string) {
 // Native GOST Runtime Lifecycle (no shell, no systemd unit writes)
 // ---------------------------------------------------------------------------
 
-func resolveGostRuntimeBinary() (string, error) {
-	candidates := []string{runtimeBinaryPath, "/usr/local/bin/justforward-runtime", "/usr/local/bin/gost"}
+func resolveExecutable(candidates []string, fallbackName, notFoundErr string) (string, error) {
 	seen := map[string]bool{}
 	for _, candidate := range candidates {
 		candidate = strings.TrimSpace(candidate)
@@ -663,10 +669,14 @@ func resolveGostRuntimeBinary() (string, error) {
 			return candidate, nil
 		}
 	}
-	if p, err := exec.LookPath("gost"); err == nil && p != "" {
+	if p, err := exec.LookPath(fallbackName); err == nil && p != "" {
 		return p, nil
 	}
-	return "", errors.New("justforward-runtime (gost) binary not found")
+	return "", errors.New(notFoundErr)
+}
+
+func resolveGostRuntimeBinary() (string, error) {
+	return resolveExecutable([]string{runtimeBinaryPath, "/usr/local/bin/justforward-runtime", "/usr/local/bin/gost"}, "gost", "justforward-runtime (gost) binary not found")
 }
 
 func gostConfigHasActiveWork(data []byte) (bool, error) {
@@ -674,10 +684,19 @@ func gostConfigHasActiveWork(data []byte) (bool, error) {
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return false, err
 	}
-	if services, ok := parsed["services"].([]any); ok && len(services) > 0 {
-		return true, nil
+	services, ok := parsed["services"].([]any)
+	return ok && len(services) > 0, nil
+}
+
+func startOrRestartSupervisedService(service, binary string, args []string, sig string, forceRestart bool) error {
+	var err error
+	if forceRestart {
+		err = processSupervisor.restart(service, binary, args, sig)
+	} else {
+		err = processSupervisor.startOrUpdate(service, binary, args, sig)
 	}
-	return false, nil
+	cacheManagedServiceActivity(service, err == nil)
+	return err
 }
 
 func startOrRestartManagedGostRuntime(service, configPath string, forceRestart bool) error {
@@ -694,8 +713,7 @@ func startOrRestartManagedGostRuntime(service, configPath string, forceRestart b
 		return fmt.Errorf("parse %s: %w", configPath, err)
 	}
 	if !hasWork {
-		processSupervisor.stop(service)
-		_ = os.Remove(gostAPIDir + "/" + service + ".sock")
+		stopManagedGostRuntime(service)
 		return nil
 	}
 	binary, err := resolveGostRuntimeBinary()
@@ -706,22 +724,15 @@ func startOrRestartManagedGostRuntime(service, configPath string, forceRestart b
 		return err
 	}
 	sum := sha256.Sum256(data)
-	sig := hex.EncodeToString(sum[:])
-	args := []string{"-C", configPath}
-	if forceRestart {
-		return processSupervisor.restart(service, binary, args, sig)
-	}
-	return processSupervisor.startOrUpdate(service, binary, args, sig)
+	return startOrRestartSupervisedService(service, binary, []string{"-C", configPath}, hex.EncodeToString(sum[:]), forceRestart)
 }
 
 func stopManagedGostRuntime(service string) {
 	processSupervisor.stop(service)
+	reclaimOrphanedManagedServiceByName(service)
 	_ = os.Remove(gostAPIDir + "/" + service + ".sock")
+	cacheManagedServiceActivity(service, false)
 }
-
-// ---------------------------------------------------------------------------
-// Native Port Forward Execution (iptables, nftables, realm, socat, gost)
-// ---------------------------------------------------------------------------
 
 func applyPortForwardAction(a action, message *actionMessage) bool {
 	rawSpec, ok := resolveActionPortForwardSpec(a)
@@ -736,86 +747,61 @@ func applyPortForwardAction(a action, message *actionMessage) bool {
 	}
 	switch spec.Tool {
 	case "iptables":
-		if err := applyIptablesForward(spec); err != nil {
-			message.set("iptables apply failed: %v", err)
-			return false
-		}
-		return true
+		err = applyIptablesForward(spec)
 	case "nftables":
-		if err := applyNftablesForward(spec); err != nil {
-			message.set("nftables apply failed: %v", err)
-			return false
-		}
-		return true
+		err = applyNftablesForward(spec)
 	case "realm":
-		if err := applyRealmForward(spec); err != nil {
-			message.set("realm apply failed: %v", err)
-			return false
-		}
-		return true
+		err = applyRealmForward(spec)
 	case "socat":
-		if err := applySocatForward(spec); err != nil {
-			message.set("socat apply failed: %v", err)
-			return false
-		}
-		return true
+		err = applySocatForward(spec)
 	case "gost":
-		// Clean up any non-GOST listeners on the same port; the shared GOST
-		// runtime itself is synced via gost-runtime-sync.
 		cleanupNonGostBackendsForPort(spec.RuleID, spec.ListenPort, spec.Protocol)
 		return true
 	default:
 		message.set("unsupported port forward tool %q", spec.Tool)
 		return false
 	}
+	if err != nil {
+		message.set("%s apply failed: %v", spec.Tool, err)
+		return false
+	}
+	return true
 }
 
 func isPortOwnedByAnotherActiveRule(ruleID, port int) bool {
-	if port < 1 || port > 65535 {
+	if !validActionPort(port) {
 		return false
 	}
 	desiredRunningRuleMu.Lock()
-	for _, r := range desiredRunningRulesByRulePort {
-		if r.RuleID > 0 && r.RuleID != ruleID && r.SourcePort == port {
-			desiredRunningRuleMu.Unlock()
-			return true
-		}
-	}
-	for _, r := range desiredRunningRulesByPort {
-		if r.RuleID > 0 && r.RuleID != ruleID && r.SourcePort == port {
-			desiredRunningRuleMu.Unlock()
-			return true
+	for _, m := range []map[string]runningRule{desiredRunningRulesByRulePort, desiredRunningRulesByPort} {
+		for _, r := range m {
+			if r.RuleID > 0 && r.RuleID != ruleID && r.SourcePort == port {
+				desiredRunningRuleMu.Unlock()
+				return true
+			}
 		}
 	}
 	desiredRunningRuleMu.Unlock()
-
 	for _, rule := range rustDataplane.activeGuardRules() {
-		if rule.RuleID > 0 && rule.RuleID != ruleID {
-			if rule.ListenPort == port || rule.BackendPort == port {
-				return true
-			}
-		}
-	}
-
-	protocolGuardMu.Lock()
-	for _, srv := range protocolGuards {
-		if srv != nil && srv.rule.RuleID > 0 && srv.rule.RuleID != ruleID {
-			if srv.rule.ListenPort == port || srv.rule.BackendPort == port {
-				protocolGuardMu.Unlock()
-				return true
-			}
-		}
-	}
-	protocolGuardMu.Unlock()
-
-	loopbackRemapMu.Lock()
-	for rID, entry := range guardBackendAssignments {
-		if rID > 0 && rID != ruleID && entry.removedAt.IsZero() && entry.actualPort == port {
-			loopbackRemapMu.Unlock()
+		if rule.RuleID > 0 && rule.RuleID != ruleID && (rule.ListenPort == port || rule.BackendPort == port) {
 			return true
 		}
 	}
-	loopbackRemapMu.Unlock()
+	protocolGuardMu.Lock()
+	for _, srv := range protocolGuards {
+		if srv != nil && srv.rule.RuleID > 0 && srv.rule.RuleID != ruleID && (srv.rule.ListenPort == port || srv.rule.BackendPort == port) {
+			protocolGuardMu.Unlock()
+			return true
+		}
+	}
+	protocolGuardMu.Unlock()
+	loopbackRemapMu.Lock()
+	defer loopbackRemapMu.Unlock()
+	for rID, entry := range guardBackendAssignments {
+		if rID > 0 && rID != ruleID && entry.removedAt.IsZero() && entry.actualPort == port {
+			return true
+		}
+	}
 	return false
 }
 
@@ -826,8 +812,7 @@ func removePortForwardAction(a action, message *actionMessage) bool {
 	}
 	spec, err := normalizePortForwardSpec(rawSpec, false)
 	if err != nil {
-		// Best-effort cleanup even on partial removal specs.
-		if a.SourcePort > 0 && a.SourcePort <= 65535 {
+		if validActionPort(a.SourcePort) {
 			cleanupAllPortForwardBackends(a.RuleID, a.SourcePort, a.Protocol)
 		}
 		return true
@@ -843,7 +828,7 @@ func removePortForwardAction(a action, message *actionMessage) bool {
 }
 
 func cleanupNonGostBackendsForPort(ruleID, port int, proto string) {
-	if port < 1 || port > 65535 {
+	if !validActionPort(port) {
 		return
 	}
 	removeIptablesForwardForPort(ruleID, port, proto)
@@ -851,8 +836,7 @@ func cleanupNonGostBackendsForPort(ruleID, port int, proto string) {
 	removeRealmForwardForPortSupervisedOnly(port, proto)
 	removeSocatForwardForPortSupervisedOnly(port, proto)
 	reclaimOrphanedPortProcesses(port, proto, "cleanup-non-gost:"+strconv.Itoa(port))
-	if !processSupervisor.isActive(socatProcessName(port, "tcp")) &&
-		!processSupervisor.isActive(socatProcessName(port, "udp")) {
+	if !processSupervisor.isActive(socatProcessName(port, "tcp")) && !processSupervisor.isActive(socatProcessName(port, "udp")) {
 		unmarkSocatPortOwned(port)
 	}
 }
@@ -922,50 +906,34 @@ func iptablesExec(binary string, args ...string) ([]byte, error) {
 	return forwardExecCommand(ctx, binary, append([]string{"-w", "5"}, args...)...)
 }
 
-func iptablesEnsureRule(binary, table, chain string, ruleArgs []string) error {
-	checkArgs := []string{}
+func iptablesEnsureRuleAt(binary, table, chain string, ruleArgs []string, insertFirst bool) error {
+	prefix := []string{}
 	if table != "" {
-		checkArgs = append(checkArgs, "-t", table)
+		prefix = []string{"-t", table}
 	}
-	checkArgs = append(checkArgs, "-C", chain)
-	checkArgs = append(checkArgs, ruleArgs...)
-	if _, err := iptablesExec(binary, checkArgs...); err == nil {
+	checkArgs := append(append([]string(nil), prefix...), "-C", chain)
+	if _, err := iptablesExec(binary, append(checkArgs, ruleArgs...)...); err == nil {
 		return nil
 	}
-	addArgs := []string{}
-	if table != "" {
-		addArgs = append(addArgs, "-t", table)
+	addArgs := append([]string(nil), prefix...)
+	if insertFirst {
+		addArgs = append(addArgs, "-I", chain, "1")
+	} else {
+		addArgs = append(addArgs, "-A", chain)
 	}
-	addArgs = append(addArgs, "-A", chain)
 	addArgs = append(addArgs, ruleArgs...)
-	out, err := iptablesExec(binary, addArgs...)
-	if err != nil {
+	if out, err := iptablesExec(binary, addArgs...); err != nil {
 		return fmt.Errorf("%s %v failed: %w (%s)", binary, addArgs, err, compactLogOutput(string(out)))
 	}
 	return nil
 }
 
+func iptablesEnsureRule(binary, table, chain string, ruleArgs []string) error {
+	return iptablesEnsureRuleAt(binary, table, chain, ruleArgs, false)
+}
+
 func iptablesEnsureRuleFirst(binary, table, chain string, ruleArgs []string) error {
-	checkArgs := []string{}
-	if table != "" {
-		checkArgs = append(checkArgs, "-t", table)
-	}
-	checkArgs = append(checkArgs, "-C", chain)
-	checkArgs = append(checkArgs, ruleArgs...)
-	if _, err := iptablesExec(binary, checkArgs...); err == nil {
-		return nil
-	}
-	insertArgs := []string{}
-	if table != "" {
-		insertArgs = append(insertArgs, "-t", table)
-	}
-	insertArgs = append(insertArgs, "-I", chain, "1")
-	insertArgs = append(insertArgs, ruleArgs...)
-	out, err := iptablesExec(binary, insertArgs...)
-	if err != nil {
-		return fmt.Errorf("%s %v failed: %w (%s)", binary, insertArgs, err, compactLogOutput(string(out)))
-	}
-	return nil
+	return iptablesEnsureRuleAt(binary, table, chain, ruleArgs, true)
 }
 
 func iptablesFilterForwardIsRestrictive(listOutput string) bool {
@@ -1103,26 +1071,34 @@ func extractJustForwardRuleIDFromLine(line string) int {
 	return id
 }
 
+func matchAnyJustForwardRuleID(ids map[int]bool) func(string) bool {
+	return func(line string) bool {
+		for id := range ids {
+			if lineHasJustForwardRuleMarker(line, id) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
 func removeIptablesForwardForPort(ruleID, port int, proto string) {
-	if (port < 1 || port > 65535) && ruleID <= 0 {
+	if !validActionPort(port) && ruleID <= 0 {
 		return
 	}
 	protos := expandForwardProtocols(proto)
-	allDiscoveredRuleIDs := map[int]struct{}{}
+	allDiscovered := map[int]bool{}
 	if ruleID > 0 {
-		allDiscoveredRuleIDs[ruleID] = struct{}{}
+		allDiscovered[ruleID] = true
 	}
 	for _, ipv6 := range []bool{false, true} {
 		binary := resolveIptablesBinary(ipv6)
-		discoveredRuleIDs := map[int]struct{}{}
+		discovered := map[int]bool{}
 		if ruleID > 0 {
-			discoveredRuleIDs[ruleID] = struct{}{}
+			discovered[ruleID] = true
 		}
-		if port >= 1 && port <= 65535 {
+		if validActionPort(port) {
 			portStr := strconv.Itoa(port)
-			// Remove matching DNAT PREROUTING rules owned by THIS instance and
-			// record any rule ID markers so companion POSTROUTING / FORWARD rules
-			// are cleaned up without touching other coexisting Agent instances.
 			for _, p := range protos {
 				deleteIptablesRulesMatching(binary, "nat", "PREROUTING", func(line string) bool {
 					matched := strings.Contains(line, " -p "+p+" ") &&
@@ -1131,41 +1107,26 @@ func removeIptablesForwardForPort(ruleID, port int, proto string) {
 						lineBelongsToCurrentInstanceIptables(line)
 					if matched {
 						if rid := extractJustForwardRuleIDFromLine(line); rid > 0 {
-							discoveredRuleIDs[rid] = struct{}{}
-							allDiscoveredRuleIDs[rid] = struct{}{}
+							discovered[rid], allDiscovered[rid] = true, true
 						}
 					}
 					return matched
 				})
 			}
-			// Remove matching mangle counting rules for this port.
-			marker := jfStatPrefixForPort(port)
+			marker, filterProto := jfStatPrefixForPort(port), normalizeRuntimeProtocol(proto)
 			deleteIptablesRulesMatching(binary, "mangle", "", func(line string) bool {
-				return strings.Contains(line, marker)
+				return strings.Contains(line, marker) && (filterProto == "both" || strings.Contains(line, " -p "+filterProto+" "))
 			})
 		}
-		for rid := range discoveredRuleIDs {
-			rid := rid
-			deleteIptablesRulesMatching(binary, "nat", "PREROUTING", func(line string) bool {
-				return lineHasJustForwardRuleMarker(line, rid)
-			})
-			deleteIptablesRulesMatching(binary, "nat", "POSTROUTING", func(line string) bool {
-				return lineHasJustForwardRuleMarker(line, rid)
-			})
-			deleteIptablesRulesMatching(binary, "filter", "FORWARD", func(line string) bool {
-				return lineHasJustForwardRuleMarker(line, rid)
-			})
+		for rid := range discovered {
+			matchRule := func(line string) bool { return lineHasJustForwardRuleMarker(line, rid) }
+			for _, tc := range [][2]string{{"nat", "PREROUTING"}, {"nat", "POSTROUTING"}, {"filter", "FORWARD"}} {
+				deleteIptablesRulesMatching(binary, tc[0], tc[1], matchRule)
+			}
 		}
 	}
-	if len(allDiscoveredRuleIDs) > 0 {
-		deleteExternalNftRulesMatching(resolveNftBinary(), func(line string) bool {
-			for rid := range allDiscoveredRuleIDs {
-				if lineHasJustForwardRuleMarker(line, rid) {
-					return true
-				}
-			}
-			return false
-		})
+	if len(allDiscovered) > 0 {
+		deleteExternalNftRulesMatching(resolveNftBinary(), matchAnyJustForwardRuleID(allDiscovered))
 	}
 }
 
@@ -1284,31 +1245,28 @@ func applyNftablesForward(spec PortForwardSpec) error {
 	removeIptablesForwardForPort(spec.RuleID, spec.ListenPort, spec.Protocol)
 	removeRealmForwardForPort(spec.ListenPort, spec.Protocol)
 	removeSocatForwardForPort(spec.ListenPort, spec.Protocol)
-
 	if err := ensureNftForwardTableAndChains(); err != nil {
 		return err
 	}
 	removeNftablesForwardForPort(spec.RuleID, spec.ListenPort, spec.Protocol)
 
-	family := "ip"
-	dnatTarget := fmt.Sprintf("%s:%d", spec.TargetHost, spec.TargetPort)
+	family, dnatTarget := "ip", fmt.Sprintf("%s:%d", spec.TargetHost, spec.TargetPort)
 	if ipv6 {
-		family = "ip6"
-		dnatTarget = fmt.Sprintf("[%s]:%d", spec.TargetHost, spec.TargetPort)
+		family, dnatTarget = "ip6", fmt.Sprintf("[%s]:%d", spec.TargetHost, spec.TargetPort)
 	}
-	portStr := strconv.Itoa(spec.ListenPort)
-	targetPortStr := strconv.Itoa(spec.TargetPort)
+	portStr, targetPortStr := strconv.Itoa(spec.ListenPort), strconv.Itoa(spec.TargetPort)
 	comment := jfRuleComment(spec.RuleID)
-	inComment := comment + "-in"
-	outComment := comment + "-out"
-
-	// Ensure shared masquerade rule for DNAT traffic exists once.
+	addRule := func(label string, args ...string) error {
+		if out, err := nftExec(args...); err != nil {
+			return fmt.Errorf("nft %s rule failed: %w (%s)", label, err, compactLogOutput(string(out)))
+		}
+		return nil
+	}
 	if !nftChainContainsComment(nftForwardTableName, "postrouting", "jf-dnat-masquerade") {
-		if out, err := nftExec("add", "rule", "inet", nftForwardTableName, "postrouting", "ct", "status", "dnat", "masquerade", "comment", `"jf-dnat-masquerade"`); err != nil {
-			return fmt.Errorf("nft postrouting masquerade rule failed: %w (%s)", err, compactLogOutput(string(out)))
+		if err := addRule("postrouting masquerade", "add", "rule", "inet", nftForwardTableName, "postrouting", "ct", "status", "dnat", "masquerade", "comment", `"jf-dnat-masquerade"`); err != nil {
+			return err
 		}
 	}
-
 	for _, proto := range expandForwardProtocols(spec.Protocol) {
 		preArgs := []string{"add", "rule", "inet", nftForwardTableName, "prerouting"}
 		if spec.InterfaceName != "" {
@@ -1318,34 +1276,25 @@ func applyNftablesForward(spec PortForwardSpec) error {
 			preArgs = append(preArgs, family, "daddr", spec.BindIP)
 		}
 		preArgs = append(preArgs, "meta", "l4proto", proto, proto, "dport", portStr, "dnat", family, "to", dnatTarget, "comment", fmt.Sprintf("%q", comment))
-		if out, err := nftExec(preArgs...); err != nil {
-			return fmt.Errorf("nft prerouting rule failed: %w (%s)", err, compactLogOutput(string(out)))
+		if err := addRule("prerouting", preArgs...); err != nil {
+			return err
 		}
-
-		inArgs := []string{
+		if err := addRule("forward-in",
 			"add", "rule", "inet", nftForwardTableName, "forward",
 			"meta", "l4proto", proto, family, "daddr", spec.TargetHost, proto, "dport", targetPortStr,
-			"ct", "original", "proto-dst", portStr, "counter", "accept", "comment", fmt.Sprintf("%q", inComment),
+			"ct", "original", "proto-dst", portStr, "counter", "accept", "comment", fmt.Sprintf("%q", comment+"-in"),
+		); err != nil {
+			return err
 		}
-		if out, err := nftExec(inArgs...); err != nil {
-			return fmt.Errorf("nft forward-in rule failed: %w (%s)", err, compactLogOutput(string(out)))
-		}
-
-		outArgs := []string{
+		if err := addRule("forward-out",
 			"add", "rule", "inet", nftForwardTableName, "forward",
 			"meta", "l4proto", proto, family, "saddr", spec.TargetHost, proto, "sport", targetPortStr,
 			"ct", "original", "proto-dst", portStr, "ct", "state", "established,related",
-			"counter", "accept", "comment", fmt.Sprintf("%q", outComment),
-		}
-		if out, err := nftExec(outArgs...); err != nil {
-			return fmt.Errorf("nft forward-out rule failed: %w (%s)", err, compactLogOutput(string(out)))
+			"counter", "accept", "comment", fmt.Sprintf("%q", comment+"-out"),
+		); err != nil {
+			return err
 		}
 	}
-
-	// Netfilter evaluates every base chain on NF_INET_FORWARD independently: an
-	// accept in inet justforward does not bypass a DROP policy or REJECT rule in
-	// iptables/ip6tables filter FORWARD (e.g. Docker/UFW/cloud defaults) or in an
-	// external nftables filter forward chain (e.g. Debian /etc/nftables.conf).
 	iptBinary := resolveIptablesBinary(ipv6)
 	iptForwardHandled := false
 	if fwdListOut, fwdListErr := iptablesExec(iptBinary, "-t", "filter", "-S", "FORWARD"); fwdListErr == nil && iptablesFilterForwardIsRestrictive(string(fwdListOut)) {
@@ -1356,11 +1305,7 @@ func applyNftablesForward(spec PortForwardSpec) error {
 		}
 		iptForwardHandled = true
 	}
-
-	if err := ensureCompanionExternalNftForwardRules(spec, iptForwardHandled); err != nil {
-		return err
-	}
-	return nil
+	return ensureCompanionExternalNftForwardRules(spec, iptForwardHandled)
 }
 
 type nftChainRef struct {
@@ -1409,89 +1354,58 @@ func parseNftRulesetChains(ruleset string) []nftChainRef {
 	var chains []nftChainRef
 	var currentFamily, currentTable, currentChain string
 	var body strings.Builder
-	depth := 0
-	inChain := false
+	depth, inChain := 0, false
+	flushChain := func() {
+		if inChain && currentFamily != "" && currentTable != "" && currentChain != "" {
+			chains = append(chains, nftChainRef{Family: currentFamily, Table: currentTable, Chain: currentChain, Body: body.String()})
+		}
+		inChain, currentChain = false, ""
+		body.Reset()
+	}
+	resetIfTop := func() {
+		if depth <= 0 {
+			depth, currentFamily, currentTable = 0, "", ""
+		}
+	}
 	for _, rawLine := range strings.Split(ruleset, "\n") {
 		trimmed := strings.TrimSpace(rawLine)
-		openCount := strings.Count(trimmed, "{")
-		closeCount := strings.Count(trimmed, "}")
-		if depth == 0 && strings.HasPrefix(trimmed, "table ") && openCount > 0 {
-			fields := strings.Fields(trimmed)
-			if len(fields) >= 3 {
-				currentFamily = fields[1]
-				currentTable = strings.TrimSuffix(fields[2], "{")
+		delta := strings.Count(trimmed, "{") - strings.Count(trimmed, "}")
+		if depth == 0 && strings.HasPrefix(trimmed, "table ") && strings.Contains(trimmed, "{") {
+			if fields := strings.Fields(trimmed); len(fields) >= 3 {
+				currentFamily, currentTable = fields[1], strings.TrimSuffix(fields[2], "{")
 			}
-			depth += openCount - closeCount
-			if depth < 0 {
-				depth = 0
-			}
+			depth = max(depth+delta, 0)
 			continue
 		}
-		if depth == 1 && !inChain && strings.HasPrefix(trimmed, "chain ") && openCount > 0 {
-			fields := strings.Fields(trimmed)
-			if len(fields) >= 2 {
-				currentChain = strings.TrimSuffix(fields[1], "{")
+		if depth == 1 && !inChain && strings.HasPrefix(trimmed, "chain ") && strings.Contains(trimmed, "{") {
+			if fields := strings.Fields(trimmed); len(fields) >= 2 {
+				currentChain, inChain = strings.TrimSuffix(fields[1], "{"), true
 				body.Reset()
-				inChain = true
 			}
-			depth += openCount - closeCount
+			depth += delta
 			if depth <= 1 {
-				if inChain && currentFamily != "" && currentTable != "" && currentChain != "" {
-					chains = append(chains, nftChainRef{
-						Family: currentFamily,
-						Table:  currentTable,
-						Chain:  currentChain,
-						Body:   body.String(),
-					})
-				}
-				inChain = false
-				currentChain = ""
-				body.Reset()
+				flushChain()
 			}
-			if depth <= 0 {
-				depth = 0
-				currentFamily = ""
-				currentTable = ""
-			}
+			resetIfTop()
 			continue
 		}
 		if inChain {
-			nextDepth := depth + openCount - closeCount
-			if nextDepth <= 1 {
-				beforeClose := strings.TrimSpace(strings.TrimSuffix(trimmed, "}"))
-				if beforeClose != "" {
+			depth += delta
+			if depth <= 1 {
+				if beforeClose := strings.TrimSpace(strings.TrimSuffix(trimmed, "}")); beforeClose != "" {
 					body.WriteString(beforeClose)
 					body.WriteByte('\n')
 				}
-				if currentFamily != "" && currentTable != "" && currentChain != "" {
-					chains = append(chains, nftChainRef{
-						Family: currentFamily,
-						Table:  currentTable,
-						Chain:  currentChain,
-						Body:   body.String(),
-					})
-				}
-				inChain = false
-				currentChain = ""
-				body.Reset()
+				flushChain()
 			} else {
 				body.WriteString(trimmed)
 				body.WriteByte('\n')
 			}
-			depth = nextDepth
-			if depth <= 0 {
-				depth = 0
-				currentFamily = ""
-				currentTable = ""
-			}
+			resetIfTop()
 			continue
 		}
-		depth += openCount - closeCount
-		if depth <= 0 {
-			depth = 0
-			currentFamily = ""
-			currentTable = ""
-		}
+		depth += delta
+		resetIfTop()
 	}
 	return chains
 }
@@ -1499,23 +1413,37 @@ func parseNftRulesetChains(ruleset string) []nftChainRef {
 func findRestrictiveExternalNftForwardChains(ruleset, targetFamily string, skipIptablesFilterForward bool) []nftChainRef {
 	var out []nftChainRef
 	for _, ch := range parseNftRulesetChains(ruleset) {
-		if ch.Family != "inet" && ch.Family != targetFamily {
-			continue
-		}
-		if isJustForwardOwnedNftTable(ch.Table) {
+		if (ch.Family != "inet" && ch.Family != targetFamily) || isJustForwardOwnedNftTable(ch.Table) {
 			continue
 		}
 		if skipIptablesFilterForward && ch.Family == targetFamily && ch.Table == "filter" && ch.Chain == "FORWARD" {
 			continue
 		}
-		if !strings.Contains(ch.Body, "type filter hook forward") {
-			continue
-		}
-		if strings.Contains(ch.Body, "policy drop") || nftChainHasDropOrReject(ch.Body) {
+		if strings.Contains(ch.Body, "type filter hook forward") && (strings.Contains(ch.Body, "policy drop") || nftChainHasDropOrReject(ch.Body)) {
 			out = append(out, ch)
 		}
 	}
 	return out
+}
+
+func deleteNftHandlesFromLines(nftBinary, family, table, chain, body string, match func(string) bool) {
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || !match(trimmed) {
+			continue
+		}
+		idx := strings.LastIndex(trimmed, "# handle ")
+		if idx < 0 {
+			continue
+		}
+		handle := strings.TrimSpace(trimmed[idx+len("# handle "):])
+		if _, err := strconv.Atoi(handle); err != nil {
+			continue
+		}
+		delCtx, delCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = forwardExecCommand(delCtx, nftBinary, "delete", "rule", family, table, chain, "handle", handle)
+		delCancel()
+	}
 }
 
 func deleteExternalNftRulesMatching(nftBinary string, match func(string) bool) {
@@ -1526,35 +1454,15 @@ func deleteExternalNftRulesMatching(nftBinary string, match func(string) bool) {
 		return
 	}
 	for _, ch := range parseNftRulesetChains(string(out)) {
-		if isJustForwardOwnedNftTable(ch.Table) {
-			continue
-		}
-		for _, line := range strings.Split(ch.Body, "\n") {
-			trimmed := strings.TrimSpace(line)
-			if trimmed == "" || !match(trimmed) {
-				continue
-			}
-			idx := strings.LastIndex(trimmed, "# handle ")
-			if idx < 0 {
-				continue
-			}
-			handle := strings.TrimSpace(trimmed[idx+len("# handle "):])
-			if _, parseErr := strconv.Atoi(handle); parseErr != nil {
-				continue
-			}
-			delCtx, delCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, _ = forwardExecCommand(delCtx, nftBinary, "delete", "rule", ch.Family, ch.Table, ch.Chain, "handle", handle)
-			delCancel()
+		if !isJustForwardOwnedNftTable(ch.Table) {
+			deleteNftHandlesFromLines(nftBinary, ch.Family, ch.Table, ch.Chain, ch.Body, match)
 		}
 	}
 }
 
 func nftChainContainsComment(table, chain, comment string) bool {
 	out, err := nftExec("-a", "list", "chain", "inet", table, chain)
-	if err != nil {
-		return false
-	}
-	return strings.Contains(string(out), fmt.Sprintf(`comment "%s"`, comment))
+	return err == nil && strings.Contains(string(out), fmt.Sprintf(`comment "%s"`, comment))
 }
 
 func removeNftablesForwardForPort(ruleID, port int, proto string) {
@@ -1563,7 +1471,7 @@ func removeNftablesForwardForPort(ruleID, port int, proto string) {
 	if ruleID > 0 {
 		discoveredRuleIDs[ruleID] = true
 	}
-	if port >= 1 && port <= 65535 {
+	if validActionPort(port) {
 		rulePattern := jfRuleIDRegex()
 		for _, p := range expandForwardProtocols(proto) {
 			deleteNftRulesMatching(nft, nftForwardTableName, "prerouting", func(line string) bool {
@@ -1581,14 +1489,7 @@ func removeNftablesForwardForPort(ruleID, port int, proto string) {
 		}
 	}
 	if len(discoveredRuleIDs) > 0 {
-		matchDiscovered := func(line string) bool {
-			for id := range discoveredRuleIDs {
-				if lineHasJustForwardRuleMarker(line, id) {
-					return true
-				}
-			}
-			return false
-		}
+		matchDiscovered := matchAnyJustForwardRuleID(discoveredRuleIDs)
 		for _, chain := range []string{"prerouting", "postrouting", "forward"} {
 			deleteNftRulesMatching(nft, nftForwardTableName, chain, matchDiscovered)
 		}
@@ -1603,25 +1504,8 @@ func deleteNftRulesMatching(nftBinary, table, chain string, match func(string) b
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	out, err := forwardExecCommand(ctx, nftBinary, "-a", "list", "chain", "inet", table, chain)
 	cancel()
-	if err != nil {
-		return
-	}
-	for _, line := range strings.Split(string(out), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if !match(trimmed) {
-			continue
-		}
-		idx := strings.LastIndex(trimmed, "# handle ")
-		if idx < 0 {
-			continue
-		}
-		handle := strings.TrimSpace(trimmed[idx+len("# handle "):])
-		if _, parseErr := strconv.Atoi(handle); parseErr != nil {
-			continue
-		}
-		delCtx, delCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, _ = forwardExecCommand(delCtx, nftBinary, "delete", "rule", "inet", table, chain, "handle", handle)
-		delCancel()
+	if err == nil {
+		deleteNftHandlesFromLines(nftBinary, "inet", table, chain, string(out), match)
 	}
 }
 
@@ -1663,18 +1547,23 @@ func renderRealmTOML(spec PortForwardSpec) string {
 		"[network]",
 		fmt.Sprintf("use_udp = %t", useUDP),
 		fmt.Sprintf("no_tcp = %t", spec.Protocol == "udp" && spec.ListenTransport == "" && spec.RemoteTransport == ""),
-		"tcp_timeout = 300",
+		"tcp_timeout = 5",
 		"udp_timeout = 30",
 		"ipv6_only = false",
 		fmt.Sprintf("send_proxy = %t", spec.ProxyProtocolSend),
 		fmt.Sprintf("send_proxy_version = %d", spec.ProxyProtocolVersion),
 		fmt.Sprintf("accept_proxy = %t", spec.ProxyProtocolReceive),
 		"accept_proxy_timeout = 5",
+	}
+	if len(spec.ExtraRemotes) > 0 {
+		lines = append(lines, "failover = true")
+	}
+	lines = append(lines,
 		"",
 		"[[endpoints]]",
 		fmt.Sprintf("listen = %q", listenAddr),
 		fmt.Sprintf("remote = %q", remoteAddr),
-	}
+	)
 	if len(spec.ExtraRemotes) > 0 {
 		quoted := make([]string, 0, len(spec.ExtraRemotes))
 		for _, r := range spec.ExtraRemotes {
@@ -1697,7 +1586,7 @@ func renderRealmTOML(spec PortForwardSpec) string {
 	if spec.RemoteTransport != "" {
 		lines = append(lines, fmt.Sprintf("remote_transport = %q", spec.RemoteTransport))
 	}
-	if spec.InterfaceName != "" {
+	if spec.InterfaceName != "" && !isLoopbackBindHost(spec.BindIP) {
 		lines = append(lines, fmt.Sprintf("listen_interface = %q", spec.InterfaceName))
 	}
 	lines = append(lines, "")
@@ -1705,14 +1594,23 @@ func renderRealmTOML(spec PortForwardSpec) string {
 }
 
 func resolveRealmBinary() (string, error) {
-	binary := "/usr/local/bin/realm"
-	if _, err := os.Stat(binary); err == nil {
-		return binary, nil
+	return resolveExecutable([]string{realmBinaryPath, primaryRealmBinaryPath}, "realm", "realm binary not found at /usr/local/bin/realm")
+}
+
+func stopRealmTunnelExitService() {
+	processSupervisor.stop(realmTunnelExitServiceName)
+	reclaimOrphanedManagedServiceByName(realmTunnelExitServiceName)
+	_ = os.Remove(realmTunnelExitSocketPath())
+	cacheManagedServiceActivity(realmTunnelExitServiceName, false)
+}
+
+func stopRealmLane(port int, lane string, removeConfig bool) {
+	processSupervisor.stop(realmProcessName(port, lane))
+	if removeConfig {
+		cfg := realmConfigPathFor(port, lane)
+		_ = os.Remove(cfg)
+		_ = os.Remove(cfg + ".sha256")
 	}
-	if p, lookErr := exec.LookPath("realm"); lookErr == nil && p != "" {
-		return p, nil
-	}
-	return "", errors.New("realm binary not found at /usr/local/bin/realm")
 }
 
 func syncRealmTunnelExitRuntime(forceRestart bool) error {
@@ -1723,26 +1621,24 @@ func syncRealmTunnelExitRuntime(forceRestart bool) error {
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			processSupervisor.stop(realmTunnelExitServiceName)
+			stopRealmTunnelExitService()
 			return nil
 		}
 		return err
 	}
 	if !strings.Contains(string(data), "[[endpoints]]") {
-		processSupervisor.stop(realmTunnelExitServiceName)
+		stopRealmTunnelExitService()
 		return nil
 	}
 	binary, err := resolveRealmBinary()
 	if err != nil {
 		return err
 	}
-	args := []string{"-c", cfgPath}
-	sum := sha256.Sum256(data)
-	sig := hex.EncodeToString(sum[:])
-	if forceRestart {
-		return processSupervisor.restart(realmTunnelExitServiceName, binary, args, sig)
+	if realmSupportsUnixAPIFn != nil && realmSupportsUnixAPIFn(binary) {
+		return syncRealmTunnelExitRuntimeDynamic(binary, cfgPath, forceRestart)
 	}
-	return processSupervisor.startOrUpdate(realmTunnelExitServiceName, binary, args, sig)
+	sum := sha256.Sum256(data)
+	return startOrRestartSupervisedService(realmTunnelExitServiceName, binary, []string{"-c", cfgPath}, hex.EncodeToString(sum[:]), forceRestart)
 }
 
 func applyRealmForward(spec PortForwardSpec) error {
@@ -1765,27 +1661,27 @@ func applyRealmForward(spec PortForwardSpec) error {
 	if err != nil {
 		return err
 	}
-	args := []string{"-c", cfgPath}
-	if spec.InterfaceName != "" {
-		args = append(args, "--interface", spec.InterfaceName)
+	overlappingLanes := realmRemovalLanes(spec.Protocol)
+	if realmSupportsUnixAPIFn != nil && realmSupportsUnixAPIFn(binary) {
+		for _, lane := range overlappingLanes {
+			stopRealmLane(spec.ListenPort, lane, lane != spec.Protocol)
+		}
+		reclaimOrphanedKindPortLanes("realm", spec.ListenPort, overlappingLanes, "apply-realm-dynamic:"+strconv.Itoa(spec.ListenPort))
+		return applyDynamicRealmEndpoint(binary, spec)
 	}
+	args := []string{"-c", cfgPath}
 	sum := sha256.Sum256(append(tomlContent, []byte(strings.Join(args, "\x00"))...))
-	sig := hex.EncodeToString(sum[:])
-	// Stop any mismatched protocol lane for the same port (and reclaim any
-	// unsupervised orphan realm lanes) before starting.
 	var orphanLanes []string
-	for _, other := range []string{"tcp", "udp", "both"} {
+	for _, other := range overlappingLanes {
 		if other != spec.Protocol {
-			processSupervisor.stop(realmProcessName(spec.ListenPort, other))
-			_ = os.Remove(realmConfigPathFor(spec.ListenPort, other))
-			_ = os.Remove(realmConfigPathFor(spec.ListenPort, other) + ".sha256")
+			stopRealmLane(spec.ListenPort, other, true)
 			orphanLanes = append(orphanLanes, other)
 		} else if !processSupervisor.isActive(realmProcessName(spec.ListenPort, spec.Protocol)) {
 			orphanLanes = append(orphanLanes, spec.Protocol)
 		}
 	}
 	reclaimOrphanedKindPortLanes("realm", spec.ListenPort, orphanLanes, "apply-realm-lanes:"+strconv.Itoa(spec.ListenPort))
-	return processSupervisor.startOrUpdate(realmProcessName(spec.ListenPort, spec.Protocol), binary, args, sig)
+	return processSupervisor.startOrUpdate(realmProcessName(spec.ListenPort, spec.Protocol), binary, args, hex.EncodeToString(sum[:]))
 }
 
 func realmRemovalLanes(proto string) []string {
@@ -1799,69 +1695,46 @@ func removeRealmForwardForPortSupervisedOnly(port int, proto string) []string {
 	if port < 1 || port > 65535 {
 		return nil
 	}
+	removeDynamicRealmEndpoint(port, proto)
 	lanes := realmRemovalLanes(proto)
 	for _, lane := range lanes {
-		processSupervisor.stop(realmProcessName(port, lane))
-		_ = os.Remove(realmConfigPathFor(port, lane))
-		_ = os.Remove(realmConfigPathFor(port, lane) + ".sha256")
+		stopRealmLane(port, lane, true)
 	}
-	// Also stop legacy single-format service name if present.
 	stopLegacyManagedSystemdService(fmt.Sprintf("justforward-realm-%d", port))
 	return lanes
 }
 
 func removeRealmForwardForPort(port int, proto string) {
-	lanes := removeRealmForwardForPortSupervisedOnly(port, proto)
-	if len(lanes) > 0 {
+	if lanes := removeRealmForwardForPortSupervisedOnly(port, proto); len(lanes) > 0 {
 		reclaimOrphanedKindPortLanes("realm", port, lanes, "remove-realm:"+strconv.Itoa(port))
 	}
 }
-
-// ---------------------------------------------------------------------------
-// socat (direct validated argv + native Go supervisor, zero shell)
-// ---------------------------------------------------------------------------
 
 func socatProcessName(port int, proto string) string {
 	return fmt.Sprintf("justforward-socat-%s-%d", proto, port)
 }
 
 func buildSocatArgs(spec PortForwardSpec, proto string) []string {
-	var listenArg, dialArg string
-	ipv6Host := hostSupportsIPv6Fn()
+	upper, extraOpts := "TCP", ",backlog=128"
 	if proto == "udp" {
-		if spec.BindIP != "" {
-			if isIPv6Host(spec.BindIP) {
-				listenArg = fmt.Sprintf("UDP6-LISTEN:%d,bind=[%s],fork,reuseaddr", spec.ListenPort, spec.BindIP)
-			} else {
-				listenArg = fmt.Sprintf("UDP4-LISTEN:%d,bind=%s,fork,reuseaddr", spec.ListenPort, spec.BindIP)
-			}
-		} else if ipv6Host {
-			listenArg = fmt.Sprintf("UDP6-LISTEN:%d,fork,reuseaddr,ipv6only=0", spec.ListenPort)
+		upper, extraOpts = "UDP", ""
+	}
+	var listenArg, dialArg string
+	if spec.BindIP != "" {
+		if isIPv6Host(spec.BindIP) {
+			listenArg = fmt.Sprintf("%s6-LISTEN:%d,bind=[%s],fork,reuseaddr%s", upper, spec.ListenPort, spec.BindIP, extraOpts)
 		} else {
-			listenArg = fmt.Sprintf("UDP4-LISTEN:%d,fork,reuseaddr", spec.ListenPort)
+			listenArg = fmt.Sprintf("%s4-LISTEN:%d,bind=%s,fork,reuseaddr%s", upper, spec.ListenPort, spec.BindIP, extraOpts)
 		}
-		if isIPv6Host(spec.TargetHost) {
-			dialArg = fmt.Sprintf("UDP6:[%s]:%d", spec.TargetHost, spec.TargetPort)
-		} else {
-			dialArg = fmt.Sprintf("UDP:%s:%d", spec.TargetHost, spec.TargetPort)
-		}
+	} else if hostSupportsIPv6Fn() {
+		listenArg = fmt.Sprintf("%s6-LISTEN:%d,fork,reuseaddr%s,ipv6only=0", upper, spec.ListenPort, extraOpts)
 	} else {
-		if spec.BindIP != "" {
-			if isIPv6Host(spec.BindIP) {
-				listenArg = fmt.Sprintf("TCP6-LISTEN:%d,bind=[%s],fork,reuseaddr,backlog=128", spec.ListenPort, spec.BindIP)
-			} else {
-				listenArg = fmt.Sprintf("TCP4-LISTEN:%d,bind=%s,fork,reuseaddr,backlog=128", spec.ListenPort, spec.BindIP)
-			}
-		} else if ipv6Host {
-			listenArg = fmt.Sprintf("TCP6-LISTEN:%d,fork,reuseaddr,backlog=128,ipv6only=0", spec.ListenPort)
-		} else {
-			listenArg = fmt.Sprintf("TCP4-LISTEN:%d,fork,reuseaddr,backlog=128", spec.ListenPort)
-		}
-		if isIPv6Host(spec.TargetHost) {
-			dialArg = fmt.Sprintf("TCP6:[%s]:%d", spec.TargetHost, spec.TargetPort)
-		} else {
-			dialArg = fmt.Sprintf("TCP:%s:%d", spec.TargetHost, spec.TargetPort)
-		}
+		listenArg = fmt.Sprintf("%s4-LISTEN:%d,fork,reuseaddr%s", upper, spec.ListenPort, extraOpts)
+	}
+	if isIPv6Host(spec.TargetHost) {
+		dialArg = fmt.Sprintf("%s6:[%s]:%d", upper, spec.TargetHost, spec.TargetPort)
+	} else {
+		dialArg = fmt.Sprintf("%s:%s:%d", upper, spec.TargetHost, spec.TargetPort)
 	}
 	return []string{listenArg, dialArg}
 }
@@ -1871,34 +1744,22 @@ func applySocatForward(spec PortForwardSpec) error {
 	removeNftablesForwardForPort(spec.RuleID, spec.ListenPort, spec.Protocol)
 	removeRealmForwardForPort(spec.ListenPort, spec.Protocol)
 
-	binary := "/usr/bin/socat"
-	if _, err := os.Stat(binary); err != nil {
-		if p, lookErr := exec.LookPath("socat"); lookErr == nil && p != "" {
-			binary = p
-		} else {
-			return errors.New("socat binary not found at /usr/bin/socat")
-		}
+	binary, err := resolveExecutable([]string{"/usr/bin/socat"}, "socat", "socat binary not found at /usr/bin/socat")
+	if err != nil {
+		return err
 	}
-	wanted := map[string]bool{}
 	wantedList := expandForwardProtocols(spec.Protocol)
-	for _, proto := range wantedList {
-		wanted[proto] = true
-	}
 	var orphanLanes []string
-	for _, other := range []string{"tcp", "udp"} {
-		if !wanted[other] {
-			processSupervisor.stop(socatProcessName(spec.ListenPort, other))
-			orphanLanes = append(orphanLanes, other)
-		} else if !processSupervisor.isActive(socatProcessName(spec.ListenPort, other)) {
-			orphanLanes = append(orphanLanes, other)
+	for _, proto := range wantedList {
+		if !processSupervisor.isActive(socatProcessName(spec.ListenPort, proto)) {
+			orphanLanes = append(orphanLanes, proto)
 		}
 	}
 	reclaimOrphanedKindPortLanes("socat", spec.ListenPort, orphanLanes, "apply-socat-lanes:"+strconv.Itoa(spec.ListenPort))
 	for _, proto := range wantedList {
 		args := buildSocatArgs(spec, proto)
 		sum := sha256.Sum256([]byte(strings.Join(args, "\x00")))
-		sig := hex.EncodeToString(sum[:])
-		if err := processSupervisor.startOrUpdate(socatProcessName(spec.ListenPort, proto), binary, args, sig); err != nil {
+		if err := processSupervisor.startOrUpdate(socatProcessName(spec.ListenPort, proto), binary, args, hex.EncodeToString(sum[:])); err != nil {
 			return err
 		}
 	}
@@ -1948,23 +1809,13 @@ func isSafeManagedUninstallDir(raw string) bool {
 	if clean == "." || clean == "/" || !filepath.IsAbs(clean) {
 		return false
 	}
-	base := filepath.Base(clean)
-	if strings.HasPrefix(base, "justforward") {
-		return true
-	}
-	for _, seg := range strings.Split(filepath.ToSlash(clean), "/") {
-		if seg == "justforward" {
-			return true
-		}
-	}
-	return false
+	return strings.HasPrefix(filepath.Base(clean), "justforward") || slices.Contains(strings.Split(filepath.ToSlash(clean), "/"), "justforward")
 }
 
 func removeManagedUninstallDir(raw string) {
-	if !isSafeManagedUninstallDir(raw) {
-		return
+	if isSafeManagedUninstallDir(raw) {
+		_ = os.RemoveAll(filepath.Clean(strings.TrimSpace(raw)))
 	}
-	_ = os.RemoveAll(filepath.Clean(strings.TrimSpace(raw)))
 }
 
 func teardownAllManagedForwarding() {
@@ -1972,27 +1823,24 @@ func teardownAllManagedForwarding() {
 	agentDesiredStatePushes.stopAndWait(5 * time.Second)
 	stopActionWorkersAndWait(5 * time.Second)
 	processSupervisor.stopAll()
+	realmRuntimeMu.Lock()
+	realmDynamicEndpoints = map[string]PortForwardSpec{}
+	realmRuntimeMu.Unlock()
 	reclaimAllOrphanedManagedProcesses("agent-uninstall-teardown")
 	stopAllProtocolGuards()
 	stopAllFailoverProxies()
 	shutdownIperf3Server("Agent 卸载中，已停止 iperf3 服务端")
 	stopAllLinkSpeedSessions()
 
-	// Remove managed nftables tables (forwarding, process traffic, connection limits)
-	// and any companion rules injected into external host nftables forward chains.
-	_, _ = nftExec("delete", "table", "inet", nftForwardTableName)
-	_, _ = nftExec("delete", "table", "inet", nftProcessTrafficTableName)
-	_, _ = nftExec("delete", "table", "inet", connectionLimitTable)
+	for _, tbl := range []string{nftForwardTableName, nftProcessTrafficTableName, connectionLimitTable} {
+		_, _ = nftExec("delete", "table", "inet", tbl)
+	}
 	deleteExternalNftRulesMatching(resolveNftBinary(), func(line string) bool {
 		return nftLineHasCommentPrefix(line, jfRuleCommentPrefix) || nftLineHasCommentPrefix(line, jfHostFwCommentPrefix)
 	})
 	cleanupHostFirewallInputRules()
-
-	// Remove managed IP access limit & port access limit chains/ipsets.
 	_ = configureIPAccessLimits(nil, false)
 	_ = syncPortAccessLimits(systemPortLimitFirewall{}, nil, false)
-
-	// Remove managed iptables rules carrying THIS instance's rule/stat comments.
 	for _, ipv6 := range []bool{false, true} {
 		binary := resolveIptablesBinary(ipv6)
 		for _, table := range []string{"nat", "filter", "mangle"} {
@@ -2001,8 +1849,6 @@ func teardownAllManagedForwarding() {
 			})
 		}
 	}
-
-	// Clean jailed runtime/realm config directories and runtime sockets/files.
 	for _, dir := range teardownManagedDirs {
 		removeManagedUninstallDir(resolveUninstallPath(dir))
 	}
@@ -2012,11 +1858,8 @@ func stopAllProtocolGuards() {
 	_ = advanceProtocolGuardSyncWaiter()
 	protocolGuardMu.Lock()
 	protocolGuardsClosed = true
-	guards := make([]*protocolGuardServer, 0, len(protocolGuards))
-	for k, g := range protocolGuards {
-		guards = append(guards, g)
-		delete(protocolGuards, k)
-	}
+	guards := slices.Collect(maps.Values(protocolGuards))
+	clear(protocolGuards)
 	protocolGuardMu.Unlock()
 	stopRustDataplane()
 	for _, g := range guards {
@@ -2031,11 +1874,8 @@ func stopAllFailoverProxies() {
 	defer failoverControlMu.Unlock()
 	failoverMu.Lock()
 	failoverProxiesClosed = true
-	proxies := make([]*failoverProxy, 0, len(failoverProxies))
-	for k, p := range failoverProxies {
-		proxies = append(proxies, p)
-		delete(failoverProxies, k)
-	}
+	proxies := slices.Collect(maps.Values(failoverProxies))
+	clear(failoverProxies)
 	failoverMu.Unlock()
 	for _, p := range proxies {
 		if p != nil {

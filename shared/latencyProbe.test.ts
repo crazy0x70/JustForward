@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   isRuleLatencyReportMethodCompatible,
   linkProbeMethodForProtocol,
+  normalizeLinkProbeMethod,
   normalizeRuleLatencyProbeMethod,
   ruleLatencyProbeMethodForProtocol,
 } from "./latencyProbe";
@@ -21,60 +22,86 @@ import { clearForwardGroupAutoHopLatencyState, recordForwardGroupAutoHopLatency 
 import { clearTunnelMultiEntryLatencyState, recordTunnelMultiEntryLatency } from "../server/tunnelMultiEntryLatencyState";
 import { completeIperf3AgentTask, enqueueIperf3AgentTask, getIperf3Status } from "../server/iperf3AgentTasks";
 
-test("all rules use ICMP link ping instead of TCPing", () => {
-  assert.equal(linkProbeMethodForProtocol("udp"), "ping");
-  assert.equal(linkProbeMethodForProtocol("tcp"), "ping");
-  assert.equal(linkProbeMethodForProtocol("both"), "ping");
-  assert.equal(ruleLatencyProbeMethodForProtocol("udp"), "ping");
-  assert.equal(ruleLatencyProbeMethodForProtocol("tcp"), "ping");
-  assert.equal(ruleLatencyProbeMethodForProtocol("both"), "ping");
+test("TCP/both rules use TCP/TCPing while UDP-only rules use non-ICMP connect probes", () => {
+  assert.equal(linkProbeMethodForProtocol("udp"), "connect");
+  assert.equal(linkProbeMethodForProtocol("tcp"), "tcp");
+  assert.equal(linkProbeMethodForProtocol("both"), "tcp");
+  assert.equal(ruleLatencyProbeMethodForProtocol("udp"), "connect");
+  assert.equal(ruleLatencyProbeMethodForProtocol("tcp"), "tcping");
+  assert.equal(ruleLatencyProbeMethodForProtocol("both"), "tcping");
+  assert.equal(normalizeLinkProbeMethod("ping"), "ping");
+  assert.equal(normalizeLinkProbeMethod("connect"), "connect");
+  assert.equal(normalizeLinkProbeMethod("udp"), "connect");
+  assert.equal(normalizeLinkProbeMethod("tcp"), "tcp");
+  assert.equal(normalizeLinkProbeMethod("tcping"), "tcp");
+  assert.equal(normalizeLinkProbeMethod(undefined), "tcp");
   assert.equal(normalizeRuleLatencyProbeMethod("ping"), "ping");
+  assert.equal(normalizeRuleLatencyProbeMethod("connect"), "connect");
+  assert.equal(normalizeRuleLatencyProbeMethod("udp"), "connect");
   assert.equal(normalizeRuleLatencyProbeMethod("tcp"), "tcping");
   assert.equal(normalizeRuleLatencyProbeMethod("tcping"), "tcping");
-  assert.equal(normalizeRuleLatencyProbeMethod(undefined), "ping");
+  assert.equal(normalizeRuleLatencyProbeMethod(undefined), "tcping");
 });
 
-test("UDP rules reject legacy or TCPing reports while TCP rules accept ping and rolling-upgrade legacy reports", () => {
+test("UDP rules accept connect/udp/rolling-upgrade ping while rejecting TCPing/empty; TCP rules accept all supported methods", () => {
+  assert.equal(isRuleLatencyReportMethodCompatible("udp", "connect"), true);
+  assert.equal(isRuleLatencyReportMethodCompatible("udp", "udp"), true);
   assert.equal(isRuleLatencyReportMethodCompatible("udp", "ping"), true);
   assert.equal(isRuleLatencyReportMethodCompatible("udp", "tcping"), false);
+  assert.equal(isRuleLatencyReportMethodCompatible("udp", "tcp"), false);
+  assert.equal(isRuleLatencyReportMethodCompatible("udp", ""), false);
   assert.equal(isRuleLatencyReportMethodCompatible("udp", undefined), false);
-  assert.equal(isRuleLatencyReportMethodCompatible("tcp", "ping"), true);
   assert.equal(isRuleLatencyReportMethodCompatible("tcp", "tcping"), true);
+  assert.equal(isRuleLatencyReportMethodCompatible("tcp", "tcp"), true);
+  assert.equal(isRuleLatencyReportMethodCompatible("tcp", "connect"), true);
+  assert.equal(isRuleLatencyReportMethodCompatible("tcp", "ping"), true);
   assert.equal(isRuleLatencyReportMethodCompatible("tcp", undefined), true);
+  assert.equal(isRuleLatencyReportMethodCompatible("both", "tcping"), true);
+  assert.equal(isRuleLatencyReportMethodCompatible("tcp", "invalid"), false);
 });
 
-test("direct Realm UDP and entry-group self-tests dispatch ICMP while preserving UDP protocol tag", () => {
+test("direct Realm UDP and entry-group self-tests dispatch connect/tcp while preserving UDP protocol tag", () => {
   const udpRule = { id: 1, hostId: 1, forwardType: "realm", protocol: "udp", sourcePort: 10002, targetIp: "hy2.example.test", targetPort: 30817 };
   const udpPayload = buildRuleAgentSelfTestPayload({ id: 20, ruleId: 1 }, udpRule);
-  assert.equal(udpPayload.method, "ping");
+  assert.equal(udpPayload.method, "connect");
   assert.equal(udpPayload.protocol, "udp");
   const tcpRule = { ...udpRule, id: 2, protocol: "tcp" };
   const tcpPayload = buildRuleAgentSelfTestPayload({ id: 22, ruleId: 2 }, tcpRule);
-  assert.equal(tcpPayload.method, "ping");
-  assert.equal(tcpPayload.protocol, "ping");
+  assert.equal(tcpPayload.method, "tcp");
+  assert.equal(tcpPayload.protocol, "tcp");
+  const bothRule = { ...udpRule, id: 3, protocol: "both" };
+  const bothPayload = buildRuleAgentSelfTestPayload({ id: 23, ruleId: 3 }, bothRule);
+  assert.equal(bothPayload.method, "tcp");
+  assert.equal(bothPayload.protocol, "tcp");
   const entry = buildMetaAgentSelfTestPayload({ id: 21, ruleId: 1 }, {
     kind: "forward-group", groupId: 2, memberId: 3, runtimeRuleId: 4,
-    forwardType: "realm", sourcePort: 10002, targetIp: udpRule.targetIp, targetPort: udpRule.targetPort, method: "ping",
+    forwardType: "realm", sourcePort: 10002, targetIp: udpRule.targetIp, targetPort: udpRule.targetPort, method: "connect",
   });
   assert.ok(entry && "method" in entry);
-  assert.equal(entry.method, "ping");
-  assert.equal(entry?.protocol, "ping");
+  assert.equal(entry.method, "connect");
+  assert.equal(entry?.protocol, "connect");
 });
 
-test("tunnel self-test meta validates known kinds and respects method override", () => {
+test("tunnel self-test meta validates known kinds, defaults to tcp, and respects method override", () => {
   assert.equal(isSelfTestMeta({ kind: "tunnel", tunnelId: 5, method: "ping" }), true);
+  assert.equal(isSelfTestMeta({ kind: "tunnel", tunnelId: 5, method: "connect" }), true);
   assert.equal(isSelfTestMeta({ kind: "tunnel-hop", tunnelId: 5, method: "tcp" }), true);
   assert.equal(isSelfTestMeta({ kind: "tunnel-hop-summary", tunnelId: 5 }), false);
   const forwardPayload = buildTunnelAgentSelfTestPayload({ id: 30 }, {
     kind: "tunnel", tunnelId: 5, targetIp: "198.51.100.2", targetPort: 443,
   });
-  assert.equal(forwardPayload?.method, "ping");
-  assert.equal(forwardPayload?.protocol, "ping");
-  const reversePayload = buildTunnelAgentSelfTestPayload({ id: 31 }, {
-    kind: "tunnel-hop", tunnelId: 6, targetIp: "127.0.0.1", targetPort: 8443, method: "tcp",
+  assert.equal(forwardPayload?.method, "tcp");
+  assert.equal(forwardPayload?.protocol, "tcp");
+  const explicitPingPayload = buildTunnelAgentSelfTestPayload({ id: 31 }, {
+    kind: "tunnel-hop", tunnelId: 6, targetIp: "127.0.0.1", targetPort: 8443, method: "ping",
   });
-  assert.equal(reversePayload?.method, "tcp");
-  assert.equal(reversePayload?.protocol, "tcp");
+  assert.equal(explicitPingPayload?.method, "ping");
+  assert.equal(explicitPingPayload?.protocol, "ping");
+  const connectPayload = buildTunnelAgentSelfTestPayload({ id: 32 }, {
+    kind: "tunnel-hop", tunnelId: 6, targetIp: "198.51.100.2", targetPort: 8443, method: "connect",
+  });
+  assert.equal(connectPayload?.method, "connect");
+  assert.equal(connectPayload?.protocol, "connect");
 });
 
 test("claimPendingSelfTestsForAgent does not claim orphaned tests for deleted rules", async () => {

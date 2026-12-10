@@ -101,10 +101,16 @@ export function formatRealmBalance(strategy: unknown, totalRemotes: number): str
   if (normalized === "ip_hash" || normalized === "hash" || normalized === "iphash") {
     return `iphash: ${weights}`;
   }
+  if (normalized === "fallback" || normalized === "fifo" || normalized === "ha" || normalized === "failover") {
+    return `ha: ${weights}`;
+  }
   return `roundrobin: ${weights}`;
 }
 
 export function renderRealmTunnelExitToml(endpoints: readonly RealmTunnelExitEndpoint[]): string {
+  const hasFailover = endpoints.some((ep) =>
+    (ep.extraRemotes || []).some((item) => String(item || "").trim().length > 0),
+  );
   const lines = [
     "[log]",
     'level = "warn"',
@@ -113,8 +119,9 @@ export function renderRealmTunnelExitToml(endpoints: readonly RealmTunnelExitEnd
     "no_tcp = false",
     `use_udp = ${endpoints.some((ep) => ep.useUdp) ? "true" : "false"}`,
     "ipv6_only = false",
-    "tcp_timeout = 300",
+    "tcp_timeout = 5",
     "udp_timeout = 30",
+    ...(hasFailover ? ["failover = true"] : []),
     "",
   ];
 

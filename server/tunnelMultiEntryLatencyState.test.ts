@@ -16,6 +16,9 @@ test("live multi-entry diagrams replace missing entries as asynchronous reports 
   assert.equal(partialMessage.details[0].message, "等待探测结果");
   assert.equal(partialMessage.details[0].pending, true);
   assert.equal(partialMessage.details[0].isTimeout, false, "absent reports are not fabricated network timeouts");
+  assert.ok(partialMessage.details.every((detail: any) => detail.method === "tcp"), "live multi-entry details default to tcp");
+  const explicitPing = JSON.parse(tunnelMultiEntryProbeMessage({ ...base, totalLatencyMs: 7, method: "ping" })!.message);
+  assert.ok(explicitPing.details.every((detail: any) => detail.method === "ping"), "explicit method override applies to reported and missing entries");
   // A later report must replace the old diagram, not leave it waiting forever.
   recordTunnelMultiEntryLatency({ ...base, sourceHostId: 11, toHostId: 20, hopIndex: 0, latencyMs: 9, isTimeout: false });
   const complete = tunnelMultiEntryProbeMessage({ ...base, totalLatencyMs: 10 });
@@ -24,6 +27,7 @@ test("live multi-entry diagrams replace missing entries as asynchronous reports 
   assert.equal(completeMessage.details[0].latencyMs, 9);
   assert.equal(completeMessage.totalLatencyMs, 10);
   assert.equal(completeMessage.details.length, 3, "do not duplicate the shared downstream hop");
+  assert.ok(completeMessage.details.every((detail: any) => detail.method === "tcp"));
   assert.equal(tunnelMultiEntryProbeMessage({ ...base, generation: "changed-topology", totalLatencyMs: 10 }), null);
 });
 

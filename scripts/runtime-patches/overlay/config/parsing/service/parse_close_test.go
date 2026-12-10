@@ -46,3 +46,32 @@ func TestParseServiceClosesListenerOnHandlerFailure(t *testing.T) {
 	}
 	rebind.Close()
 }
+
+func TestParseServiceReturnsErrorWithoutPanicOnListenerInitFailure(t *testing.T) {
+	corelogger.SetDefault(xlogger.Nop())
+	previousTLS := parsing.DefaultTLSConfig()
+	parsing.SetDefaultTLSConfig(&tls.Config{})
+	defer parsing.SetDefaultTLSConfig(previousTLS)
+
+	// Keep the port bound so tcpListener.Init fails with EADDRINUSE while its
+	// internal net.Listener field is still nil.
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+
+	_, err = serviceparser.ParseService(&config.ServiceConfig{
+		Name: "listener-init-eaddrinuse",
+		Addr: occupied.Addr().String(),
+		Listener: &config.ListenerConfig{
+			Type: "tcp",
+		},
+		Handler: &config.HandlerConfig{
+			Type: "nonexistent-handler-type",
+		},
+	})
+	if err == nil {
+		t.Fatal("expected ParseService to return bind error for occupied port")
+	}
+}

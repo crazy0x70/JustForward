@@ -72,6 +72,15 @@ func TestJustForwardFailoverBackupAndFailureThreshold(t *testing.T) {
 	if s.Select(ctx, nil, b) != b || s.Select(ctx) != nil {
 		t.Fatal("empty/nil nodes must be safe")
 	}
+
+	// When both primary and backup have failed, rotation must include backup
+	// nodes (ordered after primaries) rather than starving them.
+	b.Marker().Mark()
+	first := s.Select(ctx, b, a)
+	second := s.Select(ctx, b, a)
+	if first != a || second != b {
+		t.Fatalf("all-failed rotation must try primary before backup without dropping backup: got %v, %v", first, second)
+	}
 }
 
 func TestJustForwardFailoverConcurrentSelections(t *testing.T) {

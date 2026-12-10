@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   encodeSessionLease,
   getReplacedSessionSidForLogin,
+  hasOtherUserSessionLease,
   isSessionLeaseOwnedByAnother,
   parseSessionLease,
   SESSION_ACTIVE_LEASE_TTL_MS,
@@ -41,4 +42,28 @@ test("an explicit login replaces only the currently active competing session", (
   const stale = parseSessionLease(encodeSessionLease("device-a", now - SESSION_ACTIVE_LEASE_TTL_MS - 1));
   assert.equal(getReplacedSessionSidForLogin(stale, "device-b", now), null);
   assert.equal(getReplacedSessionSidForLogin(null, "device-b", now), null);
+});
+
+test("hasOtherUserSessionLease detects competing leases across browser, mobile, and telegram columns", () => {
+  const now = 1_725_000_000_000;
+  assert.equal(hasOtherUserSessionLease({
+    browserSessionToken: null,
+    mobileSessionToken: encodeSessionLease("mobile-winner", now),
+    telegramSessionToken: null,
+  }, "browser-old"), true);
+  assert.equal(hasOtherUserSessionLease({
+    browserSessionToken: null,
+    mobileSessionToken: null,
+    telegramSessionToken: encodeSessionLease("tg-winner", now),
+  }, "browser-old"), true);
+  assert.equal(hasOtherUserSessionLease({
+    browserSessionToken: encodeSessionLease("same-sid", now),
+    mobileSessionToken: null,
+    telegramSessionToken: null,
+  }, "same-sid"), false);
+  assert.equal(hasOtherUserSessionLease({
+    browserSessionToken: null,
+    mobileSessionToken: null,
+    telegramSessionToken: null,
+  }, "browser-new"), false);
 });

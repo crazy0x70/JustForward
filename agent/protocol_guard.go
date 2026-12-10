@@ -45,28 +45,13 @@ type protocolGuardSharedRateLimiter struct {
 
 var errProtocolGuardRateLimiterChanged = errors.New("protocol guard rate limiter changed")
 
-func normalizeProtocolGuardRateLimit(value int64) int64 {
-	if value <= 0 {
-		return 0
-	}
-	return value
-}
+func normalizeProtocolGuardRateLimit(value int64) int64 { return max(value, 0) }
 
 func protocolGuardRateBurst(bytesPerSecond int64) int {
-	bytesPerSecond = normalizeProtocolGuardRateLimit(bytesPerSecond)
-	if bytesPerSecond <= 0 {
+	if bytesPerSecond = normalizeProtocolGuardRateLimit(bytesPerSecond); bytesPerSecond <= 0 {
 		return protocolGuardRateBurstMin
 	}
-	// A 100 ms burst keeps the limiter smooth at normal rates while the
-	// minimum still admits one maximum-sized UDP datagram or copy chunk.
-	burst := bytesPerSecond / 10
-	if burst < protocolGuardRateBurstMin {
-		burst = protocolGuardRateBurstMin
-	}
-	if burst > protocolGuardRateBurstMax {
-		burst = protocolGuardRateBurstMax
-	}
-	return int(burst)
+	return int(min(max(bytesPerSecond/10, protocolGuardRateBurstMin), protocolGuardRateBurstMax))
 }
 
 func normalizeProtocolGuardRateLimitScope(scope string, ruleID, listenPort int) string {
@@ -176,16 +161,8 @@ func (l *protocolGuardSharedRateLimiter) wait(ctx context.Context, guardChanged 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// The configured burst is intentionally at least the largest payload we
-	// pass here. Keep a defensive split for future callers with larger chunks.
 	for bytes > 0 {
-		n := bytes
-		// Every configured bucket has at least this burst. Using the stable
-		// minimum prevents a concurrent burst decrease from invalidating a
-		// WaitN request that was sized using stale configuration.
-		if n > protocolGuardRateWaitChunk {
-			n = protocolGuardRateWaitChunk
-		}
+		n := min(bytes, protocolGuardRateWaitChunk)
 		for {
 			l.mu.Lock()
 			limiter, limiterChanged := l.limiter, l.changed
@@ -206,27 +183,22 @@ func (l *protocolGuardSharedRateLimiter) wait(ctx context.Context, guardChanged 
 			timer := time.NewTimer(delay)
 			select {
 			case <-timer.C:
-				break
 			case <-ctx.Done():
 				stopProtocolGuardRateTimer(timer)
 				reservation.CancelAt(time.Now())
 				return ctx.Err()
 			case <-guardChanged:
-				now = time.Now()
 				stopProtocolGuardRateTimer(timer)
-				if !now.Before(readyAt) {
-					break
+				if now = time.Now(); now.Before(readyAt) {
+					reservation.CancelAt(now)
+					return errProtocolGuardRateLimiterChanged
 				}
-				reservation.CancelAt(now)
-				return errProtocolGuardRateLimiterChanged
 			case <-limiterChanged:
-				now = time.Now()
 				stopProtocolGuardRateTimer(timer)
-				if !now.Before(readyAt) {
-					break
+				if now = time.Now(); now.Before(readyAt) {
+					reservation.CancelAt(now)
+					continue
 				}
-				reservation.CancelAt(now)
-				continue
 			}
 			break
 		}
@@ -246,23 +218,24 @@ func stopProtocolGuardRateTimer(timer *time.Timer) {
 }
 
 type protocolGuardServer struct {
-	rule         guardRule
-	tcpLn        net.Listener
-	udpConn      net.PacketConn
-	done         chan struct{}
-	doneOnce     sync.Once
-	ctx          context.Context
-	cancel       context.CancelFunc
-	rateMu       sync.RWMutex
-	rateScope    string
-	rateIn       *protocolGuardSharedRateLimiter
-	rateOut      *protocolGuardSharedRateLimiter
-	rateChanged  chan struct{}
-	closed       bool
-	trafficIn    atomic.Uint64
-	trafficOut   atomic.Uint64
-	trafficConns atomic.Uint64
-	trafficEpoch string
+	rule           guardRule
+	tcpLn          net.Listener
+	udpConn        net.PacketConn
+	done           chan struct{}
+	doneOnce       sync.Once
+	ctx            context.Context
+	cancel         context.CancelFunc
+	udpDialContext func(ctx context.Context, network, address string) (net.Conn, error)
+	rateMu         sync.RWMutex
+	rateScope      string
+	rateIn         *protocolGuardSharedRateLimiter
+	rateOut        *protocolGuardSharedRateLimiter
+	rateChanged    chan struct{}
+	closed         bool
+	trafficIn      atomic.Uint64
+	trafficOut     atomic.Uint64
+	trafficConns   atomic.Uint64
+	trafficEpoch   string
 }
 
 func newProtocolGuardServer(rule guardRule) *protocolGuardServer {
@@ -316,15 +289,8 @@ func (s *protocolGuardServer) updateRateLimits(rule guardRule) {
 }
 
 func (s *protocolGuardServer) rateLimiter(direction protocolGuardRateDirection) *protocolGuardSharedRateLimiter {
-	if s == nil {
-		return nil
-	}
-	s.rateMu.RLock()
-	defer s.rateMu.RUnlock()
-	if direction == protocolGuardRateOut {
-		return s.rateOut
-	}
-	return s.rateIn
+	l, _ := s.rateWaitState(direction)
+	return l
 }
 
 func (s *protocolGuardServer) rateWaitState(direction protocolGuardRateDirection) (*protocolGuardSharedRateLimiter, <-chan struct{}) {
@@ -350,15 +316,10 @@ func (s *protocolGuardServer) waitRate(ctx context.Context, direction protocolGu
 		ctx = context.Background()
 	}
 	for bytes > 0 {
-		n := bytes
-		if n > protocolGuardRateWaitChunk {
-			n = protocolGuardRateWaitChunk
-		}
+		n := min(bytes, protocolGuardRateWaitChunk)
 		for {
-			if s.ctx != nil {
-				if serverErr := s.ctx.Err(); serverErr != nil {
-					return serverErr
-				}
+			if s.ctx != nil && s.ctx.Err() != nil {
+				return s.ctx.Err()
 			}
 			limiter, rateChanged := s.rateWaitState(direction)
 			if limiter == nil {
@@ -368,17 +329,13 @@ func (s *protocolGuardServer) waitRate(ctx context.Context, direction protocolGu
 			if err == nil {
 				break
 			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			if s.ctx != nil {
-				if serverErr := s.ctx.Err(); serverErr != nil {
-					return serverErr
-				}
+			if s.ctx != nil && s.ctx.Err() != nil {
+				return s.ctx.Err()
 			}
 			if errors.Is(err, errProtocolGuardRateLimiterChanged) {
-				// The guard switched scope, enabled/disabled a direction, or changed
-				// rate. Fetch the current limiter and retry only this unfinished chunk.
 				continue
 			}
 			return err
@@ -418,6 +375,17 @@ func (i *protocolGuardInspection) canPromoteServerFastpath() bool {
 	return i == nil || !i.policy.BlockSocks || (i.clientDoneFast.Load() && !i.socksCandidate.Load())
 }
 
+func (i *protocolGuardInspection) markBlockedLocked() {
+	i.blocked, i.clientInspectionDone = true, true
+	i.clientDoneFast.Store(true)
+	i.socksCandidate.Store(false)
+}
+
+func (i *protocolGuardInspection) resetSocksLocked() {
+	i.socksVersion, i.socks5Methods, i.serverSample = 0, nil, nil
+	i.socksCandidate.Store(false)
+}
+
 func (i *protocolGuardInspection) inspectClient(chunk []byte) (string, bool) {
 	if i == nil || len(chunk) == 0 || !i.policy.enabled() || i.clientDoneFast.Load() {
 		return "", false
@@ -427,49 +395,34 @@ func (i *protocolGuardInspection) inspectClient(chunk []byte) (string, bool) {
 	if i.blocked || i.clientInspectionDone {
 		return "", false
 	}
-	if len(i.clientSample) < protocolGuardSampleMaxBytes {
-		remaining := protocolGuardSampleMaxBytes - len(i.clientSample)
-		if remaining > len(chunk) {
-			remaining = len(chunk)
-		}
-		i.clientSample = append(i.clientSample, chunk[:remaining]...)
+	if rem := protocolGuardSampleMaxBytes - len(i.clientSample); rem > 0 {
+		i.clientSample = append(i.clientSample, chunk[:min(rem, len(chunk))]...)
 	}
 	if i.policy.BlockHTTP && detectHTTPProtocol(i.clientSample) {
-		i.blocked = true
-		i.clientInspectionDone = true
-		i.clientDoneFast.Store(true)
-		i.socksCandidate.Store(false)
+		i.markBlockedLocked()
 		return "http", true
 	}
 	if i.policy.BlockTLS && detectTLSProtocol(i.clientSample) {
-		i.blocked = true
-		i.clientInspectionDone = true
-		i.clientDoneFast.Store(true)
-		i.socksCandidate.Store(false)
+		i.markBlockedLocked()
 		return "tls", true
 	}
-	if !i.policy.BlockSocks {
+	finishIfFull := func() {
 		if len(i.clientSample) >= protocolGuardSampleMaxBytes {
 			i.clientInspectionDone = true
 			i.clientDoneFast.Store(true)
 		}
+	}
+	if !i.policy.BlockSocks {
+		finishIfFull()
 		return "", false
 	}
 	version, methods, ok := detectSocksClientHandshake(i.clientSample)
 	if !ok {
-		i.socksVersion = 0
-		i.socks5Methods = nil
-		i.serverSample = nil
-		i.socksCandidate.Store(false)
-		if len(i.clientSample) >= protocolGuardSampleMaxBytes {
-			i.clientInspectionDone = true
-			i.clientDoneFast.Store(true)
-		}
+		i.resetSocksLocked()
+		finishIfFull()
 		return "", false
 	}
-	i.socksVersion = version
-	i.socks5Methods = methods
-	i.serverSample = nil
+	i.socksVersion, i.socks5Methods, i.serverSample = version, methods, nil
 	i.socksCandidate.Store(true)
 	return "", false
 }
@@ -483,41 +436,28 @@ func (i *protocolGuardInspection) inspectServer(chunk []byte) (string, bool) {
 	if i.blocked || i.socksVersion == 0 {
 		return "", false
 	}
-	if len(i.serverSample) < 16 {
-		remaining := 16 - len(i.serverSample)
-		if remaining > len(chunk) {
-			remaining = len(chunk)
-		}
-		i.serverSample = append(i.serverSample, chunk[:remaining]...)
+	if rem := 16 - len(i.serverSample); rem > 0 {
+		i.serverSample = append(i.serverSample, chunk[:min(rem, len(chunk))]...)
 	}
 	switch i.socksVersion {
 	case 0x05:
 		if len(i.serverSample) < 2 {
 			return "", false
 		}
-		method := i.serverSample[1]
-		if i.serverSample[0] == 0x05 && (method == 0xff || i.socks5Methods[method]) {
-			i.blocked = true
-			i.clientInspectionDone = true
-			i.socksCandidate.Store(false)
+		if method := i.serverSample[1]; i.serverSample[0] == 0x05 && (method == 0xff || i.socks5Methods[method]) {
+			i.markBlockedLocked()
 			return "socks", true
 		}
 	case 0x04:
 		if len(i.serverSample) < 8 {
 			return "", false
 		}
-		status := i.serverSample[1]
-		if (i.serverSample[0] == 0x00 || i.serverSample[0] == 0x04) && status >= 0x5a && status <= 0x5d {
-			i.blocked = true
-			i.clientInspectionDone = true
-			i.socksCandidate.Store(false)
+		if status := i.serverSample[1]; (i.serverSample[0] == 0x00 || i.serverSample[0] == 0x04) && status >= 0x5a && status <= 0x5d {
+			i.markBlockedLocked()
 			return "socks", true
 		}
 	}
-	i.socksVersion = 0
-	i.socks5Methods = nil
-	i.serverSample = nil
-	i.socksCandidate.Store(false)
+	i.resetSocksLocked()
 	return "", false
 }
 
@@ -672,105 +612,98 @@ func syncProtocolGuards(cfg Config, rules []guardRule) {
 	syncProtocolGuardsLocked(cfg, rules)
 }
 
-func stopProtocolGuardsBlockingPort(port int, protocol string) {
-	if port <= 0 {
-		return
+func isValidGuardRule(rule guardRule) bool {
+	return rule.RuleID > 0 && rule.ListenPort > 0 && rule.TargetIP != "" && rule.TargetPort > 0
+}
+
+func isChannelClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
 	}
-	rustDataplane.stopGuardsMatching(func(rule guardRule) bool {
-		return rule.ListenPort == port && runtimeProtocolsOverlap(rule.Protocol, protocol)
-	})
+}
+
+func stopProtocolGuardsMatching(match func(guardRule) bool) []guardRule {
 	protocolGuardMu.Lock()
 	var ids []string
 	for id, srv := range protocolGuards {
-		if srv != nil && srv.rule.ListenPort == port && runtimeProtocolsOverlap(srv.rule.Protocol, protocol) {
+		if srv != nil && match(srv.rule) {
 			ids = append(ids, id)
 		}
 	}
 	protocolGuardMu.Unlock()
+	stopped := make([]guardRule, 0, len(ids))
 	for _, id := range ids {
-		stopProtocolGuard(id)
+		if rule, ok := stopProtocolGuard(id); ok {
+			stopped = append(stopped, rule)
+		}
 	}
+	return stopped
+}
+
+func stopProtocolGuardsBlockingPort(port int, protocol string) {
+	if port <= 0 {
+		return
+	}
+	match := func(rule guardRule) bool {
+		return rule.ListenPort == port && runtimeProtocolsOverlap(rule.Protocol, protocol)
+	}
+	rustDataplane.stopGuardsMatching(match)
+	stopProtocolGuardsMatching(match)
+}
+
+func cleanupStoppedGuardBackendRule(stopped guardRule, activeBackends map[string]bool) {
+	backendPort, backendType := stopped.BackendPort, strings.ToLower(strings.TrimSpace(stopped.BackendForwardType))
+	if backendPort > 0 && backendPort != stopped.ListenPort && (backendType == "realm" || backendType == "socat") &&
+		!activeBackends[fmt.Sprintf("%s:%d", backendType, backendPort)] && !hasDesiredRunningRuleOnPort(backendPort) {
+		cleanupManagedRuleProtocol(backendType, backendPort, "both")
+	}
+}
+
+func activeGuardBackends(rules []guardRule) map[string]bool {
+	out := map[string]bool{}
+	for _, rule := range rules {
+		if !isValidGuardRule(rule) || protocolGuardTargetsOwnListener(rule) {
+			continue
+		}
+		if bt := strings.ToLower(strings.TrimSpace(rule.BackendForwardType)); rule.BackendPort > 0 && bt != "" {
+			out[fmt.Sprintf("%s:%d", bt, rule.BackendPort)] = true
+		}
+	}
+	return out
 }
 
 func stopObsoleteProtocolGuardsBeforeActions(rules []guardRule, actions []action) {
 	wanted := map[string]bool{}
-	activeBackends := map[string]bool{}
 	for _, rule := range rules {
-		if rule.RuleID <= 0 || rule.ListenPort <= 0 || rule.TargetIP == "" || rule.TargetPort <= 0 {
-			continue
-		}
-		if protocolGuardTargetsOwnListener(rule) {
-			continue
-		}
-		wanted[guardID(rule)] = true
-		bt := strings.ToLower(strings.TrimSpace(rule.BackendForwardType))
-		if rule.BackendPort > 0 && bt != "" {
-			activeBackends[fmt.Sprintf("%s:%d", bt, rule.BackendPort)] = true
+		if isValidGuardRule(rule) && !protocolGuardTargetsOwnListener(rule) {
+			wanted[guardID(rule)] = true
 		}
 	}
+	activeBackends := activeGuardBackends(rules)
 	nonGuardedPortProto := map[int]string{}
 	for _, a := range actions {
-		if strings.TrimSpace(a.Op) != "apply" || a.SourcePort <= 0 {
+		if strings.TrimSpace(a.Op) != "apply" || a.SourcePort <= 0 || strings.TrimSpace(a.ForwardType) == "guard" || isGuardedBackendAction(a) {
 			continue
 		}
-		if strings.TrimSpace(a.ForwardType) == "guard" || isGuardedBackendAction(a) {
-			continue
-		}
-		if prev, ok := nonGuardedPortProto[a.SourcePort]; ok && prev != normalizeRuntimeProtocol(a.Protocol) {
+		proto := normalizeRuntimeProtocol(a.Protocol)
+		if prev, ok := nonGuardedPortProto[a.SourcePort]; ok && prev != proto {
 			nonGuardedPortProto[a.SourcePort] = "both"
 		} else {
-			nonGuardedPortProto[a.SourcePort] = normalizeRuntimeProtocol(a.Protocol)
+			nonGuardedPortProto[a.SourcePort] = proto
 		}
 	}
-
-	rustStopped := rustDataplane.stopGuardsMatching(func(rule guardRule) bool {
-		id := guardID(rule)
-		if !wanted[id] {
+	shouldStop := func(rule guardRule) bool {
+		if !wanted[guardID(rule)] {
 			return true
 		}
-		if neededProto, ok := nonGuardedPortProto[rule.ListenPort]; ok && runtimeProtocolsOverlap(rule.Protocol, neededProto) {
-			return true
-		}
-		return false
-	})
-	for _, stopped := range rustStopped {
-		backendPort := stopped.BackendPort
-		backendType := strings.ToLower(strings.TrimSpace(stopped.BackendForwardType))
-		if backendPort > 0 && backendPort != stopped.ListenPort && (backendType == "realm" || backendType == "socat") {
-			if !activeBackends[fmt.Sprintf("%s:%d", backendType, backendPort)] && !hasDesiredRunningRuleOnPort(backendPort) {
-				cleanupManagedRuleProtocol(backendType, backendPort, "both")
-			}
-		}
+		neededProto, ok := nonGuardedPortProto[rule.ListenPort]
+		return ok && runtimeProtocolsOverlap(rule.Protocol, neededProto)
 	}
-
-	protocolGuardMu.Lock()
-	var stopIDs []string
-	for id, srv := range protocolGuards {
-		if srv == nil {
-			continue
-		}
-		if !wanted[id] {
-			stopIDs = append(stopIDs, id)
-			continue
-		}
-		if neededProto, ok := nonGuardedPortProto[srv.rule.ListenPort]; ok && runtimeProtocolsOverlap(srv.rule.Protocol, neededProto) {
-			stopIDs = append(stopIDs, id)
-		}
-	}
-	protocolGuardMu.Unlock()
-
-	for _, id := range stopIDs {
-		stopped, ok := stopProtocolGuard(id)
-		if !ok {
-			continue
-		}
-		backendPort := stopped.BackendPort
-		backendType := strings.ToLower(strings.TrimSpace(stopped.BackendForwardType))
-		if backendPort > 0 && backendPort != stopped.ListenPort && (backendType == "realm" || backendType == "socat") {
-			if !activeBackends[fmt.Sprintf("%s:%d", backendType, backendPort)] && !hasDesiredRunningRuleOnPort(backendPort) {
-				cleanupManagedRuleProtocol(backendType, backendPort, "both")
-			}
-		}
+	for _, stopped := range append(rustDataplane.stopGuardsMatching(shouldStop), stopProtocolGuardsMatching(shouldStop)...) {
+		cleanupStoppedGuardBackendRule(stopped, activeBackends)
 	}
 }
 
@@ -820,60 +753,23 @@ func syncProtocolGuardsForGeneration(cfg Config, rules []guardRule, generation u
 }
 
 func syncProtocolGuardsLocked(cfg Config, rules []guardRule) {
-	type guardBackendKey struct {
-		port        int
-		forwardType string
-	}
-	activeBackends := map[guardBackendKey]bool{}
-	for _, rule := range rules {
-		if rule.RuleID <= 0 || rule.ListenPort <= 0 || rule.TargetIP == "" || rule.TargetPort <= 0 {
-			continue
-		}
-		if protocolGuardTargetsOwnListener(rule) {
-			continue
-		}
-		backendType := strings.ToLower(strings.TrimSpace(rule.BackendForwardType))
-		if rule.BackendPort > 0 && backendType != "" {
-			activeBackends[guardBackendKey{port: rule.BackendPort, forwardType: backendType}] = true
+	activeBackends := activeGuardBackends(rules)
+	stopAndCleanup := func(id string) {
+		if stopped, ok := stopProtocolGuard(id); ok {
+			cleanupStoppedGuardBackendRule(stopped, activeBackends)
 		}
 	}
-	cleanupStoppedGuardBackend := func(stopped guardRule) {
-		backendPort := stopped.BackendPort
-		if backendPort <= 0 || backendPort == stopped.ListenPort {
-			return
-		}
-		backendType := strings.ToLower(strings.TrimSpace(stopped.BackendForwardType))
-		if backendType != "realm" && backendType != "socat" {
-			return
-		}
-		if activeBackends[guardBackendKey{port: backendPort, forwardType: backendType}] {
-			return
-		}
-		if hasDesiredRunningRuleOnPort(backendPort) {
-			return
-		}
-		cleanupManagedRuleProtocol(backendType, backendPort, "both")
-	}
-
-	wanted := map[string]string{}
 	readiness := readLocalRuntimeReadinessCached()
 	if rustDataplane.isEnabled() {
 		readyRustRules := make([]guardRule, 0, len(rules))
 		for _, rule := range rules {
-			if rule.RuleID <= 0 || rule.ListenPort <= 0 || rule.TargetIP == "" || rule.TargetPort <= 0 {
-				continue
+			if isValidGuardRule(rule) && !protocolGuardTargetsOwnListener(rule) && protocolGuardBackendReady(rule, &readiness) {
+				readyRustRules = append(readyRustRules, rule)
 			}
-			if protocolGuardTargetsOwnListener(rule) {
-				continue
-			}
-			if !protocolGuardBackendReady(rule, &readiness) {
-				continue
-			}
-			readyRustRules = append(readyRustRules, rule)
 		}
 		if stoppedRules, err := rustDataplane.syncGuards(cfg, readyRustRules, rules); err == nil {
 			for _, stopped := range stoppedRules {
-				cleanupStoppedGuardBackend(stopped)
+				cleanupStoppedGuardBackendRule(stopped, activeBackends)
 			}
 			reconcileHostFirewallPortsIfChanged()
 			return
@@ -882,60 +778,75 @@ func syncProtocolGuardsLocked(cfg Config, rules []guardRule) {
 			rustDataplane.disableAndFallback()
 		}
 	}
+
+	wanted := map[string]string{}
+	validRules := make([]guardRule, 0, len(rules))
 	for _, rule := range rules {
-		if rule.RuleID <= 0 || rule.ListenPort <= 0 || rule.TargetIP == "" || rule.TargetPort <= 0 {
+		if !isValidGuardRule(rule) {
 			continue
 		}
 		if protocolGuardTargetsOwnListener(rule) {
-			if shouldLogAgentReport(fmt.Sprintf("protocol-guard-self-target:%d:%d", rule.RuleID, rule.ListenPort), agentReportLogInterval) {
-				logf("protocol guard rejected self target rule=%d listen=:%d target=%s:%d", rule.RuleID, rule.ListenPort, rule.TargetIP, rule.TargetPort)
-			}
+			logRateLimited(fmt.Sprintf("protocol-guard-self-target:%d:%d", rule.RuleID, rule.ListenPort), agentReportLogInterval,
+				"protocol guard rejected self target rule=%d listen=:%d target=%s:%d", rule.RuleID, rule.ListenPort, rule.TargetIP, rule.TargetPort)
 			continue
 		}
+		wanted[guardID(rule)] = guardRoutingSignature(rule)
+		validRules = append(validRules, rule)
+	}
+
+	for _, stopped := range stopProtocolGuardsMatching(func(rule guardRule) bool {
+		_, ok := wanted[guardID(rule)]
+		return !ok
+	}) {
+		cleanupStoppedGuardBackendRule(stopped, activeBackends)
+	}
+
+	toStart := make([]guardRule, 0, len(validRules))
+	for _, rule := range validRules {
 		id := guardID(rule)
-		sig := guardRoutingSignature(rule)
-		wanted[id] = sig
 		protocolGuardMu.Lock()
 		existing := protocolGuards[id]
 		protocolGuardMu.Unlock()
-		if existing != nil && guardRoutingSignature(existing.rule) == sig {
-			// Rate values and scope are deliberately outside the routing
-			// signature. Update the token buckets in place so active listeners
-			// and connections do not flap when a user changes a limit.
+		if existing != nil && guardRoutingSignature(existing.rule) == wanted[id] {
 			existing.updateRateLimits(rule)
 			continue
 		}
 		if !protocolGuardBackendReady(rule, &readiness) {
-			backendChanged := existing != nil && (existing.rule.BackendPort != rule.BackendPort ||
-				!strings.EqualFold(strings.TrimSpace(existing.rule.BackendForwardType), strings.TrimSpace(rule.BackendForwardType)))
-			if existing != nil && (backendChanged || !protocolGuardBackendReady(existing.rule, &readiness)) {
-				if stopped, ok := stopProtocolGuard(id); ok {
-					cleanupStoppedGuardBackend(stopped)
+			if existing != nil {
+				backendChanged := existing.rule.BackendPort != rule.BackendPort ||
+					!strings.EqualFold(strings.TrimSpace(existing.rule.BackendForwardType), strings.TrimSpace(rule.BackendForwardType))
+				if backendChanged || !protocolGuardBackendReady(existing.rule, &readiness) {
+					stopAndCleanup(id)
 				}
 			}
-			if shouldLogAgentReport(fmt.Sprintf("protocol-guard-backend-not-ready:%d:%d", rule.RuleID, rule.ListenPort), agentReportLogInterval) {
-				logf("protocol guard backend not ready rule=%d listen=%d backend=%s:%d protocol=%s", rule.RuleID, rule.ListenPort, rule.BackendForwardType, rule.BackendPort, normalizeRuntimeProtocol(rule.Protocol))
-			}
+			logRateLimited(fmt.Sprintf("protocol-guard-backend-not-ready:%d:%d", rule.RuleID, rule.ListenPort), agentReportLogInterval,
+				"protocol guard backend not ready rule=%d listen=%d backend=%s:%d protocol=%s", rule.RuleID, rule.ListenPort, rule.BackendForwardType, rule.BackendPort, normalizeRuntimeProtocol(rule.Protocol))
 			continue
 		}
-		if stopped, ok := stopProtocolGuard(id); ok {
-			cleanupStoppedGuardBackend(stopped)
+		if existing != nil {
+			stopAndCleanup(id)
 		}
-		startProtocolGuard(cfg, rule)
+		toStart = append(toStart, rule)
 	}
 
-	protocolGuardMu.Lock()
-	ids := make([]string, 0, len(protocolGuards))
-	for id := range protocolGuards {
-		if _, ok := wanted[id]; !ok {
-			ids = append(ids, id)
+	if len(toStart) > 0 {
+		for _, stopped := range stopProtocolGuardsMatching(func(rule guardRule) bool {
+			if sig, ok := wanted[guardID(rule)]; ok && guardRoutingSignature(rule) == sig {
+				return false
+			}
+			for _, next := range toStart {
+				if rule.ListenPort == next.ListenPort && runtimeProtocolsOverlap(rule.Protocol, next.Protocol) {
+					return true
+				}
+			}
+			return false
+		}) {
+			cleanupStoppedGuardBackendRule(stopped, activeBackends)
 		}
 	}
-	protocolGuardMu.Unlock()
-	for _, id := range ids {
-		if stopped, ok := stopProtocolGuard(id); ok {
-			cleanupStoppedGuardBackend(stopped)
-		}
+
+	for _, rule := range toStart {
+		startProtocolGuard(cfg, rule)
 	}
 	reconcileHostFirewallPortsIfChanged()
 }
@@ -1004,7 +915,7 @@ func prepareProtocolGuardPort(rule guardRule) {
 	if backendPort != rule.ListenPort {
 		cleanupGostRuntimeIfPortBusy(rule.ListenPort, rule.Protocol)
 	}
-	cleanupNonGostBackendsForPort(rule.RuleID, rule.ListenPort, "both")
+	cleanupNonGostBackendsForPort(rule.RuleID, rule.ListenPort, rule.Protocol)
 }
 
 func stopProtocolGuard(id string) (guardRule, bool) {
@@ -1052,18 +963,36 @@ func (s *protocolGuardServer) close() {
 	})
 }
 
+const (
+	protocolGuardAcceptRetryMinDelay = 5 * time.Millisecond
+	protocolGuardAcceptRetryMaxDelay = 1 * time.Second
+)
+
 func (s *protocolGuardServer) serveTCP(cfg Config) {
+	retryDelay := time.Duration(0)
 	for {
 		conn, err := s.tcpLn.Accept()
 		if err != nil {
-			select {
-			case <-s.done:
-				return
-			default:
-				logf("protocol guard accept rule=%d: %v", s.rule.RuleID, err)
+			if isChannelClosed(s.done) || errors.Is(err, net.ErrClosed) {
 				return
 			}
+			if retryDelay == 0 {
+				retryDelay = protocolGuardAcceptRetryMinDelay
+			} else {
+				retryDelay = min(retryDelay*2, protocolGuardAcceptRetryMaxDelay)
+			}
+			logRateLimited(fmt.Sprintf("protocol-guard-tcp-accept:%d", s.rule.RuleID), agentReportLogInterval,
+				"protocol guard accept transient error rule=%d (retrying in %v): %v", s.rule.RuleID, retryDelay, err)
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-s.done:
+				stopProtocolGuardRateTimer(timer)
+				return
+			case <-timer.C:
+			}
+			continue
 		}
+		retryDelay = 0
 		go s.handleConn(cfg, conn)
 	}
 }
@@ -1187,37 +1116,40 @@ func (s *protocolGuardServer) copyTCPZeroCopyFastpath(
 	}
 }
 
-func (s *protocolGuardServer) copyTCPToTargetWithGuard(ctx context.Context, cfg Config, client net.Conn, target net.Conn, initial []byte, inspection *protocolGuardInspection) error {
+func (s *protocolGuardServer) copyTCPWithGuard(
+	ctx context.Context, cfg Config, src, dst net.Conn, initial []byte,
+	counter *atomic.Uint64, dir protocolGuardRateDirection,
+	canFastpath func() bool, inspect func([]byte) (string, bool),
+) error {
 	writeChunk := func(chunk []byte) error {
 		if len(chunk) == 0 {
 			return nil
 		}
-		if proto, blocked := inspection.inspectClient(chunk); blocked {
+		if proto, blocked := inspect(chunk); blocked {
 			enqueueProtocolBlockReport(cfg, s.rule, proto)
 			return fmt.Errorf("protocol blocked: %s", proto)
 		}
-		if err := s.waitRate(ctx, protocolGuardRateIn, len(chunk)); err != nil {
+		if err := s.waitRate(ctx, dir, len(chunk)); err != nil {
 			return err
 		}
-		n, err := target.Write(chunk)
-		s.trafficIn.Add(uint64(n))
+		n, err := dst.Write(chunk)
+		counter.Add(uint64(n))
 		return err
 	}
 	if err := writeChunk(initial); err != nil {
 		return err
 	}
-	clientTCP, clientIsTCP := client.(*net.TCPConn)
-	targetTCP, targetIsTCP := target.(*net.TCPConn)
+	srcTCP, srcIsTCP := src.(*net.TCPConn)
+	dstTCP, dstIsTCP := dst.(*net.TCPConn)
 	buf := getAgentByteBuffer(32 * 1024)
 	defer putAgentByteBuffer(buf)
 	for {
-		if clientIsTCP && targetIsTCP && inspection.canPromoteClientFastpath() && s.rateLimiter(protocolGuardRateIn) == nil {
-			done, err := s.copyTCPZeroCopyFastpath(ctx, targetTCP, clientTCP, &s.trafficIn, protocolGuardRateIn)
-			if done {
+		if srcIsTCP && dstIsTCP && canFastpath() && s.rateLimiter(dir) == nil {
+			if done, err := s.copyTCPZeroCopyFastpath(ctx, dstTCP, srcTCP, counter, dir); done {
 				return err
 			}
 		}
-		n, err := client.Read(buf)
+		n, err := src.Read(buf)
 		if n > 0 {
 			if writeErr := writeChunk(buf[:n]); writeErr != nil {
 				return writeErr
@@ -1229,38 +1161,12 @@ func (s *protocolGuardServer) copyTCPToTargetWithGuard(ctx context.Context, cfg 
 	}
 }
 
-func (s *protocolGuardServer) copyTCPToClientWithGuard(ctx context.Context, cfg Config, client net.Conn, target net.Conn, inspection *protocolGuardInspection) error {
-	clientTCP, clientIsTCP := client.(*net.TCPConn)
-	targetTCP, targetIsTCP := target.(*net.TCPConn)
-	buf := getAgentByteBuffer(32 * 1024)
-	defer putAgentByteBuffer(buf)
-	for {
-		if clientIsTCP && targetIsTCP && inspection.canPromoteServerFastpath() && s.rateLimiter(protocolGuardRateOut) == nil {
-			done, err := s.copyTCPZeroCopyFastpath(ctx, clientTCP, targetTCP, &s.trafficOut, protocolGuardRateOut)
-			if done {
-				return err
-			}
-		}
-		n, err := target.Read(buf)
-		if n > 0 {
-			chunk := buf[:n]
-			if proto, blocked := inspection.inspectServer(chunk); blocked {
-				enqueueProtocolBlockReport(cfg, s.rule, proto)
-				return fmt.Errorf("protocol blocked: %s", proto)
-			}
-			if err := s.waitRate(ctx, protocolGuardRateOut, len(chunk)); err != nil {
-				return err
-			}
-			written, writeErr := client.Write(chunk)
-			s.trafficOut.Add(uint64(written))
-			if writeErr != nil {
-				return writeErr
-			}
-		}
-		if err != nil {
-			return err
-		}
-	}
+func (s *protocolGuardServer) copyTCPToTargetWithGuard(ctx context.Context, cfg Config, client, target net.Conn, initial []byte, inspection *protocolGuardInspection) error {
+	return s.copyTCPWithGuard(ctx, cfg, client, target, initial, &s.trafficIn, protocolGuardRateIn, inspection.canPromoteClientFastpath, inspection.inspectClient)
+}
+
+func (s *protocolGuardServer) copyTCPToClientWithGuard(ctx context.Context, cfg Config, client, target net.Conn, inspection *protocolGuardInspection) error {
+	return s.copyTCPWithGuard(ctx, cfg, target, client, nil, &s.trafficOut, protocolGuardRateOut, inspection.canPromoteServerFastpath, inspection.inspectServer)
 }
 
 type protocolGuardUDPSession struct {
@@ -1314,61 +1220,80 @@ func (s *protocolGuardServer) serveUDP() {
 	for {
 		n, clientAddr, err := s.udpConn.ReadFrom(buf)
 		if err != nil {
-			select {
-			case <-s.done:
-				return
-			default:
-			}
-			if errors.Is(err, net.ErrClosed) {
+			if isChannelClosed(s.done) || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			if shouldLogAgentReport(fmt.Sprintf("protocol-guard-udp-read:%d", s.rule.RuleID), agentReportLogInterval) {
-				logf("protocol guard udp read transient error rule=%d: %v", s.rule.RuleID, err)
-			}
+			logRateLimited(fmt.Sprintf("protocol-guard-udp-read:%d", s.rule.RuleID), agentReportLogInterval,
+				"protocol guard udp read transient error rule=%d: %v", s.rule.RuleID, err)
 			continue
 		}
 		if n <= 0 || clientAddr == nil {
 			continue
 		}
-		// The loop consumes the packet synchronously before the next ReadFrom,
-		// so the read buffer remains valid for the target Write. Avoid a heap
-		// allocation for every datagram on high-PPS UDP rules.
 		packet := buf[:n]
 		if err := s.waitRate(s.ctx, protocolGuardRateIn, len(packet)); err != nil {
-			select {
-			case <-s.done:
+			if isChannelClosed(s.done) {
 				return
-			default:
 			}
 			continue
 		}
+		var target, redundantTarget net.Conn
 		key := udpReplySessionKey(clientAddr)
 		sessionMu.Lock()
 		session := sessions[key]
 		if session == nil {
 			if len(sessions) >= protocolGuardUDPMaxSessions {
 				sessionMu.Unlock()
-				if shouldLogAgentReport(fmt.Sprintf("protocol-guard-udp-session-limit:%d", s.rule.RuleID), agentReportLogInterval) {
-					logf("protocol guard udp session limit reached rule=%d sessions=%d", s.rule.RuleID, protocolGuardUDPMaxSessions)
-				}
+				logRateLimited(fmt.Sprintf("protocol-guard-udp-session-limit:%d", s.rule.RuleID), agentReportLogInterval,
+					"protocol guard udp session limit reached rule=%d sessions=%d", s.rule.RuleID, protocolGuardUDPMaxSessions)
 				continue
 			}
-			target, err := net.DialTimeout("udp", net.JoinHostPort(s.rule.TargetIP, strconv.Itoa(s.rule.TargetPort)), 10*time.Second)
+			sessionMu.Unlock()
+
+			dialCtx := s.ctx
+			if dialCtx == nil {
+				dialCtx = context.Background()
+			}
+			dialFn := s.udpDialContext
+			if dialFn == nil {
+				dialFn = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
+			}
+			dialedTarget, err := dialFn(dialCtx, "udp", net.JoinHostPort(s.rule.TargetIP, strconv.Itoa(s.rule.TargetPort)))
 			if err != nil {
-				sessionMu.Unlock()
-				if shouldLogAgentReport(fmt.Sprintf("protocol-guard-udp-dial:%d", s.rule.RuleID), agentReportLogInterval) {
-					logf("protocol guard udp dial target rule=%d: %v", s.rule.RuleID, err)
+				if isChannelClosed(s.done) {
+					return
 				}
+				logRateLimited(fmt.Sprintf("protocol-guard-udp-dial:%d", s.rule.RuleID), agentReportLogInterval,
+					"protocol guard udp dial target rule=%d: %v", s.rule.RuleID, err)
 				continue
 			}
-			session = &protocolGuardUDPSession{target: target, last: time.Now()}
-			s.trafficConns.Add(1)
-			sessions[key] = session
-			go s.copyUDPToClient(key, clientAddr, target, sessions, &sessionMu)
+
+			sessionMu.Lock()
+			if isChannelClosed(s.done) {
+				sessionMu.Unlock()
+				_ = dialedTarget.Close()
+				return
+			}
+			if existing := sessions[key]; existing != nil {
+				session, redundantTarget = existing, dialedTarget
+			} else if len(sessions) >= protocolGuardUDPMaxSessions {
+				sessionMu.Unlock()
+				_ = dialedTarget.Close()
+				logRateLimited(fmt.Sprintf("protocol-guard-udp-session-limit:%d", s.rule.RuleID), agentReportLogInterval,
+					"protocol guard udp session limit reached rule=%d sessions=%d", s.rule.RuleID, protocolGuardUDPMaxSessions)
+				continue
+			} else {
+				session = &protocolGuardUDPSession{target: dialedTarget, last: time.Now()}
+				s.trafficConns.Add(1)
+				sessions[key] = session
+				go s.copyUDPToClient(key, clientAddr, dialedTarget, sessions, &sessionMu)
+			}
 		}
-		session.last = time.Now()
-		target := session.target
+		session.last, target = time.Now(), session.target
 		sessionMu.Unlock()
+		if redundantTarget != nil {
+			_ = redundantTarget.Close()
+		}
 		written, err := target.Write(packet)
 		s.trafficIn.Add(uint64(written))
 		if err != nil {
@@ -1378,9 +1303,8 @@ func (s *protocolGuardServer) serveUDP() {
 			}
 			sessionMu.Unlock()
 			_ = target.Close()
-			if shouldLogAgentReport(fmt.Sprintf("protocol-guard-udp-write:%d", s.rule.RuleID), agentReportLogInterval) {
-				logf("protocol guard udp write target rule=%d client=%s: %v", s.rule.RuleID, key, err)
-			}
+			logRateLimited(fmt.Sprintf("protocol-guard-udp-write:%d", s.rule.RuleID), agentReportLogInterval,
+				"protocol guard udp write target rule=%d client=%s: %v", s.rule.RuleID, key, err)
 		}
 	}
 }
@@ -1401,9 +1325,8 @@ func (s *protocolGuardServer) copyUDPToClient(key string, clientAddr net.Addr, t
 			written, err := s.udpConn.WriteTo(buf[:n], clientAddr)
 			s.trafficOut.Add(uint64(written))
 			if err != nil {
-				if shouldLogAgentReport(fmt.Sprintf("protocol-guard-udp-reply:%d", s.rule.RuleID), agentReportLogInterval) {
-					logf("protocol guard udp reply failed rule=%d client=%s: %v", s.rule.RuleID, key, err)
-				}
+				logRateLimited(fmt.Sprintf("protocol-guard-udp-reply:%d", s.rule.RuleID), agentReportLogInterval,
+					"protocol guard udp reply failed rule=%d client=%s: %v", s.rule.RuleID, key, err)
 				break
 			}
 		}

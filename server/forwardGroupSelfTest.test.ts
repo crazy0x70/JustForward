@@ -121,6 +121,17 @@ test("group rule tests follow active host/tunnel members and persist their selec
       // Testing must not rewrite the template's metadata or trigger a failover.
       assert.equal((await db.getForwardRuleById(100)).hostId, 1);
       assert.equal((await db.getForwardGroupById(10)).activeMemberId, 102);
+
+      // Direct single-host rule on an offline host fails immediately with a concrete offline reason instead of hanging pending.
+      await runtime.executeRaw('UPDATE "hosts" SET "isOnline" = 0, "lastHeartbeat" = ? WHERE "id" = 1', [now - 600]);
+      await insert("forward_rules", {
+        id: 500, userId: 1, hostId: 1, name: "direct-offline-rule", sourcePort: 18500,
+        targetIp: "203.0.113.50", targetPort: 443, forwardType: "gost", protocol: "tcp",
+        isEnabled: 1, pendingDelete: 0,
+      });
+      const directOffline = await state((await caller.startSelfTest({ ruleId: 500 })).id);
+      assert.equal(directOffline.status, "failed");
+      assert.match(String(directOffline.message || ""), /离线/);
     } finally { await runtime.closeDatabase(); }
   `;
   try {
@@ -294,12 +305,14 @@ test("heartbeat delivers Port-Entry secondary-host, Forward-Chain hop, and Failo
       assert.equal(hbChain1.selfTests.length, 1, "chain entry host-1 receives hop selfTest via heartbeat");
       assert.equal(hbChain2.selfTests.length, 1, "chain intermediate hop host-2 receives hop selfTest via heartbeat");
       assert.equal(hbChain3.selfTests.length, 1, "chain exit hop host-3 receives final target selfTest via heartbeat");
+      assert.equal(hbChain1.selfTests[0].method, "tcp");
+      assert.equal(hbChain1.selfTests[0].targetPort, 18300);
       assert.equal(hbChain2.selfTests[0].targetIp, "198.51.100.3");
-      assert.equal(hbChain2.selfTests[0].method, "ping");
-      assert.equal(hbChain2.selfTests[0].targetPort, 0);
+      assert.equal(hbChain2.selfTests[0].method, "tcp");
+      assert.equal(hbChain2.selfTests[0].targetPort, 18300);
       assert.equal(hbChain3.selfTests[0].targetIp, "203.0.113.30");
-      assert.equal(hbChain3.selfTests[0].method, "ping");
-      assert.equal(hbChain3.selfTests[0].targetPort, 0);
+      assert.equal(hbChain3.selfTests[0].method, "tcp");
+      assert.equal(hbChain3.selfTests[0].targetPort, 9443);
       for (const [hostId, hb] of [[1, hbChain1], [2, hbChain2], [3, hbChain3]]) {
         assert.equal((await db.getForwardTestById(hb.selfTests[0].testId)).status, "running");
         await report(hostId, { testId: hb.selfTests[0].testId, targetReachable: true, latencyMs: 7 });
@@ -324,6 +337,10 @@ test("heartbeat delivers Port-Entry secondary-host, Forward-Chain hop, and Failo
       const hbGroupChain2 = await beat(2);
       assert.equal(hbGroupChain1.selfTests.length, 1);
       assert.equal(hbGroupChain2.selfTests.length, 1);
+      assert.equal(hbGroupChain1.selfTests[0].method, "tcp");
+      assert.equal(hbGroupChain1.selfTests[0].targetPort, 18300);
+      assert.equal(hbGroupChain2.selfTests[0].method, "tcp");
+      assert.equal(hbGroupChain2.selfTests[0].targetPort, 18300);
       await report(1, { testId: hbGroupChain1.selfTests[0].testId, targetReachable: true, latencyMs: 9 });
       await report(2, { testId: hbGroupChain2.selfTests[0].testId, targetReachable: true, latencyMs: 11 });
       const latestGroupChain = await db.getLatestForwardGroupTest(30, { includeActive: false });

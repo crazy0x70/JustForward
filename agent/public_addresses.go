@@ -89,7 +89,16 @@ func localPublicAddresses() ([]string, []string, error) {
 			return v4, v6, nil
 		}
 	}
-	ifaces, err := net.Interfaces()
+	return localPublicAddressesFromNetInterfaces(net.Interfaces, func(iface net.Interface) ([]net.Addr, error) {
+		return iface.Addrs()
+	})
+}
+
+func localPublicAddressesFromNetInterfaces(
+	listInterfaces func() ([]net.Interface, error),
+	ifaceAddrs func(net.Interface) ([]net.Addr, error),
+) ([]string, []string, error) {
+	ifaces, err := listInterfaces()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -98,9 +107,9 @@ func localPublicAddresses() ([]string, []string, error) {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		addresses, err := iface.Addrs()
+		addresses, err := ifaceAddrs(iface)
 		if err != nil {
-			return nil, nil, err
+			continue
 		}
 		for _, address := range addresses {
 			ip, _, err := net.ParseCIDR(address.String())

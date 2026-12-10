@@ -3,8 +3,13 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"syscall"
 )
+
+const windowsErrorLockViolation = syscall.Errno(33)
 
 func openAndLockAgentInstanceFile(path string) (*os.File, bool, error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
@@ -13,7 +18,10 @@ func openAndLockAgentInstanceFile(path string) (*os.File, bool, error) {
 	}
 	if err := lockAgentStateFile(file); err != nil {
 		_ = file.Close()
-		return nil, true, err
+		if errors.Is(err, windowsErrorLockViolation) {
+			return nil, true, fmt.Errorf("%w: %v", errAgentInstanceLocked, err)
+		}
+		return nil, false, err
 	}
 	return file, false, nil
 }

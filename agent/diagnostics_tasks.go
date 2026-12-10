@@ -15,141 +15,105 @@ import (
 	"time"
 )
 
-func handleLookingGlassTask(cfg Config, task lookingGlassTask) {
-	result := runLookingGlassTask(cfg, task)
-	if err := post(cfg, "/api/agent/looking-glass-result", map[string]any{"result": result}, &map[string]any{}); err != nil {
+var (
+	reportLookingGlassProgressFn = reportLookingGlassProgress
+	reportIperf3ResultFn         = reportIperf3Result
+	iperf3Command                = func(port int) *exec.Cmd {
+		return exec.Command("iperf3", "-s", "-p", strconv.Itoa(port))
+	}
+)
+
+func postDiagnosticReport(cfg Config, path, errKey string, result any, failLog string) {
+	if err := post(cfg, path, map[string]any{"result": result}, &map[string]any{}); err != nil {
 		if isTransientAgentCommError(err) {
-			logAgentCommError("looking-glass-result", err)
+			logAgentCommError(errKey, err)
 		} else {
-			logf("looking glass result report failed task=%s method=%s target=%s: %v", task.TaskID, task.Method, task.ResolvedAddress, err)
+			logf("%s: %v", failLog, err)
 		}
 	}
 }
 
+func handleLookingGlassTask(cfg Config, task lookingGlassTask) {
+	result := runLookingGlassTask(cfg, task)
+	postDiagnosticReport(cfg, "/api/agent/looking-glass-result", "looking-glass-result", result,
+		fmt.Sprintf("looking glass result report failed task=%s method=%s target=%s", task.TaskID, task.Method, task.ResolvedAddress))
+}
+
 func reportLookingGlassProgress(cfg Config, result lookingGlassResult) {
-	if err := post(cfg, "/api/agent/looking-glass-progress", map[string]any{"result": result}, &map[string]any{}); err != nil {
-		if isTransientAgentCommError(err) {
-			logAgentCommError("looking-glass-progress", err)
-		} else {
-			logf("looking glass progress report failed task=%s method=%s target=%s: %v", result.TaskID, result.Method, result.ResolvedAddress, err)
-		}
-	}
+	postDiagnosticReport(cfg, "/api/agent/looking-glass-progress", "looking-glass-progress", result,
+		fmt.Sprintf("looking glass progress report failed task=%s method=%s target=%s", result.TaskID, result.Method, result.ResolvedAddress))
 }
 
 func handleIperf3Task(cfg Config, task iperf3Task) {
 	result := runIperf3Task(cfg, task)
-	if err := post(cfg, "/api/agent/iperf3-result", map[string]any{"result": result}, &map[string]any{}); err != nil {
-		if isTransientAgentCommError(err) {
-			logAgentCommError("iperf3-result", err)
-		} else {
-			logf("iperf3 result report failed task=%s op=%s port=%d: %v", task.TaskID, task.Op, task.Port, err)
-		}
-	}
+	postDiagnosticReport(cfg, "/api/agent/iperf3-result", "iperf3-result", result,
+		fmt.Sprintf("iperf3 result report failed task=%s op=%s port=%d", task.TaskID, task.Op, task.Port))
 }
 
 func reportIperf3Result(cfg Config, result iperf3Result) {
 	if result.UpdatedAt == "" {
 		result.UpdatedAt = time.Now().Format(time.RFC3339Nano)
 	}
-	if err := post(cfg, "/api/agent/iperf3-result", map[string]any{"result": result}, &map[string]any{}); err != nil {
-		if isTransientAgentCommError(err) {
-			logAgentCommError("iperf3-status", err)
-		} else {
-			logf("iperf3 status report failed task=%s op=%s port=%d: %v", result.TaskID, result.Op, result.Port, err)
-		}
+	postDiagnosticReport(cfg, "/api/agent/iperf3-result", "iperf3-status", result,
+		fmt.Sprintf("iperf3 status report failed task=%s op=%s port=%d", result.TaskID, result.Op, result.Port))
+}
+
+func iperf3ErrorResult(task iperf3Task, port int, output, errText string) iperf3Result {
+	return iperf3Result{
+		TaskID: task.TaskID, Op: task.Op, Port: port, Status: "error",
+		Output: output, Error: errText, UpdatedAt: time.Now().Format(time.RFC3339Nano),
 	}
 }
 
 func runIperf3Task(cfg Config, task iperf3Task) iperf3Result {
 	port := task.Port
 	if port < 0 || port > 65535 {
-		return iperf3Result{
-			TaskID:    task.TaskID,
-			Op:        task.Op,
-			Port:      port,
-			Status:    "error",
-			Output:    "iperf3 端口必须在 1-65535 之间",
-			Error:     "invalid iperf3 port",
-			UpdatedAt: time.Now().Format(time.RFC3339Nano),
-		}
+		return iperf3ErrorResult(task, port, "iperf3 端口必须在 1-65535 之间", "invalid iperf3 port")
 	}
 	if task.Op == "stop" {
-		output := stopIperf3Server("用户从面板停止 iperf3 服务端")
 		return iperf3Result{
-			TaskID:    task.TaskID,
-			Op:        task.Op,
-			Port:      port,
-			Status:    "stopped",
-			Output:    output,
-			UpdatedAt: time.Now().Format(time.RFC3339Nano),
+			TaskID: task.TaskID, Op: task.Op, Port: port, Status: "stopped",
+			Output: stopIperf3Server("用户从面板停止 iperf3 服务端"), UpdatedAt: time.Now().Format(time.RFC3339Nano),
 		}
 	}
 	if port == 0 {
 		selectedPort, err := pickAvailableIperf3Port()
 		if err != nil {
-			message := fmt.Sprintf("Agent 无法自动分配 iperf3 监听端口：%v", err)
-			return iperf3Result{
-				TaskID:    task.TaskID,
-				Op:        task.Op,
-				Port:      port,
-				Status:    "error",
-				Output:    message,
-				Error:     message,
-				UpdatedAt: time.Now().Format(time.RFC3339Nano),
-			}
+			msg := fmt.Sprintf("Agent 无法自动分配 iperf3 监听端口：%v", err)
+			return iperf3ErrorResult(task, port, msg, msg)
 		}
 		port = selectedPort
 	}
 	if _, err := exec.LookPath("iperf3"); err != nil {
-		message := missingNetworkToolMessage("iperf3")
-		return iperf3Result{
-			TaskID:    task.TaskID,
-			Op:        task.Op,
-			Port:      port,
-			Status:    "error",
-			Output:    message,
-			Error:     message,
-			UpdatedAt: time.Now().Format(time.RFC3339Nano),
-		}
-	}
-	if _, err := exec.LookPath("iperf3"); err != nil {
-		message := "Agent 未安装 iperf3，请重新运行安装脚本或手动安装 iperf3"
-		return iperf3Result{
-			TaskID:    task.TaskID,
-			Op:        task.Op,
-			Port:      port,
-			Status:    "error",
-			Output:    message,
-			Error:     message,
-			UpdatedAt: time.Now().Format(time.RFC3339Nano),
-		}
+		msg := missingNetworkToolMessage("iperf3")
+		return iperf3ErrorResult(task, port, msg, msg)
 	}
 	return startIperf3Server(cfg, task, port)
 }
 
 func startIperf3Server(cfg Config, task iperf3Task, port int) iperf3Result {
 	iperf3Mu.Lock()
-	if iperf3Closed || agentShuttingDown.Load() {
+	for {
+		if iperf3Closed || agentShuttingDown.Load() {
+			iperf3Mu.Unlock()
+			return iperf3StartError(task, port, errors.New("agent is shutting down"))
+		}
+		if iperf3Server == nil {
+			break
+		}
+		old := iperf3Server
+		iperf3Server = nil
+		old.stopLocked("启动新的 iperf3 服务端，已停止旧实例")
 		iperf3Mu.Unlock()
-		return iperf3StartError(task, port, errors.New("agent is shutting down"))
-	}
-	if iperf3Server != nil {
-		iperf3Server.stopLocked("启动新的 iperf3 服务端，已停止旧实例")
+		old.waitExited(3 * time.Second)
+		iperf3Mu.Lock()
 	}
 	if err := checkIperf3PortAvailable(port); err != nil {
 		iperf3Mu.Unlock()
-		message := formatIperf3PortError(port, err)
-		return iperf3Result{
-			TaskID:    task.TaskID,
-			Op:        task.Op,
-			Port:      port,
-			Status:    "error",
-			Output:    message,
-			Error:     message,
-			UpdatedAt: time.Now().Format(time.RFC3339Nano),
-		}
+		msg := formatIperf3PortError(port, err)
+		return iperf3ErrorResult(task, port, msg, msg)
 	}
-	cmd := exec.Command("iperf3", "-s", "-p", strconv.Itoa(port))
+	cmd := iperf3Command(port)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		iperf3Mu.Unlock()
@@ -173,6 +137,7 @@ func startIperf3Server(cfg Config, task iperf3Task, port int) iperf3Result {
 		startedAt: startedAt,
 		output:    "iperf3 服务端已启动，等待客户端连接...",
 		done:      make(chan struct{}),
+		exited:    make(chan struct{}),
 	}
 	process.lastActivity.Store(startedAt.UnixNano())
 	iperf3Server = process
@@ -184,8 +149,9 @@ func startIperf3Server(cfg Config, task iperf3Task, port int) iperf3Result {
 	go process.readPipe(stderr, &wg)
 	go process.watchIdleTimeout()
 	go func() {
-		err := cmd.Wait()
+		defer process.signalExited()
 		wg.Wait()
+		err := cmd.Wait()
 		process.markExited(err)
 	}()
 
@@ -202,28 +168,11 @@ func startIperf3Server(cfg Config, task iperf3Task, port int) iperf3Result {
 }
 
 func iperf3StartError(task iperf3Task, port int, err error) iperf3Result {
+	msg := fmt.Sprintf("iperf3 服务端启动失败：%v", err)
 	if errors.Is(err, exec.ErrNotFound) {
-		message := missingNetworkToolMessage("iperf3")
-		return iperf3Result{
-			TaskID:    task.TaskID,
-			Op:        task.Op,
-			Port:      port,
-			Status:    "error",
-			Output:    message,
-			Error:     message,
-			UpdatedAt: time.Now().Format(time.RFC3339Nano),
-		}
+		msg = missingNetworkToolMessage("iperf3")
 	}
-	message := fmt.Sprintf("iperf3 服务端启动失败：%v", err)
-	return iperf3Result{
-		TaskID:    task.TaskID,
-		Op:        task.Op,
-		Port:      port,
-		Status:    "error",
-		Output:    message,
-		Error:     message,
-		UpdatedAt: time.Now().Format(time.RFC3339Nano),
-	}
+	return iperf3ErrorResult(task, port, msg, msg)
 }
 
 func checkIperf3PortAvailable(port int) error {
@@ -257,12 +206,15 @@ func formatIperf3PortError(port int, err error) string {
 
 func stopIperf3Server(reason string) string {
 	iperf3Mu.Lock()
-	defer iperf3Mu.Unlock()
 	if iperf3Server == nil {
+		iperf3Mu.Unlock()
 		return "iperf3 服务端未在运行"
 	}
-	output := iperf3Server.stopLocked(reason)
+	old := iperf3Server
 	iperf3Server = nil
+	output := old.stopLocked(reason)
+	iperf3Mu.Unlock()
+	old.waitExited(3 * time.Second)
 	return output
 }
 
@@ -274,53 +226,49 @@ func shutdownIperf3Server(reason string) {
 	iperf3Mu.Unlock()
 	if srv != nil {
 		srv.stopLocked(reason)
+		srv.waitExited(3 * time.Second)
 	}
+}
+
+func finishLookingGlassError(result lookingGlassResult, started time.Time, msg string) lookingGlassResult {
+	code := 1
+	result.ExitCode, result.Error, result.Output = &code, msg, msg
+	result.DurationMs, result.FinishedAt = int(time.Since(started).Milliseconds()), time.Now().Format(time.RFC3339Nano)
+	return result
 }
 
 func runLookingGlassTask(cfg Config, task lookingGlassTask) lookingGlassResult {
 	started := time.Now()
 	result := lookingGlassResult{
-		TaskID:            task.TaskID,
-		Method:            task.Method,
-		Target:            task.Target,
-		ResolvedAddress:   task.ResolvedAddress,
-		ResolvedAddresses: task.ResolvedAddresses,
-		StartedAt:         started.Format(time.RFC3339Nano),
+		TaskID: task.TaskID, Method: task.Method, Target: task.Target,
+		ResolvedAddress: task.ResolvedAddress, ResolvedAddresses: task.ResolvedAddresses,
+		StartedAt: started.Format(time.RFC3339Nano),
 	}
 	resolvedHost := strings.TrimSpace(task.ResolvedAddress)
 	if net.ParseIP(resolvedHost) == nil {
-		code := 1
-		message := "非法的网络测试目标 IP 地址"
-		result.ExitCode = &code
-		result.Error = message
-		result.Output = message
-		result.DurationMs = int(time.Since(started).Milliseconds())
-		result.FinishedAt = time.Now().Format(time.RFC3339Nano)
-		return result
+		return finishLookingGlassError(result, started, "非法的网络测试目标 IP 地址")
 	}
-	task.ResolvedAddress = resolvedHost
-	result.ResolvedAddress = resolvedHost
+	task.ResolvedAddress, result.ResolvedAddress = resolvedHost, resolvedHost
 	if task.Method == "tcp" {
 		port := task.Port
 		if port <= 0 {
 			port = 443
 		}
 		result.Port = port
-		result.Output = fmt.Sprintf("正在测试 TCP %s ...", net.JoinHostPort(task.ResolvedAddress, strconv.Itoa(port)))
+		addr := net.JoinHostPort(task.ResolvedAddress, strconv.Itoa(port))
+		result.Output = fmt.Sprintf("正在测试 TCP %s ...", addr)
 		reportLookingGlassProgress(cfg, result)
 		execStarted := time.Now()
 		latency, ok := tcpLatency(task.ResolvedAddress, port, 10*time.Second)
 		result.DurationMs = int(time.Since(execStarted).Milliseconds())
+		code := 1
 		if ok {
-			code := 0
-			result.ExitCode = &code
-			result.Output = fmt.Sprintf("TCP %s 连接成功\n连接延迟: %d ms", net.JoinHostPort(task.ResolvedAddress, strconv.Itoa(port)), latency)
+			code = 0
+			result.Output = fmt.Sprintf("TCP %s 连接成功\n连接延迟: %d ms", addr, latency)
 		} else {
-			code := 1
-			result.ExitCode = &code
-			result.Output = fmt.Sprintf("TCP %s 连接失败或超时\n耗时: %d ms", net.JoinHostPort(task.ResolvedAddress, strconv.Itoa(port)), result.DurationMs)
+			result.Output = fmt.Sprintf("TCP %s 连接失败或超时\n耗时: %d ms", addr, result.DurationMs)
 		}
-		result.FinishedAt = time.Now().Format(time.RFC3339Nano)
+		result.ExitCode, result.FinishedAt = &code, time.Now().Format(time.RFC3339Nano)
 		return result
 	}
 	result.Output = fmt.Sprintf("Agent 已开始执行 %s 测试\n目标: %s", task.Method, resolvedHost)
@@ -328,28 +276,19 @@ func runLookingGlassTask(cfg Config, task lookingGlassTask) lookingGlassResult {
 
 	command, args, err := lookingGlassCommand(task.Method, task.ResolvedAddress)
 	if err != nil {
-		code := 1
-		result.ExitCode = &code
-		result.Error = err.Error()
-		result.Output = err.Error()
-		result.DurationMs = int(time.Since(started).Milliseconds())
-		result.FinishedAt = time.Now().Format(time.RFC3339Nano)
-		return result
+		return finishLookingGlassError(result, started, err.Error())
 	}
 	if _, err := exec.LookPath(command); err != nil {
-		code := 1
-		message := missingNetworkToolMessage(command)
-		result.ExitCode = &code
-		result.Error = message
-		result.Output = message
-		result.DurationMs = int(time.Since(started).Milliseconds())
-		result.FinishedAt = time.Now().Format(time.RFC3339Nano)
-		return result
+		return finishLookingGlassError(result, started, missingNetworkToolMessage(command))
 	}
+	base := result
+	var progressMu sync.Mutex
 	progress := func(output string, durationMs int) {
-		result.Output = output
-		result.DurationMs = durationMs
-		reportLookingGlassProgress(cfg, result)
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		snapshot := base
+		snapshot.Output, snapshot.DurationMs = output, durationMs
+		reportLookingGlassProgressFn(cfg, snapshot)
 	}
 	execStarted := time.Now()
 	output, exitCode, timedOut := runLookingGlassCommand(command, args, 30*time.Second, progress)
@@ -357,10 +296,8 @@ func runLookingGlassTask(cfg Config, task lookingGlassTask) lookingGlassResult {
 	if strings.TrimSpace(result.Output) == "" {
 		result.Output = "命令没有返回输出"
 	}
-	result.ExitCode = exitCode
-	result.TimedOut = timedOut
-	result.DurationMs = int(time.Since(execStarted).Milliseconds())
-	result.FinishedAt = time.Now().Format(time.RFC3339Nano)
+	result.ExitCode, result.TimedOut = exitCode, timedOut
+	result.DurationMs, result.FinishedAt = int(time.Since(execStarted).Milliseconds()), time.Now().Format(time.RFC3339Nano)
 	return result
 }
 
@@ -390,18 +327,16 @@ func lookingGlassCommand(method string, host string) (string, []string, error) {
 }
 
 func missingNetworkToolMessage(tool string) string {
-	switch tool {
-	case "ping":
-		return "Agent 主机缺少 ping 工具，无法执行 Ping 测试。\n请在该 Agent 主机安装后重试：Debian/Ubuntu: apt install iputils-ping；RHEL/CentOS: yum install iputils；Alpine: apk add iputils。"
-	case "traceroute":
-		return "Agent 主机缺少 traceroute 工具，无法执行 Traceroute 测试。\n请在该 Agent 主机安装后重试：Debian/Ubuntu: apt install traceroute；RHEL/CentOS: yum install traceroute；Alpine: apk add traceroute。"
-	case "mtr":
-		return "Agent 主机缺少 mtr 工具，无法执行 MTR 测试。\n请在该 Agent 主机安装后重试：Debian/Ubuntu: apt install mtr-tiny；RHEL/CentOS: yum install mtr；Alpine: apk add mtr。"
-	case "iperf3":
-		return "Agent 主机缺少 iperf3，无法启动 iperf3 服务端测试。\n请在该 Agent 主机安装后重试：Debian/Ubuntu: apt install iperf3；RHEL/CentOS: yum install iperf3；Alpine: apk add iperf3。"
-	default:
-		return fmt.Sprintf("Agent 主机缺少 %s 工具，无法执行该网络测试。请在该 Agent 主机安装 %s 后重试。", tool, tool)
+	installHints := map[string][4]string{
+		"ping":       {"ping 工具，无法执行 Ping 测试", "iputils-ping", "iputils", "iputils"},
+		"traceroute": {"traceroute 工具，无法执行 Traceroute 测试", "traceroute", "traceroute", "traceroute"},
+		"mtr":        {"mtr 工具，无法执行 MTR 测试", "mtr-tiny", "mtr", "mtr"},
+		"iperf3":     {"iperf3，无法启动 iperf3 服务端测试", "iperf3", "iperf3", "iperf3"},
 	}
+	if h, ok := installHints[tool]; ok {
+		return fmt.Sprintf("Agent 主机缺少 %s。\n请在该 Agent 主机安装后重试：Debian/Ubuntu: apt install %s；RHEL/CentOS: yum install %s；Alpine: apk add %s。", h[0], h[1], h[2], h[3])
+	}
+	return fmt.Sprintf("Agent 主机缺少 %s 工具，无法执行该网络测试。请在该 Agent 主机安装 %s 后重试。", tool, tool)
 }
 
 func runLookingGlassCommand(name string, args []string, timeout time.Duration, onProgress func(string, int)) (string, *int, bool) {
@@ -444,7 +379,13 @@ func runLookingGlassCommand(name string, args []string, timeout time.Duration, o
 		defer mu.Unlock()
 		return strings.TrimSpace(output.String())
 	}
+	var reportMu sync.Mutex
 	report := func(fallback string) {
+		if onProgress == nil {
+			return
+		}
+		reportMu.Lock()
+		defer reportMu.Unlock()
 		text := currentOutput()
 		if text == "" {
 			text = fallback
@@ -578,7 +519,27 @@ type iperf3Process struct {
 	output       string
 	done         chan struct{}
 	doneOnce     sync.Once
+	exited       chan struct{}
+	exitedOnce   sync.Once
 	lastActivity atomic.Int64
+}
+
+func (p *iperf3Process) signalExited() {
+	if p == nil || p.exited == nil {
+		return
+	}
+	p.exitedOnce.Do(func() { close(p.exited) })
+}
+
+func (p *iperf3Process) waitExited(timeout time.Duration) {
+	if p == nil || p.exited == nil {
+		return
+	}
+	if timeout <= 0 {
+		<-p.exited
+		return
+	}
+	waitSignalOrTimeout(p.exited, timeout)
 }
 
 func (p *iperf3Process) appendLine(line string) {
@@ -622,34 +583,35 @@ func (p *iperf3Process) readPipe(r io.Reader, wg *sync.WaitGroup) {
 	}
 }
 
+func (p *iperf3Process) detachAndReport(status, errText, stopReason string) {
+	var result *iperf3Result
+	iperf3Mu.Lock()
+	if iperf3Server == p {
+		if stopReason != "" {
+			p.stopLocked(stopReason)
+		}
+		iperf3Server = nil
+		result = &iperf3Result{
+			TaskID: p.taskID, Op: "stop", Port: p.port, Status: status,
+			Output: p.currentOutput(), StartedAt: p.startedAt.Format(time.RFC3339Nano), Error: errText,
+		}
+	}
+	iperf3Mu.Unlock()
+	if result != nil {
+		reportIperf3ResultFn(p.cfg, *result)
+	}
+}
+
 func (p *iperf3Process) watchIdleTimeout() {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
-			last := time.Unix(0, p.lastActivity.Load())
-			if time.Since(last) < iperf3IdleTimeout {
+			if time.Since(time.Unix(0, p.lastActivity.Load())) < iperf3IdleTimeout {
 				continue
 			}
-			var result *iperf3Result
-			iperf3Mu.Lock()
-			if iperf3Server == p {
-				p.stopLocked("3 分钟无客户端测试，已自动停止 iperf3 服务端")
-				iperf3Server = nil
-				result = &iperf3Result{
-					TaskID:    p.taskID,
-					Op:        "stop",
-					Port:      p.port,
-					Status:    "stopped",
-					Output:    p.currentOutput(),
-					StartedAt: p.startedAt.Format(time.RFC3339Nano),
-				}
-			}
-			iperf3Mu.Unlock()
-			if result != nil {
-				reportIperf3Result(p.cfg, *result)
-			}
+			p.detachAndReport("stopped", "", "3 分钟无客户端测试，已自动停止 iperf3 服务端")
 			return
 		case <-p.done:
 			return
@@ -667,32 +629,13 @@ func (p *iperf3Process) stopLocked(reason string) string {
 }
 
 func (p *iperf3Process) markExited(err error) {
-	status := "stopped"
-	errText := ""
+	status, errText := "stopped", ""
 	if err != nil && !strings.Contains(err.Error(), "killed") {
-		status = "error"
-		errText = fmt.Sprintf("iperf3 服务端异常退出：%v", err)
+		status, errText = "error", fmt.Sprintf("iperf3 服务端异常退出：%v", err)
 		p.appendLine(errText)
 	} else {
 		p.appendLine("iperf3 服务端已停止")
 	}
 	p.doneOnce.Do(func() { close(p.done) })
-	var result *iperf3Result
-	iperf3Mu.Lock()
-	if iperf3Server == p {
-		iperf3Server = nil
-		result = &iperf3Result{
-			TaskID:    p.taskID,
-			Op:        "stop",
-			Port:      p.port,
-			Status:    status,
-			Output:    p.currentOutput(),
-			StartedAt: p.startedAt.Format(time.RFC3339Nano),
-			Error:     errText,
-		}
-	}
-	iperf3Mu.Unlock()
-	if result != nil {
-		reportIperf3Result(p.cfg, *result)
-	}
+	p.detachAndReport(status, errText, "")
 }

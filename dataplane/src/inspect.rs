@@ -23,6 +23,13 @@ pub struct ProtocolInspection {
     inner: Mutex<InspectionInner>,
 }
 
+fn append_capped(dst: &mut Vec<u8>, src: &[u8], max_len: usize) {
+    if dst.len() < max_len {
+        let take = (max_len - dst.len()).min(src.len());
+        dst.extend_from_slice(&src[..take]);
+    }
+}
+
 impl ProtocolInspection {
     pub fn new(policy: ProtocolPolicy) -> Self {
         let initially_done = !policy.enabled();
@@ -41,12 +48,28 @@ impl ProtocolInspection {
         }
     }
 
+    fn mark_blocked(&self, inner: &mut InspectionInner, proto: &'static str) -> Option<&'static str> {
+        inner.blocked = true;
+        inner.client_done = true;
+        self.socks_candidate.store(false, Ordering::Release);
+        self.client_done_fast.store(true, Ordering::Release);
+        Some(proto)
+    }
+
+    fn clear_socks(&self, inner: &mut InspectionInner) {
+        inner.socks_version = 0;
+        inner.socks5_methods = [false; 256];
+        inner.server_sample.clear();
+        self.socks_candidate.store(false, Ordering::Release);
+    }
+
     pub fn can_promote_client_fastpath(&self) -> bool {
         !self.policy.enabled() || self.client_done_fast.load(Ordering::Acquire)
     }
 
     pub fn can_promote_server_fastpath(&self) -> bool {
-        !self.policy.block_socks || (self.client_done_fast.load(Ordering::Acquire) && !self.socks_candidate.load(Ordering::Acquire))
+        !self.policy.block_socks
+            || (self.client_done_fast.load(Ordering::Acquire) && !self.socks_candidate.load(Ordering::Acquire))
     }
 
     pub fn inspect_client(&self, chunk: &[u8]) -> Option<&'static str> {
@@ -57,48 +80,26 @@ impl ProtocolInspection {
         if inner.blocked || inner.client_done {
             return None;
         }
-        if inner.client_sample.len() < SAMPLE_MAX_BYTES {
-            let take = (SAMPLE_MAX_BYTES - inner.client_sample.len()).min(chunk.len());
-            inner.client_sample.extend_from_slice(&chunk[..take]);
-        }
+        append_capped(&mut inner.client_sample, chunk, SAMPLE_MAX_BYTES);
         if self.policy.block_http && detect_http_protocol(&inner.client_sample) {
-            inner.blocked = true;
-            inner.client_done = true;
-            self.socks_candidate.store(false, Ordering::Release);
-            self.client_done_fast.store(true, Ordering::Release);
-            return Some("http");
+            return self.mark_blocked(&mut inner, "http");
         }
         if self.policy.block_tls && detect_tls_protocol(&inner.client_sample) {
-            inner.blocked = true;
-            inner.client_done = true;
-            self.socks_candidate.store(false, Ordering::Release);
-            self.client_done_fast.store(true, Ordering::Release);
-            return Some("tls");
+            return self.mark_blocked(&mut inner, "tls");
         }
-        if !self.policy.block_socks {
-            if inner.client_sample.len() >= SAMPLE_MAX_BYTES {
-                inner.client_done = true;
-                self.client_done_fast.store(true, Ordering::Release);
-            }
-            return None;
-        }
-        match detect_socks_client_handshake(&inner.client_sample) {
-            None => {
-                inner.socks_version = 0;
-                inner.socks5_methods = [false; 256];
-                inner.server_sample.clear();
-                self.socks_candidate.store(false, Ordering::Release);
-                if inner.client_sample.len() >= SAMPLE_MAX_BYTES {
-                    inner.client_done = true;
-                    self.client_done_fast.store(true, Ordering::Release);
-                }
-            }
-            Some((version, methods)) => {
+        if self.policy.block_socks {
+            if let Some((version, methods)) = detect_socks_client_handshake(&inner.client_sample) {
                 inner.socks_version = version;
                 inner.socks5_methods = methods;
                 inner.server_sample.clear();
                 self.socks_candidate.store(true, Ordering::Release);
+                return None;
             }
+            self.clear_socks(&mut inner);
+        }
+        if inner.client_sample.len() >= SAMPLE_MAX_BYTES {
+            inner.client_done = true;
+            self.client_done_fast.store(true, Ordering::Release);
         }
         None
     }
@@ -111,45 +112,27 @@ impl ProtocolInspection {
         if inner.blocked || inner.socks_version == 0 {
             return None;
         }
-        if inner.server_sample.len() < 16 {
-            let take = (16 - inner.server_sample.len()).min(chunk.len());
-            inner.server_sample.extend_from_slice(&chunk[..take]);
-        }
-        match inner.socks_version {
+        append_capped(&mut inner.server_sample, chunk, 16);
+        let matched = match inner.socks_version {
             0x05 => {
                 if inner.server_sample.len() < 2 {
                     return None;
                 }
                 let method = inner.server_sample[1];
-                if inner.server_sample[0] == 0x05 && (method == 0xff || inner.socks5_methods[method as usize]) {
-                    inner.blocked = true;
-                    inner.client_done = true;
-                    self.socks_candidate.store(false, Ordering::Release);
-                    self.client_done_fast.store(true, Ordering::Release);
-                    return Some("socks");
-                }
+                inner.server_sample[0] == 0x05 && (method == 0xff || inner.socks5_methods[method as usize])
             }
             0x04 => {
                 if inner.server_sample.len() < 8 {
                     return None;
                 }
-                let status = inner.server_sample[1];
-                if (inner.server_sample[0] == 0x00 || inner.server_sample[0] == 0x04)
-                    && (0x5a..=0x5d).contains(&status)
-                {
-                    inner.blocked = true;
-                    inner.client_done = true;
-                    self.socks_candidate.store(false, Ordering::Release);
-                    self.client_done_fast.store(true, Ordering::Release);
-                    return Some("socks");
-                }
+                matches!(inner.server_sample[0], 0x00 | 0x04) && (0x5a..=0x5d).contains(&inner.server_sample[1])
             }
-            _ => {}
+            _ => false,
+        };
+        if matched {
+            return self.mark_blocked(&mut inner, "socks");
         }
-        inner.socks_version = 0;
-        inner.socks5_methods = [false; 256];
-        inner.server_sample.clear();
-        self.socks_candidate.store(false, Ordering::Release);
+        self.clear_socks(&mut inner);
         None
     }
 }
@@ -162,56 +145,25 @@ pub fn detect_http_protocol(data: &[u8]) -> bool {
     if limit < b"GET / HTTP/1.0\r\n".len() {
         return false;
     }
-    let line_end = match data[..limit].windows(2).position(|w| w == b"\r\n") {
-        Some(pos) => pos,
-        None => return false,
-    };
-    let line = &data[..line_end];
-    let mut parts = line.split(|&b| b == b' ');
-    let method = match parts.next() {
-        Some(m) => m,
-        None => return false,
-    };
-    let target = match parts.next() {
-        Some(t) => t,
-        None => return false,
-    };
-    let version = match parts.next() {
-        Some(v) => v,
-        None => return false,
-    };
-    if parts.next().is_some() {
+    let Some(line_end) = data[..limit].windows(2).position(|w| w == b"\r\n") else {
         return false;
-    }
-    let method_ok = matches!(
+    };
+    let mut parts = data[..line_end].split(|&b| b == b' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    matches!(
         method,
-        b"GET"
-            | b"POST"
-            | b"PUT"
-            | b"DELETE"
-            | b"HEAD"
-            | b"OPTIONS"
-            | b"PATCH"
-            | b"CONNECT"
-            | b"TRACE"
-    );
-    if !method_ok {
-        return false;
-    }
-    if version != b"HTTP/1.0" && version != b"HTTP/1.1" {
-        return false;
-    }
-    valid_http_request_target(method, target)
+        b"GET" | b"POST" | b"PUT" | b"DELETE" | b"HEAD" | b"OPTIONS" | b"PATCH" | b"CONNECT" | b"TRACE"
+    ) && matches!(version, b"HTTP/1.0" | b"HTTP/1.1")
+        && valid_http_request_target(method, target)
 }
 
 fn valid_http_request_target(method: &[u8], target: &[u8]) -> bool {
-    if target.is_empty() {
+    if target.is_empty() || !target.iter().all(|b| (0x21..=0x7e).contains(b)) {
         return false;
-    }
-    for &b in target {
-        if !(0x21..=0x7e).contains(&b) {
-            return false;
-        }
     }
     if method == b"CONNECT" {
         return target.contains(&b':');
@@ -219,31 +171,18 @@ fn valid_http_request_target(method: &[u8], target: &[u8]) -> bool {
     if target == b"*" {
         return method == b"OPTIONS";
     }
-    if target[0] == b'/' {
-        return true;
-    }
-    if target.len() >= 7 && target[..7].eq_ignore_ascii_case(b"http://") {
-        return true;
-    }
-    target.len() >= 8 && target[..8].eq_ignore_ascii_case(b"https://")
+    target[0] == b'/'
+        || target.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || target.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
 }
 
 pub fn detect_tls_protocol(data: &[u8]) -> bool {
-    if data.len() < 9 {
-        return false;
-    }
-    if data[0] != 0x16 || data[1] != 0x03 || !(0x01..=0x04).contains(&data[2]) {
+    if data.len() < 9 || data[0] != 0x16 || data[1] != 0x03 || !(0x01..=0x04).contains(&data[2]) || data[5] != 0x01 {
         return false;
     }
     let record_len = u16::from_be_bytes([data[3], data[4]]) as usize;
-    if !(TLS_MIN_RECORD_SIZE..=18432).contains(&record_len) {
-        return false;
-    }
-    if data[5] != 0x01 {
-        return false;
-    }
     let handshake_len = ((data[6] as usize) << 16) | ((data[7] as usize) << 8) | (data[8] as usize);
-    handshake_len > 0 && handshake_len + 4 <= record_len
+    (TLS_MIN_RECORD_SIZE..=18432).contains(&record_len) && handshake_len > 0 && handshake_len + 4 <= record_len
 }
 
 pub fn detect_socks_client_handshake(data: &[u8]) -> Option<(u8, [bool; 256])> {
@@ -251,17 +190,10 @@ pub fn detect_socks_client_handshake(data: &[u8]) -> Option<(u8, [bool; 256])> {
         return None;
     }
     if data[0] == 0x04 {
-        return if detect_socks4_request(data) {
-            Some((0x04, [false; 256]))
-        } else {
-            None
-        };
-    }
-    if data[0] != 0x05 {
-        return None;
+        return detect_socks4_request(data).then_some((0x04, [false; 256]));
     }
     let n_methods = data[1] as usize;
-    if n_methods == 0 || n_methods > SOCKS5_MAX_METHODS || data.len() != 2 + n_methods {
+    if data[0] != 0x05 || n_methods == 0 || n_methods > SOCKS5_MAX_METHODS || data.len() != 2 + n_methods {
         return None;
     }
     let mut methods = [false; 256];
@@ -275,19 +207,16 @@ pub fn detect_socks_client_handshake(data: &[u8]) -> Option<(u8, [bool; 256])> {
 }
 
 fn detect_socks4_request(data: &[u8]) -> bool {
-    if data.len() < 9 || data[0] != 0x04 || (data[1] != 0x01 && data[1] != 0x02) {
+    if data.len() < 9 || data[0] != 0x04 || !matches!(data[1], 0x01 | 0x02) {
         return false;
     }
-    let user_end = match data[8..].iter().position(|&b| b == 0) {
-        Some(pos) => pos,
-        None => return false,
+    let Some(user_end) = data[8..].iter().position(|&b| b == 0) else {
+        return false;
     };
     let mut end = 8 + user_end + 1;
-    let is_socks4a = data[4] == 0 && data[5] == 0 && data[6] == 0 && data[7] != 0;
-    if is_socks4a {
-        let domain_end = match data[end..].iter().position(|&b| b == 0) {
-            Some(pos) if pos > 0 => pos,
-            _ => return false,
+    if data[4..7] == [0, 0, 0] && data[7] != 0 {
+        let Some(domain_end) = data[end..].iter().position(|&b| b == 0).filter(|&p| p > 0) else {
+            return false;
         };
         end += domain_end + 1;
     }

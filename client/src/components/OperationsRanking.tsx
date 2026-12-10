@@ -21,6 +21,7 @@ function RankingEntries({ rows, max, ruleLabels }: { rows: RankingRow[]; max: nu
   return <ol className="space-y-3">
     {rows.map((row, index) => {
       const label = row.name?.trim() || (ruleLabels ? t("规则 #{0}", [row.id]) : `#${row.id}`);
+      const percent = Math.max(0, Math.min(100, (100 * (Number(row.bytesIn) + Number(row.bytesOut))) / max));
       return <li key={row.id} className="min-w-0 space-y-1.5">
         <div className="flex items-center justify-between gap-3 text-sm">
           <span className="flex min-w-0 items-center gap-2">
@@ -29,7 +30,12 @@ function RankingEntries({ rows, max, ruleLabels }: { rows: RankingRow[]; max: nu
           </span>
           <span className="shrink-0 tabular-nums">{bytes(Number(row.bytesIn) + Number(row.bytesOut))}</span>
         </div>
-        <div className="h-1 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary/65" style={{ width: `${100 * (Number(row.bytesIn) + Number(row.bytesOut)) / max}%` }} /></div>
+        <div className="h-1 overflow-hidden rounded-full bg-muted">
+          <div
+            className="h-full w-full rounded-full bg-primary/65 will-change-transform transition-transform duration-300 ease-out"
+            style={{ transform: `translateX(-${100 - percent}%)` }}
+          />
+        </div>
       </li>;
     })}
   </ol>;

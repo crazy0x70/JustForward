@@ -5,14 +5,16 @@ package main
 // A persistent, bidirectional flow must pass probation before consuming a slot.
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,17 +78,12 @@ func normalizeIPAccessLimits(specs []ipAccessLimitSpec) ([]ipAccessLimitSpec, er
 			unique := map[int]bool{}
 			for _, port := range ports {
 				key := protocol + ":" + strconv.Itoa(port)
-				if port < 1 || port > 65535 || (owners[key] != 0 && owners[key] != spec.UserID) {
+				if !validActionPort(port) || (owners[key] != 0 && owners[key] != spec.UserID) {
 					return nil, fmt.Errorf("invalid or overlapping IP-limit port=%s", key)
 				}
 				owners[key], unique[port] = spec.UserID, true
 			}
-			out := make([]int, 0, len(unique))
-			for port := range unique {
-				out = append(out, port)
-			}
-			sort.Ints(out)
-			return out, nil
+			return slices.Sorted(maps.Keys(unique)), nil
 		}
 		var err error
 		if spec.TCPPorts, err = normalize(spec.TCPPorts, "tcp"); err != nil {
@@ -99,7 +96,7 @@ func normalizeIPAccessLimits(specs []ipAccessLimitSpec) ([]ipAccessLimitSpec, er
 			result = append(result, spec)
 		}
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].UserID < result[j].UserID })
+	slices.SortFunc(result, func(a, b ipAccessLimitSpec) int { return cmp.Compare(a.UserID, b.UserID) })
 	return result, nil
 }
 
@@ -111,18 +108,16 @@ func (s *ipLimitState) configure(specs []ipAccessLimitSpec) {
 			state = &ipLimitAdmission{ips: map[string]time.Time{}}
 		}
 		state.spec = spec
-		// Preserve existing slots when ports are added. A reduced quota keeps
-		// the most recently active clients rather than resetting all admissions.
 		if len(state.ips) > spec.MaxIPs {
-			ips := make([]string, 0, len(state.ips))
-			for ip := range state.ips {
-				ips = append(ips, ip)
-			}
-			sort.Slice(ips, func(i, j int) bool {
-				if state.ips[ips[i]].Equal(state.ips[ips[j]]) {
-					return ips[i] < ips[j]
+			ips := slices.Collect(maps.Keys(state.ips))
+			slices.SortFunc(ips, func(a, b string) int {
+				if state.ips[a].Equal(state.ips[b]) {
+					return cmp.Compare(a, b)
 				}
-				return state.ips[ips[i]].After(state.ips[ips[j]])
+				if state.ips[a].After(state.ips[b]) {
+					return -1
+				}
+				return 1
 			})
 			for _, ip := range ips[spec.MaxIPs:] {
 				delete(state.ips, ip)
@@ -170,11 +165,14 @@ func (s *ipLimitState) observe(flows []ipLimitFlow, now time.Time) []ipLimitPoli
 			}
 		}
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].first.Equal(candidates[j].first) {
-			return candidates[i].ip < candidates[j].ip
+	slices.SortFunc(candidates, func(a, b candidate) int {
+		if a.first.Equal(b.first) {
+			return cmp.Compare(a.ip, b.ip)
 		}
-		return candidates[i].first.Before(candidates[j].first)
+		if a.first.Before(b.first) {
+			return -1
+		}
+		return 1
 	})
 	for _, candidate := range candidates {
 		user := s.users[candidate.user]
@@ -188,14 +186,13 @@ func (s *ipLimitState) observe(flows []ipLimitFlow, now time.Time) []ipLimitPoli
 func (s *ipLimitState) policies() []ipLimitPolicy {
 	out := make([]ipLimitPolicy, 0, len(s.users))
 	for _, user := range s.users {
-		policy := ipLimitPolicy{Spec: user.spec, Full: len(user.ips) >= user.spec.MaxIPs}
-		for ip := range user.ips {
-			policy.IPs = append(policy.IPs, ip)
-		}
-		sort.Strings(policy.IPs)
-		out = append(out, policy)
+		out = append(out, ipLimitPolicy{
+			Spec: user.spec,
+			IPs:  slices.Sorted(maps.Keys(user.ips)),
+			Full: len(user.ips) >= user.spec.MaxIPs,
+		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Spec.UserID < out[j].Spec.UserID })
+	slices.SortFunc(out, func(a, b ipLimitPolicy) int { return cmp.Compare(a.Spec.UserID, b.Spec.UserID) })
 	return out
 }
 
@@ -258,6 +255,15 @@ func scanIPLimitFlows(reader io.Reader, specs []ipAccessLimitSpec, local map[str
 	return flows, nil
 }
 
+var (
+	ipLimitLookPath     = exec.LookPath
+	ipLimitIsExecutable = isExecutableFile
+)
+
+func resolveConntrackExecutable() (string, bool) {
+	return resolveExecutableWithFallback(ipLimitLookPath, ipLimitIsExecutable, "conntrack", "/usr/sbin/conntrack", "/sbin/conntrack", "/usr/bin/conntrack")
+}
+
 func readIPLimitFlows(specs []ipAccessLimitSpec) ([]ipLimitFlow, error) {
 	local := localAnalyticsAddresses()
 	for _, path := range []string{"/proc/net/nf_conntrack", "/proc/net/ip_conntrack"} {
@@ -266,9 +272,13 @@ func readIPLimitFlows(specs []ipAccessLimitSpec) ([]ipLimitFlow, error) {
 			return scanIPLimitFlows(file, specs, local)
 		}
 	}
+	conntrackBin, ok := resolveConntrackExecutable()
+	if !ok {
+		return nil, fmt.Errorf("IP-limit conntrack unavailable: conntrack binary not found")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "conntrack", "-L", "-o", "extended")
+	cmd := exec.CommandContext(ctx, conntrackBin, "-L", "-o", "extended")
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -326,12 +336,8 @@ func ipLimitRules(policies []ipLimitPolicy, ipv6 bool) (string, map[string][][]s
 			ports    []int
 		}{{"tcp", policy.Spec.TCPPorts}, {"udp", policy.Spec.UDPPorts}} {
 			for start := 0; start < len(group.ports); start += 15 {
-				end := start + 15
-				if end > len(group.ports) {
-					end = len(group.ports)
-				}
-				ports := []string{}
-				for _, port := range group.ports[start:end] {
+				ports := make([]string, 0, 15)
+				for _, port := range group.ports[start:min(start+15, len(group.ports))] {
 					ports = append(ports, strconv.Itoa(port))
 				}
 				rules[dispatch] = append(rules[dispatch], []string{"-p", group.protocol, "-m", "multiport", "--dports", strings.Join(ports, ","), "-j", counter})
@@ -373,6 +379,16 @@ func syncIPLimitFirewall(policies []ipLimitPolicy, checkOnly bool) error {
 	return syncIPLimitFirewallWith(systemPortLimitFirewall{}, policies, checkOnly, hasIPSet, ipsetCommand)
 }
 
+func filterIPsForFamily(ips []string, ipv6 bool) []string {
+	out := make([]string, 0, len(ips))
+	for _, raw := range ips {
+		if ip := net.ParseIP(raw); ip != nil && (ip.To4() == nil) == ipv6 {
+			out = append(out, ip.String())
+		}
+	}
+	return out
+}
+
 func syncIPLimitFirewallWith(fw portLimitFirewall, policies []ipLimitPolicy, checkOnly, hasIPSet bool, runIPSet func(string, ...string) (string, error)) error {
 	if len(policies) > 0 && (!hasIPSet || !fw.Available("iptables")) {
 		return fmt.Errorf("IP限制需要 ipset、iptables 和连接跟踪权限；请安装组件并确认 CAP_NET_ADMIN")
@@ -390,6 +406,7 @@ func syncIPLimitFirewallWith(fw portLimitFirewall, policies []ipLimitPolicy, che
 		}
 		for _, policy := range policies {
 			name := ipLimitSetName(policy.Spec.UserID, ipv6)
+			familyIPs := filterIPsForFamily(policy.IPs, ipv6)
 			if checkOnly {
 				saved, err := runIPSet("", "save", name)
 				if err != nil {
@@ -397,17 +414,13 @@ func syncIPLimitFirewallWith(fw portLimitFirewall, policies []ipLimitPolicy, che
 				}
 				actual := map[string]bool{}
 				for _, line := range strings.Split(saved, "\n") {
-					fields := strings.Fields(line)
-					if len(fields) >= 3 && fields[0] == "add" && fields[1] == name {
+					if fields := strings.Fields(line); len(fields) >= 3 && fields[0] == "add" && fields[1] == name {
 						actual[normalizedSourceIP(fields[2])] = true
 					}
 				}
-				expected := map[string]bool{}
-				for _, raw := range policy.IPs {
-					ip := net.ParseIP(raw)
-					if ip != nil && (ip.To4() == nil) == ipv6 {
-						expected[ip.String()] = true
-					}
+				expected := make(map[string]bool, len(familyIPs))
+				for _, ip := range familyIPs {
+					expected[ip] = true
 				}
 				if len(actual) != len(expected) {
 					return fmt.Errorf("IP-limit membership drift: %s", name)
@@ -419,19 +432,11 @@ func syncIPLimitFirewallWith(fw portLimitFirewall, policies []ipLimitPolicy, che
 				}
 				continue
 			}
-			family := "inet"
-			if ipv6 {
-				family = "inet6"
-			}
-			temporary := name + "_T"
+			family, temporary := mapBool(ipv6, "inet6", "inet"), name+"_T"
 			var restore strings.Builder
 			fmt.Fprintf(&restore, "create %s hash:ip family %s maxelem 100000 -exist\ncreate %s hash:ip family %s maxelem 100000 -exist\nflush %s\n", name, family, temporary, family, temporary)
-			for _, raw := range policy.IPs {
-				ip := net.ParseIP(raw)
-				if ip == nil || (ip.To4() == nil) != ipv6 {
-					continue
-				}
-				fmt.Fprintf(&restore, "add %s %s -exist\n", temporary, ip.String())
+			for _, ip := range familyIPs {
+				fmt.Fprintf(&restore, "add %s %s -exist\n", temporary, ip)
 			}
 			fmt.Fprintf(&restore, "swap %s %s\ndestroy %s\n", temporary, name, temporary)
 			if _, err := runIPSet(restore.String(), "restore"); err != nil {
@@ -444,7 +449,6 @@ func syncIPLimitFirewallWith(fw portLimitFirewall, policies []ipLimitPolicy, che
 		}
 	}
 	if !checkOnly && hasIPSet {
-		// Only delete our unreferenced sets, never another application's sets.
 		names, err := runIPSet("", "list", "-name")
 		if err != nil {
 			return err
@@ -455,8 +459,7 @@ func syncIPLimitFirewallWith(fw portLimitFirewall, policies []ipLimitPolicy, che
 			keep[ipLimitSetName(policy.Spec.UserID, true)] = true
 		}
 		for _, name := range strings.Fields(names) {
-			base := strings.TrimSuffix(name, "_T")
-			if !keep[name] && managedLimitChain(base, []string{ipLimitSetV4Prefix, ipLimitSetV6Prefix}) {
+			if !keep[name] && managedLimitChain(strings.TrimSuffix(name, "_T"), []string{ipLimitSetV4Prefix, ipLimitSetV6Prefix}) {
 				if _, err := runIPSet("", "destroy", name); err != nil {
 					return err
 				}
@@ -472,23 +475,23 @@ func cleanupLegacyIPConnectionCaps() error {
 	if isNamedAgentInstance() {
 		return nil
 	}
+	runIpt := func(resolved string, args ...string) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return exec.CommandContext(ctx, resolved, append([]string{"-w", "5"}, args...)...).CombinedOutput()
+	}
 	for _, binary := range []string{"iptables", "ip6tables"} {
 		resolved, ok := resolveIptablesExecutable(binary == "ip6tables")
-		if !ok {
+		if !ok || (binary == "ip6tables" && !(systemPortLimitFirewall{}).IPv6Enabled()) {
 			continue
 		}
-		if binary == "ip6tables" && !(systemPortLimitFirewall{}).IPv6Enabled() {
-			continue
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		out, err := exec.CommandContext(ctx, resolved, "-w", "5", "-S").CombinedOutput()
-		cancel()
+		out, err := runIpt(resolved, "-S")
 		if err != nil {
 			return fmt.Errorf("旧 IP 连接限制清理失败: %s", compactShellFailureOutput(out, err, false))
 		}
 		for _, line := range strings.Split(string(out), "\n") {
 			fields := strings.Fields(line)
-			if len(fields) < 6 || fields[0] != "-A" || !strings.HasPrefix(fields[1], "JF_LIMIT_u") {
+			if len(fields) < 6 || fields[0] != "-A" || !strings.HasPrefix(fields[1], "JF_LIMIT_u") || !strings.Contains(line, "--connlimit-above") {
 				continue
 			}
 			perIP := false
@@ -497,14 +500,11 @@ func cleanupLegacyIPConnectionCaps() error {
 					perIP = true
 				}
 			}
-			if !perIP || !strings.Contains(line, "--connlimit-above") {
+			if !perIP {
 				continue
 			}
 			fields[0] = "-D"
-			ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-			out, err = exec.CommandContext(ctx, resolved, append([]string{"-w", "5"}, fields...)...).CombinedOutput()
-			cancel()
-			if err != nil {
+			if out, err = runIpt(resolved, fields...); err != nil {
 				return fmt.Errorf("旧 IP 连接限制清理失败: %s", compactShellFailureOutput(out, err, false))
 			}
 		}
@@ -551,23 +551,14 @@ func configureIPAccessLimits(specs []ipAccessLimitSpec, checkOnly bool) error {
 	}
 	state := ipLimitState{flows: c.state.flows, users: map[int]*ipLimitAdmission{}}
 	for user, admission := range c.state.users {
-		copyAdmission := &ipLimitAdmission{spec: admission.spec, ips: map[string]time.Time{}}
-		for ip, last := range admission.ips {
-			copyAdmission.ips[ip] = last
-		}
-		state.users[user] = copyAdmission
+		state.users[user] = &ipLimitAdmission{spec: admission.spec, ips: maps.Clone(admission.ips)}
 	}
 	state.configure(normalized)
-	// With no configured restriction, lack of netfilter permissions must not
-	// cause an endless failing action on unprivileged/LXC Agents. Still attempt
-	// stale-rule cleanup once; disabling a previously active limit is strict.
 	cleanupOnly := len(normalized) == 0 && len(c.specs) == 0
 	apply := func() error {
 		if err := syncIPLimitFirewall(state.policies(), false); err != nil {
 			return err
 		}
-		// Remove the previous per-IP connection cap only after the new firewall
-		// plan is ready. No listener, NAT rule or active runtime is restarted.
 		if err := syncPortAccessLimits(systemPortLimitFirewall{}, nil, false); err != nil {
 			return err
 		}
@@ -577,9 +568,7 @@ func configureIPAccessLimits(specs []ipAccessLimitSpec, checkOnly bool) error {
 		if !cleanupOnly {
 			return err
 		}
-		if shouldLogAgentReport("ip-access-limit-idle-cleanup", time.Hour) {
-			logf("IP限制未配置；旧限制清理无法确认（请检查权限或旧防火墙规则）: %v", err)
-		}
+		logRateLimited("ip-access-limit-idle-cleanup", time.Hour, "IP限制未配置；旧限制清理无法确认（请检查权限或旧防火墙规则）: %v", err)
 	}
 	c.state, c.specs = state, normalized
 	c.applied = portLimitChain("", state.policies())
@@ -642,12 +631,8 @@ func observeIPAccessLimits(stop <-chan struct{}) {
 			if err == nil {
 				c.ready = now
 			} else {
-				c.ready = time.Time{}
-				// Retry the desired firewall on the next tick after an apply failure.
-				c.verified = time.Time{}
-				if shouldLogAgentReport("ip-access-limit-observer", time.Minute) {
-					logf("IP限制未完整生效: %v; retaining forwarding and previous firewall admission state", err)
-				}
+				c.ready, c.verified = time.Time{}, time.Time{}
+				logRateLimited("ip-access-limit-observer", time.Minute, "IP限制未完整生效: %v; retaining forwarding and previous firewall admission state", err)
 			}
 			c.Unlock()
 		}

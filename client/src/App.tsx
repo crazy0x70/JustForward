@@ -2,21 +2,20 @@ import { KumoLocaleProvider, KumoPortalProvider } from "@cloudflare/kumo/utils";
 import { Toasty } from "@cloudflare/kumo/components/toast";
 import { kumoToastManager } from "@/lib/localizedToast";
 import { useOverlayContainer } from "@/components/ui/overlay-root";
-import { t } from "@/i18n";
+import { t, useLanguage } from "@/i18n";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ConfirmDialogProvider } from "@/components/ui/confirm-dialog";
 import { useAuth } from "@/_core/hooks/useAuth";
 import type { ComponentType } from "react";
 import { Suspense, lazy, useEffect } from "react";
 import { clearSidebarPresentation } from "@/lib/sidebarPresentation";
-import { trpc } from "@/lib/trpc";
 import NotFound from "@/pages/NotFound";
 import { Redirect, Route, Switch, useLocation } from "wouter";
 import ErrorBoundary from "./components/ErrorBoundary";
 import MotionPolicy from "./components/MotionPolicy";
 import { ThemeProvider } from "./contexts/ThemeContext";
 import PersonalizationLayer from "./components/PersonalizationLayer";
-import RoutePage, { RoutePagePlaceholder } from "./components/RoutePage";
+import RoutePage from "./components/RoutePage";
 import { resolveClientRoute, type ClientPage } from "@shared/clientRoutes";
 import DatabaseHealthGate from "./components/DatabaseHealthGate";
 import PanelStartView from "./components/PanelStartView";
@@ -53,24 +52,6 @@ function AdminRoute({ component: Component }: { component: RoutableComponent }) 
   return <Component />;
 }
 
-function LookingGlassRoute() {
-  const { user, loading } = useAuth();
-  const settingsQuery = trpc.system.getSettings.useQuery(undefined, {
-    enabled: !!user && !(user as any).mustChangePassword,
-    retry: false,
-    refetchOnWindowFocus: false,
-  });
-
-  if (loading) return <PanelStartView />;
-  if (!user) return <Redirect to="/login" />;
-  if (user.role === "admin") return <LookingGlassPage />;
-  if (settingsQuery.isLoading && !settingsQuery.data) return <RoutePagePlaceholder />;
-  const enabled = (settingsQuery.data as any)?.lookingGlassUserEnabled === true
-    || (settingsQuery.data as any)?.lookingGlassUserEnabled === "true";
-  if (!enabled) return <Redirect to="/" />;
-  return <LookingGlassPage />;
-}
-
 function Router() {
   const [location] = useLocation();
   const { user, loading } = useAuth();
@@ -92,7 +73,7 @@ function Router() {
       <Route path="/">{routeComponent(HomePage)}</Route>
       <Route path="/hosts">{() => <AdminRoute component={HostsPage} />}</Route>
       <Route path="/rules">{routeComponent(RulesPage)}</Route>
-      <Route path="/looking-glass" component={LookingGlassRoute} />
+      <Route path="/looking-glass">{() => <AdminRoute component={LookingGlassPage} />}</Route>
       <Route path="/tunnels">{routeComponent(TunnelsPage)}</Route>
       <Route path="/users">{() => <AdminRoute component={UsersPage} />}</Route>
       <Route path="/settings">{() => <AdminRoute component={SettingsPage} />}</Route>
@@ -107,6 +88,7 @@ function Router() {
 }
 
 function App() {
+  useLanguage();
   const overlayContainer = useOverlayContainer();
   const kumoTranslations = {
     label: {

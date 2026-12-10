@@ -8,7 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,6 +68,33 @@ func loopbackRemapsFilePath() string {
 	return filepath.Join(dir, "loopback_remaps.json")
 }
 
+func loadPersistedLoopbackMap(dst map[int]loopbackPortAssignment, src map[string]persistedLoopbackEntry) {
+	for rawID, e := range src {
+		id, convErr := strconv.Atoi(rawID)
+		if convErr != nil || id <= 0 || e.ActualPort < 1 || e.ActualPort > 65535 {
+			continue
+		}
+		if _, exists := dst[id]; !exists {
+			dst[id] = loopbackPortAssignment{
+				desiredPort: e.DesiredPort, actualPort: e.ActualPort,
+				protocol: normalizeRuntimeProtocol(e.Protocol), forwardType: strings.ToLower(strings.TrimSpace(e.ForwardType)),
+			}
+		}
+	}
+}
+
+func encodePersistedLoopbackMap(src map[int]loopbackPortAssignment) map[string]persistedLoopbackEntry {
+	out := map[string]persistedLoopbackEntry{}
+	for id, e := range src {
+		if id > 0 && e.actualPort > 0 && e.removedAt.IsZero() {
+			out[strconv.Itoa(id)] = persistedLoopbackEntry{
+				DesiredPort: e.desiredPort, ActualPort: e.actualPort, Protocol: e.protocol, ForwardType: e.forwardType,
+			}
+		}
+	}
+	return out
+}
+
 func ensureLoopbackRemapsLoadedLocked() {
 	dir := filepath.Clean(strings.TrimSpace(agentStateDir))
 	if dir == "" || dir == "." || dir == loopbackRemapsLoadedDir {
@@ -82,34 +109,8 @@ func ensureLoopbackRemapsLoadedLocked() {
 	if json.Unmarshal(raw, &doc) != nil {
 		return
 	}
-	for rawID, e := range doc.Guard {
-		id, convErr := strconv.Atoi(rawID)
-		if convErr != nil || id <= 0 || e.ActualPort < 1 || e.ActualPort > 65535 {
-			continue
-		}
-		if _, exists := guardBackendAssignments[id]; !exists {
-			guardBackendAssignments[id] = loopbackPortAssignment{
-				desiredPort: e.DesiredPort,
-				actualPort:  e.ActualPort,
-				protocol:    normalizeRuntimeProtocol(e.Protocol),
-				forwardType: strings.ToLower(strings.TrimSpace(e.ForwardType)),
-			}
-		}
-	}
-	for rawID, e := range doc.Failover {
-		id, convErr := strconv.Atoi(rawID)
-		if convErr != nil || id <= 0 || e.ActualPort < 1 || e.ActualPort > 65535 {
-			continue
-		}
-		if _, exists := failoverBackendAssignments[id]; !exists {
-			failoverBackendAssignments[id] = loopbackPortAssignment{
-				desiredPort: e.DesiredPort,
-				actualPort:  e.ActualPort,
-				protocol:    normalizeRuntimeProtocol(e.Protocol),
-				forwardType: strings.ToLower(strings.TrimSpace(e.ForwardType)),
-			}
-		}
-	}
+	loadPersistedLoopbackMap(guardBackendAssignments, doc.Guard)
+	loadPersistedLoopbackMap(failoverBackendAssignments, doc.Failover)
 }
 
 func persistLoopbackRemapsLocked() {
@@ -120,35 +121,12 @@ func persistLoopbackRemapsLocked() {
 	if path == "" {
 		return
 	}
-	dir := filepath.Dir(path)
-	// Avoid creating system directories during unit tests using default /var/lib/justforward-agent
-	// when the state directory has not been initialized.
-	if _, err := os.Stat(dir); err != nil {
+	if _, err := os.Stat(filepath.Dir(path)); err != nil {
 		return
 	}
 	doc := persistedLoopbackRemaps{
-		Guard:    map[string]persistedLoopbackEntry{},
-		Failover: map[string]persistedLoopbackEntry{},
-	}
-	for id, e := range guardBackendAssignments {
-		if id > 0 && e.actualPort > 0 && e.removedAt.IsZero() {
-			doc.Guard[strconv.Itoa(id)] = persistedLoopbackEntry{
-				DesiredPort: e.desiredPort,
-				ActualPort:  e.actualPort,
-				Protocol:    e.protocol,
-				ForwardType: e.forwardType,
-			}
-		}
-	}
-	for id, e := range failoverBackendAssignments {
-		if id > 0 && e.actualPort > 0 && e.removedAt.IsZero() {
-			doc.Failover[strconv.Itoa(id)] = persistedLoopbackEntry{
-				DesiredPort: e.desiredPort,
-				ActualPort:  e.actualPort,
-				Protocol:    e.protocol,
-				ForwardType: e.forwardType,
-			}
-		}
+		Guard:    encodePersistedLoopbackMap(guardBackendAssignments),
+		Failover: encodePersistedLoopbackMap(failoverBackendAssignments),
 	}
 	if len(doc.Guard) == 0 && len(doc.Failover) == 0 {
 		_ = os.Remove(path)
@@ -302,16 +280,41 @@ func (o *ownedInstancePorts) record(port int, protocol string) {
 	}
 }
 
-// collectOwnedInstancePortsByProtocol returns TCP and UDP ports currently owned
-// or managed by THIS Agent instance separately by protocol so an owned TCP
-// listener never hides an external UDP listener on the same port (or vice versa).
-func collectOwnedInstancePortsByProtocol() ownedInstancePorts {
-	owned := ownedInstancePorts{
-		tcp: map[int]bool{},
-		udp: map[int]bool{},
+func (o *ownedInstancePorts) recordRunningRule(r runningRule) {
+	o.record(r.SourcePort, r.Protocol)
+	if r.Failover != nil && r.Failover.Enabled {
+		fp := strings.TrimSpace(r.Failover.Protocol)
+		if fp == "" {
+			fp = "tcp"
+		}
+		o.record(r.Failover.ListenPort, fp)
 	}
+}
 
-	// 1. Persisted state markers in this instance's state directory.
+func (o *ownedInstancePorts) recordGuardRule(g guardRule) {
+	o.record(g.ListenPort, g.Protocol)
+	o.record(g.BackendPort, g.Protocol)
+	if strings.TrimSpace(g.TargetIP) == "127.0.0.1" {
+		o.record(g.TargetPort, g.Protocol)
+	}
+}
+
+func (o *ownedInstancePorts) recordSocatPort(port int) {
+	tcpActive := processSupervisor.isActive(socatProcessName(port, "tcp"))
+	udpActive := processSupervisor.isActive(socatProcessName(port, "udp"))
+	switch {
+	case tcpActive && !udpActive:
+		o.record(port, "tcp")
+	case udpActive && !tcpActive:
+		o.record(port, "udp")
+	default:
+		o.record(port, "both")
+	}
+}
+
+func collectOwnedInstancePortsByProtocol() ownedInstancePorts {
+	owned := ownedInstancePorts{tcp: map[int]bool{}, udp: map[int]bool{}}
+
 	seenDirs := map[string]bool{}
 	for _, dir := range []string{agentStateDir, trafficStateDir} {
 		cleanDir := filepath.Clean(strings.TrimSpace(dir))
@@ -331,122 +334,60 @@ func collectOwnedInstancePortsByProtocol() ownedInstancePorts {
 			switch {
 			case strings.HasPrefix(name, "port_") && strings.HasSuffix(name, ".rule"):
 				portStr := strings.TrimSuffix(strings.TrimPrefix(name, "port_"), ".rule")
-				port := atoi(portStr)
 				proto := "both"
 				if _, _, targetProto, ok := readTargetInfo(portStr); ok && strings.TrimSpace(targetProto) != "" {
 					proto = targetProto
 				}
-				owned.record(port, proto)
+				owned.record(atoi(portStr), proto)
 			case strings.HasPrefix(name, "tunnel_") && strings.HasSuffix(name, ".id"):
-				portStr := strings.TrimSuffix(strings.TrimPrefix(name, "tunnel_"), ".id")
-				owned.record(atoi(portStr), "tcp")
+				owned.record(atoi(strings.TrimSuffix(strings.TrimPrefix(name, "tunnel_"), ".id")), "tcp")
 			case strings.HasPrefix(name, "socat_") && strings.HasSuffix(name, ".owned"):
-				port := atoi(strings.TrimSuffix(strings.TrimPrefix(name, "socat_"), ".owned"))
-				tcpActive := processSupervisor.isActive(socatProcessName(port, "tcp"))
-				udpActive := processSupervisor.isActive(socatProcessName(port, "udp"))
-				if tcpActive && !udpActive {
-					owned.record(port, "tcp")
-				} else if udpActive && !tcpActive {
-					owned.record(port, "udp")
-				} else {
-					owned.record(port, "both")
-				}
+				owned.recordSocatPort(atoi(strings.TrimSuffix(strings.TrimPrefix(name, "socat_"), ".owned")))
 			}
 		}
 	}
 
-	// 2. In-memory desired running rules.
 	desiredRunningRuleMu.Lock()
 	for _, r := range desiredRunningRulesByPort {
-		owned.record(r.SourcePort, r.Protocol)
-		if r.Failover != nil && r.Failover.Enabled {
-			fp := strings.TrimSpace(r.Failover.Protocol)
-			if fp == "" {
-				fp = "tcp"
-			}
-			owned.record(r.Failover.ListenPort, fp)
-		}
+		owned.recordRunningRule(r)
 	}
 	for _, r := range desiredRunningRulesByRulePort {
-		owned.record(r.SourcePort, r.Protocol)
-		if r.Failover != nil && r.Failover.Enabled {
-			fp := strings.TrimSpace(r.Failover.Protocol)
-			if fp == "" {
-				fp = "tcp"
-			}
-			owned.record(r.Failover.ListenPort, fp)
-		}
+		owned.recordRunningRule(r)
 	}
 	desiredRunningRuleMu.Unlock()
 
-	// 3. Cached heartbeat running rules & guard rules.
 	hbSnap := heartbeatStateSnapshotCopy()
 	for _, r := range hbSnap.RunningRules {
-		owned.record(r.SourcePort, r.Protocol)
-		if r.Failover != nil && r.Failover.Enabled {
-			fp := strings.TrimSpace(r.Failover.Protocol)
-			if fp == "" {
-				fp = "tcp"
-			}
-			owned.record(r.Failover.ListenPort, fp)
-		}
+		owned.recordRunningRule(r)
 	}
 	for _, g := range hbSnap.GuardRules {
-		owned.record(g.ListenPort, g.Protocol)
-		owned.record(g.BackendPort, g.Protocol)
-		if strings.TrimSpace(g.TargetIP) == "127.0.0.1" {
-			owned.record(g.TargetPort, g.Protocol)
-		}
+		owned.recordGuardRule(g)
+	}
+	for _, rule := range activeAgentGuardRules() {
+		owned.recordGuardRule(rule)
 	}
 
-	// 4. Live in-process Protocol Guard & Rust dataplane listeners & backends.
-	for _, rule := range rustDataplane.activeGuardRules() {
-		owned.record(rule.ListenPort, rule.Protocol)
-		owned.record(rule.BackendPort, rule.Protocol)
-		if strings.TrimSpace(rule.TargetIP) == "127.0.0.1" {
-			owned.record(rule.TargetPort, rule.Protocol)
-		}
-	}
-	protocolGuardMu.Lock()
-	for _, srv := range protocolGuards {
-		if srv == nil {
-			continue
-		}
-		owned.record(srv.rule.ListenPort, srv.rule.Protocol)
-		owned.record(srv.rule.BackendPort, srv.rule.Protocol)
-		if strings.TrimSpace(srv.rule.TargetIP) == "127.0.0.1" {
-			owned.record(srv.rule.TargetPort, srv.rule.Protocol)
-		}
-	}
-	protocolGuardMu.Unlock()
-
-	// 5. Remapped loopback backend assignments.
 	loopbackRemapMu.Lock()
-	for _, entry := range guardBackendAssignments {
-		if entry.removedAt.IsZero() {
-			owned.record(entry.actualPort, entry.protocol)
-		}
-	}
-	for _, entry := range failoverBackendAssignments {
-		if entry.removedAt.IsZero() {
-			owned.record(entry.actualPort, entry.protocol)
+	for _, m := range []map[int]loopbackPortAssignment{guardBackendAssignments, failoverBackendAssignments} {
+		for _, entry := range m {
+			if entry.removedAt.IsZero() {
+				owned.record(entry.actualPort, entry.protocol)
+			}
 		}
 	}
 	loopbackRemapMu.Unlock()
 
-	// 6. Live failover proxies.
 	failoverMu.Lock()
 	for _, proxy := range failoverProxies {
 		if proxy == nil {
 			continue
 		}
 		proxy.mu.Lock()
-		fp := strings.TrimSpace(proxy.spec.Protocol)
+		fp, listenPort := strings.TrimSpace(proxy.spec.Protocol), proxy.spec.ListenPort
+		proxy.mu.Unlock()
 		if fp == "" {
 			fp = "tcp"
 		}
-		listenPort := proxy.spec.ListenPort
-		proxy.mu.Unlock()
 		owned.record(proxy.sourcePort, fp)
 		owned.record(listenPort, fp)
 		if proxy.ln != nil && proxy.ln.Addr() != nil {
@@ -455,18 +396,9 @@ func collectOwnedInstancePortsByProtocol() ownedInstancePorts {
 	}
 	failoverMu.Unlock()
 
-	// 7. Supervised per-port realm/socat processes & in-memory socat ownership.
 	ownedSocatPortsMu.RLock()
 	for port := range ownedSocatPortsMem {
-		tcpActive := processSupervisor.isActive(socatProcessName(port, "tcp"))
-		udpActive := processSupervisor.isActive(socatProcessName(port, "udp"))
-		if tcpActive && !udpActive {
-			owned.record(port, "tcp")
-		} else if udpActive && !tcpActive {
-			owned.record(port, "udp")
-		} else {
-			owned.record(port, "both")
-		}
+		owned.recordSocatPort(port)
 	}
 	ownedSocatPortsMu.RUnlock()
 
@@ -485,45 +417,35 @@ func collectOwnedInstancePortsByProtocol() ownedInstancePorts {
 	}
 	processSupervisor.mu.Unlock()
 
-	// 8. Shared & tunnel GOST service ports in this instance's runtimeConfigDir.
 	for _, cfgPath := range []string{runtimeConfigPath, tunnelRuntimeConfigPath} {
 		if listens, ok := readGostRuntimeServiceListens(cfgPath); ok {
 			for _, listen := range listens {
-				if listen.Protocol == "rtcp" || listen.Protocol == "rudp" {
-					continue
+				if listen.Protocol != "rtcp" && listen.Protocol != "rudp" {
+					owned.record(addrPort(listen.Addr), listen.Protocol)
 				}
-				owned.record(addrPort(listen.Addr), listen.Protocol)
 			}
 		}
 	}
 
-	// 9. Jailed Realm configs in this instance's managedRealmConfigDir.
 	if entries, err := os.ReadDir(managedRealmConfigDir); err == nil {
 		for _, entry := range entries {
-			if entry.IsDir() {
-				continue
-			}
-			if m := realmPortConfigFilePattern.FindStringSubmatch(entry.Name()); len(m) == 3 {
-				owned.record(atoi(m[1]), m[2])
+			if !entry.IsDir() {
+				if m := realmPortConfigFilePattern.FindStringSubmatch(entry.Name()); len(m) == 3 {
+					owned.record(atoi(m[1]), m[2])
+				}
 			}
 		}
 	}
 	if rawExit, err := os.ReadFile(realmTunnelExitConfigPath); err == nil && len(rawExit) > 0 {
-		for _, m := range realmTomlListenLinePattern.FindAllStringSubmatch(string(rawExit), -1) {
-			if len(m) >= 2 {
-				owned.record(addrPort(m[1]), "tcp")
-			}
-		}
+		recordRealmTomlOwnedPorts(string(rawExit), &owned)
 	}
 
-	// 10. Active iperf3 server port.
 	iperf3Mu.Lock()
 	if iperf3Server != nil {
 		owned.record(iperf3Server.port, "both")
 	}
 	iperf3Mu.Unlock()
 
-	// 11. Active link-speed session ports.
 	linkSpeedSessionsMu.Lock()
 	for _, sess := range linkSpeedSessions {
 		if sess == nil {
@@ -538,13 +460,67 @@ func collectOwnedInstancePortsByProtocol() ownedInstancePorts {
 		sess.mu.Unlock()
 	}
 	linkSpeedSessionsMu.Unlock()
-
 	return owned
 }
 
+func parseRealmTomlProtoFlags(section string, defaultUseUDP, defaultNoTCP bool) (useUDP, noTCP, sawFlag bool) {
+	useUDP, noTCP = defaultUseUDP, defaultNoTCP
+	for _, m := range realmTomlBoolFieldPattern.FindAllStringSubmatch(section, -1) {
+		if len(m) != 3 {
+			continue
+		}
+		val, saw := strings.EqualFold(m[2], "true"), true
+		switch strings.ToLower(m[1]) {
+		case "use_udp":
+			useUDP, sawFlag = val, saw
+		case "no_tcp":
+			noTCP, sawFlag = val, saw
+		}
+	}
+	return useUDP, noTCP, sawFlag
+}
+
+func realmProtoFromFlags(useUDP, noTCP bool) string {
+	switch {
+	case noTCP && useUDP:
+		return "udp"
+	case !noTCP && useUDP:
+		return "both"
+	case !noTCP && !useUDP:
+		return "tcp"
+	default:
+		return ""
+	}
+}
+
+func recordRealmTomlOwnedPorts(data string, owned *ownedInstancePorts) {
+	if owned == nil || strings.TrimSpace(data) == "" {
+		return
+	}
+	recordSection := func(section, proto string) {
+		if proto == "" {
+			return
+		}
+		for _, m := range realmTomlListenLinePattern.FindAllStringSubmatch(section, -1) {
+			if len(m) >= 2 {
+				owned.record(addrPort(m[1]), proto)
+			}
+		}
+	}
+	sections := strings.Split(data, "[[endpoints]]")
+	defaultUseUDP, defaultNoTCP, _ := parseRealmTomlProtoFlags(sections[0], false, false)
+	if len(sections) == 1 {
+		recordSection(data, realmProtoFromFlags(defaultUseUDP, defaultNoTCP))
+		return
+	}
+	for _, epSection := range sections[1:] {
+		useUDP, noTCP, _ := parseRealmTomlProtoFlags(epSection, defaultUseUDP, defaultNoTCP)
+		recordSection(epSection, realmProtoFromFlags(useUDP, noTCP))
+	}
+}
+
 func collectExternalOccupiedPorts() *occupiedPortsPayload {
-	snapshot := captureRuntimeListenSnapshot()
-	return collectExternalOccupiedPortsFromSnapshot(snapshot, collectOwnedInstancePortsByProtocol())
+	return collectExternalOccupiedPortsFromSnapshot(captureRuntimeListenSnapshot(), collectOwnedInstancePortsByProtocol())
 }
 
 func collectExternalOccupiedPortsFromSnapshot(snapshot *runtimeListenSnapshot, owned ownedInstancePorts) *occupiedPortsPayload {
@@ -552,19 +528,13 @@ func collectExternalOccupiedPortsFromSnapshot(snapshot *runtimeListenSnapshot, o
 		return nil
 	}
 	buildSortedUnique := func(src map[int][]string, ownedSet map[int]bool) []int {
-		if len(src) == 0 {
-			return make([]int, 0)
-		}
 		out := make([]int, 0, len(src))
-		seen := make(map[int]bool, len(src))
 		for port := range src {
-			if port < 1 || port > 65535 || seen[port] || ownedSet[port] {
-				continue
+			if validActionPort(port) && !ownedSet[port] {
+				out = append(out, port)
 			}
-			seen[port] = true
-			out = append(out, port)
 		}
-		sort.Ints(out)
+		slices.Sort(out)
 		if len(out) > maxReportedOccupiedPortsPerProto {
 			out = out[:maxReportedOccupiedPortsPerProto]
 		}
@@ -599,36 +569,40 @@ func isLoopbackPortFreeByBind(port int, protocol string) bool {
 	return true
 }
 
+func activeAgentGuardRules() []guardRule {
+	out := rustDataplane.activeGuardRules()
+	protocolGuardMu.Lock()
+	for _, srv := range protocolGuards {
+		if srv != nil {
+			out = append(out, srv.rule)
+		}
+	}
+	protocolGuardMu.Unlock()
+	return out
+}
+
+func resolveLoopbackPortProbe() func(int, string) bool {
+	if loopbackPortProbeFn != nil {
+		return loopbackPortProbeFn
+	}
+	return isLoopbackPortFreeByBind
+}
+
 func isGuardBackendProtocolOwnedByThisAgent(ruleID int, port int, forwardType string, proto string) bool {
 	if ruleID <= 0 || port < 1 || port > 65535 {
 		return false
 	}
-	proto = strings.ToLower(strings.TrimSpace(proto))
-	if proto != "udp" {
+	if proto = strings.ToLower(strings.TrimSpace(proto)); proto != "udp" {
 		proto = "tcp"
 	}
-
-	for _, rule := range rustDataplane.activeGuardRules() {
-		if rule.RuleID == ruleID && (rule.BackendPort == port || rule.TargetPort == port) {
-			if (proto == "tcp" && guardTCPEnabled(rule)) || (proto == "udp" && guardUDPEnabled(rule)) {
-				return true
-			}
+	for _, rule := range activeAgentGuardRules() {
+		if rule.RuleID == ruleID && (rule.BackendPort == port || rule.TargetPort == port) &&
+			((proto == "tcp" && guardTCPEnabled(rule)) || (proto == "udp" && guardUDPEnabled(rule))) {
+			return true
 		}
 	}
 
-	protocolGuardMu.Lock()
-	for _, srv := range protocolGuards {
-		if srv != nil && srv.rule.RuleID == ruleID && (srv.rule.BackendPort == port || srv.rule.TargetPort == port) {
-			if (proto == "tcp" && guardTCPEnabled(srv.rule)) || (proto == "udp" && guardUDPEnabled(srv.rule)) {
-				protocolGuardMu.Unlock()
-				return true
-			}
-		}
-	}
-	protocolGuardMu.Unlock()
-
-	ft := strings.ToLower(strings.TrimSpace(forwardType))
-	switch ft {
+	switch strings.ToLower(strings.TrimSpace(forwardType)) {
 	case "gost":
 		if !managedServiceActive(runtimeServiceName) {
 			return false
@@ -651,11 +625,7 @@ func isGuardBackendProtocolOwnedByThisAgent(ruleID int, port int, forwardType st
 					}
 					lt := strings.ToLower(strings.TrimSpace(svc.Listener.Type))
 					if lt == "" {
-						if strings.Contains(strings.ToLower(svc.Name), "udp") {
-							lt = "udp"
-						} else {
-							lt = "tcp"
-						}
+						lt = mapBool(strings.Contains(strings.ToLower(svc.Name), "udp"), "udp", "tcp")
 					}
 					if lt == proto {
 						return true
@@ -664,15 +634,11 @@ func isGuardBackendProtocolOwnedByThisAgent(ruleID int, port int, forwardType st
 			}
 		}
 	case "realm":
-		candidates := []string{proto, "both"}
-		for _, p := range candidates {
-			if processSupervisor.isActive(realmProcessName(port, p)) {
-				return true
-			}
+		if isDynamicRealmPortActive(port, proto) ||
+			processSupervisor.isActive(realmProcessName(port, proto)) ||
+			processSupervisor.isActive(realmProcessName(port, "both")) {
+			return true
 		}
-		// Also recognize a live surviving unmanaged realm process for this
-		// instance's config file (across an Agent restart), without trusting
-		// stale on-disk TOML files when no process is actually running.
 		for _, orphan := range scanOrphanedManagedProcesses() {
 			if orphan.Kind == "realm" && orphan.Port == port && runtimeProtocolsOverlap(orphan.Protocol, proto) {
 				return true
@@ -693,22 +659,12 @@ func isGuardBackendProtocolOwnedByThisAgent(ruleID int, port int, forwardType st
 	return false
 }
 
-func isGuardBackendPortUsableForRule(
-	ruleID int,
-	port int,
-	forwardType string,
-	protocol string,
-	reserved map[int]bool,
-	probe func(int, string) bool,
-) bool {
+func isGuardBackendPortUsableForRule(ruleID, port int, forwardType, protocol string, reserved map[int]bool, probe func(int, string) bool) bool {
 	if port < 1 || port > 65535 {
 		return false
 	}
 	for _, p := range runtimeProtocols(protocol) {
-		if isGuardBackendProtocolOwnedByThisAgent(ruleID, port, forwardType, p) {
-			continue
-		}
-		if reserved[port] || !probe(port, p) {
+		if !isGuardBackendProtocolOwnedByThisAgent(ruleID, port, forwardType, p) && (reserved[port] || !probe(port, p)) {
 			return false
 		}
 	}
@@ -723,57 +679,37 @@ func selectFreeLoopbackFallbackPort(preferred int, protocol string, reserved map
 	} else if preferred > 0 {
 		startOffset = preferred % span
 	}
-	probe := loopbackPortProbeFn
-	if probe == nil {
-		probe = isLoopbackPortFreeByBind
-	}
-	for i := 0; i < span; i++ {
+	probe := resolveLoopbackPortProbe()
+	for i := range span {
 		candidate := internalLoopbackPortMin + ((startOffset + i) % span)
-		if candidate == preferred || reserved[candidate] {
-			continue
-		}
-		if probe(candidate, protocol) {
+		if candidate != preferred && !reserved[candidate] && probe(candidate, protocol) {
 			return candidate, true
 		}
 	}
 	return 0, false
 }
 
-func remapHeartbeatInternalLoopbackPorts(resp *heartbeatResp) {
-	if resp == nil {
-		return
-	}
-	var desiredActions []action
-	if resp.DesiredState != nil {
-		desiredActions = resp.DesiredState.Actions
-	}
-	guardSlice := resp.GuardRules
-	authoritativeGuards := resp.GuardRules != nil
-	if !authoritativeGuards {
+func remapInternalLoopbackPortsForFields(guardRules *[]guardRule, desired *desiredState, directActions []action, runningRules []runningRule) {
+	guardSlice := *guardRules
+	authoritative := guardSlice != nil
+	if !authoritative {
 		guardSlice = heartbeatStateSnapshotCopy().GuardRules
 	}
-	remappedGuards := remapSnapshotInternalLoopbackPorts(guardSlice, authoritativeGuards, desiredActions, resp.Actions, resp.RunningRules)
-	if authoritativeGuards {
-		resp.GuardRules = remappedGuards
+	remapped := remapSnapshotInternalLoopbackPorts(guardSlice, authoritative, desiredStateActions(desired), directActions, runningRules)
+	if authoritative {
+		*guardRules = remapped
+	}
+}
+
+func remapHeartbeatInternalLoopbackPorts(resp *heartbeatResp) {
+	if resp != nil {
+		remapInternalLoopbackPortsForFields(&resp.GuardRules, resp.DesiredState, resp.Actions, resp.RunningRules)
 	}
 }
 
 func remapDesiredPushInternalLoopbackPorts(push *agentDesiredStatePush) {
-	if push == nil {
-		return
-	}
-	var desiredActions []action
-	if push.DesiredState != nil {
-		desiredActions = push.DesiredState.Actions
-	}
-	guardSlice := push.GuardRules
-	authoritativeGuards := push.GuardRules != nil
-	if !authoritativeGuards {
-		guardSlice = heartbeatStateSnapshotCopy().GuardRules
-	}
-	remappedGuards := remapSnapshotInternalLoopbackPorts(guardSlice, authoritativeGuards, desiredActions, nil, push.RunningRules)
-	if authoritativeGuards {
-		push.GuardRules = remappedGuards
+	if push != nil {
+		remapInternalLoopbackPortsForFields(&push.GuardRules, push.DesiredState, nil, push.RunningRules)
 	}
 }
 
@@ -788,10 +724,7 @@ func remapSnapshotInternalLoopbackPorts(
 	defer loopbackRemapMu.Unlock()
 	ensureLoopbackRemapsLoadedLocked()
 
-	probe := loopbackPortProbeFn
-	if probe == nil {
-		probe = isLoopbackPortFreeByBind
-	}
+	probe := resolveLoopbackPortProbe()
 
 	reserved := map[int]bool{}
 	for _, r := range runningRules {
@@ -903,33 +836,19 @@ func remapSnapshotInternalLoopbackPorts(
 	if authoritativeGuards {
 		now := time.Now()
 		liveGuardRuleIDs := map[int]bool{}
-		for _, rule := range rustDataplane.activeGuardRules() {
+		for _, rule := range activeAgentGuardRules() {
 			if rule.RuleID > 0 {
 				liveGuardRuleIDs[rule.RuleID] = true
 			}
 		}
-		protocolGuardMu.Lock()
-		for _, srv := range protocolGuards {
-			if srv != nil && srv.rule.RuleID > 0 {
-				liveGuardRuleIDs[srv.rule.RuleID] = true
-			}
-		}
-		protocolGuardMu.Unlock()
 		for ruleID, entry := range guardBackendAssignments {
 			if activeGuardRuleIDs[ruleID] {
 				continue
 			}
-			if removeActionRuleIDs[ruleID] || liveGuardRuleIDs[ruleID] {
+			if removeActionRuleIDs[ruleID] || liveGuardRuleIDs[ruleID] || entry.removedAt.IsZero() {
 				entry.removedAt = now
 				guardBackendAssignments[ruleID] = entry
-				continue
-			}
-			if entry.removedAt.IsZero() {
-				entry.removedAt = now
-				guardBackendAssignments[ruleID] = entry
-				continue
-			}
-			if now.Sub(entry.removedAt) >= guardRemapRetentionGrace {
+			} else if now.Sub(entry.removedAt) >= guardRemapRetentionGrace {
 				delete(guardBackendAssignments, ruleID)
 			}
 		}

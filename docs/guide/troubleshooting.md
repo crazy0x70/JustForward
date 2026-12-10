@@ -107,8 +107,7 @@ tcpdump -ni any 'tcp port 入口端口 or udp port 入口端口'
 
 管理员可进入**系统设置 → 面板日志**：
 
-- 使用“导出日志”保存当前筛选的面板日志。
-- 使用“生成支持包”收集面板日志、配置审计和在线 Agent 的脱敏诊断。离线 Agent 无法返回完整数据。
+- 使用“导出日志”按当前筛选条件保存面板运行日志；如需节点侧诊断，请结合目标主机上的 Agent 日志（`journalctl -u justforward-agent` 或 `/var/log/justforward-agent/`）一并排查。
 
 提交故障信息时至少附带：
 

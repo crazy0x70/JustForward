@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { RuleLimitsForm, newRuleLimitsForm } from "../rules/RuleLimitsForm";
+import { HostMultiSelect } from "../HostMultiSelect";
 import { Dialog, DialogHeader, DialogFooter } from "./dialog";
 import { LatencyChartDialogHeader } from "../LatencyChartDialogHeader";
 
@@ -32,7 +33,7 @@ test("rule names and source ports share balanced columns without a redundant pro
 
 test("upgrade cards respond to their own width rather than the two-column page viewport", () => {
   const settings = source("pages/Settings.tsx");
-  const upgrade = settings.slice(settings.indexOf('<Card className="@container/panel-upgrade'), settings.indexOf('translateText("GitHub 下载加速")'));
+  const upgrade = settings.slice(settings.indexOf('<Card className="@container/panel-upgrade'), settings.indexOf("{/* Web Port Confirm Dialog */}"));
   const versions = upgrade.slice(0, upgrade.indexOf("{updateInfo?.error"));
   assert.match(upgrade, /@container\/panel-upgrade min-w-0/);
   assert.match(versions, /@min-\[20rem\]\/panel-upgrade:grid-cols-2/);
@@ -111,4 +112,23 @@ test("mobile dashboard pairs inbound/outbound cards cleanly", () => {
   const traffic = section("pages/Home.tsx", 'title={translateText("入向流量")}', "{isAdmin ? (");
   assert.doesNotMatch(traffic, /col-span-2/);
   assert.match(home, /className=\{isAdmin \? undefined : "col-span-2 lg:col-span-1"\}/);
+});
+
+test("dialogs bound their single grid column track and HostMultiSelect truncates long unbreakable host names with tooltips", () => {
+  const dialogSource = source("components/ui/dialog.tsx");
+  assert.match(dialogSource, /dialog-panel pointer-events-auto grid min-h-0[^\n]*\bgrid-cols-1\b/);
+
+  const longName = `Host-${"X".repeat(110)}`;
+  const longFqdn = `very-long-unbreakable-domain-${"a".repeat(40)}.example.com`;
+  const html = renderToStaticMarkup(
+    <HostMultiSelect
+      hosts={[{ id: 1, name: longName, ip: longFqdn, isOnline: true }]}
+      value={[1]}
+      onChange={() => {}}
+      placeholder="请选择至少 1 台入口主机"
+    />,
+  );
+  assert.match(html, new RegExp(`<span[^>]*class="[^"]*\\btruncate\\b[^"]*"[^>]*title="${longName}"[^>]*>${longName}</span>`));
+  assert.match(html, /max-w-\[45%\]/);
+  assert.match(html, new RegExp(`<span[^>]*class="[^"]*\\btruncate\\b[^"]*"[^>]*title="${longFqdn}"[^>]*>${longFqdn}</span>`));
 });

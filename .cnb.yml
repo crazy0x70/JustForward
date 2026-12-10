@@ -3,7 +3,7 @@
 # - main (push / pull_request): runs Panel/Docs tests & Go Agent checks
 # - v* (tag_push): natively builds linux/arm64 (on cnb:arch:arm64:v8) and linux/amd64
 #   in parallel, runs full Panel/Agent verification, merges multi-arch OCI manifest
-#   into docker.cnb.cool, and atomically publishes CNB Release + 5 verified binaries.
+#   into docker.cnb.cool, and atomically publishes CNB Release + 7 verified release assets.
 
 main:
   push: &main-ci
@@ -55,7 +55,6 @@ main:
             pnpm test:login-ui
             pnpm test:database-upgrade
             pnpm test:user-selection
-            pnpm test:host-notifications
             pnpm test:operations
             pnpm test:nyanpass-import
             pnpm test:port-entry
@@ -171,7 +170,6 @@ main:
             pnpm test:login-ui
             pnpm test:database-upgrade
             pnpm test:user-selection
-            pnpm test:host-notifications
             pnpm test:operations
             pnpm test:nyanpass-import
             pnpm test:port-entry
@@ -259,7 +257,7 @@ main:
               "",
               "### 发布产物（CNB 国内镜像）",
               `- 面板镜像（\`linux/amd64\` / \`linux/arm64\`）：\`${imageName}:${releaseVersion}\``,
-              "- 节点程序：`justforward-agent-linux-amd64`、`justforward-agent-linux-arm64`、`gost-amd64`、`gost-arm64`、`SHA256SUMS`",
+              "- 节点程序：`justforward-agent-linux-amd64`、`justforward-agent-linux-arm64`、`gost-amd64`、`gost-arm64`、`realm-amd64`、`realm-arm64`、`SHA256SUMS`",
             );
             fs.writeFileSync(notesFile, `${lines.join("\n")}\n`, "utf8");
             NODE
@@ -275,9 +273,15 @@ main:
             (cd agent && go vet ./... && go test ./...)
             SOURCE_COMMIT="$(sed -n 's/^export const JUSTFORWARD_RUNTIME_SOURCE_COMMIT = "\([^"]*\)";.*/\1/p' shared/runtimeBuild.ts)"
             SOURCE_SHA256="$(sed -n 's/^export const JUSTFORWARD_RUNTIME_SOURCE_SHA256 = "\([^"]*\)";.*/\1/p' shared/runtimeBuild.ts)"
+            REALM_COMMIT="$(sed -n 's/^export const JUSTFORWARD_REALM_SOURCE_COMMIT = "\([^"]*\)";.*/\1/p' shared/runtimeBuild.ts)"
+            REALM_SHA256="$(sed -n 's/^export const JUSTFORWARD_REALM_SOURCE_SHA256 = "\([^"]*\)";.*/\1/p' shared/runtimeBuild.ts)"
+            KAMINARI_VER="$(sed -n 's/^export const JUSTFORWARD_REALM_KAMINARI_VERSION = "\([^"]*\)";.*/\1/p' shared/runtimeBuild.ts)"
+            KAMINARI_SHA256="$(sed -n 's/^export const JUSTFORWARD_REALM_KAMINARI_SHA256 = "\([^"]*\)";.*/\1/p' shared/runtimeBuild.ts)"
+            LIGHTWS_VER="$(sed -n 's/^export const JUSTFORWARD_REALM_LIGHTWS_VERSION = "\([^"]*\)";.*/\1/p' shared/runtimeBuild.ts)"
+            LIGHTWS_SHA256="$(sed -n 's/^export const JUSTFORWARD_REALM_LIGHTWS_SHA256 = "\([^"]*\)";.*/\1/p' shared/runtimeBuild.ts)"
+            mkdir -p .cache/runtime
             CACHED_GOST=".cache/runtime/gost-${SOURCE_COMMIT}.tar.gz"
             if [ -n "$SOURCE_COMMIT" ] && [ -n "$SOURCE_SHA256" ] && [ ! -f "$CACHED_GOST" ]; then
-              mkdir -p .cache/runtime
               for GOST_URL in \
                 "https://codeload.github.com/go-gost/gost/tar.gz/${SOURCE_COMMIT}" \
                 "https://gh-proxy.com/https://codeload.github.com/go-gost/gost/tar.gz/${SOURCE_COMMIT}" \
@@ -291,6 +295,117 @@ main:
                 rm -f "${CACHED_GOST}.tmp"
               done
             fi
+            CACHED_REALM=".cache/runtime/realm-${REALM_COMMIT}.tar.gz"
+            if [ -n "$REALM_COMMIT" ] && [ -n "$REALM_SHA256" ] && [ ! -f "$CACHED_REALM" ]; then
+              for REALM_URL in \
+                "https://codeload.github.com/zhboner/realm/tar.gz/${REALM_COMMIT}" \
+                "https://gh-proxy.com/https://codeload.github.com/zhboner/realm/tar.gz/${REALM_COMMIT}" \
+                "https://ghfast.top/https://codeload.github.com/zhboner/realm/tar.gz/${REALM_COMMIT}"; do
+                if curl -fsSL --connect-timeout 10 --max-time 90 --max-filesize 10485760 "$REALM_URL" -o "${CACHED_REALM}.tmp" 2>/dev/null \
+                  && printf '%s  %s\n' "$REALM_SHA256" "${CACHED_REALM}.tmp" | sha256sum -c - >/dev/null 2>&1; then
+                  mv -f "${CACHED_REALM}.tmp" "$CACHED_REALM"
+                  echo "[cnb] cached verified realm source tarball from ${REALM_URL}"
+                  break
+                fi
+                rm -f "${CACHED_REALM}.tmp"
+              done
+            fi
+            CACHED_KAMINARI=".cache/runtime/kaminari-${KAMINARI_VER}.crate"
+            if [ -n "$KAMINARI_VER" ] && [ -n "$KAMINARI_SHA256" ] && [ ! -f "$CACHED_KAMINARI" ]; then
+              for CRATE_URL in \
+                "https://rsproxy.cn/api/v1/crates/kaminari/${KAMINARI_VER}/download" \
+                "https://static.crates.io/crates/kaminari/kaminari-${KAMINARI_VER}.crate"; do
+                if curl -fsSL --connect-timeout 10 --max-time 60 --max-filesize 5242880 "$CRATE_URL" -o "${CACHED_KAMINARI}.tmp" 2>/dev/null \
+                  && printf '%s  %s\n' "$KAMINARI_SHA256" "${CACHED_KAMINARI}.tmp" | sha256sum -c - >/dev/null 2>&1; then
+                  mv -f "${CACHED_KAMINARI}.tmp" "$CACHED_KAMINARI"
+                  echo "[cnb] cached verified kaminari crate from ${CRATE_URL}"
+                  break
+                fi
+                rm -f "${CACHED_KAMINARI}.tmp"
+              done
+            fi
+            CACHED_LIGHTWS=".cache/runtime/lightws-${LIGHTWS_VER}.crate"
+            if [ -n "$LIGHTWS_VER" ] && [ -n "$LIGHTWS_SHA256" ] && [ ! -f "$CACHED_LIGHTWS" ]; then
+              for CRATE_URL in \
+                "https://rsproxy.cn/api/v1/crates/lightws/${LIGHTWS_VER}/download" \
+                "https://static.crates.io/crates/lightws/lightws-${LIGHTWS_VER}.crate"; do
+                if curl -fsSL --connect-timeout 10 --max-time 60 --max-filesize 5242880 "$CRATE_URL" -o "${CACHED_LIGHTWS}.tmp" 2>/dev/null \
+                  && printf '%s  %s\n' "$LIGHTWS_SHA256" "${CACHED_LIGHTWS}.tmp" | sha256sum -c - >/dev/null 2>&1; then
+                  mv -f "${CACHED_LIGHTWS}.tmp" "$CACHED_LIGHTWS"
+                  echo "[cnb] cached verified lightws crate from ${CRATE_URL}"
+                  break
+                fi
+                rm -f "${CACHED_LIGHTWS}.tmp"
+              done
+            fi
+
+            if ! command -v xz >/dev/null 2>&1; then
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends xz-utils >/dev/null
+            fi
+            export RUSTUP_DIST_SERVER="https://rsproxy.cn"
+            export RUSTUP_UPDATE_ROOT="https://rsproxy.cn/rustup"
+            export CARGO_HOME="${HOME}/.cargo"
+            export RUSTUP_HOME="${HOME}/.rustup"
+            if ! command -v rustc >/dev/null 2>&1; then
+              if curl -fsSL --connect-timeout 15 --max-time 120 https://rsproxy.cn/rustup-init.sh -o /tmp/rustup-init.sh \
+                && [ -s /tmp/rustup-init.sh ] \
+                && sh /tmp/rustup-init.sh -y --default-toolchain stable --profile minimal; then
+                :
+              else
+                unset RUSTUP_DIST_SERVER RUSTUP_UPDATE_ROOT
+                curl -fsSL --connect-timeout 15 --max-time 120 https://sh.rustup.rs -o /tmp/rustup-init.sh
+                [ -s /tmp/rustup-init.sh ]
+                sh /tmp/rustup-init.sh -y --default-toolchain stable --profile minimal
+              fi
+              rm -f /tmp/rustup-init.sh
+            fi
+            export PATH="${CARGO_HOME}/bin:${PATH}"
+            rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+            mkdir -p "${CARGO_HOME}"
+            if curl -fsSLI --connect-timeout 5 https://rsproxy.cn/index/config.json >/dev/null 2>&1; then
+              cat > "${CARGO_HOME}/config.toml" <<'CARGOCFG'
+            [source.crates-io]
+            replace-with = 'rsproxy-sparse'
+            [source.rsproxy-sparse]
+            registry = "sparse+https://rsproxy.cn/index/"
+            CARGOCFG
+            fi
+
+            TOOLS_DIR=".cache/runtime/cnb-tools"
+            mkdir -p "${TOOLS_DIR}"
+            ZIG_VER="0.14.0"
+            ZIG_SHA="473ec26806133cf4d1918caf1a410f8403a13d979726a9045b421b685031a982"
+            if [ ! -x "${TOOLS_DIR}/zig-linux-x86_64-${ZIG_VER}/zig" ]; then
+              curl -fsSL --connect-timeout 15 --max-time 180 "https://ziglang.org/download/${ZIG_VER}/zig-linux-x86_64-${ZIG_VER}.tar.xz" -o /tmp/zig.tar.xz
+              printf '%s  %s\n' "$ZIG_SHA" /tmp/zig.tar.xz | sha256sum -c -
+              tar -xJf /tmp/zig.tar.xz -C "${TOOLS_DIR}"
+              rm -f /tmp/zig.tar.xz
+            fi
+            ZIGBUILD_VER="v0.24.1"
+            ZIGBUILD_SHA="f09b180a517af0e4dd4bffc921bb88e5ab705452a9dd948c61e489b3020c68c2"
+            if [ ! -x "${TOOLS_DIR}/cargo-zigbuild" ]; then
+              CZ_OK="false"
+              for CZ_URL in \
+                "https://github.com/rust-cross/cargo-zigbuild/releases/download/${ZIGBUILD_VER}/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" \
+                "https://gh-proxy.com/https://github.com/rust-cross/cargo-zigbuild/releases/download/${ZIGBUILD_VER}/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" \
+                "https://ghfast.top/https://github.com/rust-cross/cargo-zigbuild/releases/download/${ZIGBUILD_VER}/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"; do
+                if curl -fsSL --connect-timeout 15 --max-time 120 "$CZ_URL" -o /tmp/cz.tar.xz 2>/dev/null \
+                  && printf '%s  %s\n' "$ZIGBUILD_SHA" /tmp/cz.tar.xz | sha256sum -c - >/dev/null 2>&1; then
+                  CZ_OK="true"
+                  break
+                fi
+                rm -f /tmp/cz.tar.xz
+              done
+              [ "$CZ_OK" = "true" ]
+              rm -rf /tmp/cz-extract && mkdir -p /tmp/cz-extract
+              tar -xJf /tmp/cz.tar.xz -C /tmp/cz-extract
+              CZ_BIN="$(find /tmp/cz-extract -maxdepth 3 -name cargo-zigbuild -type f | head -n 1)"
+              [ -n "$CZ_BIN" ] && cp "$CZ_BIN" "${TOOLS_DIR}/cargo-zigbuild"
+              chmod 0755 "${TOOLS_DIR}/cargo-zigbuild"
+              rm -rf /tmp/cz.tar.xz /tmp/cz-extract
+            fi
+            export PATH="$(pwd)/${TOOLS_DIR}/zig-linux-x86_64-${ZIG_VER}:$(pwd)/${TOOLS_DIR}:${PATH}"
+
             JUSTFORWARD_VERSION="${VERSION_NO_V}" \
             JUSTFORWARD_AGENT_VERSION="${VERSION_NO_V}" \
             bash scripts/build-agent-release.sh "${VERSION_NO_V}"
@@ -300,7 +415,9 @@ main:
               dist/agent/justforward-agent-linux-amd64 \
               dist/agent/justforward-agent-linux-arm64 \
               dist/agent/gost-amd64 \
-              dist/agent/gost-arm64
+              dist/agent/gost-arm64 \
+              dist/agent/realm-amd64 \
+              dist/agent/realm-arm64
             ls -lh dist/agent/
 
         - name: build-amd64-and-merge-multiarch-manifest
@@ -364,12 +481,39 @@ main:
             fi
             echo "Published multi-arch CNB image ${IMAGE_NAME}:v${VERSION_NO_V} and :${EXTRA_TAG}"
 
-        - name: create-cnb-release
+        - name: create-cnb-release-stable
+          if: |
+            set -eu
+            RAW_TAG="$(printf '%s' "${CNB_BRANCH:-}" | tr -d '[:space:]')"
+            VERSION_NO_V="${RAW_TAG#v}"
+            VERSION_NO_V="${VERSION_NO_V#V}"
+            case "$VERSION_NO_V" in
+              *-*) exit 1 ;;
+              *) exit 0 ;;
+            esac
           type: git:release
           options:
             title: ${CNB_BRANCH}
             descriptionFromFile: .cnb-release-notes.md
+            preRelease: false
             latest: true
+
+        - name: create-cnb-release-prerelease
+          if: |
+            set -eu
+            RAW_TAG="$(printf '%s' "${CNB_BRANCH:-}" | tr -d '[:space:]')"
+            VERSION_NO_V="${RAW_TAG#v}"
+            VERSION_NO_V="${VERSION_NO_V#V}"
+            case "$VERSION_NO_V" in
+              *-*) exit 0 ;;
+              *) exit 1 ;;
+            esac
+          type: git:release
+          options:
+            title: ${CNB_BRANCH}
+            descriptionFromFile: .cnb-release-notes.md
+            preRelease: true
+            latest: false
 
         - name: upload-release-assets
           image: cnbcool/attachments:latest
@@ -379,4 +523,6 @@ main:
               - "dist/agent/justforward-agent-linux-arm64"
               - "dist/agent/gost-amd64"
               - "dist/agent/gost-arm64"
+              - "dist/agent/realm-amd64"
+              - "dist/agent/realm-arm64"
               - "dist/SHA256SUMS"

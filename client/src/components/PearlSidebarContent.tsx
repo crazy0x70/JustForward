@@ -83,12 +83,20 @@ export default function PearlSidebarContent({ activeKey, scrollKey, className, c
       const previous = lastMarker;
       animation?.cancel();
       if (first && previous && previous.mode === next.mode && previous.viewport === next.viewport && previous.rail === next.rail
-        && (previous.left !== next.left || previous.top !== next.top)
+        && (previous.left !== next.left || previous.top !== next.top || previous.height !== next.height)
         && motionEnabled && !document.hidden && !reducedMotion.matches
         && typeof marker.animate === "function") {
+        const scaleY = previous.height > 0 && next.height > 0 && previous.height !== next.height
+          ? Number((previous.height / next.height).toFixed(4))
+          : 1;
+        marker.style.transformOrigin = "50% 0";
         animation = marker.animate([
-          { transform: `translate(${previous.left - next.left}px, ${previous.top - next.top}px)` },
-          { transform: "translate(0, 0)" },
+          {
+            transform: scaleY !== 1
+              ? `translate(${previous.left - next.left}px, ${previous.top - next.top}px) scaleY(${scaleY})`
+              : `translate(${previous.left - next.left}px, ${previous.top - next.top}px)`,
+          },
+          { transform: scaleY !== 1 ? "translate(0, 0) scaleY(1)" : "translate(0, 0)" },
         ], { duration: 220, easing: "cubic-bezier(.22,1,.36,1)" });
       }
       lastMarker = next;

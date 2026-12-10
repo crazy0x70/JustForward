@@ -962,6 +962,35 @@ test("re-enabling a disabled Realm tunnel reallocates externally occupied rule e
       assert.equal(Number(testMsg.details[1].fromHostId), 5);
       assert.equal(Number(testMsg.details[1].toHostId), 2);
       assert.equal(testMsg.details[1].targetIp, "198.51.100.2");
+
+      // Case 4: Disabled, pendingDelete, and template rules must not block extra exit ports in forward_rule_tunnel_exits.
+      await insert("hosts", ["id", "name", "ip", "hostType", "userId", "portRangeStart", "portRangeEnd", "isOnline"],
+        [6, "narrow-extra-exit", "198.51.100.6", "slave", 1, 24100, 24102, 1]);
+      await insert("tunnels", ["id", "name", "entryHostId", "exitHostId", "mode", "listenPort", "loadBalanceEnabled", "loadBalanceStrategy", "userId", "isEnabled"],
+        [50, "realm-lb-disabled-check", 1, 2, "realm_tcp", 22604, 1, "round_robin", 1, 1]);
+      await insert("tunnel_exit_nodes", ["id", "tunnelId", "seq", "hostId", "listenPort", "isEnabled"],
+        [501, 50, 1, 6, 24102, 1]);
+      await insert("forward_rules", ["id", "hostId", "name", "forwardType", "protocol", "tunnelId", "tunnelExitPort", "sourcePort", "targetIp", "targetPort", "userId", "isEnabled", "pendingDelete", "isForwardGroupTemplate"],
+        [51, 1, "disabled-extra-rule", "gost", "tcp", 50, 22602, 10051, "203.0.113.51", 443, 1, 0, 0, 0]);
+      await insert("forward_rules", ["id", "hostId", "name", "forwardType", "protocol", "tunnelId", "tunnelExitPort", "sourcePort", "targetIp", "targetPort", "userId", "isEnabled", "pendingDelete", "isForwardGroupTemplate"],
+        [52, 1, "pending-delete-extra-rule", "gost", "tcp", 50, 22603, 10052, "203.0.113.52", 443, 1, 1, 1, 0]);
+      await insert("forward_rules", ["id", "hostId", "name", "forwardType", "protocol", "tunnelId", "tunnelExitPort", "sourcePort", "targetIp", "targetPort", "userId", "isEnabled", "pendingDelete", "isForwardGroupTemplate"],
+        [53, 1, "template-extra-rule", "gost", "tcp", 50, 22604, 10053, "203.0.113.53", 443, 1, 1, 0, 1]);
+      await insert("forward_rule_tunnel_exits", ["id", "ruleId", "tunnelId", "exitNodeId", "exitSeq", "exitHostId", "tunnelExitPort"],
+        [510, 51, 50, 501, 1, 6, 24100]);
+      await insert("forward_rule_tunnel_exits", ["id", "ruleId", "tunnelId", "exitNodeId", "exitSeq", "exitHostId", "tunnelExitPort"],
+        [511, 52, 50, 501, 1, 6, 24101]);
+      await insert("forward_rule_tunnel_exits", ["id", "ruleId", "tunnelId", "exitNodeId", "exitSeq", "exitHostId", "tunnelExitPort"],
+        [512, 53, 50, 501, 1, 6, 24100]);
+      const tunnelRepo = await import(moduleUrl("server/repositories/tunnelRepository.ts"));
+      assert.equal(await tunnelRepo.isPortUsedOnHost(6, 24100, undefined, "both"), false, "disabled/template extra exit mapping must not block port 24100");
+      assert.equal(await tunnelRepo.isPortUsedOnHost(6, 24101, undefined, "both"), false, "pendingDelete extra exit mapping must not block port 24101");
+      const usedOnHost6 = await tunnelRepo.getUsedPortsOnHost(6, undefined, "both");
+      assert.equal(usedOnHost6.has(24100), false);
+      assert.equal(usedOnHost6.has(24101), false);
+      assert.equal(usedOnHost6.has(24102), true, "active tunnel listener 24102 remains occupied");
+      const allocOnHost6 = await tunnelRepo.findAvailableTunnelExitPort(6, 24100, 24101);
+      assert.ok(allocOnHost6 === 24100 || allocOnHost6 === 24101, "freed extra exit ports must be allocatable: " + allocOnHost6);
     } finally {
       await runtime.closeDatabase();
     }

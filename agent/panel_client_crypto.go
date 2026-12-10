@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -160,20 +161,23 @@ func postOnceWithClientToPanelURL(client *http.Client, cfg Config, panelURL stri
 	if err != nil {
 		if isTransientAgentCommError(err) {
 			logAgentCommError("post:"+path, err)
-		} else if shouldLogAgentReport("post-error:"+path, agentReportLogInterval) {
-			logf("agent request failed path=%s duration=%s error=%v", path, time.Since(startedAt).Round(time.Millisecond), err)
+		} else {
+			logRateLimited("post-error:"+path, agentReportLogInterval, "agent request failed path=%s duration=%s error=%v", path, time.Since(startedAt).Round(time.Millisecond), err)
 		}
 		return wrapAgentRequestAttemptError(err, auth, "", false)
 	}
 	defer res.Body.Close()
 	observeAgentAuthCapability(panelURL, res.Header.Get(agentAuthCapabilityHeader))
 	authResult := res.Header.Get(agentAuthResultHeader)
-	resBody, _ := io.ReadAll(io.LimitReader(res.Body, 32<<20))
+	responseAuthenticated := strings.EqualFold(strings.TrimSpace(authResult), agentAuthResultAccepted)
+	resBody, readErr := io.ReadAll(io.LimitReader(res.Body, 32<<20))
+	if readErr != nil {
+		return wrapAgentRequestAttemptError(readErr, auth, authResult, responseAuthenticated)
+	}
 	decodedBody := resBody
 	var respEnv envelope
 	var decryptErr error
 	decryptedResponse := false
-	responseAuthenticated := strings.EqualFold(strings.TrimSpace(authResult), agentAuthResultAccepted)
 	if err := json.Unmarshal(resBody, &respEnv); err == nil && respEnv.V == 1 {
 		if plain, err := decryptForPanel(respEnv, cfg.Token, panelURL, res.Header.Get(encryptedResponseClockHeader)); err == nil {
 			decodedBody = plain
@@ -201,15 +205,15 @@ func postOnceWithClientToPanelURL(client *http.Client, cfg Config, panelURL stri
 	if decryptErr != nil {
 		return wrapAgentRequestAttemptError(decryptErr, auth, authResult, responseAuthenticated)
 	}
-	if path == "/api/agent/panel-url-verify" && !decryptedResponse {
-		return wrapAgentRequestAttemptError(fmt.Errorf("panel verification response was not encrypted"), auth, authResult, false)
+	if !decryptedResponse {
+		return wrapAgentRequestAttemptError(fmt.Errorf("panel response was not encrypted"), auth, authResult, false)
 	}
 	if err := json.Unmarshal(decodedBody, out); err != nil {
 		return wrapAgentRequestAttemptError(err, auth, authResult, responseAuthenticated)
 	}
 	observeAgentOwnershipResponse(decodedBody, decryptedResponse)
-	if elapsed := time.Since(startedAt); elapsed >= agentSlowRequestThreshold && shouldLogAgentReport("post-slow:"+path, agentReportLogInterval) {
-		logf("agent request slow path=%s duration=%s status=%d", path, elapsed.Round(time.Millisecond), res.StatusCode)
+	if elapsed := time.Since(startedAt); elapsed >= agentSlowRequestThreshold {
+		logRateLimited("post-slow:"+path, agentReportLogInterval, "agent request slow path=%s duration=%s status=%d", path, elapsed.Round(time.Millisecond), res.StatusCode)
 	}
 	return nil
 }
@@ -243,19 +247,18 @@ func logAgentCommError(scope string, err error) {
 	if err == nil || agentSuperseded.Load() {
 		return
 	}
-	scope = strings.TrimSpace(scope)
-	if scope == "" {
+	if scope = strings.TrimSpace(scope); scope == "" {
 		scope = "unknown"
 	}
 	if isTransientAgentCommError(err) {
-		if shouldLogAgentReport("agent-comm-transient:"+scope, transientAgentCommLogInterval) {
-			logf("agent communication temporary issue scope=%s; will retry: %v", scope, err)
-		}
+		logRateLimited("agent-comm-transient:"+scope, transientAgentCommLogInterval, "agent communication temporary issue scope=%s; will retry: %v", scope, err)
 		return
 	}
-	if shouldLogAgentReport("agent-comm-error:"+scope, agentReportLogInterval) {
-		logf("agent communication error scope=%s: %v", scope, err)
-	}
+	logRateLimited("agent-comm-error:"+scope, agentReportLogInterval, "agent communication error scope=%s: %v", scope, err)
+}
+
+func containsAnyMarker(msg string, markers []string) bool {
+	return slices.ContainsFunc(markers, func(m string) bool { return strings.Contains(msg, m) })
 }
 
 func isTransientAgentCommError(err error) bool {
@@ -263,45 +266,18 @@ func isTransientAgentCommError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(strings.TrimSpace(err.Error()))
-	if msg == "" {
+	if msg == "" || containsAnyMarker(msg, []string{
+		"400 bad request", "401 unauthorized", "403 forbidden",
+		"mac verification failed", "invalid encrypted request", "decryption failed",
+	}) {
 		return false
 	}
-	permanentMarkers := []string{
-		"400 bad request",
-		"401 unauthorized",
-		"403 forbidden",
-		"mac verification failed",
-		"invalid encrypted request",
-		"decryption failed",
-	}
-	for _, marker := range permanentMarkers {
-		if strings.Contains(msg, marker) {
-			return false
-		}
-	}
-	transientMarkers := []string{
-		"520",
-		"502 bad gateway",
-		"503 service unavailable",
-		"504 gateway timeout",
-		"internal_error",
-		"stream error",
-		"connection reset",
-		"connection refused",
-		"connection aborted",
-		"unexpected eof",
-		"eof",
-		"timeout",
-		"temporarily unavailable",
-		"tls handshake timeout",
-		"no such host",
-	}
-	for _, marker := range transientMarkers {
-		if strings.Contains(msg, marker) {
-			return true
-		}
-	}
-	return false
+	return containsAnyMarker(msg, []string{
+		"520", "502 bad gateway", "503 service unavailable", "504 gateway timeout",
+		"internal_error", "stream error", "connection reset", "connection refused",
+		"connection aborted", "unexpected eof", "eof", "timeout",
+		"temporarily unavailable", "tls handshake timeout", "no such host",
+	})
 }
 
 func isRetryableHeartbeatError(err error) bool {
@@ -326,29 +302,17 @@ func isRetryableHeartbeatError(err error) bool {
 }
 
 func isClockSyncCandidateError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if agentRequestResponseAuthenticated(err) {
+	if err == nil || agentRequestResponseAuthenticated(err) {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "mac verification failed") {
 		return false
 	}
-	if strings.Contains(msg, "timestamp") || strings.Contains(msg, "replay protection") {
-		return true
-	}
-	if strings.Contains(msg, "400 bad request") || strings.Contains(msg, "401 unauthorized") {
-		return true
-	}
-	if strings.Contains(msg, "event stream status: 400") || strings.Contains(msg, "event stream status: 401") {
-		return true
-	}
-	if strings.Contains(msg, "invalid encrypted request") || strings.Contains(msg, "decryption failed") {
-		return true
-	}
-	return false
+	return containsAnyMarker(msg, []string{
+		"timestamp", "replay protection", "400 bad request", "401 unauthorized",
+		"event stream status: 400", "event stream status: 401", "invalid encrypted request", "decryption failed",
+	})
 }
 
 type cachedAgentCipherKey struct {
@@ -411,9 +375,25 @@ func decrypt(env envelope, token string) ([]byte, error) {
 	return decryptForPanel(env, token, "", "")
 }
 
+type encryptedResponseClockAnchor struct {
+	panelTime time.Time
+	localAt   time.Time
+}
+
+var (
+	encryptedResponseHighTS        = make(map[string]int64)
+	encryptedResponseWallNow       = time.Now
+	encryptedResponseMonotonicNow  = time.Now
+	encryptedResponseMonotonicSpan = func(anchor time.Time, now time.Time) time.Duration {
+		return now.Sub(anchor)
+	}
+)
+
 // decryptForPanel authenticates the envelope before using the optional panel
-// time header. This lets an Agent tolerate a bounded clock skew without
-// allowing an unauthenticated response header to bypass the MAC check.
+// time header. It anchors panel time with Go's monotonic clock so local NTP
+// wall-clock steps (forward or backward) never lock out the Agent, while
+// monotonic elapsed time + highestTS still prevent clock poisoning and delayed
+// or backward-rewound replays.
 func decryptForPanel(env envelope, token, panelURL, serverTimeHeader string) ([]byte, error) {
 	keys, err := getAgentCipherKeys(token)
 	if err != nil {
@@ -423,30 +403,77 @@ func decryptForPanel(env envelope, token, panelURL, serverTimeHeader string) ([]
 	if err != nil {
 		return nil, err
 	}
+	if len(iv) != aes.BlockSize {
+		return nil, fmt.Errorf("invalid encrypted response iv length")
+	}
 	ct, err := hex.DecodeString(env.CT)
 	if err != nil {
 		return nil, err
 	}
-	got, _ := hex.DecodeString(env.MAC)
+	got, err := hex.DecodeString(env.MAC)
+	if err != nil {
+		return nil, fmt.Errorf("mac verification failed")
+	}
 	want := calcMAC(keys.keyMac[:], iv, ct, env.TS)
 	if !hmac.Equal(got, want) {
 		return nil, fmt.Errorf("mac verification failed")
 	}
-	if serverTime, ok := parseEncryptedResponseTime(serverTimeHeader); ok {
-		observeEncryptedResponseClock(panelURL, serverTime)
-	}
-	now := encryptedResponseNow(panelURL)
-	responseAge := now.Sub(time.UnixMilli(env.TS))
-	if env.TS <= 0 || responseAge > encryptedResponseReplayWindow || responseAge < -encryptedResponseReplayWindow {
+	if env.TS <= 0 {
 		return nil, fmt.Errorf("encrypted response timestamp out of window")
 	}
+	wallNow := encryptedResponseWallNow()
+	monoNow := encryptedResponseMonotonicNow()
+	envTime := time.UnixMilli(env.TS)
+	normalizedPanel := normalizePanelURL(panelURL)
+
+	encryptedResponseClockMu.RLock()
+	anchor, hasAnchor := encryptedResponseClock[normalizedPanel]
+	highestTS := encryptedResponseHighTS[normalizedPanel]
+	encryptedResponseClockMu.RUnlock()
+
+	if highestTS > 0 && envTime.Before(time.UnixMilli(highestTS).Add(-encryptedResponseReplayWindow)) {
+		return nil, fmt.Errorf("encrypted response timestamp out of window")
+	}
+
+	headerOffset, hasHeaderTime := parseEncryptedResponseClockOffsetAt(serverTimeHeader, wallNow)
+	var headerServerTime time.Time
+	if hasHeaderTime {
+		headerServerTime = wallNow.Add(headerOffset).Round(0)
+	}
+
+	shouldUpdateClock := false
+	nextAnchor := encryptedResponseClockAnchor{panelTime: headerServerTime, localAt: monoNow}
+	if hasAnchor {
+		expectedPanelNow := encryptedResponseAnchorPanelNow(anchor, monoNow)
+		if absDuration(expectedPanelNow.Sub(envTime)) <= encryptedResponseReplayWindow {
+			shouldUpdateClock = normalizedPanel != "" && hasHeaderTime &&
+				absDuration(headerServerTime.Sub(expectedPanelNow)) <= encryptedResponseReplayWindow &&
+				absDuration(headerServerTime.Sub(envTime)) <= encryptedResponseReplayWindow
+		} else if normalizedPanel != "" && hasHeaderTime &&
+			headerServerTime.After(expectedPanelNow) &&
+			absDuration(headerServerTime.Sub(envTime)) <= encryptedResponseReplayWindow {
+			shouldUpdateClock = true
+		} else {
+			return nil, fmt.Errorf("encrypted response timestamp out of window")
+		}
+	} else {
+		effectiveNow := wallNow
+		if normalizedPanel != "" && hasHeaderTime {
+			effectiveNow, shouldUpdateClock = headerServerTime, true
+		}
+		if absDuration(effectiveNow.Sub(envTime)) > encryptedResponseReplayWindow {
+			return nil, fmt.Errorf("encrypted response timestamp out of window")
+		}
+	}
+
+	replayKey := hex.EncodeToString(want)
 	encryptedResponseReplayMu.Lock()
 	for key, expiresAt := range encryptedResponseReplay {
-		if expiresAt.Before(now) {
+		if expiresAt.Before(monoNow) {
 			delete(encryptedResponseReplay, key)
 		}
 	}
-	if _, exists := encryptedResponseReplay[env.MAC]; exists {
+	if _, exists := encryptedResponseReplay[replayKey]; exists {
 		encryptedResponseReplayMu.Unlock()
 		return nil, fmt.Errorf("encrypted response replay detected")
 	}
@@ -462,20 +489,23 @@ func decryptForPanel(env envelope, token, panelURL, serverTimeHeader string) ([]
 			delete(encryptedResponseReplay, oldestKey)
 		}
 	}
-	encryptedResponseReplay[env.MAC] = now.Add(encryptedResponseReplayWindow)
+	encryptedResponseReplay[replayKey] = monoNow.Add(encryptedResponseReplayWindow)
 	encryptedResponseReplayMu.Unlock()
+
+	if normalizedPanel != "" {
+		encryptedResponseClockMu.Lock()
+		if shouldUpdateClock {
+			encryptedResponseClock[normalizedPanel] = nextAnchor
+		}
+		if env.TS > encryptedResponseHighTS[normalizedPanel] {
+			encryptedResponseHighTS[normalizedPanel] = env.TS
+		}
+		encryptedResponseClockMu.Unlock()
+	}
+
 	plain := make([]byte, len(ct))
 	cipher.NewCTR(keys.block, iv).XORKeyStream(plain, ct)
 	return plain, nil
-}
-
-func parseEncryptedResponseTime(raw string) (time.Time, bool) {
-	now := time.Now()
-	offset, ok := parseEncryptedResponseClockOffsetAt(raw, now)
-	if !ok {
-		return time.Time{}, false
-	}
-	return now.Add(offset), true
 }
 
 func parseEncryptedResponseClockOffsetAt(raw string, now time.Time) (time.Duration, bool) {
@@ -490,32 +520,28 @@ func parseEncryptedResponseClockOffsetAt(raw string, now time.Time) (time.Durati
 	return offset, true
 }
 
+func encryptedResponseAnchorPanelNow(anchor encryptedResponseClockAnchor, monoNow time.Time) time.Time {
+	return anchor.panelTime.Add(max(encryptedResponseMonotonicSpan(anchor.localAt, monoNow), 0))
+}
+
 func encryptedResponseClockHeaderAt(offset time.Duration, now time.Time) string {
 	return strconv.FormatInt(now.Add(offset).UnixMilli(), 10)
 }
 
-func observeEncryptedResponseClock(panelURL string, serverTime time.Time) {
-	panelURL = normalizePanelURL(panelURL)
-	if panelURL == "" || serverTime.IsZero() {
-		return
-	}
-	offset := serverTime.Sub(time.Now())
-	if absDuration(offset) > encryptedResponseClockMaxOffset {
-		return
-	}
-	encryptedResponseClockMu.Lock()
-	encryptedResponseClock[panelURL] = offset
-	encryptedResponseClockMu.Unlock()
+func encryptedResponseClockHeaderFromAnchor(anchor encryptedResponseClockAnchor, monoNow time.Time) string {
+	return strconv.FormatInt(encryptedResponseAnchorPanelNow(anchor, monoNow).UnixMilli(), 10)
 }
 
 func encryptedResponseNow(panelURL string) time.Time {
-	offset := time.Duration(0)
 	if normalized := normalizePanelURL(panelURL); normalized != "" {
 		encryptedResponseClockMu.RLock()
-		offset = encryptedResponseClock[normalized]
+		anchor, ok := encryptedResponseClock[normalized]
 		encryptedResponseClockMu.RUnlock()
+		if ok {
+			return encryptedResponseAnchorPanelNow(anchor, encryptedResponseMonotonicNow())
+		}
 	}
-	return time.Now().Add(offset)
+	return encryptedResponseWallNow()
 }
 
 func hasEncryptedResponseClock(panelURL string) bool {
@@ -541,7 +567,8 @@ func resetEncryptedResponseStateForTests() {
 	encryptedResponseReplay = make(map[string]time.Time)
 	encryptedResponseReplayMu.Unlock()
 	encryptedResponseClockMu.Lock()
-	encryptedResponseClock = make(map[string]time.Duration)
+	encryptedResponseClock = make(map[string]encryptedResponseClockAnchor)
+	encryptedResponseHighTS = make(map[string]int64)
 	encryptedResponseClockMu.Unlock()
 }
 

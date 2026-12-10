@@ -3,6 +3,13 @@ import { pruneMapEntries, setBoundedMapValue } from "./boundedCache";
 const HEARTBEAT_COMPLETED_CACHE_MAX = 10_000;
 const HEARTBEAT_STABLE_PLAN_CACHE_MAX = 4_096;
 
+export const AGENT_PRESENCE_INTERVAL_SECONDS = 5;
+export const AGENT_IDLE_HEARTBEAT_INTERVAL_SECONDS = 60;
+export const AGENT_PRESENCE_PERSIST_INTERVAL_MS = 90 * 1000;
+export const AGENT_TRAFFIC_REPORT_INTERACTIVE_SECONDS = 10;
+export const AGENT_TRAFFIC_REPORT_STEADY_SECONDS = 30;
+export const AGENT_STABLE_PLAN_AUDIT_INTERVAL_MS = 5 * 60 * 1000;
+
 export class AgentHeartbeatGate {
   private readonly active = new Set<number>();
   private readonly completedAt = new Map<number, number>();
@@ -35,11 +42,7 @@ export class AgentHeartbeatGate {
   }
 
   private enqueue(hostId: number, currentTime: number) {
-    if (this.waitingSince.has(hostId)) {
-      this.waitingSince.set(hostId, currentTime);
-      return;
-    }
-    this.waiting.push(hostId);
+    if (!this.waitingSince.has(hostId)) this.waiting.push(hostId);
     this.waitingSince.set(hostId, currentTime);
   }
 
@@ -55,23 +58,12 @@ export class AgentHeartbeatGate {
     const currentTime = this.now();
     this.pruneWaiting(currentTime);
     this.pruneCompleted(currentTime);
-    const recentlyCompleted = currentTime - (this.completedAt.get(hostId) || 0) < this.coalesceMs;
-    if (this.active.has(hostId) || (!options.force && recentlyCompleted)) return null;
+    if (this.active.has(hostId) || (!options.force && currentTime - (this.completedAt.get(hostId) || 0) < this.coalesceMs)) return null;
 
-    const atCapacity = this.active.size >= Math.max(1, this.maxConcurrent);
-    if (atCapacity) {
-      this.enqueue(hostId, currentTime);
-      return null;
-    }
+    if (this.active.size >= Math.max(1, this.maxConcurrent)) { this.enqueue(hostId, currentTime); return null; }
     if (this.waiting.length > 0) {
-      if (!this.waitingSince.has(hostId)) {
-        this.enqueue(hostId, currentTime);
-        return null;
-      }
-      if (this.waiting[0] !== hostId) {
-        this.waitingSince.set(hostId, currentTime);
-        return null;
-      }
+      if (!this.waitingSince.has(hostId)) { this.enqueue(hostId, currentTime); return null; }
+      if (this.waiting[0] !== hostId) { this.waitingSince.set(hostId, currentTime); return null; }
       this.waiting.shift();
       this.waitingSince.delete(hostId);
     }
@@ -101,73 +93,45 @@ export class AgentHeartbeatGate {
   }
 }
 
-export function buildBusyAgentHeartbeatResponse(input: {
-  requestLocalState: boolean;
-  metricsWatching?: boolean;
-  trafficReportInterval?: number;
-}) {
+const emptyHeartbeatTasks = () => ({
+  success: true,
+  actions: [],
+  selfTests: [],
+  lookingGlassTests: [],
+  iperf3Tasks: [],
+  linkSpeedTasks: [],
+  agentUpgrade: null,
+  compactReports: true,
+  presenceSupported: true,
+});
+
+export function buildBusyAgentHeartbeatResponse(input: { requestLocalState: boolean; metricsWatching?: boolean; trafficReportInterval?: number }) {
   const metricsOnly = input.metricsWatching === true && !input.requestLocalState;
   return {
-    success: true,
-    actions: [],
-    selfTests: [],
-    lookingGlassTests: [],
-    iperf3Tasks: [],
-    linkSpeedTasks: [],
-    agentUpgrade: null,
+    ...emptyHeartbeatTasks(),
     forceTcping: false,
     nextInterval: metricsOnly ? 3 : 5,
     requestLocalState: input.requestLocalState,
-    compactReports: true,
-    presenceSupported: true,
     metricsOnly,
     trafficReportInterval: input.trafficReportInterval,
   };
 }
 
-export const AGENT_PRESENCE_INTERVAL_SECONDS = 5;
-
-export function buildPresenceAgentHeartbeatResponse(input: {
-  metricsWatching?: boolean;
-}) {
+export function buildPresenceAgentHeartbeatResponse(input: { metricsWatching?: boolean }) {
   return {
-    success: true,
+    ...emptyHeartbeatTasks(),
     presence: true,
-    presenceSupported: true,
-    actions: [],
-    selfTests: [],
-    lookingGlassTests: [],
-    iperf3Tasks: [],
-    linkSpeedTasks: [],
-    agentUpgrade: null,
     requestLocalState: false,
-    compactReports: true,
     refreshMetrics: input.metricsWatching === true,
     nextPresenceInterval: AGENT_PRESENCE_INTERVAL_SECONDS,
   };
 }
 
-export function shouldDeferAgentWorkForLocalState(input: {
-  supportsDesiredState: boolean;
-  requestLocalState: boolean;
-}) {
-  return input.supportsDesiredState && input.requestLocalState;
-}
+export const shouldDeferAgentWorkForLocalState = (input: { supportsDesiredState: boolean; requestLocalState: boolean }) =>
+  input.supportsDesiredState && input.requestLocalState;
 
-export const AGENT_IDLE_HEARTBEAT_INTERVAL_SECONDS = 60;
-export const AGENT_PRESENCE_PERSIST_INTERVAL_MS = 90 * 1000;
-export const AGENT_TRAFFIC_REPORT_INTERACTIVE_SECONDS = 10;
-export const AGENT_TRAFFIC_REPORT_STEADY_SECONDS = 30;
-export const AGENT_STABLE_PLAN_AUDIT_INTERVAL_MS = 5 * 60 * 1000;
-
-export function selectAgentTrafficReportInterval(input: {
-  metricsWatching: boolean;
-  strictAccounting: boolean;
-}) {
-  return input.metricsWatching || input.strictAccounting
-    ? AGENT_TRAFFIC_REPORT_INTERACTIVE_SECONDS
-    : AGENT_TRAFFIC_REPORT_STEADY_SECONDS;
-}
+export const selectAgentTrafficReportInterval = (input: { metricsWatching: boolean; strictAccounting: boolean }) =>
+  input.metricsWatching || input.strictAccounting ? AGENT_TRAFFIC_REPORT_INTERACTIVE_SECONDS : AGENT_TRAFFIC_REPORT_STEADY_SECONDS;
 
 export type AgentStableHeartbeatPlan = {
   plannedAt: number;
@@ -203,29 +167,20 @@ export type AgentStableHeartbeatMatch = {
   agentLastAppliedHash: string;
 };
 
-function normalizedHash(value: unknown) {
-  return String(value || "").trim().toLowerCase();
-}
-
-function signaturesMatch(expected: Record<string, string>, actual: Record<string, string>) {
+const normalizedHash = (value: unknown) => String(value || "").trim().toLowerCase();
+const signaturesMatch = (expected: Record<string, string>, actual: Record<string, string>) => {
   const names = Object.keys(expected);
-  return names.length > 0 && names.every((name) => (
-    normalizedHash(actual[name]) === normalizedHash(expected[name])
-  ));
-}
+  return names.length > 0 && names.every((name) => normalizedHash(actual[name]) === normalizedHash(expected[name]));
+};
 
 export class AgentStableHeartbeatPlanCache {
   private readonly plans = new Map<number, AgentStableHeartbeatPlan>();
 
-  constructor(
-    private readonly auditIntervalMs = AGENT_STABLE_PLAN_AUDIT_INTERVAL_MS,
-    private readonly now: () => number = Date.now,
-  ) {}
+  constructor(private readonly auditIntervalMs = AGENT_STABLE_PLAN_AUDIT_INTERVAL_MS, private readonly now: () => number = Date.now) {}
 
   remember(hostIdValue: unknown, plan: AgentStableHeartbeatPlan) {
     const hostId = Number(hostIdValue);
-    if (!Number.isInteger(hostId) || hostId <= 0) return false;
-    if (!plan.localStateSignature || !plan.desiredStateHash || Object.keys(plan.stateSignatures).length === 0) return false;
+    if (!Number.isInteger(hostId) || hostId <= 0 || !plan.localStateSignature || !plan.desiredStateHash || Object.keys(plan.stateSignatures).length === 0) return false;
     setBoundedMapValue(this.plans, hostId, {
       ...plan,
       desiredStateHash: normalizedHash(plan.desiredStateHash),
@@ -240,20 +195,10 @@ export class AgentStableHeartbeatPlanCache {
     if (!Number.isInteger(hostId) || hostId <= 0) return null;
     const plan = this.plans.get(hostId);
     if (!plan) return null;
-    const currentTime = input.now ?? this.now();
-    if (currentTime - plan.plannedAt >= this.auditIntervalMs) {
-      this.plans.delete(hostId);
+    if ((input.now ?? this.now()) - plan.plannedAt >= this.auditIntervalMs) { this.plans.delete(hostId); return null; }
+    if (input.forceReconcile || input.hasBlockingWork || input.recoveryTriggered || input.addressChanged || input.hasDnsChanges || input.hasLocalStateUpload || input.hasEndpointEvents) {
       return null;
     }
-    if (
-      input.forceReconcile
-      || input.hasBlockingWork
-      || input.recoveryTriggered
-      || input.addressChanged
-      || input.hasDnsChanges
-      || input.hasLocalStateUpload
-      || input.hasEndpointEvents
-    ) return null;
     if (
       normalizedHash(input.localStateSignature) !== plan.localStateSignature
       || !signaturesMatch(plan.stateSignatures, input.stateSignatures)
@@ -261,9 +206,7 @@ export class AgentStableHeartbeatPlanCache {
       || String(input.agentBootId || "") !== plan.agentBootId
       || Number(input.agentProcessStartedAt || 0) !== plan.agentProcessStartedAt
       || String(input.defaultNetworkInterface || "") !== plan.defaultNetworkInterface
-    ) return null;
-    if (
-      Number(input.agentLastReceivedRevision || 0) !== plan.configRevision
+      || Number(input.agentLastReceivedRevision || 0) !== plan.configRevision
       || Number(input.agentLastAppliedRevision || 0) !== plan.configRevision
       || normalizedHash(input.agentLastReceivedHash) !== plan.desiredStateHash
       || normalizedHash(input.agentLastAppliedHash) !== plan.desiredStateHash
@@ -272,51 +215,29 @@ export class AgentStableHeartbeatPlanCache {
   }
 
   invalidate(hostIdValue?: unknown) {
-    if (hostIdValue === undefined) {
-      this.plans.clear();
-      return;
-    }
-    this.plans.delete(Number(hostIdValue));
+    if (hostIdValue === undefined) this.plans.clear();
+    else this.plans.delete(Number(hostIdValue));
   }
 
-  clear() {
-    this.plans.clear();
-  }
+  clear() { this.plans.clear(); }
 }
 
 export const agentStableHeartbeatPlanCache = new AgentStableHeartbeatPlanCache();
+export const invalidateAgentStableHeartbeatPlan = (hostId?: unknown) => agentStableHeartbeatPlanCache.invalidate(hostId);
 
-export function invalidateAgentStableHeartbeatPlan(hostId?: unknown) {
-  agentStableHeartbeatPlanCache.invalidate(hostId);
-}
-
-export function shouldPersistAgentPresence(input: {
-  wasOnline: boolean;
-  lastHeartbeat: unknown;
-  nowMs?: number;
-}) {
+export function shouldPersistAgentPresence(input: { wasOnline: boolean; lastHeartbeat: unknown; nowMs?: number }) {
   if (!input.wasOnline) return true;
   const lastHeartbeatMs = new Date(input.lastHeartbeat as any).getTime();
-  if (!Number.isFinite(lastHeartbeatMs)) return true;
-  return (input.nowMs ?? Date.now()) - lastHeartbeatMs >= AGENT_PRESENCE_PERSIST_INTERVAL_MS;
+  return !Number.isFinite(lastHeartbeatMs) || (input.nowMs ?? Date.now()) - lastHeartbeatMs >= AGENT_PRESENCE_PERSIST_INTERVAL_MS;
 }
 
-export function selectAgentHeartbeatInterval(input: {
-  requestLocalState: boolean;
-  hasInteractiveTasks: boolean;
-  metricsWatching: boolean;
-  serviceProbeIntervals?: unknown[];
-}) {
+export function selectAgentHeartbeatInterval(input: { requestLocalState: boolean; hasInteractiveTasks: boolean; metricsWatching: boolean; serviceProbeIntervals?: unknown[] }) {
   if (input.requestLocalState || input.hasInteractiveTasks) return 2;
   const serviceProbeInterval = (input.serviceProbeIntervals || []).reduce<number>((minimum, value) => {
     const seconds = Number(value || 30);
-    const normalized = Number.isFinite(seconds) ? Math.max(5, Math.floor(seconds)) : 30;
-    return Math.min(minimum, normalized);
+    return Math.min(minimum, Number.isFinite(seconds) ? Math.max(5, Math.floor(seconds)) : 30);
   }, AGENT_IDLE_HEARTBEAT_INTERVAL_SECONDS);
-  return Math.min(
-    input.metricsWatching ? 3 : AGENT_IDLE_HEARTBEAT_INTERVAL_SECONDS,
-    serviceProbeInterval,
-  );
+  return Math.min(input.metricsWatching ? 3 : AGENT_IDLE_HEARTBEAT_INTERVAL_SECONDS, serviceProbeInterval);
 }
 
 export const agentHeartbeatGate = new AgentHeartbeatGate();

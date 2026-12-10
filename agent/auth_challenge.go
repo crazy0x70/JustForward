@@ -13,16 +13,18 @@ import (
 	"time"
 )
 
-const agentAuthCapabilityHeader = "X-JustForward-Agent-Auth"
-const agentAuthChallengeCapability = "challenge-v2"
-const agentAuthResultHeader = "X-JustForward-Agent-Auth-Result"
-const agentAuthResultAccepted = "accepted"
-const agentAuthResultRejected = "rejected"
-const agentAuthChallengeBatchSize = 32
-const agentAuthChallengeCacheTTL = 8 * time.Minute
-const agentAuthChallengeFetchTimeout = 8 * time.Second
-const agentAuthChallengeRetryDelay = 5 * time.Second
-const agentAuthChallengeResponseLimit = 64 * 1024
+const (
+	agentAuthCapabilityHeader       = "X-JustForward-Agent-Auth"
+	agentAuthChallengeCapability    = "challenge-v2"
+	agentAuthResultHeader           = "X-JustForward-Agent-Auth-Result"
+	agentAuthResultAccepted         = "accepted"
+	agentAuthResultRejected         = "rejected"
+	agentAuthChallengeBatchSize     = 32
+	agentAuthChallengeCacheTTL      = 8 * time.Minute
+	agentAuthChallengeFetchTimeout  = 8 * time.Second
+	agentAuthChallengeRetryDelay    = 5 * time.Second
+	agentAuthChallengeResponseLimit = 64 * 1024
+)
 
 type agentAuthChallengePanelState struct {
 	advertised    bool
@@ -126,20 +128,21 @@ func observeAgentAuthCapability(panelURL, headerValue string) {
 	agentAuthChallengeCache.Unlock()
 }
 
+func resetAuthChallengeStateLocked(state *agentAuthChallengePanelState, advertised, refreshNeeded bool) {
+	state.advertised, state.challenges = advertised, nil
+	state.expiresAt, state.retryAfter = time.Time{}, time.Time{}
+	state.refreshNeeded = refreshNeeded
+	state.generation++
+}
+
 func clearAgentAuthCapability(panelURL string) {
 	key := normalizedAgentAuthPanelURL(panelURL)
 	if key == "" {
 		return
 	}
 	agentAuthChallengeCache.Lock()
-	state := agentAuthChallengeCache.panels[key]
-	if state != nil {
-		state.advertised = false
-		state.challenges = nil
-		state.expiresAt = time.Time{}
-		state.retryAfter = time.Time{}
-		state.refreshNeeded = false
-		state.generation++
+	if state := agentAuthChallengeCache.panels[key]; state != nil {
+		resetAuthChallengeStateLocked(state, false, false)
 	}
 	agentAuthChallengeCache.Unlock()
 }
@@ -165,11 +168,7 @@ func invalidateAgentAuthChallenges(panelURL string, generation uint64) bool {
 	state := agentAuthChallengeCache.panels[key]
 	invalidated := state != nil && state.generation == generation
 	if invalidated {
-		state.challenges = nil
-		state.expiresAt = time.Time{}
-		state.retryAfter = time.Time{}
-		state.refreshNeeded = true
-		state.generation++
+		resetAuthChallengeStateLocked(state, state.advertised, true)
 	}
 	agentAuthChallengeCache.Unlock()
 	return invalidated

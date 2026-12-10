@@ -6,6 +6,7 @@ import {
   LOGIN_CAPTCHA_FAILURE_THRESHOLD,
 } from "./authCaptcha";
 import { normalizeAuthCaptchaProvider } from "../shared/authCaptcha";
+import { generateWordClickCaptcha } from "./localCaptchaGenerator";
 
 function createService(overrides: ConstructorParameters<typeof AuthCaptchaService>[0] = {}) {
   return new AuthCaptchaService({
@@ -134,4 +135,15 @@ test("verifies Cloudflare Turnstile tokens and blocks replays", async () => {
   assert.equal(await service.verifyResponse(policy, { turnstileToken: "ts-token-1" }, "203.0.113.10", "login", 30_000), true);
   assert.equal(await service.verifyResponse(policy, { turnstileToken: "ts-token-1" }, "203.0.113.10", "login", 30_100), false);
   assert.equal(calls, 1);
+});
+
+test("word-click captcha always generates 4 distinct glyphs with no duplicate characters", () => {
+  for (let i = 0; i < 400; i += 1) {
+    const challenge = generateWordClickCaptcha();
+    const svg = Buffer.from(challenge.bgDataUrl.replace(/^data:image\/svg\+xml;base64,/, ""), "base64").toString("utf8");
+    const renderedChars = Array.from(svg.matchAll(/<text[^>]*>([^<]+)<\/text>/g), (match) => match[1]);
+    assert.equal(renderedChars.length, 4);
+    assert.equal(new Set(renderedChars).size, 4, `duplicate glyph in word-click challenge: ${renderedChars.join(",")}`);
+    assert.equal(new Set(challenge.promptChars).size, 3);
+  }
 });

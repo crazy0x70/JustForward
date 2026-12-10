@@ -26,26 +26,10 @@ export const MYSQL_MIN_VERSION = "8.0.13";
 const MYSQL_MIN_VERSION_PARTS = [8, 0, 13] as const;
 
 export interface MysqlConfig {
-  host: string;
-  port: number;
-  user: string;
-  password: string;
-  database: string;
-  ssl?: boolean;
+  host: string; port: number; user: string; password: string; database: string; ssl?: boolean;
 }
-
-export interface SqliteConfig {
-  path: string;
-}
-
-export interface PostgresqlConfig {
-  host: string;
-  port: number;
-  user: string;
-  password: string;
-  database: string;
-  ssl?: boolean;
-}
+export interface SqliteConfig { path: string; }
+export type PostgresqlConfig = MysqlConfig;
 
 export type DatabaseConfig =
   | { type: "mysql"; mysql: MysqlConfig }
@@ -55,8 +39,6 @@ export type DatabaseConfig =
 type Db = any;
 
 function reportingDatabaseClient<T extends object>(client: T): T {
-  // Instrument only this panel's actual driver calls, not arbitrary network
-  // errors from SMTP, GitHub or testing a different database configuration.
   return new Proxy(client, {
     get(target, key) {
       const value = Reflect.get(target, key, target);
@@ -94,33 +76,23 @@ type DatabaseTransactionContext = {
 };
 
 const transactionContext = new AsyncLocalStorage<DatabaseTransactionContext>();
-
-type SqliteConnectionLockContext = {
-  sqlite: SqliteDatabase;
-  active: boolean;
-};
-
-const sqliteConnectionLockContext = new AsyncLocalStorage<SqliteConnectionLockContext>();
+const sqliteConnectionLockContext = new AsyncLocalStorage<{ sqlite: SqliteDatabase; active: boolean }>();
 let sqliteConnectionQueue: Promise<void> = Promise.resolve();
 let sqliteConnectionPending = 0;
 let sqliteConnectionSliceStartedAt = Date.now();
 let sqliteConnectionSliceOperations = 0;
-const SQLITE_CONNECTION_SLICE_MAX_MS = 8;
-const SQLITE_CONNECTION_SLICE_MAX_OPERATIONS = 32;
-const SQLITE_CONNECTION_SLOW_LOG_INTERVAL_MS = 5 * 60 * 1000;
-const SQLITE_CONNECTION_SLOW_WAIT_MS = 2_000;
-const SQLITE_CONNECTION_SLOW_HOLD_MS = 2_000;
 let sqliteConnectionSlowLogAt = 0;
+const SQLITE_SLICE_MAX_MS = 8;
+const SQLITE_SLICE_MAX_OPS = 32;
+const SQLITE_SLOW_LOG_INTERVAL_MS = 5 * 60 * 1000;
+const SQLITE_SLOW_THRESHOLD_MS = 2_000;
 
 function logSlowSqliteConnection(label: string, waitMs: number, holdMs: number) {
-  if (waitMs < SQLITE_CONNECTION_SLOW_WAIT_MS && holdMs < SQLITE_CONNECTION_SLOW_HOLD_MS) return;
+  if (waitMs < SQLITE_SLOW_THRESHOLD_MS && holdMs < SQLITE_SLOW_THRESHOLD_MS) return;
   const now = Date.now();
-  if (now - sqliteConnectionSlowLogAt < SQLITE_CONNECTION_SLOW_LOG_INTERVAL_MS) return;
+  if (now - sqliteConnectionSlowLogAt < SQLITE_SLOW_LOG_INTERVAL_MS) return;
   sqliteConnectionSlowLogAt = now;
-  console.warn(
-    `[Database] SQLite operation slow label=${label} waitMs=${Math.max(0, Math.round(waitMs))}`
-      + ` holdMs=${Math.max(0, Math.round(holdMs))} pending=${sqliteConnectionPending}`,
-  );
+  console.warn(`[Database] SQLite operation slow label=${label} waitMs=${Math.max(0, Math.round(waitMs))} holdMs=${Math.max(0, Math.round(holdMs))} pending=${sqliteConnectionPending}`);
 }
 
 async function yieldContendedSqliteQueueIfNeeded(wasQueued: boolean) {
@@ -130,24 +102,15 @@ async function yieldContendedSqliteQueueIfNeeded(wasQueued: boolean) {
     return;
   }
   const now = Date.now();
-  if (
-    sqliteConnectionSliceOperations < SQLITE_CONNECTION_SLICE_MAX_OPERATIONS
-    && now - sqliteConnectionSliceStartedAt < SQLITE_CONNECTION_SLICE_MAX_MS
-  ) return;
-  sqliteConnectionSliceStartedAt = now;
+  if (sqliteConnectionSliceOperations < SQLITE_SLICE_MAX_OPS && now - sqliteConnectionSliceStartedAt < SQLITE_SLICE_MAX_MS) return;
   sqliteConnectionSliceOperations = 0;
   await new Promise<void>((resolve) => setImmediate(resolve));
   sqliteConnectionSliceStartedAt = Date.now();
 }
 
-async function withSqliteConnectionLock<T>(
-  sqlite: SqliteDatabase,
-  work: () => Promise<T> | T,
-  label = "query",
-): Promise<T> {
+async function withSqliteConnectionLock<T>(sqlite: SqliteDatabase, work: () => Promise<T> | T, label = "query"): Promise<T> {
   const inherited = sqliteConnectionLockContext.getStore();
   if (inherited?.active && inherited.sqlite === sqlite) return work();
-
   const wasQueued = sqliteConnectionPending > 0;
   const queuedAt = Date.now();
   sqliteConnectionPending += 1;
@@ -173,15 +136,14 @@ async function withSqliteConnectionLock<T>(
 
 async function createSqliteDrizzleDatabase(sqlite: SqliteDatabase): Promise<Db> {
   const { drizzle: drizzleSqliteProxy } = await import("drizzle-orm/sqlite-proxy");
-  const callback: any = (sqlText: string, params: any[], method: "run" | "all" | "get" | "values") => (
+  return drizzleSqliteProxy(((sqlText: string, params: any[], method: "run" | "all" | "get" | "values") =>
     reportDatabaseErrors(() => withSqliteConnectionLock(sqlite, () => {
       const statement = sqlite.prepare(sqlText);
       if (method === "run") return { rows: [], ...statement.run(...params) };
       if (method === "get") return { rows: statement.raw().get(...params) };
       return { rows: statement.raw().all(...params) };
     }, `drizzle-${method}`))
-  );
-  return drizzleSqliteProxy(callback) as Db;
+  ) as any) as Db;
 }
 
 export class DatabaseNotConfiguredError extends Error {
@@ -192,30 +154,16 @@ export class DatabaseNotConfiguredError extends Error {
 }
 
 export class DatabaseDialectMismatchError extends Error {
-  constructor(
-    public configuredType: DatabaseKind,
-    public schemaType: DatabaseKind,
-  ) {
+  constructor(public configuredType: DatabaseKind, public schemaType: DatabaseKind) {
     super(`Database type changed to ${configuredType}; server restart is required`);
     this.name = "DatabaseDialectMismatchError";
   }
 }
 
-function configFilePath() {
-  return ENV.databaseConfigPath || path.resolve(process.cwd(), "data", "database.json");
-}
-
-function legacyMysqlConfigPath() {
-  return ENV.mysqlConfigPath || path.resolve(process.cwd(), "data", "mysql.json");
-}
-
-export function getDatabaseConfigPath() {
-  return configFilePath();
-}
-
-export function defaultSqlitePath() {
-  return ENV.sqlitePath || "/data/justforward.db";
-}
+const configFilePath = () => ENV.databaseConfigPath || path.resolve(process.cwd(), "data", "database.json");
+const legacyMysqlConfigPath = () => ENV.mysqlConfigPath || path.resolve(process.cwd(), "data", "mysql.json");
+export const getDatabaseConfigPath = () => configFilePath();
+export const defaultSqlitePath = () => ENV.sqlitePath || "/data/justforward.db";
 
 export function resolveSqliteFilePath(rawPath?: string | null): string {
   const fallback = defaultSqlitePath();
@@ -234,68 +182,37 @@ export function resolveSqliteFilePath(rawPath?: string | null): string {
   return path.resolve(trimmed);
 }
 
-function normalizeMysql(config: MysqlConfig): MysqlConfig {
+function normalizeNetConfig(config: MysqlConfig, defaultPort: number): MysqlConfig {
   return {
     host: config.host.trim(),
-    port: Number(config.port || 3306),
+    port: Number(config.port || defaultPort),
     user: config.user.trim(),
     password: config.password || "",
     database: config.database.trim(),
     ssl: !!config.ssl,
   };
 }
-
-function normalizePostgresql(config: PostgresqlConfig): PostgresqlConfig {
-  return {
-    host: config.host.trim(),
-    port: Number(config.port || 5432),
-    user: config.user.trim(),
-    password: config.password || "",
-    database: config.database.trim(),
-    ssl: !!config.ssl,
-  };
-}
-
-function parseMysqlVersion(version: unknown) {
-  const match = String(version || "").match(/(\d+)\.(\d+)\.(\d+)/);
-  if (!match) return null;
-  return [Number(match[1]), Number(match[2]), Number(match[3])] as const;
-}
-
-function isMysqlVersionSupported(version: readonly [number, number, number]) {
-  for (let i = 0; i < MYSQL_MIN_VERSION_PARTS.length; i += 1) {
-    if (version[i] > MYSQL_MIN_VERSION_PARTS[i]) return true;
-    if (version[i] < MYSQL_MIN_VERSION_PARTS[i]) return false;
-  }
-  return true;
-}
-
-function mysqlVersionValue(queryResult: any) {
-  const rows = Array.isArray(queryResult) ? queryResult[0] : queryResult;
-  const row = Array.isArray(rows) ? rows[0] : rows;
-  return row?.version ?? row?.["VERSION()"] ?? row?.["@@version"] ?? "";
-}
+const normalizeSqlite = (config: SqliteConfig): SqliteConfig => ({ path: resolveSqliteFilePath(config.path) });
 
 export async function assertSupportedMysqlServer(query: (sqlText: string) => Promise<any>) {
   const result = await query("SELECT VERSION() AS version");
-  const versionText = String(mysqlVersionValue(result) || "").trim();
-  const version = parseMysqlVersion(versionText);
-  if (!version || !isMysqlVersionSupported(version)) {
-    throw new Error(
-      `Unsupported MySQL server version ${versionText || "unknown"}. JustForward requires MySQL ${MYSQL_MIN_VERSION} or later. MySQL 5.7 does not support the current metrics queries and default-value DDL syntax.`,
-    );
+  const rows = Array.isArray(result) ? result[0] : result;
+  const row = Array.isArray(rows) ? rows[0] : rows;
+  const versionText = String(row?.version ?? row?.["VERSION()"] ?? row?.["@@version"] ?? "").trim();
+  const match = versionText.match(/(\d+)\.(\d+)\.(\d+)/);
+  const parts = match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+  let supported = Boolean(parts);
+  if (parts) {
+    for (let i = 0; i < MYSQL_MIN_VERSION_PARTS.length; i += 1) {
+      if (parts[i] !== MYSQL_MIN_VERSION_PARTS[i]) { supported = parts[i] > MYSQL_MIN_VERSION_PARTS[i]; break; }
+    }
+  }
+  if (!supported) {
+    throw new Error(`Unsupported MySQL server version ${versionText || "unknown"}. JustForward requires MySQL ${MYSQL_MIN_VERSION} or later. MySQL 5.7 does not support the current metrics queries and default-value DDL syntax.`);
   }
 }
 
-function normalizeSqlite(config: SqliteConfig): SqliteConfig {
-  return {
-    path: resolveSqliteFilePath(config.path),
-  };
-}
-
-export function getDatabasePoolSettings() {
-  return { ..._databasePoolSettings };
-}
+export const getDatabasePoolSettings = () => ({ ..._databasePoolSettings });
 
 export function setDatabasePoolHostCount(value: unknown) {
   const hostCount = Math.max(0, Math.floor(Number(value) || 0));
@@ -303,22 +220,13 @@ export function setDatabasePoolHostCount(value: unknown) {
   const next = databasePoolSettingsForHostCount(hostCount);
   _databasePoolHostCount = hostCount;
   _databasePoolSettings = next;
-
-  // Both drivers read these limits when checking out a connection, so active transactions stay intact.
   const mysqlConfig = (_pool as any)?.pool?.config;
   if (mysqlConfig) {
-    mysqlConfig.connectionLimit = next.maxOpen;
-    mysqlConfig.maxIdle = next.maxIdle;
-    mysqlConfig.idleTimeout = next.idleTimeoutMillis;
-    mysqlConfig.queueLimit = next.queueLimit;
+    Object.assign(mysqlConfig, { connectionLimit: next.maxOpen, maxIdle: next.maxIdle, idleTimeout: next.idleTimeoutMillis, queueLimit: next.queueLimit });
   }
   if (_pgPool) {
-    _pgPool.options.max = next.maxOpen;
-    _pgPool.options.min = next.maxIdle;
-    _pgPool.options.idleTimeoutMillis = next.idleTimeoutMillis;
-    _pgPool.options.maxLifetimeSeconds = next.maxLifetimeSeconds;
+    Object.assign(_pgPool.options, { max: next.maxOpen, min: next.maxIdle, idleTimeoutMillis: next.idleTimeoutMillis, maxLifetimeSeconds: next.maxLifetimeSeconds });
   }
-
   if ((_pool || _pgPool) && (previous.maxOpen !== next.maxOpen || previous.maxIdle !== next.maxIdle)) {
     console.info(`[Database] Pool capacity adjusted hosts=${hostCount} maxOpen=${next.maxOpen} maxIdle=${next.maxIdle} queueLimit=${next.queueLimit}`);
   }
@@ -327,56 +235,34 @@ export function setDatabasePoolHostCount(value: unknown) {
 
 export async function refreshDatabasePoolSettings() {
   if (_kind !== "mysql" && _kind !== "postgresql") return getDatabasePoolSettings();
-  const rows = await queryRaw<{ count: number | string }>("SELECT COUNT(*) AS count FROM hosts");
-  return setDatabasePoolHostCount(rows[0]?.count ?? _databasePoolHostCount);
+  const [row] = await queryRaw<{ count: number | string }>("SELECT COUNT(*) AS count FROM hosts");
+  return setDatabasePoolHostCount(row?.count ?? _databasePoolHostCount);
 }
 
-function readMysqlFromEnv(): MysqlConfig | null {
-  if (ENV.mysqlUrl) {
-    const url = new URL(ENV.mysqlUrl);
-    return normalizeMysql({
+function readNetEnv(kind: "mysql" | "postgresql"): MysqlConfig | null {
+  const isPg = kind === "postgresql";
+  const rawUrl = isPg ? ENV.postgresUrl : ENV.mysqlUrl;
+  const defaultPort = isPg ? 5432 : 3306;
+  if (rawUrl) {
+    const url = new URL(rawUrl);
+    return normalizeNetConfig({
       host: url.hostname,
-      port: Number(url.port || 3306),
+      port: Number(url.port || defaultPort),
       user: decodeURIComponent(url.username),
       password: decodeURIComponent(url.password),
       database: url.pathname.replace(/^\/+/, ""),
-      ssl: url.searchParams.get("ssl") === "true",
-    });
+      ssl: url.searchParams.get("ssl") === "true" || (isPg && url.searchParams.get("sslmode") === "require"),
+    }, defaultPort);
   }
-  if (ENV.mysqlHost && ENV.mysqlUser && ENV.mysqlDatabase) {
-    return normalizeMysql({
-      host: ENV.mysqlHost,
-      port: ENV.mysqlPort,
-      user: ENV.mysqlUser,
-      password: ENV.mysqlPassword,
-      database: ENV.mysqlDatabase,
-      ssl: ENV.mysqlSsl,
-    });
-  }
-  return null;
-}
-
-function readPostgresqlFromEnv(): PostgresqlConfig | null {
-  if (ENV.postgresUrl) {
-    const url = new URL(ENV.postgresUrl);
-    return normalizePostgresql({
-      host: url.hostname,
-      port: Number(url.port || 5432),
-      user: decodeURIComponent(url.username),
-      password: decodeURIComponent(url.password),
-      database: url.pathname.replace(/^\/+/, ""),
-      ssl: url.searchParams.get("ssl") === "true" || url.searchParams.get("sslmode") === "require",
-    });
-  }
-  if (ENV.postgresHost && ENV.postgresUser && ENV.postgresDatabase) {
-    return normalizePostgresql({
-      host: ENV.postgresHost,
-      port: ENV.postgresPort,
-      user: ENV.postgresUser,
-      password: ENV.postgresPassword,
-      database: ENV.postgresDatabase,
-      ssl: ENV.postgresSsl,
-    });
+  const host = isPg ? ENV.postgresHost : ENV.mysqlHost;
+  const user = isPg ? ENV.postgresUser : ENV.mysqlUser;
+  const database = isPg ? ENV.postgresDatabase : ENV.mysqlDatabase;
+  if (host && user && database) {
+    return normalizeNetConfig({
+      host, port: isPg ? ENV.postgresPort : ENV.mysqlPort, user,
+      password: isPg ? ENV.postgresPassword : ENV.mysqlPassword,
+      database, ssl: isPg ? ENV.postgresSsl : ENV.mysqlSsl,
+    }, defaultPort);
   }
   return null;
 }
@@ -384,23 +270,16 @@ function readPostgresqlFromEnv(): PostgresqlConfig | null {
 function normalizeDatabaseType(value: string | null | undefined): DatabaseKind | "" {
   const type = String(value || "").toLowerCase();
   if (type === "postgresql" || type === "postgres" || type === "pg") return "postgresql";
-  if (type === "mysql" || type === "sqlite") return type;
-  return "";
+  return type === "mysql" || type === "sqlite" ? type : "";
 }
 
 export function readDatabaseConfig(): DatabaseConfig | null {
   const explicitType = normalizeDatabaseType(ENV.databaseType);
-  const envMysql = readMysqlFromEnv();
-  const envPostgresql = readPostgresqlFromEnv();
-  if (explicitType === "sqlite") {
-    return { type: "sqlite", sqlite: normalizeSqlite({ path: defaultSqlitePath() }) };
-  }
-  if (explicitType === "mysql" && envMysql) {
-    return { type: "mysql", mysql: envMysql };
-  }
-  if (explicitType === "postgresql" && envPostgresql) {
-    return { type: "postgresql", postgresql: envPostgresql };
-  }
+  const envMysql = readNetEnv("mysql");
+  const envPostgresql = readNetEnv("postgresql");
+  if (explicitType === "sqlite") return { type: "sqlite", sqlite: normalizeSqlite({ path: defaultSqlitePath() }) };
+  if (explicitType === "mysql" && envMysql) return { type: "mysql", mysql: envMysql };
+  if (explicitType === "postgresql" && envPostgresql) return { type: "postgresql", postgresql: envPostgresql };
   if (envPostgresql) return { type: "postgresql", postgresql: envPostgresql };
   if (envMysql) return { type: "mysql", mysql: envMysql };
 
@@ -409,171 +288,89 @@ export function readDatabaseConfig(): DatabaseConfig | null {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
       const parsedType = normalizeDatabaseType(parsed?.type);
-      if (parsedType === "sqlite") {
-        return { type: "sqlite", sqlite: normalizeSqlite(parsed.sqlite || parsed) };
-      }
+      if (parsedType === "sqlite") return { type: "sqlite", sqlite: normalizeSqlite(parsed.sqlite || parsed) };
       if (parsedType === "mysql") {
-        const mysqlConfig = parsed.mysql || parsed;
-        if (mysqlConfig?.host && mysqlConfig?.user && mysqlConfig?.database) {
-          return { type: "mysql", mysql: normalizeMysql(mysqlConfig) };
-        }
+        const cfg = parsed.mysql || parsed;
+        if (cfg?.host && cfg?.user && cfg?.database) return { type: "mysql", mysql: normalizeNetConfig(cfg, 3306) };
       }
       if (parsedType === "postgresql") {
-        const postgresqlConfig = parsed.postgresql || parsed.postgres || parsed.pg || parsed;
-        if (postgresqlConfig?.host && postgresqlConfig?.user && postgresqlConfig?.database) {
-          return { type: "postgresql", postgresql: normalizePostgresql(postgresqlConfig) };
-        }
+        const cfg = parsed.postgresql || parsed.postgres || parsed.pg || parsed;
+        if (cfg?.host && cfg?.user && cfg?.database) return { type: "postgresql", postgresql: normalizeNetConfig(cfg, 5432) };
       }
-    } catch {
-      return null;
-    }
+    } catch { return null; }
   }
 
   const legacy = legacyMysqlConfigPath();
   if (fs.existsSync(legacy)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(legacy, "utf8"));
-      if (parsed?.host && parsed?.user && parsed?.database) {
-        return { type: "mysql", mysql: normalizeMysql(parsed) };
-      }
-    } catch {
-      return null;
-    }
+      if (parsed?.host && parsed?.user && parsed?.database) return { type: "mysql", mysql: normalizeNetConfig(parsed, 3306) };
+    } catch { return null; }
   }
-
-  if (explicitType === "mysql" || explicitType === "postgresql") {
-    return null;
-  }
-
+  if (explicitType === "mysql" || explicitType === "postgresql") return null;
   return { type: "sqlite", sqlite: normalizeSqlite({ path: defaultSqlitePath() }) };
-}
-
-export function readMysqlConfig(): MysqlConfig | null {
-  const config = readDatabaseConfig();
-  return config?.type === "mysql" ? config.mysql : null;
 }
 
 export function maskDatabaseConfig(config: DatabaseConfig | null) {
   if (!config) return null;
-  if (config.type === "sqlite") {
-    return { type: "sqlite" as const, sqlite: { path: config.sqlite.path } };
-  }
+  if (config.type === "sqlite") return { type: "sqlite" as const, sqlite: { path: config.sqlite.path } };
   if (config.type === "postgresql") {
-    return {
-      type: "postgresql" as const,
-      postgresql: {
-        ...config.postgresql,
-        password: config.postgresql.password ? "********" : "",
-      },
-    };
+    return { type: "postgresql" as const, postgresql: { ...config.postgresql, password: config.postgresql.password ? "********" : "" } };
   }
-  return {
-    type: "mysql" as const,
-    mysql: {
-      ...config.mysql,
-      password: config.mysql.password ? "********" : "",
-    },
-  };
-}
-
-export function maskMysqlConfig(config: MysqlConfig | null) {
-  if (!config) return null;
-  return { ...config, password: config.password ? "********" : "" };
+  return { type: "mysql" as const, mysql: { ...config.mysql, password: config.mysql.password ? "********" : "" } };
 }
 
 export function writeDatabaseConfig(config: DatabaseConfig) {
   const normalized: DatabaseConfig = config.type === "sqlite"
     ? { type: "sqlite", sqlite: normalizeSqlite(config.sqlite) }
     : config.type === "postgresql"
-      ? { type: "postgresql", postgresql: normalizePostgresql(config.postgresql) }
-      : { type: "mysql", mysql: normalizeMysql(config.mysql) };
+      ? { type: "postgresql", postgresql: normalizeNetConfig(config.postgresql, 5432) }
+      : { type: "mysql", mysql: normalizeNetConfig(config.mysql, 3306) };
   const file = configFilePath();
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true });
-  const payload = `${JSON.stringify(normalized, null, 2)}\n`;
   const tmpFile = path.join(dir, `.${path.basename(file)}.tmp.${process.pid}.${Date.now()}`);
   let fd: number | null = null;
   try {
     fd = fs.openSync(tmpFile, "w", 0o600);
-    fs.writeFileSync(fd, payload, "utf8");
+    fs.writeFileSync(fd, `${JSON.stringify(normalized, null, 2)}\n`, "utf8");
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
     fs.renameSync(tmpFile, file);
-    try {
-      fs.chmodSync(file, 0o600);
-    } catch {
-      // Ignore chmod failures on filesystems without POSIX permissions.
-    }
+    try { fs.chmodSync(file, 0o600); } catch { /* ignore non-POSIX fs */ }
   } catch (error) {
-    if (fd !== null) {
-      try { fs.closeSync(fd); } catch {}
-    }
+    if (fd !== null) try { fs.closeSync(fd); } catch {}
     try { fs.rmSync(tmpFile, { force: true }); } catch {}
     throw error;
   }
 }
 
-export function writeMysqlConfig(config: MysqlConfig) {
-  writeDatabaseConfig({ type: "mysql", mysql: config });
-}
-
-function mysqlConnectionOptions(config: MysqlConfig): ConnectionOptions {
-  const pool = getDatabasePoolSettings();
-  return {
-    host: config.host,
-    port: config.port,
-    user: config.user,
-    password: config.password,
-    database: config.database,
-    connectTimeout: pool.connectTimeoutMillis,
-    enableKeepAlive: true,
-    keepAliveInitialDelay: 10_000,
-    timezone: "+00:00",
-    dateStrings: false,
-    flags: MYSQL_COMPATIBILITY_FLAGS,
-    ssl: config.ssl ? {} : undefined,
-  };
-}
-
 function poolOptions(config: MysqlConfig): PoolOptions {
   const pool = getDatabasePoolSettings();
   return {
-    ...mysqlConnectionOptions(config),
-    waitForConnections: true,
-    connectionLimit: pool.maxOpen,
-    maxIdle: pool.maxIdle,
-    idleTimeout: pool.idleTimeoutMillis,
-    queueLimit: pool.queueLimit,
-  };
+    host: config.host, port: config.port, user: config.user, password: config.password, database: config.database,
+    connectTimeout: pool.connectTimeoutMillis, enableKeepAlive: true, keepAliveInitialDelay: 10_000,
+    timezone: "+00:00", dateStrings: false, flags: MYSQL_COMPATIBILITY_FLAGS, ssl: config.ssl ? {} : undefined,
+    waitForConnections: true, connectionLimit: pool.maxOpen, maxIdle: pool.maxIdle,
+    idleTimeout: pool.idleTimeoutMillis, queueLimit: pool.queueLimit,
+  } satisfies ConnectionOptions & PoolOptions;
 }
 
 function pgPoolOptions(config: PostgresqlConfig): pg.PoolConfig {
   const pool = getDatabasePoolSettings();
   const options: pg.PoolConfig & { min?: number; maxLifetimeSeconds?: number } = {
-    host: config.host,
-    port: config.port,
-    user: config.user,
-    password: config.password,
-    database: config.database,
-    max: pool.maxOpen,
-    min: pool.maxIdle,
-    idleTimeoutMillis: pool.idleTimeoutMillis,
-    connectionTimeoutMillis: pool.connectTimeoutMillis,
-    keepAlive: true,
-    keepAliveInitialDelayMillis: 10_000,
-    maxLifetimeSeconds: pool.maxLifetimeSeconds,
-    // Let node-postgres use its default CA validation when TLS is enabled.
-    // Passing rejectUnauthorized=false would allow a man-in-the-middle attack.
-    ssl: config.ssl ? true : undefined,
+    host: config.host, port: config.port, user: config.user, password: config.password, database: config.database,
+    max: pool.maxOpen, min: pool.maxIdle, idleTimeoutMillis: pool.idleTimeoutMillis,
+    connectionTimeoutMillis: pool.connectTimeoutMillis, keepAlive: true, keepAliveInitialDelayMillis: 10_000,
+    maxLifetimeSeconds: pool.maxLifetimeSeconds, ssl: config.ssl ? true : undefined,
   };
   return options;
 }
 
 export async function testMysqlConnection(config: MysqlConfig) {
-  const normalized = normalizeMysql(config);
   const mysql = await loadMysqlDriver();
-  const pool = guardDatabasePool(mysql.createPool({ ...poolOptions(normalized), connectionLimit: 1, maxIdle: 1 }), "mysql", () => ({ ...getDatabasePoolSettings(), maxOpen: 1 }));
+  const pool = guardDatabasePool(mysql.createPool({ ...poolOptions(normalizeNetConfig(config, 3306)), connectionLimit: 1, maxIdle: 1 }), "mysql", () => ({ ...getDatabasePoolSettings(), maxOpen: 1 }));
   try {
     await pool.query("SELECT 1");
     await assertSupportedMysqlServer((sqlText) => pool.query(sqlText));
@@ -581,15 +378,10 @@ export async function testMysqlConnection(config: MysqlConfig) {
 }
 
 export async function testPostgresqlConnection(config: PostgresqlConfig) {
-  const normalized = normalizePostgresql(config);
   const pg = await loadPostgresqlDriver();
-  const pool = guardDatabasePool(new pg.Pool(pgPoolOptions(normalized)), "postgresql", getDatabasePoolSettings);
+  const pool = guardDatabasePool(new pg.Pool(pgPoolOptions(normalizeNetConfig(config, 5432))), "postgresql", getDatabasePoolSettings);
   pool.on("error", () => {});
-  try {
-    await pool.query("SELECT 1");
-  } finally {
-    await pool.end().catch(() => undefined);
-  }
+  try { await pool.query("SELECT 1"); } finally { await pool.end().catch(() => undefined); }
 }
 
 export async function testSqliteConnection(config: SqliteConfig) {
@@ -601,32 +393,22 @@ export async function testSqliteConnection(config: SqliteConfig) {
     sqlite.pragma("journal_mode = WAL");
     sqlite.pragma("foreign_keys = ON");
     sqlite.prepare("SELECT 1").get();
-  } finally {
-    sqlite.close();
-  }
+  } finally { sqlite.close(); }
 }
 
 export async function testDatabaseConnection(config: DatabaseConfig) {
-  if (config.type === "mysql") {
-    await testMysqlConnection(config.mysql);
-  } else if (config.type === "postgresql") {
-    await testPostgresqlConnection(config.postgresql);
-  } else {
-    await testSqliteConnection(config.sqlite);
-  }
+  if (config.type === "mysql") await testMysqlConnection(config.mysql);
+  else if (config.type === "postgresql") await testPostgresqlConnection(config.postgresql);
+  else await testSqliteConnection(config.sqlite);
 }
 
 let connectionAttempt: { key: string; promise: Promise<Db | null> } | null = null;
 
 export async function reportDatabaseErrors<T>(work: () => Promise<T>): Promise<T> {
-  try { return await work(); } catch (error) {
-    databaseHealth.unavailable(error);
-    throw error;
-  }
+  try { return await work(); } catch (error) { databaseHealth.unavailable(error); throw error; }
 }
 
 export async function connectDatabase(config = readDatabaseConfig()): Promise<Db | null> {
-  // A database outage must not make every HTTP request create/close a new pool.
   const key = JSON.stringify(config);
   if (connectionAttempt) {
     if (connectionAttempt.key === key) return connectionAttempt.promise;
@@ -646,37 +428,27 @@ export async function connectDatabase(config = readDatabaseConfig()): Promise<Db
 }
 
 function describeDatabaseConfigSource() {
-  const explicitType = normalizeDatabaseType(ENV.databaseType);
-  if (explicitType === "sqlite" || readPostgresqlFromEnv() || readMysqlFromEnv()) return "env";
+  if (normalizeDatabaseType(ENV.databaseType) === "sqlite" || readNetEnv("postgresql") || readNetEnv("mysql")) return "env";
   const file = configFilePath();
   if (fs.existsSync(file)) return `file:${file}`;
   const legacy = legacyMysqlConfigPath();
-  if (fs.existsSync(legacy)) return `file:${legacy}`;
-  return "default";
+  return fs.existsSync(legacy) ? `file:${legacy}` : "default";
 }
 
 async function connectDatabaseOnce(config: DatabaseConfig | null) {
   databaseHealth.configure(config?.type || null);
   if (!config) {
-    _kind = null;
-    _pool = null;
-    _pgPool = null;
-    _sqlite = null;
-    _db = null;
+    _kind = null; _pool = null; _pgPool = null; _sqlite = null; _db = null;
     return null;
   }
   if (_db && _kind === config.type) return _db;
-  if (config.type !== SCHEMA_DIALECT) {
-    throw new DatabaseDialectMismatchError(config.type, SCHEMA_DIALECT);
-  }
+  if (config.type !== SCHEMA_DIALECT) throw new DatabaseDialectMismatchError(config.type, SCHEMA_DIALECT);
   await closeDatabase();
   const source = describeDatabaseConfigSource();
 
   if (config.type === "mysql") {
-    const normalized = normalizeMysql(config.mysql);
-    const [mysql, { drizzle: drizzleMysql }] = await Promise.all([
-      loadMysqlDriver(), import("drizzle-orm/mysql2"),
-    ]);
+    const normalized = normalizeNetConfig(config.mysql, 3306);
+    const [mysql, { drizzle: drizzleMysql }] = await Promise.all([loadMysqlDriver(), import("drizzle-orm/mysql2")]);
     _pool = guardDatabasePool(mysql.createPool(poolOptions(normalized)), "mysql", getDatabasePoolSettings);
     await _pool.query("SELECT 1");
     await assertSupportedMysqlServer((sqlText) => _pool!.query(sqlText));
@@ -687,13 +459,9 @@ async function connectDatabaseOnce(config: DatabaseConfig | null) {
   }
 
   if (config.type === "postgresql") {
-    const normalized = normalizePostgresql(config.postgresql);
-    const [pg, { drizzle: drizzlePostgres }] = await Promise.all([
-      loadPostgresqlDriver(), import("drizzle-orm/node-postgres"),
-    ]);
+    const normalized = normalizeNetConfig(config.postgresql, 5432);
+    const [pg, { drizzle: drizzlePostgres }] = await Promise.all([loadPostgresqlDriver(), import("drizzle-orm/node-postgres")]);
     _pgPool = guardDatabasePool(new pg.Pool(pgPoolOptions(normalized)), "postgresql", getDatabasePoolSettings);
-    // node-postgres emits idle-client disconnects on the pool. Without an
-    // error listener, stopping PostgreSQL can terminate the entire Node process.
     _pgPool.on("error", (error) => { databaseHealth.unavailable(error); });
     await _pgPool.query("SELECT 1");
     _db = drizzlePostgres(reportingDatabaseClient(_pgPool)) as Db;
@@ -706,11 +474,9 @@ async function connectDatabaseOnce(config: DatabaseConfig | null) {
   const Database = await loadSqliteDriver();
   fs.mkdirSync(path.dirname(normalized.path), { recursive: true });
   _sqlite = new Database(normalized.path);
-  _sqlite.pragma("journal_mode = WAL");
-  _sqlite.pragma("synchronous = NORMAL");
-  _sqlite.pragma("temp_store = MEMORY");
-  _sqlite.pragma("cache_size = -32000");
-  _sqlite.pragma("foreign_keys = ON");
+  for (const pragma of ["journal_mode = WAL", "synchronous = NORMAL", "temp_store = MEMORY", "cache_size = -32000", "foreign_keys = ON"]) {
+    _sqlite.pragma(pragma);
+  }
   _db = await createSqliteDrizzleDatabase(_sqlite);
   _kind = "sqlite";
   console.log(`[Database] SQLite opened at ${normalized.path} source=${source}`);
@@ -718,15 +484,11 @@ async function connectDatabaseOnce(config: DatabaseConfig | null) {
 }
 
 var databaseCloseHooks: Set<() => void> | undefined;
-
 export function registerDatabaseCloseHook(hook: () => void) {
-  if (!databaseCloseHooks) databaseCloseHooks = new Set();
-  databaseCloseHooks.add(hook);
+  (databaseCloseHooks ??= new Set()).add(hook);
 }
 
 export async function closeDatabase() {
-  // A reconnect/switch may reuse numeric user IDs in a different database.
-  // Drop both cached values and in-flight registrations before changing it.
   dashboardSummaries.clear();
   operationsSummaries.clear();
   displayQueries.invalidate();
@@ -739,37 +501,15 @@ export async function closeDatabase() {
   agentStableHeartbeatPlanCache.invalidate();
   agentTcpingReportGate.clear();
   for (const hook of databaseCloseHooks || []) {
-    try {
-      hook();
-    } catch (error) {
-      console.error("[Database] close hook failed:", error instanceof Error ? error.message : String(error));
-    }
+    try { hook(); } catch (error) { console.error("[Database] close hook failed:", error instanceof Error ? error.message : String(error)); }
   }
-  if (_pool) {
-    await _pool.end().catch(() => undefined);
-  }
-  if (_pgPool) {
-    await _pgPool.end().catch(() => undefined);
-  }
+  if (_pool) await _pool.end().catch(() => undefined);
+  if (_pgPool) await _pgPool.end().catch(() => undefined);
   if (_sqlite) {
-    try {
-      if (!_sqlite.readonly && !_sqlite.inTransaction) {
-        _sqlite.pragma("wal_checkpoint(TRUNCATE)");
-      }
-    } catch {
-      // ignore checkpoint failures during close
-    }
-    try {
-      _sqlite.close();
-    } catch {
-      // ignore close failures during reconnect
-    }
+    try { if (!_sqlite.readonly && !_sqlite.inTransaction) _sqlite.pragma("wal_checkpoint(TRUNCATE)"); } catch {}
+    try { _sqlite.close(); } catch {}
   }
-  _pool = null;
-  _pgPool = null;
-  _sqlite = null;
-  _db = null;
-  _kind = null;
+  _pool = null; _pgPool = null; _sqlite = null; _db = null; _kind = null;
 }
 
 export async function reconnectDatabase() {
@@ -778,58 +518,33 @@ export async function reconnectDatabase() {
 }
 
 export async function getDb() {
-  const active = transactionContext.getStore();
-  if (active) return active.db;
-  if (_db) return _db;
-  return connectDatabase();
+  return transactionContext.getStore()?.db ?? _db ?? connectDatabase();
 }
 
-export function isDatabaseTransactionActive() {
-  return !!transactionContext.getStore();
-}
+export const isDatabaseTransactionActive = () => !!transactionContext.getStore();
 
 export async function afterDatabaseCommit(work: () => Promise<void> | void) {
   const active = transactionContext.getStore();
-  if (active) {
-    active.afterCommit.push(work);
-    return;
-  }
+  if (active) { active.afterCommit.push(work); return; }
   await work();
 }
 
 export async function afterDatabaseTransactionSettled(work: () => Promise<void> | void) {
   const active = transactionContext.getStore();
-  if (active) {
-    active.afterSettled.push(work);
-    return;
-  }
+  if (active) { active.afterSettled.push(work); return; }
   await work();
 }
 
-async function runAfterCommitCallbacks(callbacks: Array<() => Promise<void> | void>) {
+async function runHooks(label: string, callbacks: Array<() => Promise<void> | void>) {
   for (const callback of callbacks) {
-    try {
-      await callback();
-    } catch (error) {
-      console.error("[Database] afterCommit callback failed:", error instanceof Error ? error.message : String(error));
-    }
-  }
-}
-
-async function runAfterSettledCallbacks(callbacks: Array<() => Promise<void> | void>) {
-  for (const callback of callbacks) {
-    try {
-      await callback();
-    } catch (error) {
-      console.error("[Database] afterSettled callback failed:", error instanceof Error ? error.message : String(error));
+    try { await callback(); } catch (error) {
+      console.error(`[Database] ${label} callback failed:`, error instanceof Error ? error.message : String(error));
     }
   }
 }
 
 export async function withDatabaseTransaction<T>(work: () => Promise<T>, options: { retryConflicts?: boolean } = {}): Promise<T> {
-  return reportDatabaseErrors(() => retryTransactionConflicts(
-    state => runDatabaseTransaction(work, state), options.retryConflicts,
-  ));
+  return reportDatabaseErrors(() => retryTransactionConflicts((state) => runDatabaseTransaction(work, state), options.retryConflicts));
 }
 
 async function executeWithTransactionHooks<T>(
@@ -838,12 +553,8 @@ async function executeWithTransactionHooks<T>(
   const afterCommit: Array<() => Promise<void> | void> = [];
   const afterSettled: Array<() => Promise<void> | void> = [];
   let result: T;
-  try {
-    result = await runner(afterCommit, afterSettled);
-  } finally {
-    await runAfterSettledCallbacks(afterSettled);
-  }
-  await runAfterCommitCallbacks(afterCommit);
+  try { result = await runner(afterCommit, afterSettled); } finally { await runHooks("afterSettled", afterSettled); }
+  await runHooks("afterCommit", afterCommit);
   return result;
 }
 
@@ -856,6 +567,7 @@ async function runDatabaseTransaction<T>(work: () => Promise<T>, attempt: Transa
     const { drizzle: drizzleMysql } = await import("drizzle-orm/mysql2");
     return executeWithTransactionHooks(async (afterCommit, afterSettled) => {
       const connection = await pool.getConnection();
+      let rollbackError: unknown = null;
       try {
         await connection.beginTransaction();
         const db = drizzleMysql(reportingDatabaseClient(connection) as any) as Db;
@@ -863,10 +575,10 @@ async function runDatabaseTransaction<T>(work: () => Promise<T>, attempt: Transa
         await connection.commit();
         return result;
       } catch (error) {
-        await connection.rollback().then(() => { attempt.rolledBack = true; }).catch(() => undefined);
+        await connection.rollback().then(() => { attempt.rolledBack = true; }).catch((err) => { rollbackError = err; });
         throw error;
       } finally {
-        connection.release();
+        if (rollbackError) { try { connection.destroy(); } catch {} } else connection.release();
       }
     });
   }
@@ -876,6 +588,7 @@ async function runDatabaseTransaction<T>(work: () => Promise<T>, attempt: Transa
     const { drizzle: drizzlePostgres } = await import("drizzle-orm/node-postgres");
     return executeWithTransactionHooks(async (afterCommit, afterSettled) => {
       const client = await pool.connect();
+      let rollbackError: unknown = null;
       try {
         await client.query("BEGIN");
         const db = drizzlePostgres(reportingDatabaseClient(client) as any) as Db;
@@ -883,10 +596,11 @@ async function runDatabaseTransaction<T>(work: () => Promise<T>, attempt: Transa
         await client.query("COMMIT");
         return result;
       } catch (error) {
-        await client.query("ROLLBACK").then(() => { attempt.rolledBack = true; }).catch(() => undefined);
+        await client.query("ROLLBACK").then(() => { attempt.rolledBack = true; }).catch((err) => { rollbackError = err; });
         throw error;
       } finally {
-        client.release();
+        if (rollbackError) client.release(rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError)));
+        else client.release();
       }
     });
   }
@@ -902,7 +616,7 @@ async function runDatabaseTransaction<T>(work: () => Promise<T>, attempt: Transa
           sqlite.exec("COMMIT");
           return result;
         } catch (error) {
-          try { sqlite.exec("ROLLBACK"); attempt.rolledBack = true; } catch { /* transaction may already be closed */ }
+          try { sqlite.exec("ROLLBACK"); attempt.rolledBack = true; } catch {}
           throw error;
         }
       }, "transaction"));
@@ -918,110 +632,19 @@ export async function withSqliteExclusive<T>(work: (sqlite: SqliteDatabase) => P
   return withSqliteConnectionLock(sqlite, () => work(sqlite), "exclusive");
 }
 
-export function getDatabaseKind() {
-  return _kind;
-}
-
-export function getConfiguredDatabaseKind() {
-  return readDatabaseConfig()?.type ?? null;
-}
-
-export function getSchemaDialect() {
-  return SCHEMA_DIALECT;
-}
-
-export function getPool() {
-  return _pool;
-}
-
-export function getPostgresPool() {
-  return _pgPool;
-}
-
-export function getSqlite() {
-  return _sqlite;
-}
-
-export function requirePool() {
-  if (!_pool) throw new DatabaseNotConfiguredError("MySQL database is not connected");
-  return _pool;
-}
-
-export function requirePostgresPool() {
-  if (!_pgPool) throw new DatabaseNotConfiguredError("PostgreSQL database is not connected");
-  return _pgPool;
-}
-
+export const getDatabaseKind = () => _kind;
+export const getSchemaDialect = () => SCHEMA_DIALECT;
+export const getPool = () => _pool;
+export const getPostgresPool = () => _pgPool;
+export const getSqlite = () => _sqlite;
 export function requireSqlite() {
   if (!_sqlite) throw new DatabaseNotConfiguredError("SQLite database is not connected");
   return _sqlite;
 }
 
-export function requireConnectedDatabase() {
-  if (!_kind || !_db) throw new DatabaseNotConfiguredError();
-  return { kind: _kind, db: _db, pool: _pool, pgPool: _pgPool, sqlite: _sqlite };
-}
-
 function postgresSql(sqlText: string, params: any[] = []) {
   let index = 0;
-  return {
-    text: sqlText.replace(/\?/g, () => `$${++index}`),
-    values: params,
-  };
-}
-
-export async function executeRaw(sqlText: string, params: any[] = []) {
-  return reportDatabaseErrors(() => executeRawImpl(sqlText, params));
-}
-
-async function executeRawImpl(sqlText: string, params: any[] = []) {
-  const active = transactionContext.getStore();
-  const normalizedParams = params.map((value) => normalizeRawValue(value, _kind));
-  if (_kind === "mysql") {
-    const executor = active?.mysqlConnection || _pool;
-    if (!executor) throw new DatabaseNotConfiguredError("MySQL database is not connected");
-    const [result] = await executor.execute(sqlText, normalizedParams);
-    return result as any;
-  }
-  if (_kind === "sqlite") {
-    const sqlite = active?.sqlite || _sqlite;
-    if (!sqlite) throw new DatabaseNotConfiguredError("SQLite database is not connected");
-    return withSqliteConnectionLock(sqlite, () => sqlite.prepare(sqlText).run(...normalizedParams), "executeRaw");
-  }
-  if (_kind === "postgresql") {
-    const executor = active?.postgresClient || _pgPool;
-    if (!executor) throw new DatabaseNotConfiguredError("PostgreSQL database is not connected");
-    const result = await executor.query(postgresSql(sqlText, normalizedParams));
-    return result as any;
-  }
-  throw new DatabaseNotConfiguredError();
-}
-
-export async function queryRaw<T = Record<string, any>>(sqlText: string, params: any[] = []): Promise<T[]> {
-  return reportDatabaseErrors(() => queryRawImpl<T>(sqlText, params));
-}
-
-async function queryRawImpl<T>(sqlText: string, params: any[]): Promise<T[]> {
-  const active = transactionContext.getStore();
-  const normalizedParams = params.map((value) => normalizeRawValue(value, _kind));
-  if (_kind === "mysql") {
-    const executor = active?.mysqlConnection || _pool;
-    if (!executor) throw new DatabaseNotConfiguredError("MySQL database is not connected");
-    const [rows] = await executor.query(sqlText, normalizedParams);
-    return rows as T[];
-  }
-  if (_kind === "sqlite") {
-    const sqlite = active?.sqlite || _sqlite;
-    if (!sqlite) throw new DatabaseNotConfiguredError("SQLite database is not connected");
-    return withSqliteConnectionLock(sqlite, () => sqlite.prepare(sqlText).all(...normalizedParams) as T[], "queryRaw");
-  }
-  if (_kind === "postgresql") {
-    const executor = active?.postgresClient || _pgPool;
-    if (!executor) throw new DatabaseNotConfiguredError("PostgreSQL database is not connected");
-    const result = await executor.query(postgresSql(sqlText, normalizedParams));
-    return result.rows as T[];
-  }
-  throw new DatabaseNotConfiguredError();
+  return { text: sqlText.replace(/\?/g, () => `$${++index}`), values: params };
 }
 
 function normalizeRawValue(value: any, kind = _kind) {
@@ -1030,36 +653,56 @@ function normalizeRawValue(value: any, kind = _kind) {
   return value;
 }
 
-function quoteIdentifier(kind: DatabaseKind, id: string) {
-  if (kind === "mysql") return `\`${id.replace(/`/g, "``")}\``;
-  return `"${id.replace(/"/g, "\"\"")}"`;
+async function runRaw(mode: "execute" | "query", sqlText: string, params: any[]) {
+  const active = transactionContext.getStore();
+  const normalized = params.map((v) => normalizeRawValue(v, _kind));
+  if (_kind === "mysql") {
+    const executor = active?.mysqlConnection || _pool;
+    if (!executor) throw new DatabaseNotConfiguredError("MySQL database is not connected");
+    const [result] = mode === "execute" ? await executor.execute(sqlText, normalized) : await executor.query(sqlText, normalized);
+    return result;
+  }
+  if (_kind === "sqlite") {
+    const sqlite = active?.sqlite || _sqlite;
+    if (!sqlite) throw new DatabaseNotConfiguredError("SQLite database is not connected");
+    return withSqliteConnectionLock(
+      sqlite,
+      () => mode === "execute" ? sqlite.prepare(sqlText).run(...normalized) : sqlite.prepare(sqlText).all(...normalized),
+      mode === "execute" ? "executeRaw" : "queryRaw",
+    );
+  }
+  if (_kind === "postgresql") {
+    const executor = active?.postgresClient || _pgPool;
+    if (!executor) throw new DatabaseNotConfiguredError("PostgreSQL database is not connected");
+    const result = await executor.query(postgresSql(sqlText, normalized));
+    return mode === "execute" ? result : result.rows;
+  }
+  throw new DatabaseNotConfiguredError();
 }
 
-export function quoteDbIdentifier(id: string) {
-  if (!_kind) return `"${id}"`;
-  return quoteIdentifier(_kind, id);
-}
+export const executeRaw = (sqlText: string, params: any[] = []) =>
+  reportDatabaseErrors(() => runRaw("execute", sqlText, params));
 
-export function rawAffectedRows(result: any) {
-  return Number(result?.affectedRows ?? result?.changes ?? result?.rowCount ?? 0);
-}
+export const queryRaw = <T = Record<string, any>>(sqlText: string, params: any[] = []): Promise<T[]> =>
+  reportDatabaseErrors(() => runRaw("query", sqlText, params) as Promise<T[]>);
+
+const quoteIdentifier = (kind: DatabaseKind, id: string) =>
+  kind === "mysql" ? `\`${id.replace(/`/g, "``")}\`` : `"${id.replace(/"/g, "\"\"")}"`;
+
+export const quoteDbIdentifier = (id: string) => _kind ? quoteIdentifier(_kind, id) : `"${id}"`;
+export const rawAffectedRows = (result: any) => Number(result?.affectedRows ?? result?.changes ?? result?.rowCount ?? 0);
 
 export async function insertAndGetId(tableName: string, values: Record<string, any>): Promise<number> {
   if (!_kind) throw new DatabaseNotConfiguredError();
-  const columns = Object.keys(values).filter((key) => values[key] !== undefined);
-  const placeholders = columns.map(() => "?").join(", ");
-  const quoted = columns.map((key) => quoteIdentifier(_kind as DatabaseKind, key)).join(", ");
-  const table = quoteIdentifier(_kind as DatabaseKind, tableName);
-  const returning = _kind === "postgresql" ? " RETURNING id" : "";
+  const columns = Object.keys(values).filter((k) => values[k] !== undefined);
+  const quoted = columns.map((k) => quoteIdentifier(_kind as DatabaseKind, k)).join(", ");
   const result: any = await executeRaw(
-    `INSERT INTO ${table} (${quoted}) VALUES (${placeholders})${returning}`,
-    columns.map((key) => normalizeRawValue(values[key], _kind)),
+    `INSERT INTO ${quoteIdentifier(_kind as DatabaseKind, tableName)} (${quoted}) VALUES (${columns.map(() => "?").join(", ")})${_kind === "postgresql" ? " RETURNING id" : ""}`,
+    columns.map((k) => normalizeRawValue(values[k], _kind)),
   );
   if (_kind === "postgresql") return Number(result?.rows?.[0]?.id || 0);
   if (_kind === "sqlite") return Number(result?.lastInsertRowid || 0);
   return Number(result?.insertId || 0);
 }
 
-export function nowDate() {
-  return new Date();
-}
+export const nowDate = () => new Date();

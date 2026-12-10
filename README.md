@@ -56,7 +56,7 @@ services:
   - **`54321`（Web 管理端口）**：仅提供前端页面与管理后台 `/api/trpc`（访问 `/api/agent/*` 返回 `404`），可在 WAF / 防火墙安心配置严格人机质询、管理员 IP 白名单或仅内网访问，不影响节点通信。
   - **`54322`（Agent 通信端口）**：仅提供 HMAC+AES-256-CTR 加密签名的 `/api/agent/*` 接口与健康检查（访问网页与后台返回 `404`），可在防火墙仅放行节点 IP 或套用纯 API / 长连接防护规则，不暴露管理后台登录面。
 - **自定义宿主机端口**：只需修改 `ports` 冒号左侧的宿主机端口（如 `"8080:54321"`、`"8081:54322"`），右侧 `:54321` / `:54322` 保持不变，保存后执行 `docker compose up -d`。如修改了 `54322` 的宿主机映射端口或使用了反向代理域名，请在「系统设置 → 面板后端地址」填写 Agent 实际可达的地址（如 `http://服务器IP:8081` 或 `https://agent.example.com`）。
-- **数据持久化与外部数据库**：所有持久化文件保存在 `docker-compose.yml` 同级的 `./data` 目录（SQLite 数据库 `./data/justforward.db`、日志 `./data/logs/`、自动生成的会话密钥 `./data/jwt.secret`）。如需使用外部 MySQL（8.0.13+）或 PostgreSQL（12+），启动后直接进入面板「系统设置 → 数据库配置」在线测试并一键迁移（配置自动持久化到 `./data/database.json`）。
+- **数据持久化与外部数据库**：所有持久化文件保存在 `docker-compose.yml` 同级的 `./data` 目录（SQLite 数据库 `./data/justforward.db`、日志 `./data/logs/`、自动生成的会话密钥 `./data/jwt.secret`）。如需使用外部 MySQL（8.0.13+）或 PostgreSQL（12+），启动后直接进入面板「系统设置 → 备份恢复 → 数据库在线切换」在线测试并一键迁移（配置自动持久化到 `./data/database.json`）。
 - **界面语言**：自动跟随浏览器语言切换（简体中文 / English），页面右上角可随时手动切换。
 
 ### 3. 面板常用维护命令
@@ -78,7 +78,7 @@ docker exec -u justforward:justforward -it justforward-panel node dist/reset-adm
 docker compose down && rm -rf ./data docker-compose.yml
 ```
 
-> 面板镜像同步发布至 `ghcr.io/crazy0x70/justforward` 与国内镜像 `docker.cnb.cool/crazy0x70/justforward`（均支持 `linux/amd64` 与 `linux/arm64`）；节点 Agent 与加固 GOST 运行时二进制同步发布在 [GitHub Releases](https://github.com/crazy0x70/JustForward/releases) 与 [CNB Releases](https://cnb.cool/crazy0x70/JustForward/-/releases)。在面板「系统设置 → GitHub 下载加速地址」填写 `https://cnb.cool/crazy0x70/JustForward` 后，面板更新检查、节点安装命令及在线自升级均会自动优先使用 CNB 国内源并在失败时回退 GitHub。
+> 面板镜像同步发布至 `ghcr.io/crazy0x70/justforward` 与国内镜像 `docker.cnb.cool/crazy0x70/justforward`（均支持 `linux/amd64` 与 `linux/arm64`）；节点 Agent、加固 GOST（`gost-amd64` / `gost-arm64`）与加固 Realm（`realm-amd64` / `realm-arm64`）运行时二进制及 `SHA256SUMS` 校验文件（共 7 项发布资产）同步发布在 [GitHub Releases](https://github.com/crazy0x70/JustForward/releases) 与 [CNB Releases](https://cnb.cool/crazy0x70/JustForward/-/releases)。面板更新检查、节点安装脚本与 Agent 在线自升级均会在各自所在主机自动测试 GitHub 与 CNB 延迟，优先选择低延迟源并在失败时自动回退备用源，无需手动配置加速地址。
 
 ## 首次登录与节点接入（Agent）
 
@@ -96,13 +96,13 @@ curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts
 非交互 / 自动化参数示例（也可在面板「主机监控 → 添加主机」直接复制专属安装命令；代理配置保存在 `/etc/justforward/agent/config.json` 的 `proxyUrl`，仅用于面板通信与二进制下载，详见 [Agent 代理指南](docs/guide/agent-proxy-manager.md)）：
 
 ```bash
-# 直连安装（可追加 --version vX.Y.Z 指定版本）
+# 安装（脚本会自动测试 GitHub / CNB 延迟并选择较快源；可追加 --version vX.Y.Z 指定版本）
 curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
   sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
 
-# 中国大陆主机使用 CNB 国内源安装（等价于 --github-accelerator https://cnb.cool/crazy0x70/JustForward）
+# 中国大陆主机可直接从 CNB 拉取安装脚本（脚本内同样自动测速选择 GitHub / CNB 下载源）
 curl -fsSL 'https://cnb.cool/crazy0x70/JustForward/-/git/raw/main/scripts/install-agent.sh' | \
-  sh -s -- --cnb --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
+  sh -s -- --panel 'https://panel.example.com' --token 'YOUR_AGENT_TOKEN'
 
 # 通过代理安装
 curl --proxy 'socks5h://127.0.0.1:1080' -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts/install-agent.sh' | \
@@ -124,7 +124,7 @@ curl -fsSL 'https://raw.githubusercontent.com/crazy0x70/JustForward/main/scripts
 | 宿主机数据目录 | `./data`（`docker-compose.yml` 同级目录） | 挂载至容器 `/data`，保存 SQLite（`./data/justforward.db`）、外部库配置（`./data/database.json`）、日志（`./data/logs/`）与内部会话密钥（`./data/jwt.secret`） |
 | Web 管理端口 | `54321:54321`（容器内固定 `54321`） | 仅提供 Web UI 与后台 API（屏蔽 `/api/agent/*`）；改对外端口只需改左侧宿主机端口 |
 | Agent 通信端口 | `54322:54322`（容器内固定 `54322`） | 默认开启，仅提供 Agent 加密接口（屏蔽 Web UI 与后台 API）；直连默认自动生成 `:54322` |
-| 数据库 | 默认 `sqlite`（`./data/justforward.db`） | 支持 `sqlite`、`mysql`（8.0.13+）、`postgresql`（12+）；可在后台「系统设置」在线迁移切换 |
+| 数据库 | 默认 `sqlite`（`./data/justforward.db`） | 支持 `sqlite`、`mysql`（8.0.13+）、`postgresql`（12+）；可在后台「系统设置 → 备份恢复 → 数据库在线切换」在线迁移切换 |
 | Agent 配置 | `/etc/justforward/agent/config.json`（多面板槽位：`/etc/justforward/instances/<key>/agent/config.json`） | 面板地址、节点令牌及可选 `proxyUrl` |
 | 备份与恢复 | 系统设置 → 备份恢复 | 支持无密码导出与 AES-256-GCM 加密备份 |
 

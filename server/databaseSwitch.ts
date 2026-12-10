@@ -27,17 +27,11 @@ import { exportMigrationSnapshot, summarizeMigrationSnapshot, type MigrationSnap
 import { maintainPostgresqlDatabase } from "./postgresqlMaintenance";
 import { MYSQL_COMPATIBILITY_FLAGS } from "./mysqlCompatibility";
 import { guardDatabasePool, withDatabaseMaintenanceBudget } from "./databaseNetworkGuard";
+import { rowBool } from "./repositories/repositoryUtils";
 
 export type DatabaseSwitchJobStatus = "pending" | "running" | "success" | "failed";
 export type DatabaseSwitchStage =
-  | "connection"
-  | "permissions"
-  | "schema"
-  | "target-check"
-  | "export"
-  | "transfer"
-  | "optimize"
-  | "switch";
+  | "connection" | "permissions" | "schema" | "target-check" | "export" | "transfer" | "optimize" | "switch";
 
 export type DatabaseSwitchFailure = {
   code: string;
@@ -90,7 +84,7 @@ type TargetSession =
   | { kind: "sqlite"; executor: SqliteDatabase };
 
 const jobs = new Map<string, DatabaseSwitchJob>();
-const tableDefs = new Map(getDatabaseTableDefs().map((table) => [table.name, table]));
+const tableDefs = new Map(getDatabaseTableDefs().map((t) => [t.name, t]));
 let activeJobId: string | null = null;
 let restartScheduled = false;
 
@@ -106,14 +100,7 @@ const databaseSwitchStages: Record<DatabaseSwitchStage, { label: string; detail:
 };
 
 export function getDatabaseSwitchStagePlan(targetType: DatabaseKind): DatabaseSwitchStage[] {
-  const stages: DatabaseSwitchStage[] = [
-    "connection",
-    "permissions",
-    "schema",
-    "target-check",
-    "export",
-    "transfer",
-  ];
+  const stages: DatabaseSwitchStage[] = ["connection", "permissions", "schema", "target-check", "export", "transfer"];
   if (targetType === "postgresql") stages.push("optimize");
   stages.push("switch");
   return stages;
@@ -130,31 +117,21 @@ function setJob(job: DatabaseSwitchJob, patch: Partial<DatabaseSwitchJob>) {
 
 function setJobStage(job: DatabaseSwitchJob, stage: DatabaseSwitchStage, patch: Partial<DatabaseSwitchJob> = {}) {
   const plan = getDatabaseSwitchStagePlan(job.targetType || "sqlite");
-  const definition = databaseSwitchStages[stage];
-  const stageChanged = job.stage !== stage;
+  const def = databaseSwitchStages[stage];
   setJob(job, {
     stage,
     stageIndex: Math.max(1, plan.indexOf(stage) + 1),
     stageTotal: plan.length,
-    step: definition.label,
-    detail: definition.detail,
-    ...(stageChanged ? { stageStartedAt: Date.now() } : {}),
+    step: def.label,
+    detail: def.detail,
+    ...(job.stage !== stage ? { stageStartedAt: Date.now() } : {}),
     ...patch,
   });
 }
 
-function databaseErrorMessage(error: unknown) {
-  return error instanceof Error ? error.message : String(error || "未知数据库错误");
-}
-
-function databaseErrorCode(error: unknown) {
-  if (!error || typeof error !== "object") return "";
-  return String((error as { code?: unknown }).code || "").trim();
-}
-
-function postgresIdentifier(value: string) {
-  return `"${String(value).replace(/"/g, '""')}"`;
-}
+const databaseErrorMessage = (error: unknown) => error instanceof Error ? error.message : String(error || "未知数据库错误");
+const databaseErrorCode = (error: unknown) => (error && typeof error === "object" ? String((error as { code?: unknown }).code || "").trim() : "");
+const quote = (kind: DatabaseKind, id: string) => kind === "mysql" ? `\`${id.replace(/`/g, "``")}\`` : `"${String(id).replace(/"/g, '""')}"`;
 
 export function describeDatabaseSwitchFailure(error: unknown, target: DatabaseConfig): DatabaseSwitchFailure {
   const detail = databaseErrorMessage(error);
@@ -167,7 +144,7 @@ export function describeDatabaseSwitchFailure(error: unknown, target: DatabaseCo
       message: `PostgreSQL 账号 ${user} 没有在 ${schema} Schema 中创建和维护数据表的权限。`,
       detail,
       suggestion: "请使用数据库管理员授予该账号 Schema 的 USAGE、CREATE 权限，或将目标数据库及 Schema 的所有者改为该账号，然后重新测试连接。",
-      suggestionCommand: `GRANT USAGE, CREATE ON SCHEMA ${postgresIdentifier(schema)} TO ${postgresIdentifier(user)};`,
+      suggestionCommand: `GRANT USAGE, CREATE ON SCHEMA ${quote("postgresql", schema)} TO ${quote("postgresql", user)};`,
     };
   }
   if (target.type === "postgresql" && (nativeCode === "42501" || /permission denied/i.test(detail))) {
@@ -190,10 +167,7 @@ export function describeDatabaseSwitchFailure(error: unknown, target: DatabaseCo
       suggestion: "请授予目标数据库的 CREATE、ALTER、INDEX、SELECT、INSERT、UPDATE、DELETE、DROP 权限后重新测试连接。",
     };
   }
-  if (target.type === "sqlite" && (
-    /readonly|read-only|unable to open database file/i.test(detail)
-    || nativeCode.startsWith("SQLITE_READONLY")
-  )) {
+  if (target.type === "sqlite" && (/readonly|read-only|unable to open database file/i.test(detail) || nativeCode.startsWith("SQLITE_READONLY"))) {
     return {
       code: "SQLITE_NOT_WRITABLE",
       message: "SQLite 数据文件或所在目录不可写。",
@@ -201,16 +175,11 @@ export function describeDatabaseSwitchFailure(error: unknown, target: DatabaseCo
       suggestion: "请检查面板进程对 SQLite 文件及其所在目录的读写权限和剩余磁盘空间。",
     };
   }
-  return {
-    code: nativeCode || "DATABASE_SWITCH_FAILED",
-    message: detail,
-    detail,
-  };
+  return { code: nativeCode || "DATABASE_SWITCH_FAILED", message: detail, detail };
 }
 
 class DatabaseSwitchValidationError extends Error {
   readonly failure: DatabaseSwitchFailure;
-
   constructor(failure: DatabaseSwitchFailure) {
     super([
       failure.message,
@@ -222,13 +191,10 @@ class DatabaseSwitchValidationError extends Error {
   }
 }
 
-export function getDatabaseSwitchJob(id: string) {
-  return jobs.get(id) || null;
-}
+export const getDatabaseSwitchJob = (id: string) => jobs.get(id) || null;
 
 export function getDatabaseSwitchStatus() {
   const current = readDatabaseConfig();
-  const activeJob = activeJobId ? getDatabaseSwitchJob(activeJobId) : null;
   return {
     current: maskDatabaseConfig(current),
     currentType: current?.type ?? null,
@@ -236,7 +202,7 @@ export function getDatabaseSwitchStatus() {
     schemaDialect: getSchemaDialect(),
     defaultSqlitePath: defaultSqlitePath(),
     blockedReason: databaseEnvironmentOverrideReason(),
-    activeJob,
+    activeJob: activeJobId ? getDatabaseSwitchJob(activeJobId) : null,
   };
 }
 
@@ -253,36 +219,22 @@ function databaseEnvironmentOverrideReason() {
   return null;
 }
 
-function normalizeMysqlConfig(config: DatabaseConfig & { type: "mysql" }) {
+function normalizeNetConfig(cfg: { host: string; port?: number; user: string; password?: string; database: string; ssl?: boolean }, defaultPort: number) {
   return {
-    host: config.mysql.host.trim(),
-    port: Number(config.mysql.port || 3306),
-    user: config.mysql.user.trim(),
-    password: config.mysql.password || "",
-    database: config.mysql.database.trim(),
-    ssl: !!config.mysql.ssl,
+    host: cfg.host.trim(),
+    port: Number(cfg.port || defaultPort),
+    user: cfg.user.trim(),
+    password: cfg.password || "",
+    database: cfg.database.trim(),
+    ssl: !!cfg.ssl,
   };
 }
 
-function normalizePostgresqlConfig(config: DatabaseConfig & { type: "postgresql" }) {
-  return {
-    host: config.postgresql.host.trim(),
-    port: Number(config.postgresql.port || 5432),
-    user: config.postgresql.user.trim(),
-    password: config.postgresql.password || "",
-    database: config.postgresql.database.trim(),
-    ssl: !!config.postgresql.ssl,
-  };
-}
-
-function normalizeSqlitePath(config: DatabaseConfig & { type: "sqlite" }) {
-  return resolveSqliteFilePath(config.sqlite.path);
-}
-
-function isInsideDirectory(filePath: string, dirPath: string) {
+const normalizeSqlitePath = (config: DatabaseConfig & { type: "sqlite" }) => resolveSqliteFilePath(config.sqlite.path);
+const isInsideDirectory = (filePath: string, dirPath: string) => {
   const rel = path.relative(dirPath, filePath);
   return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
-}
+};
 
 export function assertSqliteTargetPersistable(target: DatabaseConfig) {
   if (target.type !== "sqlite" || !isDockerRuntime()) return;
@@ -301,24 +253,10 @@ export function assertSqliteTargetPersistable(target: DatabaseConfig) {
 
 function sameDatabaseLocation(a: DatabaseConfig | null, b: DatabaseConfig) {
   if (!a || a.type !== b.type) return false;
-  if (a.type === "sqlite" && b.type === "sqlite") {
-    return resolveSqliteFilePath(a.sqlite.path) === normalizeSqlitePath(b);
-  }
-  if (a.type === "mysql" && b.type === "mysql") {
-    const left = normalizeMysqlConfig(a);
-    const right = normalizeMysqlConfig(b);
-    return left.host.toLowerCase() === right.host.toLowerCase()
-      && left.port === right.port
-      && left.database === right.database;
-  }
-  if (a.type === "postgresql" && b.type === "postgresql") {
-    const left = normalizePostgresqlConfig(a);
-    const right = normalizePostgresqlConfig(b);
-    return left.host.toLowerCase() === right.host.toLowerCase()
-      && left.port === right.port
-      && left.database === right.database;
-  }
-  return false;
+  if (a.type === "sqlite" && b.type === "sqlite") return normalizeSqlitePath(a) === normalizeSqlitePath(b);
+  const left = a.type === "mysql" ? normalizeNetConfig(a.mysql, 3306) : a.type === "postgresql" ? normalizeNetConfig(a.postgresql, 5432) : null;
+  const right = b.type === "mysql" ? normalizeNetConfig(b.mysql, 3306) : b.type === "postgresql" ? normalizeNetConfig(b.postgresql, 5432) : null;
+  return Boolean(left && right && left.host.toLowerCase() === right.host.toLowerCase() && left.port === right.port && left.database === right.database);
 }
 
 function assertSwitchAllowed(target: DatabaseConfig) {
@@ -337,11 +275,7 @@ export async function testDatabaseSwitchTarget(target: DatabaseConfig) {
     await testDatabaseConnection(target);
     handle = await openTarget(target);
     const checks = await verifyTargetWriteAccess(handle);
-    return {
-      success: true,
-      message: "目标数据库连接及迁移写入权限验证通过",
-      checks,
-    };
+    return { success: true, message: "目标数据库连接及迁移写入权限验证通过", checks };
   } catch (error) {
     throw new DatabaseSwitchValidationError(describeDatabaseSwitchFailure(error, target));
   } finally {
@@ -350,43 +284,24 @@ export async function testDatabaseSwitchTarget(target: DatabaseConfig) {
 }
 
 function mysqlPoolOptions(config: DatabaseConfig & { type: "mysql" }): PoolOptions {
-  const mysqlConfig = normalizeMysqlConfig(config);
+  const cfg = normalizeNetConfig(config.mysql, 3306);
   const pool = getDatabasePoolSettings();
   return {
-    host: mysqlConfig.host,
-    port: mysqlConfig.port,
-    user: mysqlConfig.user,
-    password: mysqlConfig.password,
-    database: mysqlConfig.database,
-    waitForConnections: true,
-    connectionLimit: pool.maxOpen,
-    maxIdle: pool.maxIdle,
-    idleTimeout: pool.idleTimeoutMillis,
-    queueLimit: pool.queueLimit,
-    connectTimeout: pool.connectTimeoutMillis,
-    timezone: "+00:00",
-    dateStrings: false,
-    flags: MYSQL_COMPATIBILITY_FLAGS,
-    ssl: mysqlConfig.ssl ? {} : undefined,
+    host: cfg.host, port: cfg.port, user: cfg.user, password: cfg.password, database: cfg.database,
+    waitForConnections: true, connectionLimit: pool.maxOpen, maxIdle: pool.maxIdle,
+    idleTimeout: pool.idleTimeoutMillis, queueLimit: pool.queueLimit, connectTimeout: pool.connectTimeoutMillis,
+    timezone: "+00:00", dateStrings: false, flags: MYSQL_COMPATIBILITY_FLAGS, ssl: cfg.ssl ? {} : undefined,
   };
 }
 
 function postgresqlPoolOptions(config: DatabaseConfig & { type: "postgresql" }): pg.PoolConfig {
-  const postgresqlConfig = normalizePostgresqlConfig(config);
+  const cfg = normalizeNetConfig(config.postgresql, 5432);
   const pool = getDatabasePoolSettings();
   const options: pg.PoolConfig & { min?: number; maxLifetimeSeconds?: number } = {
-    host: postgresqlConfig.host,
-    port: postgresqlConfig.port,
-    user: postgresqlConfig.user,
-    password: postgresqlConfig.password,
-    database: postgresqlConfig.database,
-    max: pool.maxOpen,
-    min: pool.maxIdle,
-    idleTimeoutMillis: pool.idleTimeoutMillis,
-    connectionTimeoutMillis: pool.connectTimeoutMillis,
-    maxLifetimeSeconds: pool.maxLifetimeSeconds,
-    // Keep PostgreSQL TLS certificate verification enabled by default.
-    ssl: postgresqlConfig.ssl ? true : undefined,
+    host: cfg.host, port: cfg.port, user: cfg.user, password: cfg.password, database: cfg.database,
+    max: pool.maxOpen, min: pool.maxIdle, idleTimeoutMillis: pool.idleTimeoutMillis,
+    connectionTimeoutMillis: pool.connectTimeoutMillis, maxLifetimeSeconds: pool.maxLifetimeSeconds,
+    ssl: cfg.ssl ? true : undefined,
   };
   return options;
 }
@@ -417,38 +332,19 @@ async function openTarget(config: DatabaseConfig): Promise<TargetHandle> {
 
 async function closeTarget(handle: TargetHandle | null) {
   if (!handle) return;
-  if (handle.kind === "mysql") {
-    await handle.pool.end().catch(() => undefined);
+  if (handle.kind === "sqlite") {
+    try { handle.sqlite.close(); } catch { /* Ignore close failures during cleanup. */ }
     return;
   }
-  if (handle.kind === "postgresql") {
-    await handle.pool.end().catch(() => undefined);
-    return;
-  }
-  try {
-    handle.sqlite.close();
-  } catch {
-    // Ignore close failures during cleanup.
-  }
+  await handle.pool.end().catch(() => undefined);
 }
 
-function quote(kind: DatabaseKind, id: string) {
-  if (kind === "mysql") return `\`${id.replace(/`/g, "``")}\``;
-  return `"${id.replace(/"/g, "\"\"")}"`;
-}
-
-export function databaseSwitchProbeValueType(kind: DatabaseKind) {
-  // MySQL cannot index TEXT without a prefix length. The probe only stores a
-  // short marker, so use the same utf8mb4-safe indexed width as the schema.
-  return kind === "mysql" ? "VARCHAR(191)" : "TEXT";
-}
+// MySQL cannot index TEXT without a prefix length; use utf8mb4-safe indexed width.
+export const databaseSwitchProbeValueType = (kind: DatabaseKind) => kind === "mysql" ? "VARCHAR(191)" : "TEXT";
 
 function postgresSql(sqlText: string, params: any[] = []) {
   let index = 0;
-  return {
-    text: sqlText.replace(/\?/g, () => `$${++index}`),
-    values: params,
-  };
+  return { text: sqlText.replace(/\?/g, () => `$${++index}`), values: params };
 }
 
 function normalizeTargetValue(value: any, kind: DatabaseKind) {
@@ -458,48 +354,27 @@ function normalizeTargetValue(value: any, kind: DatabaseKind) {
 }
 
 async function targetQuery<T = Record<string, any>>(session: TargetSession, sqlText: string, params: any[] = []): Promise<T[]> {
-  const normalized = params.map((value) => normalizeTargetValue(value, session.kind));
-  if (session.kind === "mysql") {
-    const [rows] = await session.executor.query(sqlText, normalized);
-    return rows as T[];
-  }
-  if (session.kind === "postgresql") {
-    const result = await session.executor.query(postgresSql(sqlText, normalized));
-    return result.rows as T[];
-  }
+  const normalized = params.map((v) => normalizeTargetValue(v, session.kind));
+  if (session.kind === "mysql") return (await session.executor.query(sqlText, normalized))[0] as T[];
+  if (session.kind === "postgresql") return (await session.executor.query(postgresSql(sqlText, normalized))).rows as T[];
   return session.executor.prepare(sqlText).all(...normalized) as T[];
 }
 
 async function targetExecute(session: TargetSession, sqlText: string, params: any[] = []) {
-  const normalized = params.map((value) => normalizeTargetValue(value, session.kind));
-  if (session.kind === "mysql") {
-    const [result] = await session.executor.execute(sqlText, normalized);
-    return result;
-  }
-  if (session.kind === "postgresql") {
-    return session.executor.query(postgresSql(sqlText, normalized));
-  }
+  const normalized = params.map((v) => normalizeTargetValue(v, session.kind));
+  if (session.kind === "mysql") return (await session.executor.execute(sqlText, normalized))[0];
+  if (session.kind === "postgresql") return session.executor.query(postgresSql(sqlText, normalized));
   return session.executor.prepare(sqlText).run(...normalized);
 }
 
 async function withTargetSession<T>(handle: TargetHandle, action: (session: TargetSession) => Promise<T>) {
+  if (handle.kind === "sqlite") return action({ kind: "sqlite", executor: handle.sqlite });
   if (handle.kind === "mysql") {
-    const connection = await handle.pool.getConnection();
-    try {
-      return await action({ kind: "mysql", executor: connection });
-    } finally {
-      connection.release();
-    }
+    const conn = await handle.pool.getConnection();
+    try { return await action({ kind: "mysql", executor: conn }); } finally { conn.release(); }
   }
-  if (handle.kind === "postgresql") {
-    const client = await handle.pool.connect();
-    try {
-      return await action({ kind: "postgresql", executor: client });
-    } finally {
-      client.release();
-    }
-  }
-  return action({ kind: "sqlite", executor: handle.sqlite });
+  const client = await handle.pool.connect();
+  try { return await action({ kind: "postgresql", executor: client }); } finally { client.release(); }
 }
 
 async function verifyTargetWriteAccess(handle: TargetHandle) {
@@ -507,43 +382,23 @@ async function verifyTargetWriteAccess(handle: TargetHandle) {
   const table = `_justforward_switch_probe_${suffix}`;
   const index = `_justforward_switch_probe_idx_${suffix}`;
   await withTargetSession(handle, async (session) => {
-    const tableName = quote(session.kind, table);
+    const q = (id: string) => quote(session.kind, id);
+    const tableName = q(table);
     let created = false;
     let operationError: unknown;
     try {
-      await targetExecute(
-        session,
-        `CREATE TABLE ${tableName} (${quote(session.kind, "id")} INTEGER PRIMARY KEY, ${quote(session.kind, "value")} ${databaseSwitchProbeValueType(session.kind)} NOT NULL)`,
-      );
+      await targetExecute(session, `CREATE TABLE ${tableName} (${q("id")} INTEGER PRIMARY KEY, ${q("value")} ${databaseSwitchProbeValueType(session.kind)} NOT NULL)`);
       created = true;
-      await targetExecute(
-        session,
-        `INSERT INTO ${tableName} (${quote(session.kind, "id")}, ${quote(session.kind, "value")}) VALUES (?, ?)`,
-        [1, "justforward-write-check"],
-      );
-      await targetExecute(
-        session,
-        `UPDATE ${tableName} SET ${quote(session.kind, "value")} = ? WHERE ${quote(session.kind, "id")} = ?`,
-        ["justforward-update-check", 1],
-      );
-      await targetExecute(
-        session,
-        `ALTER TABLE ${tableName} ADD COLUMN ${quote(session.kind, "checked")} INTEGER DEFAULT 0`,
-      );
-      await targetExecute(
-        session,
-        `CREATE INDEX ${quote(session.kind, index)} ON ${tableName} (${quote(session.kind, "value")})`,
-      );
-      await targetExecute(session, `DELETE FROM ${tableName} WHERE ${quote(session.kind, "id")} = ?`, [1]);
+      await targetExecute(session, `INSERT INTO ${tableName} (${q("id")}, ${q("value")}) VALUES (?, ?)`, [1, "justforward-write-check"]);
+      await targetExecute(session, `UPDATE ${tableName} SET ${q("value")} = ? WHERE ${q("id")} = ?`, ["justforward-update-check", 1]);
+      await targetExecute(session, `ALTER TABLE ${tableName} ADD COLUMN ${q("checked")} INTEGER DEFAULT 0`);
+      await targetExecute(session, `CREATE INDEX ${q(index)} ON ${tableName} (${q("value")})`);
+      await targetExecute(session, `DELETE FROM ${tableName} WHERE ${q("id")} = ?`, [1]);
     } catch (error) {
       operationError = error;
     }
     if (created) {
-      try {
-        await targetExecute(session, `DROP TABLE ${tableName}`);
-      } catch (error) {
-        operationError ||= error;
-      }
+      try { await targetExecute(session, `DROP TABLE ${tableName}`); } catch (error) { operationError ||= error; }
     }
     if (operationError) throw operationError;
   });
@@ -551,11 +406,10 @@ async function verifyTargetWriteAccess(handle: TargetHandle) {
 }
 
 function normalizeColumnValue(value: any, kind: DatabaseKind, column: ColumnDef) {
-  if (value === undefined) return undefined;
-  if (value === null) return null;
+  if (value === undefined || value === null) return value;
   if (value instanceof Date) return Math.floor(value.getTime() / 1000);
   if (column.type === "bool") {
-    const boolValue = value === true || value === 1 || value === "1" || String(value).toLowerCase() === "true";
+    const boolValue = rowBool(value);
     return kind === "postgresql" ? boolValue : boolValue ? 1 : 0;
   }
   if (column.type === "id" || column.type === "int" || column.type === "epoch") {
@@ -567,9 +421,7 @@ function normalizeColumnValue(value: any, kind: DatabaseKind, column: ColumnDef)
     const numberValue = Number(value);
     return Number.isFinite(numberValue) ? numberValue : value;
   }
-  if (column.type === "bigint" && typeof value === "bigint") {
-    return value.toString();
-  }
+  if (column.type === "bigint" && typeof value === "bigint") return value.toString();
   return value;
 }
 
@@ -582,29 +434,24 @@ async function targetTableCount(session: TargetSession, table: string) {
 }
 
 async function isUntouchedBootstrapDatabase(session: TargetSession): Promise<boolean> {
+  const q = (id: string) => quote(session.kind, id);
   const userRows = await targetQuery<{ username?: unknown; role?: unknown; mustChangePassword?: unknown }>(
     session,
-    `SELECT ${quote(session.kind, "username")}, ${quote(session.kind, "role")}, ${quote(session.kind, "mustChangePassword")} FROM ${quote(session.kind, "users")} LIMIT 2`,
+    `SELECT ${q("username")}, ${q("role")}, ${q("mustChangePassword")} FROM ${q("users")} LIMIT 2`,
   );
   if (userRows.length !== 1) return false;
   const row = userRows[0];
-  const mustChange = row.mustChangePassword === true
-    || Number(row.mustChangePassword) === 1
-    || String(row.mustChangePassword ?? "").trim().toLowerCase() === "true";
-  if (String(row.username ?? "") !== "JustForward" || String(row.role ?? "") !== "admin" || !mustChange) {
+  if (String(row.username ?? "") !== "JustForward" || String(row.role ?? "") !== "admin" || !rowBool(row.mustChangePassword)) {
     return false;
   }
-  const sessionCount = await targetTableCount(session, "auth_sessions").catch(() => 0);
-  return sessionCount === 0;
+  return (await targetTableCount(session, "auth_sessions").catch(() => 0)) === 0;
 }
 
 async function assertTargetHasNoBusinessData(session: TargetSession) {
   const blockingTables: string[] = [];
   for (const table of MIGRATION_TABLES) {
     const count = await targetTableCount(session, table);
-    if (table !== "system_settings" && count > 0) {
-      blockingTables.push(`${table}(${count})`);
-    }
+    if (table !== "system_settings" && count > 0) blockingTables.push(`${table}(${count})`);
   }
   if (blockingTables.length === 1 && blockingTables[0] === "users(1)" && await isUntouchedBootstrapDatabase(session)) {
     await targetExecute(session, `DELETE FROM ${quote(session.kind, "users")}`);
@@ -623,20 +470,17 @@ async function insertTargetRow(session: TargetSession, table: string, row: Recor
     if (!key) return false;
     await targetExecute(session, `DELETE FROM ${quote(session.kind, table)} WHERE ${quote(session.kind, "key")} = ?`, [key]);
   }
-  const columns = tableDef.columns.filter((column) => row[column.name] !== undefined);
+  const columns = tableDef.columns.filter((c) => row[c.name] !== undefined);
   if (columns.length === 0) return false;
-  const columnSql = columns.map((column) => quote(session.kind, column.name)).join(", ");
-  const placeholders = columns.map(() => "?").join(", ");
-  const values = columns.map((column) => normalizeColumnValue(row[column.name], session.kind, column));
   await targetExecute(
     session,
-    `INSERT INTO ${quote(session.kind, table)} (${columnSql}) VALUES (${placeholders})`,
-    values,
+    `INSERT INTO ${quote(session.kind, table)} (${columns.map((c) => quote(session.kind, c.name)).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+    columns.map((c) => normalizeColumnValue(row[c.name], session.kind, c)),
   );
   return true;
 }
 
-function databaseSettingsForTarget(target: DatabaseConfig) {
+function databaseSettingsForTarget(target: DatabaseConfig): Record<string, string> {
   return {
     databaseConfigured: "true",
     databaseType: target.type,
@@ -649,21 +493,14 @@ function databaseSettingsForTarget(target: DatabaseConfig) {
     sqlitePath: target.type === "sqlite" ? normalizeSqlitePath(target) : "",
     setupDataChoice: "use-existing",
     databaseSwitchLastAt: String(Math.floor(Date.now() / 1000)),
-  } satisfies Record<string, string>;
-}
-
-async function upsertTargetSetting(session: TargetSession, key: string, value: string | null) {
-  const now = Math.floor(Date.now() / 1000);
-  await insertTargetRow(session, "system_settings", { key, value, updatedAt: now });
+  };
 }
 
 async function syncTargetPostgresqlSequences(session: TargetSession) {
   if (session.kind !== "postgresql") return;
   for (const table of [...MIGRATION_TABLES, "auth_sessions"]) {
-    const tableDef = tableDefs.get(table);
-    if (!tableDef?.columns.some((column) => column.type === "id")) continue;
-    const tableName = quote("postgresql", table);
-    const maxId = `(SELECT COALESCE(MAX(${quote("postgresql", "id")}), 0) FROM ${tableName})`;
+    if (!tableDefs.get(table)?.columns.some((c) => c.type === "id")) continue;
+    const maxId = `(SELECT COALESCE(MAX(${quote("postgresql", "id")}), 0) FROM ${quote("postgresql", table)})`;
     await targetExecute(
       session,
       `SELECT CASE WHEN pg_get_serial_sequence(?, 'id') IS NOT NULL THEN setval(pg_get_serial_sequence(?, 'id')::regclass, GREATEST(${maxId}, 1), ${maxId} > 0) END`,
@@ -672,18 +509,10 @@ async function syncTargetPostgresqlSequences(session: TargetSession) {
   }
 }
 
-async function copySnapshotIntoTarget(
-  session: TargetSession,
-  target: DatabaseConfig,
-  job: DatabaseSwitchJob,
-) {
+async function copySnapshotIntoTarget(session: TargetSession, target: DatabaseConfig, job: DatabaseSwitchJob) {
   setJobStage(job, "export", {
-    progress: 34,
-    currentTable: undefined,
-    processedRows: 0,
-    totalRows: undefined,
-    processedTables: 0,
-    totalTables: MIGRATION_TABLES.length,
+    progress: 34, currentTable: undefined, processedRows: 0, totalRows: undefined,
+    processedTables: 0, totalTables: MIGRATION_TABLES.length,
   });
   const snapshot = await exportMigrationSnapshot(undefined, {
     consistent: true,
@@ -705,38 +534,26 @@ async function copySnapshotIntoTarget(
     `SELECT * FROM ${quote(sourceKind, "auth_sessions")} WHERE ${quote(sourceKind, "revokedAt")} IS NULL`,
   ).catch(() => []);
   const inserted: Record<string, number> = {};
-  const totalRows = MIGRATION_TABLES.reduce((sum, table) => sum + (snapshot.tables?.[table]?.length || 0), 0);
-  const populatedTables = MIGRATION_TABLES.filter((table) => (snapshot.tables?.[table]?.length || 0) > 0);
+  const totalRows = MIGRATION_TABLES.reduce((sum, t) => sum + (snapshot.tables?.[t]?.length || 0), 0);
+  const populatedTables = MIGRATION_TABLES.filter((t) => (snapshot.tables?.[t]?.length || 0) > 0);
   let processed = 0;
   let processedTables = 0;
 
   setJobStage(job, "transfer", {
-    progress: 45,
-    detail: `准备写入 ${totalRows} 行数据，涉及 ${populatedTables.length} 张表`,
-    currentTable: undefined,
-    processedRows: 0,
-    totalRows,
-    processedTables: 0,
-    totalTables: populatedTables.length,
+    progress: 45, detail: `准备写入 ${totalRows} 行数据，涉及 ${populatedTables.length} 张表`,
+    currentTable: undefined, processedRows: 0, totalRows, processedTables: 0, totalTables: populatedTables.length,
   });
   for (const table of MIGRATION_TABLES) {
     const rows = snapshot.tables?.[table] || [];
     if (rows.length === 0) continue;
-    for (let tableRowIndex = 0; tableRowIndex < rows.length; tableRowIndex += 1) {
-      const row = rows[tableRowIndex];
-      if (await insertTargetRow(session, table, row)) {
-        inserted[table] = (inserted[table] || 0) + 1;
-      }
+    for (let i = 0; i < rows.length; i += 1) {
+      if (await insertTargetRow(session, table, rows[i])) inserted[table] = (inserted[table] || 0) + 1;
       processed += 1;
-      if (processed === totalRows || processed % 10 === 0 || tableRowIndex === rows.length - 1) {
+      if (processed === totalRows || processed % 10 === 0 || i === rows.length - 1) {
         setJobStage(job, "transfer", {
           progress: 45 + Math.floor((processed / Math.max(1, totalRows)) * 46),
-          detail: `正在写入 ${table}（本表 ${tableRowIndex + 1}/${rows.length}，总计 ${processed}/${totalRows} 行）`,
-          currentTable: table,
-          processedRows: processed,
-          totalRows,
-          processedTables,
-          totalTables: populatedTables.length,
+          detail: `正在写入 ${table}（本表 ${i + 1}/${rows.length}，总计 ${processed}/${totalRows} 行）`,
+          currentTable: table, processedRows: processed, totalRows, processedTables, totalTables: populatedTables.length,
         });
       }
     }
@@ -748,20 +565,14 @@ async function copySnapshotIntoTarget(
   }
 
   setJobStage(job, "transfer", {
-    progress: 92,
-    detail: "数据写入完成，正在同步数据库切换标记和序列",
-    currentTable: "system_settings",
-    processedRows: processed,
-    totalRows,
-    processedTables,
-    totalTables: populatedTables.length,
+    progress: 92, detail: "数据写入完成，正在同步数据库切换标记和序列",
+    currentTable: "system_settings", processedRows: processed, totalRows, processedTables, totalTables: populatedTables.length,
   });
   await targetExecute(session, `DELETE FROM ${quote(session.kind, "auth_sessions")}`);
-  for (const sessionRow of activeSessions) {
-    await insertTargetRow(session, "auth_sessions", sessionRow);
-  }
+  for (const sessionRow of activeSessions) await insertTargetRow(session, "auth_sessions", sessionRow);
+  const now = Math.floor(Date.now() / 1000);
   for (const [key, value] of Object.entries(databaseSettingsForTarget(target))) {
-    await upsertTargetSetting(session, key, value);
+    await insertTargetRow(session, "system_settings", { key, value, updatedAt: now });
   }
   await syncTargetPostgresqlSequences(session);
   return { summary, inserted };
@@ -770,30 +581,33 @@ async function copySnapshotIntoTarget(
 async function runTargetTransaction<T>(handle: TargetHandle, action: (session: TargetSession) => Promise<T>) {
   if (handle.kind === "mysql") {
     const conn = await handle.pool.getConnection();
+    let rollbackError: unknown = null;
     try {
       await conn.beginTransaction();
       const result = await action({ kind: "mysql", executor: conn });
       await conn.commit();
       return result;
     } catch (error) {
-      await conn.rollback().catch(() => undefined);
+      await conn.rollback().catch((err) => { rollbackError = err; });
       throw error;
     } finally {
-      conn.release();
+      if (rollbackError) { try { conn.destroy(); } catch { /* already closed */ } } else conn.release();
     }
   }
   if (handle.kind === "postgresql") {
     const client = await handle.pool.connect();
+    let rollbackError: unknown = null;
     try {
       await client.query("BEGIN");
       const result = await action({ kind: "postgresql", executor: client });
       await client.query("COMMIT");
       return result;
     } catch (error) {
-      await client.query("ROLLBACK").catch(() => undefined);
+      await client.query("ROLLBACK").catch((err) => { rollbackError = err; });
       throw error;
     } finally {
-      client.release();
+      if (rollbackError) client.release(rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError)));
+      else client.release();
     }
   }
   try {
@@ -802,11 +616,7 @@ async function runTargetTransaction<T>(handle: TargetHandle, action: (session: T
     handle.sqlite.exec("COMMIT");
     return result;
   } catch (error) {
-    try {
-      handle.sqlite.exec("ROLLBACK");
-    } catch {
-      // Ignore rollback failures.
-    }
+    try { handle.sqlite.exec("ROLLBACK"); } catch { /* Ignore rollback failures. */ }
     throw error;
   }
 }
@@ -816,15 +626,9 @@ function scheduleRestartAfterSwitch() {
   restartScheduled = true;
   const timer = setTimeout(() => {
     console.info("[DatabaseSwitch] requesting graceful shutdown to load the new database dialect");
-    const fallback = setTimeout(() => {
-      process.exit(0);
-    }, 5000);
+    const fallback = setTimeout(() => process.exit(0), 5000);
     fallback.unref?.();
-    try {
-      process.kill(process.pid, "SIGTERM");
-    } catch {
-      process.exit(0);
-    }
+    try { process.kill(process.pid, "SIGTERM"); } catch { process.exit(0); }
   }, 1500);
   timer.unref?.();
 }
@@ -832,9 +636,8 @@ function scheduleRestartAfterSwitch() {
 async function finalizeDatabaseSwitch(target: DatabaseConfig) {
   const restartRequired = getSchemaDialect() !== target.type;
   writeDatabaseConfig(target);
-  if (restartRequired) {
-    scheduleRestartAfterSwitch();
-  } else {
+  if (restartRequired) scheduleRestartAfterSwitch();
+  else {
     await reconnectDatabase();
     await ensureDatabaseSchema();
   }
@@ -842,24 +645,16 @@ async function finalizeDatabaseSwitch(target: DatabaseConfig) {
 }
 
 export function startDatabaseSwitch(target: DatabaseConfig) {
-  if (activeJobId) {
-    const active = getDatabaseSwitchJob(activeJobId);
-    if (active?.status === "pending" || active?.status === "running") {
-      throw new Error("已有数据库切换任务正在执行，请等待完成后再操作。");
-    }
+  const active = activeJobId ? getDatabaseSwitchJob(activeJobId) : null;
+  if (active?.status === "pending" || active?.status === "running") {
+    throw new Error("已有数据库切换任务正在执行，请等待完成后再操作。");
   }
   assertSwitchAllowed(target);
 
   const startedAt = Date.now();
   const job: DatabaseSwitchJob = {
-    id: crypto.randomUUID(),
-    status: "pending",
-    progress: 0,
-    step: "等待数据库切换开始",
-    sourceType: readDatabaseConfig()?.type ?? null,
-    targetType: target.type,
-    startedAt,
-    updatedAt: startedAt,
+    id: crypto.randomUUID(), status: "pending", progress: 0, step: "等待数据库切换开始",
+    sourceType: readDatabaseConfig()?.type ?? null, targetType: target.type, startedAt, updatedAt: startedAt,
   };
   jobs.set(job.id, job);
   activeJobId = job.id;
@@ -869,17 +664,12 @@ export function startDatabaseSwitch(target: DatabaseConfig) {
     try {
       setJobStage(job, "connection", { status: "running", progress: 5 });
       await testDatabaseConnection(target);
-
       setJobStage(job, "connection", { progress: 10, detail: "连接和数据库版本检查通过，正在建立迁移会话" });
       handle = await openTarget(target);
-
       setJobStage(job, "permissions", { progress: 15 });
       await verifyTargetWriteAccess(handle);
-
       setJobStage(job, "schema", { progress: 25 });
-      if (handle.kind === "mysql") await ensureDatabaseSchema(handle.pool);
-      else if (handle.kind === "postgresql") await ensureDatabaseSchema(handle.pool);
-      else await ensureDatabaseSchema(handle.sqlite);
+      await ensureDatabaseSchema(handle.kind === "sqlite" ? handle.sqlite : handle.pool);
 
       const result = await runTargetTransaction(handle, async (session) => {
         setJobStage(job, "target-check", { progress: 32 });
@@ -894,11 +684,7 @@ export function startDatabaseSwitch(target: DatabaseConfig) {
           console.warn("[PostgreSQL] Database switch maintenance skipped:", error instanceof Error ? error.message : String(error));
         });
       } else if (handle.kind === "sqlite") {
-        try {
-          handle.sqlite.pragma("wal_checkpoint(TRUNCATE)");
-        } catch {
-          // Ignore checkpoint failures on busy or read-only handles.
-        }
+        try { handle.sqlite.pragma("wal_checkpoint(TRUNCATE)"); } catch { /* Ignore checkpoint failures. */ }
       }
 
       await closeTarget(handle);
@@ -908,36 +694,22 @@ export function startDatabaseSwitch(target: DatabaseConfig) {
       const restartRequired = await finalizeDatabaseSwitch(target);
 
       setJob(job, {
-        status: "success",
-        progress: 100,
+        status: "success", progress: 100,
         step: restartRequired ? "迁移完成，正在重启面板" : "迁移完成，已切换数据库",
         detail: restartRequired ? "目标数据库已就绪，面板进程正在重启" : "目标数据库已就绪并已启用新连接",
         message: restartRequired
           ? "目标数据库已迁移完成，面板将自动重启以加载新的数据库类型。"
           : "目标数据库已迁移完成，面板已切换到新的数据库连接。",
-        restartRequired,
-        summary: result.summary,
-        inserted: result.inserted,
-        finishedAt: Date.now(),
+        restartRequired, summary: result.summary, inserted: result.inserted, finishedAt: Date.now(),
       });
     } catch (error) {
       const failedStep = job.step;
-      const failure = error instanceof DatabaseSwitchValidationError
-        ? error.failure
-        : describeDatabaseSwitchFailure(error, target);
+      const failure = error instanceof DatabaseSwitchValidationError ? error.failure : describeDatabaseSwitchFailure(error, target);
       console.warn(`[DatabaseSwitch] failed stage=${job.stage || "unknown"} code=${failure.code}: ${failure.detail}`);
       setJob(job, {
-        status: "failed",
-        progress: Math.max(job.progress, 1),
-        step: `${failedStep}失败`,
-        detail: failure.message,
-        error: failure.message,
-        errorCode: failure.code,
-        errorDetail: failure.detail,
-        suggestion: failure.suggestion,
-        suggestionCommand: failure.suggestionCommand,
-        failedStep,
-        finishedAt: Date.now(),
+        status: "failed", progress: Math.max(job.progress, 1), step: `${failedStep}失败`,
+        detail: failure.message, error: failure.message, errorCode: failure.code, errorDetail: failure.detail,
+        suggestion: failure.suggestion, suggestionCommand: failure.suggestionCommand, failedStep, finishedAt: Date.now(),
       });
     } finally {
       await closeTarget(handle);

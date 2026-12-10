@@ -83,11 +83,11 @@ impl SharedRateLimiter {
     }
 
     fn refill_locked(st: &mut BucketState, now: Instant) {
-        if now > st.last_refill && st.bytes_per_second > 0 {
-            let elapsed = now.duration_since(st.last_refill).as_secs_f64();
-            st.tokens = (st.tokens + elapsed * (st.bytes_per_second as f64)).min(st.burst);
-            st.last_refill = now;
-        } else if now > st.last_refill {
+        if now > st.last_refill {
+            if st.bytes_per_second > 0 {
+                let elapsed = now.duration_since(st.last_refill).as_secs_f64();
+                st.tokens = (st.tokens + elapsed * (st.bytes_per_second as f64)).min(st.burst);
+            }
             st.last_refill = now;
         }
     }
@@ -206,6 +206,14 @@ pub struct GuardRateHandle {
     slots: RwLock<GuardRateSlots>,
 }
 
+fn same_limiter(a: &Option<Arc<SharedRateLimiter>>, b: &Option<Arc<SharedRateLimiter>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 impl GuardRateHandle {
     pub fn new(registry: Arc<RateLimiterRegistry>) -> Self {
         Self {
@@ -230,6 +238,22 @@ impl GuardRateHandle {
         }
     }
 
+    fn release_pair(
+        &self,
+        scope: &str,
+        rate_in: Option<Arc<SharedRateLimiter>>,
+        rate_out: Option<Arc<SharedRateLimiter>>,
+        notify: bool,
+    ) {
+        if notify {
+            for lim in [&rate_in, &rate_out].into_iter().flatten() {
+                lim.cv.notify_all();
+            }
+        }
+        self.registry.release(scope, RateDirection::In, rate_in);
+        self.registry.release(scope, RateDirection::Out, rate_out);
+    }
+
     pub fn update(&self, scope: String, limit_in: i64, limit_out: i64) {
         let new_in = self.registry.acquire(&scope, RateDirection::In, limit_in);
         let new_out = self.registry.acquire(&scope, RateDirection::Out, limit_out);
@@ -237,47 +261,23 @@ impl GuardRateHandle {
             let mut st = self.slots.write().unwrap();
             if st.closed {
                 drop(st);
-                self.registry.release(&scope, RateDirection::In, new_in);
-                self.registry.release(&scope, RateDirection::Out, new_out);
+                self.release_pair(&scope, new_in, new_out, false);
                 return;
             }
-            let same_in = match (&st.rate_in, &new_in) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            };
-            let same_out = match (&st.rate_out, &new_out) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            };
-            let changed = st.scope != scope || !same_in || !same_out;
-            let old_flag = if changed {
-                let prev = std::mem::replace(&mut st.changed_flag, Arc::new(AtomicBool::new(false)));
-                prev.store(true, Ordering::Release);
-                Some(prev)
-            } else {
-                None
-            };
+            let changed =
+                st.scope != scope || !same_limiter(&st.rate_in, &new_in) || !same_limiter(&st.rate_out, &new_out);
+            if changed {
+                std::mem::replace(&mut st.changed_flag, Arc::new(AtomicBool::new(false)))
+                    .store(true, Ordering::Release);
+            }
             let old_scope = std::mem::replace(&mut st.scope, scope);
             let old_in = std::mem::replace(&mut st.rate_in, new_in);
             let old_out = std::mem::replace(&mut st.rate_out, new_out);
             self.has_in.store(st.rate_in.is_some(), Ordering::Release);
             self.has_out.store(st.rate_out.is_some(), Ordering::Release);
-            (old_scope, old_in, old_out, old_flag)
+            (old_scope, old_in, old_out, changed)
         };
-        if let Some(ref lim) = old_in {
-            if notify_old.is_some() {
-                lim.cv.notify_all();
-            }
-        }
-        if let Some(ref lim) = old_out {
-            if notify_old.is_some() {
-                lim.cv.notify_all();
-            }
-        }
-        self.registry.release(&old_scope, RateDirection::In, old_in);
-        self.registry.release(&old_scope, RateDirection::Out, old_out);
+        self.release_pair(&old_scope, old_in, old_out, notify_old);
     }
 
     pub fn close(&self) {
@@ -287,20 +287,9 @@ impl GuardRateHandle {
             st.changed_flag.store(true, Ordering::Release);
             self.has_in.store(false, Ordering::Release);
             self.has_out.store(false, Ordering::Release);
-            (
-                std::mem::take(&mut st.scope),
-                st.rate_in.take(),
-                st.rate_out.take(),
-            )
+            (std::mem::take(&mut st.scope), st.rate_in.take(), st.rate_out.take())
         };
-        if let Some(ref lim) = old_in {
-            lim.cv.notify_all();
-        }
-        if let Some(ref lim) = old_out {
-            lim.cv.notify_all();
-        }
-        self.registry.release(&old_scope, RateDirection::In, old_in);
-        self.registry.release(&old_scope, RateDirection::Out, old_out);
+        self.release_pair(&old_scope, old_in, old_out, true);
     }
 
     pub fn wait(&self, dir: RateDirection, bytes: usize, stop: &AtomicBool) -> bool {

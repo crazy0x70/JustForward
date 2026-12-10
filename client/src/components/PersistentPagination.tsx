@@ -1,7 +1,7 @@
 import { t as translateText } from "@/i18n";
 import { Button } from "@/components/ui/button";
 import { CaretLeftIcon, CaretRightIcon } from "@phosphor-icons/react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
 
 type PersistentPaginationOptions = {
@@ -107,57 +107,6 @@ function getPageWindow(currentPage: number, totalPages: number) {
   return Array.from(pages).sort((a, b) => a - b);
 }
 
-export function usePersistentPagination<T>(
-  items: T[],
-  { storageKey, pageSize = 12, isReady = true }: PersistentPaginationOptions,
-): PersistentPaginationState<T> {
-  const [page, setStoredPage] = useState(() => readStoredPage(storageKey));
-  const totalItems = items.length;
-  const totalPages = isReady ? Math.max(1, Math.ceil(totalItems / pageSize)) : Math.max(1, page);
-  const currentPage = isReady ? Math.min(Math.max(page, 1), totalPages) : Math.max(page, 1);
-
-  useEffect(() => {
-    setStoredPage(readStoredPage(storageKey));
-  }, [storageKey]);
-
-  useEffect(() => {
-    if (!isReady) return;
-    if (page === currentPage) return;
-    setStoredPage(currentPage);
-    writeStoredPage(storageKey, currentPage);
-  }, [currentPage, isReady, page, storageKey]);
-
-  const setPage = (nextPage: number) => {
-    const raw = Number.isFinite(nextPage) ? Math.floor(nextPage) : 1;
-    const maxPage = isReady ? totalPages : Math.max(1, raw);
-    const clamped = Math.min(Math.max(raw, 1), maxPage);
-    setStoredPage(clamped);
-    writeStoredPage(storageKey, clamped);
-  };
-
-  const pagedItems = useMemo(() => {
-    if (!isReady) return [];
-    const start = (currentPage - 1) * pageSize;
-    return items.slice(start, start + pageSize);
-  }, [currentPage, isReady, items, pageSize]);
-
-  const startItem = totalItems === 0 ? 0 : (currentPage - 1) * pageSize + 1;
-  const endItem = totalItems === 0 ? 0 : Math.min(totalItems, currentPage * pageSize);
-
-  return {
-    currentPage,
-    totalPages,
-    totalItems,
-    pageSize,
-    startItem,
-    endItem,
-    items: pagedItems,
-    setPage,
-    nextPage: () => setPage(currentPage + 1),
-    previousPage: () => setPage(currentPage - 1),
-  };
-}
-
 export function PersistentPagination<T>({
   pagination,
   itemName = translateText("项"),
@@ -183,22 +132,22 @@ export function PersistentPagination<T>({
         >
           <CaretLeftIcon className="h-4 w-4" />{translateText("上一页")}</Button>
         <span className="px-2 text-xs tabular-nums text-muted-foreground sm:hidden" aria-label={translateText("第 {0} 页，共 {1} 页", [pagination.currentPage, pagination.totalPages])}>{pagination.currentPage} / {pagination.totalPages}</span>
-        <div className="hidden items-center gap-1 sm:flex">
+        <div data-hit-gap-row="sm" className="hidden items-center gap-1 sm:flex">
           {pages.map((page, index) => {
             const previous = pages[index - 1];
             const hasGap = previous && page - previous > 1;
             return (
-              <div key={page} className="flex items-center gap-1">
+              <Fragment key={page}>
                 {hasGap && <span className="px-1 text-xs text-muted-foreground">...</span>}
                 <Button
                   variant={page === pagination.currentPage ? "secondary" : "ghost"}
                   size="sm"
-                  className="h-8 min-w-8 px-2"
+                  className="relative h-8 min-w-8 px-2"
                   onClick={() => pagination.setPage(page)}
                 >
                   {page}
                 </Button>
-              </div>
+              </Fragment>
             );
           })}
         </div>

@@ -170,8 +170,3 @@ export async function assertSafeOutboundUrl(rawUrl: string, options: SafeOutboun
   await assertSafeOutboundHost(url.hostname, options);
   return url;
 }
-
-export async function assertSafePluginHttpUrl(rawUrl: string) {
-  const allowPrivate = /^(1|true|yes|on)$/i.test(String(process.env.JUSTFORWARD_ALLOW_PRIVATE_PLUGIN_HTTP || ""));
-  return assertSafeOutboundUrl(rawUrl, { allowPrivate, purpose: "插件 HTTP 请求" });
-}

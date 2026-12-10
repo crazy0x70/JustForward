@@ -111,6 +111,10 @@ test("heartbeat probe repositories batch chain, China-health, and tunnel topolog
       await addGroup([20, "external chain", "host", "chain", 10, "0.0.0.0", 1, 1, 0, null]);
       await addGroup([21, "direct chain", "host", "chain", null, "0.0.0.0", 1, 1, 0, null]);
       await addGroup([22, "disabled chain", "host", "chain", null, "0.0.0.0", 1, 0, 0, null]);
+      await addGroup([23, "tcp templated chain", "host", "chain", null, "203.0.113.23", 1, 1, 0, null]);
+      await addGroup([24, "udp templated chain", "host", "chain", null, "203.0.113.24", 1, 1, 0, null]);
+      await addGroup([25, "disabled-template-only chain", "host", "chain", null, "203.0.113.25", 1, 1, 0, null]);
+      await addGroup([26, "mixed-template chain", "host", "chain", null, "203.0.113.26", 1, 1, 0, null]);
       await addGroup([30, "health group", "tunnel", "failover", null, "0.0.0.0", 1, 1, 1, "health.example.test:82"]);
       await addGroup([31, "disabled health", "host", "failover", null, "0.0.0.0", 1, 0, 1, "disabled.example.test:83"]);
 
@@ -129,6 +133,14 @@ test("heartbeat probe repositories batch chain, China-health, and tunnel topolog
       await addHostMember(213, 21, 3, 2, 0);
       await addHostMember(221, 22, 1, 0);
       await addHostMember(222, 22, 2, 1);
+      await addHostMember(231, 23, 1, 0);
+      await addHostMember(232, 23, 2, 1, 1, "10.0.0.2");
+      await addHostMember(241, 24, 1, 0);
+      await addHostMember(242, 24, 2, 1, 1, "10.0.0.2");
+      await addHostMember(251, 25, 1, 0);
+      await addHostMember(252, 25, 2, 1, 1, "10.0.0.2");
+      await addHostMember(261, 26, 1, 0);
+      await addHostMember(262, 26, 2, 1, 1, "10.0.0.2");
       await addHostMember(301, 30, 1, 0);
       await addHostMember(303, 30, 5, 2, 0);
       await addHostMember(311, 31, 1, 0);
@@ -147,16 +159,112 @@ test("heartbeat probe repositories batch chain, China-health, and tunnel topolog
       await insert("tunnel_hops", ["id", "tunnelId", "seq", "hostId", "listenPort"], [4010, 400, 0, 1, 24000]);
       await insert("tunnel_hops", ["id", "tunnelId", "seq", "hostId", "listenPort"], [4011, 400, 1, 2, 24001]);
 
+      // Templated TCP and UDP chains with child listener ports
+      await insert(
+        "forward_rules",
+        ["id", "userId", "hostId", "name", "forwardGroupId", "isForwardGroupTemplate", "forwardType", "protocol", "sourcePort", "targetIp", "targetPort", "isEnabled", "pendingDelete"],
+        [500, 1, 1, "tcp-chain-tpl", 23, 1, "gost", "tcp", 19300, "203.0.113.23", 443, 1, 0],
+      );
+      await insert(
+        "forward_rules",
+        ["id", "userId", "hostId", "name", "forwardGroupId", "forwardGroupRuleId", "forwardGroupMemberId", "isForwardGroupTemplate", "forwardType", "protocol", "sourcePort", "targetIp", "targetPort", "isEnabled", "pendingDelete"],
+        [501, 1, 2, "tcp-chain-hop2", 23, 500, 232, 0, "gost", "tcp", 19301, "203.0.113.23", 443, 1, 0],
+      );
+      await insert(
+        "forward_rules",
+        ["id", "userId", "hostId", "name", "forwardGroupId", "isForwardGroupTemplate", "forwardType", "protocol", "sourcePort", "targetIp", "targetPort", "isEnabled", "pendingDelete"],
+        [510, 1, 1, "udp-chain-tpl", 24, 1, "realm", "udp", 19400, "203.0.113.24", 51820, 1, 0],
+      );
+      await insert(
+        "forward_rules",
+        ["id", "userId", "hostId", "name", "forwardGroupId", "forwardGroupRuleId", "forwardGroupMemberId", "isForwardGroupTemplate", "forwardType", "protocol", "sourcePort", "targetIp", "targetPort", "isEnabled", "pendingDelete"],
+        [511, 1, 2, "udp-chain-hop2", 24, 510, 242, 0, "realm", "udp", 19402, "203.0.113.24", 51820, 1, 0],
+      );
+      // Chain 25: only template rule is disabled -> must fall back to connect:0 instead of probing stopped TCP port
+      await insert(
+        "forward_rules",
+        ["id", "userId", "hostId", "name", "forwardGroupId", "isForwardGroupTemplate", "forwardType", "protocol", "sourcePort", "targetIp", "targetPort", "isEnabled", "pendingDelete", "createdAt"],
+        [520, 1, 1, "disabled-only-tpl", 25, 1, "gost", "tcp", 19500, "203.0.113.25", 443, 0, 0, 1000],
+      );
+      await insert(
+        "forward_rules",
+        ["id", "userId", "hostId", "name", "forwardGroupId", "forwardGroupRuleId", "forwardGroupMemberId", "isForwardGroupTemplate", "forwardType", "protocol", "sourcePort", "targetIp", "targetPort", "isEnabled", "pendingDelete", "createdAt"],
+        [521, 1, 2, "disabled-only-hop2", 25, 520, 252, 0, "gost", "tcp", 19501, "203.0.113.25", 443, 0, 0, 1000],
+      );
+      // Chain 26: newer disabled TCP template + older enabled TCP template -> must select enabled template and its enabled child listenerPort
+      await insert(
+        "forward_rules",
+        ["id", "userId", "hostId", "name", "forwardGroupId", "isForwardGroupTemplate", "forwardType", "protocol", "sourcePort", "targetIp", "targetPort", "isEnabled", "pendingDelete", "createdAt"],
+        [530, 1, 1, "older-enabled-tpl", 26, 1, "gost", "tcp", 19600, "203.0.113.26", 443, 1, 0, 1000],
+      );
+      await insert(
+        "forward_rules",
+        ["id", "userId", "hostId", "name", "forwardGroupId", "forwardGroupRuleId", "forwardGroupMemberId", "isForwardGroupTemplate", "forwardType", "protocol", "sourcePort", "targetIp", "targetPort", "isEnabled", "pendingDelete", "createdAt"],
+        [531, 1, 2, "older-enabled-hop2", 26, 530, 262, 0, "gost", "tcp", 19601, "203.0.113.26", 443, 1, 0, 1000],
+      );
+      await insert(
+        "forward_rules",
+        ["id", "userId", "hostId", "name", "forwardGroupId", "forwardGroupRuleId", "forwardGroupMemberId", "isForwardGroupTemplate", "forwardType", "protocol", "sourcePort", "targetIp", "targetPort", "isEnabled", "pendingDelete", "createdAt"],
+        [532, 1, 2, "newer-disabled-hop2-dup", 26, 530, 262, 0, "gost", "tcp", 19699, "203.0.113.26", 443, 0, 0, 2000],
+      );
+      await insert(
+        "forward_rules",
+        ["id", "userId", "hostId", "name", "forwardGroupId", "isForwardGroupTemplate", "forwardType", "protocol", "sourcePort", "targetIp", "targetPort", "isEnabled", "pendingDelete", "createdAt"],
+        [533, 1, 1, "newer-disabled-tpl", 26, 1, "gost", "tcp", 19700, "203.0.113.26", 443, 0, 0, 2000],
+      );
+      await insert(
+        "forward_rules",
+        ["id", "userId", "hostId", "name", "forwardGroupId", "forwardGroupRuleId", "forwardGroupMemberId", "isForwardGroupTemplate", "forwardType", "protocol", "sourcePort", "targetIp", "targetPort", "isEnabled", "pendingDelete", "createdAt"],
+        [534, 1, 2, "newer-disabled-tpl-hop2", 26, 533, 262, 0, "gost", "tcp", 19701, "203.0.113.26", 443, 0, 0, 2000],
+      );
+
       const snapshot = await groups.getForwardGroupProbeTopologyForHost(1);
-      assert.deepEqual(snapshot.chainGroups.map((group) => group.groupId).sort((a, b) => a - b), [20, 21]);
+      assert.deepEqual(snapshot.chainGroups.map((group) => group.groupId).sort((a, b) => a - b), [20, 21, 23, 24, 25, 26]);
+      const topoMod = await import(moduleUrl("server/probeTopology.ts"));
       for (const chain of snapshot.chainGroups) {
-        assert.deepEqual(chain.probes, await groups.getForwardGroupChainProbes(chain.groupId));
+        const direct = await groups.getForwardGroupChainProbes(chain.groupId);
+        assert.deepEqual(chain.probes, direct);
+        assert.equal(
+          topoMod.forwardGroupProbeTopologyKey(chain.groupId, chain.probes),
+          topoMod.forwardGroupProbeTopologyKey(chain.groupId, direct),
+        );
       }
       const externalChain = snapshot.chainGroups.find((group) => group.groupId === 20);
       assert.equal(externalChain.probes[0].fromHostId, 1);
       assert.equal(externalChain.probes[0].targetIp, "10.0.0.2", "stored private connectHost should win over the public ingress address");
+      assert.equal(externalChain.probes[0].method, "connect", "empty chain without template emits connect");
+      assert.equal(externalChain.probes[0].targetPort, 0);
       assert.equal(externalChain.probes[1].targetIp, "edge-3.example.test");
+      assert.equal(externalChain.probes[1].method, "connect");
+      assert.equal(externalChain.probes[1].targetPort, 0);
       assert.equal(externalChain.probes.length, 2, "disabled chain members must not create probes");
+
+      // Explicit tcp method on a portless external chain downgrades portless hops to connect:0 instead of dropping them
+      const downgradedPortless = await groups.getForwardGroupChainProbes(20, { method: "tcp" });
+      assert.equal(downgradedPortless.length, 2);
+      assert.ok(downgradedPortless.every((probe) => probe.method === "connect" && probe.targetPort === 0));
+
+      // Chains with templates emit tcp/connect with resolved child listenerPort
+      const tcpChain = snapshot.chainGroups.find((group) => group.groupId === 23);
+      assert.equal(tcpChain.probes.length, 1);
+      assert.equal(tcpChain.probes[0].method, "tcp");
+      assert.equal(tcpChain.probes[0].targetPort, 19301);
+      const udpChain = snapshot.chainGroups.find((group) => group.groupId === 24);
+      assert.equal(udpChain.probes.length, 1);
+      assert.equal(udpChain.probes[0].method, "connect");
+      assert.equal(udpChain.probes[0].targetPort, 19402);
+
+      // Disabled-only template falls back to connect:0 rather than probing a stopped TCP listener
+      const disabledOnlyChain = snapshot.chainGroups.find((group) => group.groupId === 25);
+      assert.equal(disabledOnlyChain.probes.length, 1);
+      assert.equal(disabledOnlyChain.probes[0].method, "connect");
+      assert.equal(disabledOnlyChain.probes[0].targetPort, 0);
+
+      // Newer disabled template + newer disabled child are skipped in favor of older enabled template + enabled child
+      const mixedTemplateChain = snapshot.chainGroups.find((group) => group.groupId === 26);
+      assert.equal(mixedTemplateChain.probes.length, 1);
+      assert.equal(mixedTemplateChain.probes[0].method, "tcp");
+      assert.equal(mixedTemplateChain.probes[0].targetPort, 19601);
 
       const legacyChinaProbes = await groups.getForwardGroupChinaHealthProbesForHost(1);
       assert.deepEqual(snapshot.chinaHealthProbes, legacyChinaProbes);

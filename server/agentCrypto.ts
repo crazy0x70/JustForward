@@ -1,20 +1,5 @@
 /**
- * Agent <-> 面板 通讯加密模块（AES-256-CTR + HMAC-SHA256）
- *
- * 选用 CTR + HMAC（Encrypt-then-MAC）的原因：
- *   - Agent 和面板两端实现简单稳定
- *   - HMAC 覆盖 iv/ct/ts，服务端可在解密前验证完整性
- *
- * 协议：
- *   key_enc = SHA-256(token | "justforward-agent-v1")        // 32 bytes，AES-256-CTR 密钥
- *   key_mac = SHA-256(token | "justforward-agent-mac")       // 32 bytes，HMAC-SHA256 密钥
- *   iv      = 16 bytes 随机
- *   ct      = AES-256-CTR(key_enc, iv, plaintext_utf8)
- *   mac     = HMAC-SHA256(key_mac, "v1" || iv || ct || ts_bytes_8)
- *   信封    = { v:1, iv:<hex>, ct:<hex>, mac:<hex>, ts:<unix_ms> }
- *
- *   防重放：v1 对比校准后的 ts；v2 使用面板签发且一次性消费的挑战
- *   关联消息：HMAC 把 iv/ct/ts 都覆盖，认证证明同时绑定方法、路径和完整信封
+ * Agent <-> 面板 通讯加密模块（AES-256-CTR + HMAC-SHA256，Encrypt-then-MAC）
  */
 import crypto from "crypto";
 import { performance } from "node:perf_hooks";
@@ -31,73 +16,53 @@ const REPLAY_CACHE_CLEANUP_INTERVAL_MS = 10 * 1000;
 const REPLAY_CACHE_TTL_MS = 2 * REPLAY_WINDOW_MS + REPLAY_CACHE_CLEANUP_INTERVAL_MS;
 const REPLAY_CACHE_MAX_ENTRIES = 100_000;
 const DERIVED_KEY_CACHE_LIMIT = 4096;
+
 const seenEnvelopeMacs = new Map<string, number>();
 const seenAuthProofs = new Map<string, number>();
 const replayCacheCleanupAt = new WeakMap<Map<string, number>, number>();
-const derivedKeyCache = new Map<string, {
-  enc: Buffer;
-  mac: Buffer;
-  auth: Buffer;
-  fingerprint: string;
-}>();
+const derivedKeyCache = new Map<string, { enc: Buffer; mac: Buffer; auth: Buffer; fingerprint: string }>();
+const candidateFingerprintMaps = new WeakMap<string[], Map<string, string>>();
 let replayCacheCleanupSweeps = 0;
-
-function derivedKeys(token: string) {
-  const cached = derivedKeyCache.get(token);
-  if (cached) return cached;
-  if (derivedKeyCache.size >= DERIVED_KEY_CACHE_LIMIT) derivedKeyCache.clear();
-  const keys = {
-    enc: crypto.createHash("sha256").update(`${token}|${KEY_SALT_ENC}`).digest(),
-    mac: crypto.createHash("sha256").update(`${token}|${KEY_SALT_MAC}`).digest(),
-    auth: crypto.createHash("sha256").update(`${token}|${KEY_SALT_AUTH}`).digest(),
-    fingerprint: crypto.createHash("sha256").update(`${token}|${KEY_SALT_AUTH_ID}`).digest("hex").slice(0, 32),
-  };
-  derivedKeyCache.set(token, keys);
-  return keys;
-}
-
-function deriveEncKey(token: string): Buffer {
-  return derivedKeys(token).enc;
-}
-
-function deriveMacKey(token: string): Buffer {
-  return derivedKeys(token).mac;
-}
-
-function deriveAuthKey(token: string): Buffer {
-  return derivedKeys(token).auth;
-}
-
-export interface EncryptedEnvelope {
-  v: number;
-  iv: string;  // hex
-  ct: string;  // hex
-  mac: string; // hex
-  ts: number;  // unix ms
-}
 
 const HEX_IV_RE = /^[a-f0-9]{32}$/i;
 const NON_HEX_RE = /[^a-f0-9]/i;
 const HEX_MAC_RE = /^[a-f0-9]{64}$/i;
 const V1_MAC_PREFIX = Buffer.from("v1");
-const candidateFingerprintMaps = new WeakMap<string[], Map<string, string>>();
 
-function isEvenHex(value: unknown): value is string {
-  return typeof value === "string" && (value.length & 1) === 0 && !NON_HEX_RE.test(value);
+export interface EncryptedEnvelope {
+  v: number;
+  iv: string;
+  ct: string;
+  mac: string;
+  ts: number;
 }
+
+function derivedKeys(token: string) {
+  const cached = derivedKeyCache.get(token);
+  if (cached) return cached;
+  if (derivedKeyCache.size >= DERIVED_KEY_CACHE_LIMIT) derivedKeyCache.clear();
+  const sha = (salt: string) => crypto.createHash("sha256").update(`${token}|${salt}`);
+  const keys = {
+    enc: sha(KEY_SALT_ENC).digest(),
+    mac: sha(KEY_SALT_MAC).digest(),
+    auth: sha(KEY_SALT_AUTH).digest(),
+    fingerprint: sha(KEY_SALT_AUTH_ID).digest("hex").slice(0, 32),
+  };
+  derivedKeyCache.set(token, keys);
+  return keys;
+}
+
+const isEvenHex = (value: unknown): value is string => typeof value === "string" && (value.length & 1) === 0 && !NON_HEX_RE.test(value);
+export const agentTokenFingerprint = (token: string): string => derivedKeys(token).fingerprint;
 
 export function findTokenByFingerprint(candidateTokens: string[], fingerprint: string): string | undefined {
   if (candidateTokens.length <= 4) {
-    for (let i = 0; i < candidateTokens.length; i += 1) {
-      if (agentTokenFingerprint(candidateTokens[i]) === fingerprint) return candidateTokens[i];
-    }
-    return undefined;
+    return candidateTokens.find((token) => agentTokenFingerprint(token) === fingerprint);
   }
   let map = candidateFingerprintMaps.get(candidateTokens);
   if (!map) {
     map = new Map<string, string>();
-    for (let i = 0; i < candidateTokens.length; i += 1) {
-      const token = candidateTokens[i];
+    for (const token of candidateTokens) {
       const fp = agentTokenFingerprint(token);
       if (!map.has(fp)) map.set(fp, token);
     }
@@ -107,31 +72,26 @@ export function findTokenByFingerprint(candidateTokens: string[], fingerprint: s
 }
 
 export function isEncryptedEnvelope(body: any): body is EncryptedEnvelope {
-  return (
-    body && typeof body === "object" &&
-    body.v === 1 &&
-    typeof body.iv === "string" &&
-    HEX_IV_RE.test(body.iv) &&
-    isEvenHex(body.ct) &&
-    typeof body.mac === "string" &&
-    HEX_MAC_RE.test(body.mac) &&
-    typeof body.ts === "number" &&
-    Number.isSafeInteger(body.ts) &&
-    body.ts >= 0
+  return Boolean(
+    body && typeof body === "object" && body.v === 1
+    && typeof body.iv === "string" && HEX_IV_RE.test(body.iv)
+    && isEvenHex(body.ct)
+    && typeof body.mac === "string" && HEX_MAC_RE.test(body.mac)
+    && typeof body.ts === "number" && Number.isSafeInteger(body.ts) && body.ts >= 0,
   );
 }
 
-export function agentTokenFingerprint(token: string): string {
-  return derivedKeys(token).fingerprint;
+function sweepExpired(cache: Map<string, number>, now: number) {
+  for (const [key, expiresAt] of cache) {
+    if (expiresAt <= now) cache.delete(key);
+  }
 }
 
 function cleanupReplayCache(cache: Map<string, number>, now: number) {
   if (now < (replayCacheCleanupAt.get(cache) || 0)) return;
   replayCacheCleanupAt.set(cache, now + REPLAY_CACHE_CLEANUP_INTERVAL_MS);
   replayCacheCleanupSweeps += 1;
-  for (const [key, expiresAt] of cache) {
-    if (expiresAt <= now) cache.delete(key);
-  }
+  sweepExpired(cache, now);
 }
 
 function rememberOnce(cache: Map<string, number>, key: string, errorMessage: string, now = performance.now()) {
@@ -140,9 +100,7 @@ function rememberOnce(cache: Map<string, number>, key: string, errorMessage: str
   if (existingExpiry > 0) cache.delete(key);
   cleanupReplayCache(cache, now);
   if (cache.size >= REPLAY_CACHE_MAX_ENTRIES) {
-    for (const [entryKey, expiresAt] of cache) {
-      if (expiresAt <= now) cache.delete(entryKey);
-    }
+    sweepExpired(cache, now);
     while (cache.size >= REPLAY_CACHE_MAX_ENTRIES) {
       const oldestKey = cache.keys().next().value;
       if (oldestKey === undefined) break;
@@ -182,91 +140,44 @@ function timingSafeEqualHex(a: string, b: string): boolean {
 
 function hashBodyInput(bodyText: string | Buffer): string {
   const hash = crypto.createHash("sha256");
-  if (Buffer.isBuffer(bodyText)) {
-    hash.update(bodyText);
-  } else {
-    hash.update(bodyText || "", "utf8");
-  }
+  if (Buffer.isBuffer(bodyText)) hash.update(bodyText);
+  else hash.update(bodyText || "", "utf8");
   return hash.digest("hex");
 }
 
-function authInput(method: string, path: string, bodyText: string | Buffer, ts: number, nonce: string): string {
-  const bodyHash = hashBodyInput(bodyText);
-  return ["v1", method.toUpperCase(), path, String(ts), nonce, bodyHash].join("\n");
+function signProofWithVersion(version: "v1" | "v2", token: string, method: string, path: string, bodyText: string | Buffer, factor: string, nonce: string): string {
+  const payload = [version, method.toUpperCase(), path, factor, nonce, hashBodyInput(bodyText)].join("\n");
+  return crypto.createHmac("sha256", derivedKeys(token).auth).update(payload).digest("hex");
 }
 
-export function signAgentAuthProof(input: {
-  token: string;
-  method: string;
-  path: string;
-  bodyText?: string | Buffer;
-  ts: number;
-  nonce: string;
-}): string {
-  return crypto
-    .createHmac("sha256", deriveAuthKey(input.token))
-    .update(authInput(input.method, input.path, input.bodyText || "", input.ts, input.nonce))
-    .digest("hex");
+export function signAgentAuthProof(input: { token: string; method: string; path: string; bodyText?: string | Buffer; ts: number; nonce: string }): string {
+  return signProofWithVersion("v1", input.token, input.method, input.path, input.bodyText || "", String(input.ts), input.nonce);
+}
+
+export function signAgentChallengeAuthProof(input: { token: string; method: string; path: string; bodyText?: string | Buffer; challenge: string; nonce: string }) {
+  return signProofWithVersion("v2", input.token, input.method, input.path, input.bodyText || "", input.challenge, input.nonce);
 }
 
 export function parseAgentAuthProof(raw: string | undefined | null) {
   const value = String(raw || "").trim();
-  const legacyMatch = /^v1\.([a-f0-9]{32})\.(\d{10,})\.([a-f0-9]{16,64})\.([a-f0-9]{64})$/i.exec(value);
-  if (legacyMatch) {
-    return {
-      version: "v1" as const,
-      fingerprint: legacyMatch[1].toLowerCase(),
-      ts: Number(legacyMatch[2]),
-      nonce: legacyMatch[3].toLowerCase(),
-      sig: legacyMatch[4].toLowerCase(),
-    };
+  const legacy = /^v1\.([a-f0-9]{32})\.(\d{10,})\.([a-f0-9]{16,64})\.([a-f0-9]{64})$/i.exec(value);
+  if (legacy) {
+    return { version: "v1" as const, fingerprint: legacy[1].toLowerCase(), ts: Number(legacy[2]), nonce: legacy[3].toLowerCase(), sig: legacy[4].toLowerCase() };
   }
-  const challengeMatch = /^v2\.([a-f0-9]{32})\.([A-Za-z0-9_-]{80,100})\.([a-f0-9]{16,64})\.([a-f0-9]{64})$/.exec(value);
-  if (!challengeMatch) return null;
-  return {
-    version: "v2" as const,
-    fingerprint: challengeMatch[1].toLowerCase(),
-    challenge: challengeMatch[2],
-    nonce: challengeMatch[3].toLowerCase(),
-    sig: challengeMatch[4].toLowerCase(),
-  };
+  const challenge = /^v2\.([a-f0-9]{32})\.([A-Za-z0-9_-]{80,100})\.([a-f0-9]{16,64})\.([a-f0-9]{64})$/.exec(value);
+  return challenge
+    ? { version: "v2" as const, fingerprint: challenge[1].toLowerCase(), challenge: challenge[2], nonce: challenge[3].toLowerCase(), sig: challenge[4].toLowerCase() }
+    : null;
 }
 
 export function rememberEncryptedEnvelope(envelope: EncryptedEnvelope, nowMs?: number) {
   const canonicalMac = String(envelope.mac || "").trim().toLowerCase();
-  if (!HEX_MAC_RE.test(canonicalMac)) {
-    throw new Error("Invalid MAC format");
-  }
+  if (!HEX_MAC_RE.test(canonicalMac)) throw new Error("Invalid MAC format");
   rememberOnce(seenEnvelopeMacs, canonicalMac, "Encrypted request replay detected", nowMs);
 }
 
-export function verifyAgentAuthProof(input: {
-  raw: string;
-  candidateTokens: string[];
-  method: string;
-  path: string;
-  bodyText?: string | Buffer;
-}): string | null {
+export function verifyAgentAuthProof(input: { raw: string; candidateTokens: string[]; method: string; path: string; bodyText?: string | Buffer }): string | null {
   return verifyAgentAuthProofDetails(input)?.token || null;
-}
-
-function challengeAuthInput(method: string, path: string, bodyText: string | Buffer, challenge: string, nonce: string): string {
-  const bodyHash = hashBodyInput(bodyText);
-  return ["v2", method.toUpperCase(), path, challenge, nonce, bodyHash].join("\n");
-}
-
-export function signAgentChallengeAuthProof(input: {
-  token: string;
-  method: string;
-  path: string;
-  bodyText?: string | Buffer;
-  challenge: string;
-  nonce: string;
-}) {
-  return crypto
-    .createHmac("sha256", deriveAuthKey(input.token))
-    .update(challengeAuthInput(input.method, input.path, input.bodyText || "", input.challenge, input.nonce))
-    .digest("hex");
 }
 
 export function verifyAgentAuthProofDetails(input: {
@@ -280,30 +191,13 @@ export function verifyAgentAuthProofDetails(input: {
   const proof = parseAgentAuthProof(input.raw);
   if (!proof) return null;
   const nowMs = input.nowMs ?? panelCryptoNowMs();
-  if (proof.version === "v1" && (!Number.isFinite(proof.ts) || Math.abs(nowMs - proof.ts) > REPLAY_WINDOW_MS)) {
-    return null;
-  }
+  if (proof.version === "v1" && (!Number.isFinite(proof.ts) || Math.abs(nowMs - proof.ts) > REPLAY_WINDOW_MS)) return null;
   if (proof.version === "v2" && !validateAgentAuthChallenge(proof.challenge)) return null;
 
   const token = findTokenByFingerprint(input.candidateTokens, proof.fingerprint);
   if (!token) return null;
-  const expected = proof.version === "v1"
-    ? signAgentAuthProof({
-      token,
-      method: input.method,
-      path: input.path,
-      bodyText: input.bodyText || "",
-      ts: proof.ts,
-      nonce: proof.nonce,
-    })
-    : signAgentChallengeAuthProof({
-      token,
-      method: input.method,
-      path: input.path,
-      bodyText: input.bodyText || "",
-      challenge: proof.challenge,
-      nonce: proof.nonce,
-    });
+  const factor = proof.version === "v1" ? String(proof.ts) : proof.challenge;
+  const expected = signProofWithVersion(proof.version, token, input.method, input.path, input.bodyText || "", factor, proof.nonce);
   if (!timingSafeEqualHex(expected, proof.sig)) return null;
   if (proof.version === "v2") {
     if (!consumeAgentAuthChallenge(proof.challenge)) return null;
@@ -316,53 +210,29 @@ export function verifyAgentAuthProofDetails(input: {
 function computeEnvelopeMac(keyMac: Buffer, iv: Buffer, ct: Buffer, ts: number): Buffer {
   const tsBuf = Buffer.allocUnsafe(8);
   tsBuf.writeBigUInt64BE(BigInt(ts));
-  return crypto
-    .createHmac("sha256", keyMac)
-    .update(V1_MAC_PREFIX)
-    .update(iv)
-    .update(ct)
-    .update(tsBuf)
-    .digest();
+  return crypto.createHmac("sha256", keyMac).update(V1_MAC_PREFIX).update(iv).update(ct).update(tsBuf).digest();
 }
 
-function finishStreamCipher(head: Buffer, tail: Buffer): Buffer {
-  return tail.length === 0 ? head : Buffer.concat([head, tail]);
-}
+const finishStreamCipher = (head: Buffer, tail: Buffer): Buffer => (tail.length === 0 ? head : Buffer.concat([head, tail]));
 
-/** 加密一段 JSON 可序列化数据 */
 export function encryptPayload(payload: any, token: string, options: { timestampMs?: number } = {}): EncryptedEnvelope {
   const keys = derivedKeys(token);
   const iv = crypto.randomBytes(IV_LEN);
   const cipher = crypto.createCipheriv("aes-256-ctr", keys.enc, iv);
-  const plaintext = Buffer.from(JSON.stringify(payload), "utf8");
-  const ct = finishStreamCipher(cipher.update(plaintext), cipher.final());
+  const ct = finishStreamCipher(cipher.update(Buffer.from(JSON.stringify(payload), "utf8")), cipher.final());
   const ts = options.timestampMs ?? panelCryptoNowMs();
-  const mac = computeEnvelopeMac(keys.mac, iv, ct, ts);
-  return {
-    v: 1,
-    iv: iv.toString("hex"),
-    ct: ct.toString("hex"),
-    mac: mac.toString("hex"),
-    ts,
-  };
+  return { v: 1, iv: iv.toString("hex"), ct: ct.toString("hex"), mac: computeEnvelopeMac(keys.mac, iv, ct, ts).toString("hex"), ts };
 }
 
-/** 解密信封；解密失败抛错 */
 export function decryptPayload(
   envelope: EncryptedEnvelope,
   token: string,
   options: { rememberReplay?: boolean; validateTimestamp?: boolean; nowMs?: number; skipEnvelopeValidation?: boolean } = {},
 ): any {
   if (!options.skipEnvelopeValidation) {
-    if (typeof envelope.iv !== "string" || !HEX_IV_RE.test(envelope.iv)) {
-      throw new Error("Invalid IV format");
-    }
-    if (!isEvenHex(envelope.ct)) {
-      throw new Error("Invalid ciphertext format");
-    }
-    if (typeof envelope.mac !== "string" || !HEX_MAC_RE.test(envelope.mac)) {
-      throw new Error("Invalid MAC format");
-    }
+    if (typeof envelope.iv !== "string" || !HEX_IV_RE.test(envelope.iv)) throw new Error("Invalid IV format");
+    if (!isEvenHex(envelope.ct)) throw new Error("Invalid ciphertext format");
+    if (typeof envelope.mac !== "string" || !HEX_MAC_RE.test(envelope.mac)) throw new Error("Invalid MAC format");
   }
   const keys = derivedKeys(token);
   const iv = Buffer.from(envelope.iv, "hex");
@@ -384,8 +254,7 @@ export function decryptPayload(
   }
 
   const decipher = crypto.createDecipheriv("aes-256-ctr", keys.enc, iv);
-  const plaintext = finishStreamCipher(decipher.update(ct), decipher.final());
-  return JSON.parse(plaintext.toString("utf8"));
+  return JSON.parse(finishStreamCipher(decipher.update(ct), decipher.final()).toString("utf8"));
 }
 
 export function decryptPayloadWithCandidates(
@@ -396,10 +265,7 @@ export function decryptPayloadWithCandidates(
   let lastError: Error | null = null;
   for (const token of tokens) {
     try {
-      return {
-        token,
-        payload: decryptPayload(envelope, token, { ...options, rememberReplay: false }),
-      };
+      return { token, payload: decryptPayload(envelope, token, { ...options, rememberReplay: false }) };
     } catch (error: any) {
       lastError = error instanceof Error ? error : new Error(String(error));
     }

@@ -3,10 +3,6 @@ import { pushAgentRefresh } from "./agentEvents";
 import * as hopRepo from "./repositories/tunnelRepository";
 import { clearTunnelRuntimeStatusForHost } from "./tunnelRuntimeStatus";
 
-export function hostIngressAddress(hostLike: any) {
-  return String(hostLike?.entryIp || hostLike?.ipv4 || hostLike?.ipv6 || hostLike?.ip || "").trim();
-}
-
 export function hostUsesAutomaticIngress(hostLike: any) {
   return !String(hostLike?.entryIp || "").trim();
 }

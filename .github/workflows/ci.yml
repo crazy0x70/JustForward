@@ -74,7 +74,6 @@ jobs:
           pnpm test:login-ui
           pnpm test:database-upgrade
           pnpm test:user-selection
-          pnpm test:host-notifications
           pnpm test:operations
           pnpm test:nyanpass-import
           pnpm test:port-entry

@@ -155,10 +155,15 @@ func connectionLimitPlan(specs []connectionLimitSpec, current connectionLimitSna
 	marker := connectionLimitMarker(specs)
 	fmt.Fprintf(&plan, "add rule %s ingress iifname != lo meta l4proto { tcp, udp } ct direction original fib daddr type local jump dispatch comment %q\n", table, marker)
 	fmt.Fprintf(&plan, "add rule %s local meta l4proto { tcp, udp } ct direction original fib daddr type local jump dispatch comment %q\n", table, marker)
+	var obsolete []string
 	for chain := range current.chains {
 		if !wanted[chain] {
-			fmt.Fprintf(&plan, "delete chain %s %s\n", table, chain)
+			obsolete = append(obsolete, chain)
 		}
+	}
+	sort.Strings(obsolete)
+	for _, chain := range obsolete {
+		fmt.Fprintf(&plan, "flush chain %s %s\ndelete chain %s %s\n", table, chain, table, chain)
 	}
 	return plan.String()
 }
@@ -213,6 +218,9 @@ func syncConnectionLimits(specs []connectionLimitSpec, checkOnly bool) error {
 	normalized, err := normalizedConnectionLimits(specs)
 	if err != nil {
 		return err
+	}
+	if len(normalized) == 0 && kernelTrafficUnavailable() {
+		return nil
 	}
 	if _, ok := resolveNftExecutable(); !ok {
 		if len(normalized) == 0 {

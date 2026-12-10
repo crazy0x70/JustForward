@@ -214,3 +214,68 @@ func TestLinkSpeedFrameSizeFollowsRateLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestSpeedMeterResultIgnoresSubIntervalTailSpikeAndFallsBackToAverage(t *testing.T) {
+	// 1. Sub-interval tail after a full 100ms sample must not inflate PeakMbps or emit a bogus tail sample.
+	var emitted []speedSample
+	now := time.Now()
+	m := &speedMeter{
+		start:     now.Add(-200 * time.Millisecond),
+		last:      now.Add(-150 * time.Millisecond),
+		bytes:     0,
+		lastBytes: 0,
+		direction: "download",
+		emit:      func(s speedSample) { emitted = append(emitted, s) },
+	}
+	// Take one valid >=100ms sample: 125_000 bytes over ~150ms ~= 6.67 Mbps.
+	m.add(125_000)
+	if len(emitted) != 1 {
+		t.Fatalf("expected 1 interval sample, got %d", len(emitted))
+	}
+	recordedPeak := m.peak
+	// Immediately add a 64 KiB trailing burst microseconds after the last tick and finish.
+	m.bytes += 65536
+	res := m.result()
+	if len(emitted) != 1 {
+		t.Fatalf("sub-interval tail unexpectedly emitted spike sample: %+v", emitted)
+	}
+	if res.PeakMbps != recordedPeak {
+		t.Fatalf("PeakMbps inflated by sub-interval tail: got=%v want=%v", res.PeakMbps, recordedPeak)
+	}
+
+	// 2. Transfer finishing before the first 100ms tick falls back to overall average Mbps.
+	var shortSamples []speedSample
+	short := &speedMeter{
+		start:     time.Now().Add(-25 * time.Millisecond),
+		last:      time.Now().Add(-25 * time.Millisecond),
+		bytes:     50_000,
+		direction: "upload",
+		emit:      func(s speedSample) { shortSamples = append(shortSamples, s) },
+	}
+	shortRes := short.result()
+	if len(shortSamples) != 0 {
+		t.Fatalf("short transfer emitted sub-interval tail sample: %+v", shortSamples)
+	}
+	if shortRes.Mbps <= 0 || shortRes.PeakMbps != shortRes.Mbps {
+		t.Fatalf("short transfer PeakMbps did not fall back to average Mbps: %+v", shortRes)
+	}
+
+	// 3. Tail window >= speedSampleInterval still emits final sample and updates PeakMbps.
+	var fullTailSamples []speedSample
+	fullTail := &speedMeter{
+		start:     time.Now().Add(-250 * time.Millisecond),
+		last:      time.Now().Add(-150 * time.Millisecond),
+		bytes:     250_000,
+		lastBytes: 100_000,
+		peak:      1.0,
+		direction: "download",
+		emit:      func(s speedSample) { fullTailSamples = append(fullTailSamples, s) },
+	}
+	fullRes := fullTail.result()
+	if len(fullTailSamples) != 1 {
+		t.Fatalf("expected tail sample when elapsed >= speedSampleInterval, got %d", len(fullTailSamples))
+	}
+	if fullRes.PeakMbps <= 1.0 {
+		t.Fatalf("expected PeakMbps updated from full tail sample, got %+v", fullRes)
+	}
+}

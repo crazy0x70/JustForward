@@ -58,6 +58,9 @@ test("intent prefetch never imports administrator routes for ordinary or anonymo
       assert.equal(canPrefetchClientRoute(path), false);
     }
   }
+  assert.equal(canPrefetchClientRoute("/looking-glass", "admin"), true);
+  assert.equal(canPrefetchClientRoute("/looking-glass", "user"), false);
+  assert.equal(canPrefetchClientRoute("/looking-glass"), false);
   assert.equal(canPrefetchClientRoute("/rules", "user"), true);
   assert.equal(canPrefetchClientRoute("/rules"), false);
 });

@@ -394,3 +394,17 @@ test("an entry group's healthy probe result wins over a stale offline host flag"
   assert.equal(state?.status, "available");
   assert.deepEqual([...state!.usableMemberIds], [621]);
 });
+
+test("server link availability imports shared pure logic instead of client i18n bundle", async () => {
+  const fs = await import("node:fs");
+  const serverSummarySrc = fs.readFileSync("server/linkAvailabilitySummary.ts", "utf8");
+  assert.doesNotMatch(serverSummarySrc, /\.\.\/client\//, "server/linkAvailabilitySummary.ts must not import from client/");
+  assert.match(serverSummarySrc, /\.\.\/shared\/linkAvailability/, "server/linkAvailabilitySummary.ts must import shared/linkAvailability");
+  assert.equal(fs.existsSync("shared/linkAvailability.ts"), true, "shared/linkAvailability.ts must exist");
+  const sharedSrc = fs.readFileSync("shared/linkAvailability.ts", "utf8");
+  assert.doesNotMatch(sharedSrc, /@\/i18n|client\/src/, "shared/linkAvailability.ts must not depend on client i18n");
+  if (fs.existsSync("dist")) {
+    const leaked = fs.readdirSync("dist").filter((name) => /^en-[A-Z0-9]+\.js$/i.test(name));
+    assert.deepEqual(leaked, [], `server dist/ must not bundle leaked client i18n chunks: ${leaked.join(", ")}`);
+  }
+});

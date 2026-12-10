@@ -1,23 +1,24 @@
 import { z } from "zod";
+import type { TableColumn } from "./tableLayout";
 
 export const RULE_TABLE_COLUMNS = [
   { id: "status", label: "状态", width: 92, min: 76, max: 120 },
-  { id: "name", label: "规则", width: 180, min: 80, max: 1200, required: true },
-  { id: "owner", label: "用户", width: 120, min: 72, max: 1200, adminOnly: true },
-  { id: "resource", label: "所属资源", width: 160, min: 80, max: 1200 },
-  { id: "entry", label: "转发入口", width: 340, min: 140, max: 1200 },
-  { id: "exit", label: "转发出口", width: 240, min: 96, max: 1200 },
-  { id: "route", label: "链路", width: 220, min: 96, max: 1200 },
-  { id: "protocol", label: "协议", width: 96, min: 64, max: 300 },
-  { id: "total", label: "累计", width: 150, min: 80, max: 1200 },
-  { id: "quota", label: "规则额度", width: 200, min: 96, max: 1200 },
-  { id: "daily", label: "24H", width: 130, min: 80, max: 1200 },
-  { id: "latency", label: "链路延迟", width: 120, min: 84, max: 1200 },
-  { id: "enabled", label: "开关", width: 70, min: 64, max: 160 },
-  { id: "actions", label: "操作", width: 210, min: 180, max: 1200, required: true },
+  { id: "name", label: "规则", width: 180, min: 80, max: 1200, autoMax: 280, required: true },
+  { id: "owner", label: "用户", width: 120, min: 72, max: 1200, autoMax: 180, adminOnly: true },
+  { id: "resource", label: "所属资源", width: 160, min: 80, max: 1200, autoMax: 240 },
+  { id: "entry", label: "转发入口", width: 340, min: 140, max: 1200, autoMax: 400 },
+  { id: "exit", label: "转发出口", width: 240, min: 96, max: 1200, autoMax: 320 },
+  { id: "route", label: "链路", width: 220, min: 96, max: 1200, autoMax: 320 },
+  { id: "protocol", label: "协议", width: 96, min: 64, max: 300, autoMax: 140 },
+  { id: "total", label: "累计", width: 150, min: 80, max: 1200, autoMax: 200 },
+  { id: "quota", label: "规则额度", width: 200, min: 96, max: 1200, autoMax: 260 },
+  { id: "daily", label: "24H", width: 130, min: 80, max: 1200, autoMax: 180 },
+  { id: "latency", label: "链路延迟", width: 120, min: 84, max: 1200, autoMax: 160 },
+  { id: "enabled", label: "开关", width: 70, min: 64, max: 160, autoMax: 100 },
+  { id: "actions", label: "操作", width: 210, min: 180, max: 1200, autoMax: 240, required: true },
 ] as const;
 export type RuleTableColumnId = typeof RULE_TABLE_COLUMNS[number]["id"];
-export type RuleTableColumn = { id: RuleTableColumnId; label: string; width: number; min: number; max: number; required?: boolean; adminOnly?: boolean };
+export type RuleTableColumn = TableColumn<RuleTableColumnId>;
 const columnId = z.enum(RULE_TABLE_COLUMNS.map(column => column.id) as [RuleTableColumnId, ...RuleTableColumnId[]]);
 export const ruleTableLayoutSchema = z.object({
   order: z.array(columnId).max(RULE_TABLE_COLUMNS.length),

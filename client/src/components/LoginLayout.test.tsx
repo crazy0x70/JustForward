@@ -117,6 +117,7 @@ test("language selector and theme switcher render circular dropdown triggers wit
     assert.match(languageSource, /English/);
     assert.match(languageSource, /setLanguagePreference\(next\)/);
     assert.match(languageSource, /onLanguageChange\?\.\(\)/);
+    assert.doesNotMatch(languageSource, /location\.reload/);
 
     const themeSource = readFileSync("client/src/components/ThemeSwitcher.tsx", "utf8");
     assert.match(themeSource, /data-theme-switcher/);

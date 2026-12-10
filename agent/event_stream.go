@@ -99,10 +99,16 @@ func runAgentEventStream(cfg Config) error {
 	}
 	defer resp.Body.Close()
 	observeAgentAuthCapability(panelURL, resp.Header.Get(agentAuthCapabilityHeader))
+	streamWallNow := encryptedResponseWallNow()
+	streamMonoNow := encryptedResponseMonotonicNow()
 	streamClockOffset, hasStreamClockOffset := parseEncryptedResponseClockOffsetAt(
 		resp.Header.Get(encryptedResponseClockHeader),
-		time.Now(),
+		streamWallNow,
 	)
+	streamClockAnchor := encryptedResponseClockAnchor{
+		panelTime: streamWallNow.Add(streamClockOffset).Round(0),
+		localAt:   streamMonoNow,
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		authResult := resp.Header.Get(agentAuthResultHeader)
@@ -145,7 +151,7 @@ func runAgentEventStream(cfg Config) error {
 				var msg agentEventMessage
 				serverTimeHeader := ""
 				if hasStreamClockOffset && !hasEncryptedResponseClock(panelURL) {
-					serverTimeHeader = encryptedResponseClockHeaderAt(streamClockOffset, time.Now())
+					serverTimeHeader = encryptedResponseClockHeaderFromAnchor(streamClockAnchor, encryptedResponseMonotonicNow())
 				}
 				if err := decodeEventDataForPanel(data.String(), cfg.Token, panelURL, serverTimeHeader, &msg); err != nil {
 					logf("decode agent event: %v", err)
@@ -233,10 +239,6 @@ func newAgentEventStreamScanner(r io.Reader) *bufio.Scanner {
 	return scanner
 }
 
-func decodeEventData(raw string, token string, out any) error {
-	return decodeEventDataForPanel(raw, token, "", "", out)
-}
-
 func decodeEventDataForPanel(raw string, token string, panelURL string, serverTimeHeader string, out any) error {
 	var env envelope
 	if err := json.Unmarshal([]byte(raw), &env); err != nil {
@@ -257,7 +259,7 @@ func handleAgentDesiredStatePush(cfg Config, push agentDesiredStatePush) {
 	if agentSuperseded.Load() {
 		return
 	}
-	if push.DesiredState == nil && push.GuardRules == nil && len(push.RunningRules) == 0 && len(push.RuleLatencyProbes) == 0 && len(push.StateSignatures) == 0 {
+	if push.DesiredState == nil && push.GuardRules == nil && push.RunningRules == nil && push.RuleLatencyProbes == nil && len(push.StateSignatures) == 0 {
 		return
 	}
 	if push.DesiredState != nil && desiredStateRevisionIsStale(push.DesiredState) {
@@ -269,7 +271,7 @@ func handleAgentDesiredStatePush(cfg Config, push agentDesiredStatePush) {
 	}
 	remapDesiredPushInternalLoopbackPorts(&push)
 	// 先应用 running rules，stale-remove 保护依赖这份数据。
-	if push.GuardRules != nil || len(push.RunningRules) > 0 || len(push.RuleLatencyProbes) > 0 || len(push.StateSignatures) > 0 {
+	if push.GuardRules != nil || push.RunningRules != nil || push.RuleLatencyProbes != nil || len(push.StateSignatures) > 0 {
 		partial := heartbeatResp{
 			RunningRules:      push.RunningRules,
 			RuleLatencyProbes: push.RuleLatencyProbes,

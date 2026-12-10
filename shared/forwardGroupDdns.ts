@@ -26,16 +26,3 @@ export function forwardGroupDdnsHostValue(host: any, recordType: ForwardGroupRec
     || normalizeHostIp(unbracket(host?.ip), family))
     .filter(Boolean).join(",");
 }
-
-/** Keep the existing comma-separated runtime state readable across upgrades. */
-export function forwardGroupDdnsRecordSets(recordType: ForwardGroupRecordType, values: string[]) {
-  const unique = splitForwardGroupDdnsValues(values.join(","));
-  if (recordType === "CNAME") return [{ recordType, values: unique }];
-  // Include empty families: removing the last IPv6 member must remove stale
-  // AAAA records instead of leaving them pointed at an unhealthy host.
-  return ([{ recordType: "A", family: "ipv4" }, { recordType: "AAAA", family: "ipv6" }] as const)
-    .filter(record => recordType === "BOTH" || record.recordType === recordType)
-    .map(({ recordType, family }) => ({ recordType,
-      values: [...new Set(unique.map(value => normalizeHostIp(value, family)).filter(Boolean))],
-    }));
-}
